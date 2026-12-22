@@ -1,8 +1,8 @@
 //! Source and imported structure identities bound to admitted declarations.
 //!
 //! This journal retains the pin's physical fields and direct extends-clause
-//! order. It does not guess parents from arbitrary field types, admit constants,
-//! or interpret default helpers. Ordinary source record safety checks still
+//! order. Source rows also identify generated defaults for compiler scheduling.
+//! They do not admit constants or select default values. Source safety checks
 //! govern whether an imported structure can be constructed.
 use super::inheritance::{RecordParent, RecordParents};
 use super::{RecordBudget, RecordError};
@@ -10,7 +10,7 @@ use crate::instances::{InstanceRegistryError, read_name, write_name};
 use fln_core::expr::{BinderInfo, Expr, ExprNode};
 use fln_core::level::Level;
 use fln_core::name::{LeafView, Name};
-use fln_env::constants::{ConstantInfo, DefinitionSafety, InductiveVal};
+use fln_env::constants::{ConstantInfo, DefinitionSafety, InductiveVal, ReducibilityHints};
 use fln_env::environment::Environment;
 use fln_env::extensions::{
     CheckpointSemantics, ExtensionDescriptor, MergeSemantics, PayloadProvenance,
@@ -22,6 +22,7 @@ pub mod export;
 pub use equality::same_interface;
 
 const MAGIC: &[u8] = b"FLNRIMP\x01";
+const WITH_DEFAULTS: &[u8] = b"FLNRIMP\x02";
 const MAX_ROWS: usize = 16_384;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PAYLOAD: usize = 1024 * 1024;
@@ -56,6 +57,7 @@ pub struct StructureEntry {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ImportedStructures {
     entries: BTreeMap<Name, StructureEntry>,
+    generated_defaults: BTreeMap<Name, Vec<Name>>,
 }
 
 fn extension_name() -> Name {
@@ -200,6 +202,7 @@ fn projection_body<'a>(
 fn validate(
     env: &Environment,
     row: &StructureEntry,
+    defaults: &[Name],
     remaining: &mut usize,
 ) -> Result<Vec<RecordParent>, RecordError> {
     tick(remaining)?;
@@ -294,6 +297,34 @@ fn validate(
     if record_head(cursor, remaining)? != &row.name {
         return Err(RecordError::InvalidTelescope);
     }
+    let mut seen_defaults = BTreeSet::new();
+    for helper in defaults {
+        tick(remaining)?;
+        let projection = helper.parent();
+        // Private fields have actual projection identities. A flattened
+        // inherited field need not have a physical projection on the child.
+        if !projections.contains(&projection)
+            && (row.parents.is_empty() || projection.parent() != row.name)
+        {
+            return Err(RecordError::InvalidName);
+        }
+        if !matches!(
+            helper.leaf_view(),
+            LeafView::Str("_default" | "_inherited_default" | "_fln_inherited_default")
+        ) || !seen_defaults.insert(helper)
+        {
+            return Err(RecordError::InvalidName);
+        }
+        let Some(ConstantInfo::Defn(definition)) = env.find(helper) else {
+            return Err(RecordError::InvalidTelescope);
+        };
+        if definition.safety != DefinitionSafety::Safe
+            || definition.hints != ReducibilityHints::Abbrev
+            || definition.base.level_params != child.base.level_params
+        {
+            return Err(RecordError::InvalidTelescope);
+        }
+    }
     let mut parents = BTreeSet::new();
     for parent in &row.parents {
         tick(remaining)?;
@@ -382,8 +413,12 @@ fn count(bytes: &mut &[u8], cells: &mut usize) -> Result<usize, RecordError> {
     Ok(value)
 }
 
-fn decode(bytes: &mut &[u8], cells: &mut usize) -> Result<StructureEntry, RecordError> {
-    if take(bytes, MAGIC.len())? != MAGIC {
+fn decode(
+    bytes: &mut &[u8],
+    cells: &mut usize,
+) -> Result<(StructureEntry, Vec<Name>), RecordError> {
+    let version = take(bytes, MAGIC.len())?;
+    if version != MAGIC && version != WITH_DEFAULTS {
         return Err(RecordError::InvalidTelescope);
     }
     let name = read_name(bytes).map_err(codec_error)?;
@@ -433,18 +468,39 @@ fn decode(bytes: &mut &[u8], cells: &mut usize) -> Result<StructureEntry, Record
             projection,
         });
     }
+    let mut defaults = Vec::new();
+    if version == WITH_DEFAULTS {
+        let n = count(bytes, cells)?;
+        if n == 0 {
+            return Err(RecordError::InvalidTelescope);
+        }
+        defaults
+            .try_reserve_exact(n)
+            .map_err(|_| RecordError::ResourceLimit)?;
+        for _ in 0..n {
+            defaults.push(read_name(bytes).map_err(codec_error)?);
+        }
+    }
     if !bytes.is_empty() {
         return Err(RecordError::InvalidTelescope);
     }
-    Ok(StructureEntry {
-        name,
-        fields,
-        parents,
-    })
+    Ok((
+        StructureEntry {
+            name,
+            fields,
+            parents,
+        },
+        defaults,
+    ))
 }
 
-fn encode(row: &StructureEntry) -> Result<Vec<u8>, RecordError> {
-    let mut bytes = MAGIC.to_vec();
+fn encode(row: &StructureEntry, defaults: &[Name]) -> Result<Vec<u8>, RecordError> {
+    let version = if defaults.is_empty() {
+        MAGIC
+    } else {
+        WITH_DEFAULTS
+    };
+    let mut bytes = version.to_vec();
     write_name(&row.name, &mut bytes).map_err(codec_error)?;
     bytes.extend(
         u32::try_from(row.fields.len())
@@ -475,6 +531,16 @@ fn encode(row: &StructureEntry) -> Result<Vec<u8>, RecordError> {
         write_name(&parent.projection, &mut bytes).map_err(codec_error)?;
         bytes.push(u8::from(parent.subobject));
     }
+    if !defaults.is_empty() {
+        bytes.extend(
+            u32::try_from(defaults.len())
+                .map_err(|_| RecordError::ResourceLimit)?
+                .to_le_bytes(),
+        );
+        for helper in defaults {
+            write_name(helper, &mut bytes).map_err(codec_error)?;
+        }
+    }
     if bytes.len() > MAX_PAYLOAD {
         return Err(RecordError::ResourceLimit);
     }
@@ -482,6 +548,14 @@ fn encode(row: &StructureEntry) -> Result<Vec<u8>, RecordError> {
 }
 
 impl ImportedStructures {
+    /// Only the record elaborator supplies this inventory. A later definition
+    /// named like a default, even for a real field, is still executable.
+    pub fn generated_defaults(&self, record: &Name) -> &[Name] {
+        self.generated_defaults
+            .get(record)
+            .map_or(&[], Vec::as_slice)
+    }
+
     pub fn get(&self, name: &Name) -> Option<&StructureEntry> {
         self.entries.get(name)
     }
@@ -590,6 +664,10 @@ impl ImportedStructures {
     pub fn read(env: &Environment) -> Result<Self, RecordError> {
         let mut registry = Self::read_all(env)?;
         registry.entries.retain(|name, _| env.contains(name));
+        registry.generated_defaults.retain(|name, helpers| {
+            helpers.retain(|helper| env.contains(helper));
+            env.contains(name) && !helpers.is_empty()
+        });
         Ok(registry)
     }
 
@@ -613,6 +691,7 @@ impl ImportedStructures {
         let mut bytes_left = MAX_BYTES;
         let mut cells_left = MAX_CELLS;
         let mut entries = BTreeMap::new();
+        let mut generated_defaults = BTreeMap::new();
         let native = RecordParents::read_all(env)?;
         for (payload, validation) in env.metadata_validation_entries(&extension_name()) {
             if payload.payload.len() > MAX_PAYLOAD {
@@ -622,14 +701,17 @@ impl ImportedStructures {
                 .checked_sub(payload.payload.len())
                 .ok_or(RecordError::ResourceLimit)?;
             let mut bytes: &[u8] = payload.payload.as_ref();
-            let row = decode(&mut bytes, &mut cells_left)?;
+            let (row, defaults) = decode(&mut bytes, &mut cells_left)?;
             // Mirror `Activation::register`: each structure gets its own node
             // validation budget while `MAX_ROWS`, `MAX_BYTES`, `MAX_PAYLOAD`,
             // `MAX_CELLS`, and `acyclic` still bound the whole journal.
             let mut row_remaining = row_node_budget;
-            let parents = validate(validation, &row, &mut row_remaining)?;
+            let parents = validate(validation, &row, &defaults, &mut row_remaining)?;
             if native.parents(&row.name) != parents.as_slice() {
                 return Err(RecordError::InvalidTelescope);
+            }
+            if !defaults.is_empty() {
+                generated_defaults.insert(row.name.clone(), defaults);
             }
             if entries.insert(row.name.clone(), row).is_some() {
                 return Err(RecordError::DuplicateField);
@@ -637,8 +719,29 @@ impl ImportedStructures {
         }
         let mut acyclic_remaining = MAX_NODES;
         acyclic(&entries, entries.keys(), &mut acyclic_remaining)?;
-        Ok(Self { entries })
+        Ok(Self {
+            entries,
+            generated_defaults,
+        })
     }
+}
+
+/// Retain the checked command's generated defaults across local and persisted
+/// replay. Header quotations share their transparency but are executable data.
+pub fn register_source(
+    env: &Environment,
+    record: &crate::source::SourceRecord,
+) -> Result<Environment, RecordError> {
+    let quotations: BTreeSet<_> = record.header_quotations.iter().collect();
+    let helpers: Vec<_> = record
+        .default_helpers
+        .iter()
+        .filter(|name| !quotations.contains(name))
+        .cloned()
+        .collect();
+    Activation::read(env)?
+        .register_rows(env, std::slice::from_ref(&record.structure), &helpers)
+        .map(|(_, env)| env)
 }
 
 /// Register an entire module only after all decoded metadata agrees with its
@@ -680,6 +783,7 @@ impl Activation {
         for row in registry.entries.values() {
             cells_left = cells_left
                 .checked_sub(row.fields.len().saturating_add(row.parents.len()))
+                .and_then(|n| n.checked_sub(registry.generated_defaults(&row.name).len()))
                 .ok_or(RecordError::ResourceLimit)?;
         }
         Ok(Self {
@@ -691,10 +795,22 @@ impl Activation {
     }
 
     pub(crate) fn register(
-        mut self,
+        self,
         env: &Environment,
         rows: &[StructureEntry],
     ) -> Result<(Self, Environment), RecordError> {
+        self.register_rows(env, rows, &[])
+    }
+
+    fn register_rows(
+        mut self,
+        env: &Environment,
+        rows: &[StructureEntry],
+        defaults: &[Name],
+    ) -> Result<(Self, Environment), RecordError> {
+        if !defaults.is_empty() && rows.len() != 1 {
+            return Err(RecordError::InvalidTelescope);
+        }
         if rows.is_empty() {
             return Ok((self, env.clone()));
         }
@@ -708,7 +824,10 @@ impl Activation {
                 return Err(RecordError::DuplicateField);
             }
             if let Some(existing) = self.registry.entries.get(&row.name) {
-                if existing != row {
+                if existing != row
+                    || (!defaults.is_empty()
+                        && defaults != self.registry.generated_defaults(&row.name))
+                {
                     return Err(RecordError::InvalidTelescope);
                 }
                 continue;
@@ -719,8 +838,9 @@ impl Activation {
             self.cells_left = self
                 .cells_left
                 .checked_sub(row.fields.len().saturating_add(row.parents.len()))
+                .and_then(|n| n.checked_sub(defaults.len()))
                 .ok_or(RecordError::ResourceLimit)?;
-            let expected_parents = validate(env, row, &mut remaining)?;
+            let expected_parents = validate(env, row, defaults, &mut remaining)?;
             if self
                 .native
                 .parents(&row.name)
@@ -730,12 +850,17 @@ impl Activation {
                 return Err(RecordError::InvalidTelescope);
             }
             parents.extend(expected_parents);
-            let payload = encode(row)?;
+            let payload = encode(row, defaults)?;
             self.bytes_left = self
                 .bytes_left
                 .checked_sub(payload.len())
                 .ok_or(RecordError::ResourceLimit)?;
             payloads.push(payload);
+            if !defaults.is_empty() {
+                self.registry
+                    .generated_defaults
+                    .insert(row.name.clone(), defaults.to_vec());
+            }
             self.registry.entries.insert(row.name.clone(), row.clone());
         }
         // A new edge can reach an earlier record. Only that new edge's reachable
@@ -813,7 +938,7 @@ mod readback_budget_tests {
         let env = register(&env, &[first.clone(), second]).expect("register two records");
 
         let mut single_cost = MAX_NODES;
-        validate(&env, &first, &mut single_cost).expect("validate single");
+        validate(&env, &first, &[], &mut single_cost).expect("validate single");
         let per_row_ticks = MAX_NODES - single_cost;
         assert!(per_row_ticks > 1);
 

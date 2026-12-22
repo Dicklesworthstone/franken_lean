@@ -483,6 +483,54 @@ impl Engine<'_> {
         }))
     }
 
+    /// Read the declared type without reducing its result. Assignment and
+    /// record eta share the lookup, but only eta needs a normalized head.
+    pub(super) fn declared_head_type(
+        &mut self,
+        head: &Expr,
+        locals: &LocalContext,
+    ) -> Result<Option<Expr>, UnificationError> {
+        let type_ = match head.node() {
+            ExprNode::Lit { literal } => {
+                let carrier = match literal {
+                    Literal::Nat(_) => "Nat",
+                    Literal::Str(_) => "String",
+                };
+                Expr::const_(Name::from_components([carrier]), vec![])
+            }
+            ExprNode::FVar { id } => return Ok(locals.find(id).map(|local| local.type_.clone())),
+            ExprNode::MVar { id } => {
+                return Ok(self.work.mvars.get_decl(id).map(|decl| decl.type_.clone()));
+            }
+            ExprNode::Const { name, levels } => {
+                let Some(info) = self.work.env.find(name) else {
+                    return Ok(None);
+                };
+                let safe = match info {
+                    ConstantInfo::Axiom(v) => !v.is_unsafe,
+                    ConstantInfo::Defn(v) => v.safety == DefinitionSafety::Safe,
+                    ConstantInfo::Opaque(v) => !v.is_unsafe,
+                    ConstantInfo::Induct(v) => !v.is_unsafe,
+                    ConstantInfo::Ctor(v) => !v.is_unsafe,
+                    ConstantInfo::Rec(v) => !v.is_unsafe,
+                    ConstantInfo::Thm(_) | ConstantInfo::Quot(_) => true,
+                };
+                let base = info.constant_val();
+                if !safe || base.level_params.len() != levels.len() {
+                    return Ok(None);
+                }
+                for _ in &base.level_params {
+                    self.meter.node()?;
+                }
+                let parameters = base.level_params.clone();
+                let type_ = base.type_.clone();
+                self.eta_specialize(&type_, &parameters, levels)?
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(type_))
+    }
+
     /// Synthesize a literal or neutral spine's type. This is a candidate-selection
     /// aid, not a type checker or an alternative to K1 assignment validation.
     /// Unknown heads, malformed applications and blocked types defer.
@@ -529,50 +577,7 @@ impl Engine<'_> {
         }
         let type_ = match cached_head {
             Some(cached) => cached,
-            None => match head.node() {
-                // Literal types are fixed even when the expected carrier is
-                // an alias. Keep the carrier visible to assignment conversion.
-                ExprNode::Lit { literal } => {
-                    let carrier = match literal {
-                        Literal::Nat(_) => "Nat",
-                        Literal::Str(_) => "String",
-                    };
-                    Some(Expr::const_(Name::from_components([carrier]), vec![]))
-                }
-                ExprNode::FVar { id } => locals.find(id).map(|local| local.type_.clone()),
-                ExprNode::MVar { id } => self
-                    .work
-                    .mvars
-                    .get_decl(id)
-                    .map(|local| local.type_.clone()),
-                ExprNode::Const { name, levels } => {
-                    let Some(info) = self.work.env.find(name) else {
-                        self.eta_type_cache_put(expr, locals, None);
-                        return Ok(None);
-                    };
-                    let safe = match info {
-                        ConstantInfo::Axiom(v) => !v.is_unsafe,
-                        ConstantInfo::Defn(v) => v.safety == DefinitionSafety::Safe,
-                        ConstantInfo::Opaque(v) => !v.is_unsafe,
-                        ConstantInfo::Induct(v) => !v.is_unsafe,
-                        ConstantInfo::Ctor(v) => !v.is_unsafe,
-                        ConstantInfo::Rec(v) => !v.is_unsafe,
-                        ConstantInfo::Thm(_) | ConstantInfo::Quot(_) => true,
-                    };
-                    let base = info.constant_val();
-                    if !safe || base.level_params.len() != levels.len() {
-                        self.eta_type_cache_put(expr, locals, None);
-                        return Ok(None);
-                    }
-                    for _ in &base.level_params {
-                        self.meter.node()?;
-                    }
-                    let parameters = base.level_params.clone();
-                    let type_ = base.type_.clone();
-                    Some(self.eta_specialize(&type_, &parameters, levels)?)
-                }
-                _ => None,
-            },
+            None => self.declared_head_type(&head, locals)?,
         };
         let Some(mut type_) = type_ else {
             self.eta_type_cache_put(expr, locals, None);
@@ -596,8 +601,12 @@ impl Engine<'_> {
                     index,
                     receiver,
                 } => {
-                    let projected =
-                        self.eta_projection_type(type_, &structure, index, &receiver, locals)?;
+                    let projected = match self
+                        .eta_projection_type(type_, &structure, index, &receiver, locals)?
+                    {
+                        Some(field) => self.eta_apply_type(field, &[], locals)?,
+                        None => None,
+                    };
                     self.eta_type_cache_put(&node, locals, projected.clone());
                     projected
                 }
@@ -616,7 +625,7 @@ impl Engine<'_> {
     /// A dependent field's domain refers to earlier projections of this exact
     /// receiver. Substituting fresh, unrelated field locals here would allow
     /// parameter inference to escape the record that was actually projected.
-    fn eta_projection_type(
+    pub(super) fn eta_projection_type(
         &mut self,
         receiver_type: Expr,
         structure: &Name,
@@ -690,9 +699,6 @@ impl Engine<'_> {
         if !same_terms(&result, &receiver_type, &mut self.meter)? {
             return Ok(None);
         }
-        match selected {
-            Some(type_) => self.eta_apply_type(type_, &[], locals),
-            None => Ok(None),
-        }
+        Ok(selected)
     }
 }

@@ -10,6 +10,7 @@ use super::*;
 pub(in crate::source) struct OriginalBody {
     recursion: Recursion,
     locals: LocalContext,
+    tactic_start: usize,
 }
 
 fn source_typing_witness() -> Result<(Expr, Expr), NatDefinitionElabError> {
@@ -153,7 +154,26 @@ impl Context {
             .as_mut()
             .expect("prepared structural candidate")
             .pending = false;
-        OriginalBody { recursion, locals }
+        OriginalBody {
+            recursion,
+            locals,
+            tactic_start: self.postponed_tactics.len(),
+        }
+    }
+
+    /// Tactics waiting for an inferred result can still refer to the
+    /// abstract self or below dictionary. Resolve this body's tactics while
+    /// those locals are in scope. Abstracting a hole first would let its
+    /// later assignment reintroduce the free variable.
+    pub(super) fn finish_recursive_body_constraints(
+        &mut self,
+        tactic_start: usize,
+    ) -> Result<(), NatDefinitionElabError> {
+        self.resolve_instances_with_defaults()?;
+        while self.resume_postponed_tactics_from(tactic_start, true)? {
+            self.resolve_instances_with_defaults()?;
+        }
+        self.flush(true)
     }
 
     /// Close an already elaborated original body over its abstract self. Local
@@ -163,9 +183,12 @@ impl Context {
         saved: OriginalBody,
         original: Typed,
     ) -> Result<Typed, NatDefinitionElabError> {
-        let OriginalBody { recursion, locals } = saved;
-        self.resolve_instances_with_defaults()?;
-        self.flush(true)?;
+        let OriginalBody {
+            recursion,
+            locals,
+            tactic_start,
+        } = saved;
+        self.finish_recursive_body_constraints(tactic_start)?;
         let value = self
             .instantiate(&original.value)?
             .abstract_fvar(&recursion.marker, 0)

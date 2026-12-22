@@ -7,6 +7,7 @@ use std::collections::HashSet;
 
 pub(super) mod inference;
 pub(super) mod lifting;
+mod well_founded;
 
 /// A local recursive value is checked before its continuation, but remains
 /// opaque until the enclosing declaration has finished elaborating. Captures
@@ -22,6 +23,10 @@ pub(super) struct Deferred {
     pub partial_marker: Option<FVarId>,
     pub capture_names: std::collections::HashMap<FVarId, Name>,
     pub attributes: scope::simp::LocalAttributes,
+    /// The compiler body of a function justified by well-founded recursion. Such a
+    /// function is irreducible, so it becomes a constant of its own before its owner
+    /// (`well_founded.rs`) and is never inlined into it.
+    pub well_founded: Option<recursion::WellFoundedExecutable>,
 }
 
 #[derive(Clone)]
@@ -34,7 +39,7 @@ pub(super) struct Binding<'a> {
     pub annotation: Option<&'a Syntax>,
     pub value: &'a Syntax,
     pub body: &'a Syntax,
-    pub termination: Option<recursion::StructuralHint<'a>>,
+    pub termination: Option<recursion::TerminationHint<'a>>,
     pub attributes: scope::simp::LocalAttributes,
 }
 
@@ -63,6 +68,10 @@ pub(super) struct Build<'a> {
     generalized_parameters: HashSet<usize>,
     /// A whole-body below/brecOn candidate, with no selected source match.
     pub course_parameter: Option<usize>,
+    /// The candidate that justifies the function by a decreasing measure.
+    pub well_founded: bool,
+    /// The compiler body the completed well-founded candidate leaves.
+    pub executable: Option<recursion::WellFoundedExecutable>,
     /// Precomputed original-body obligation captured when `Candidate::Nonrecursive`
     /// elaborated a self-contained recursive body, reused by subsequent course candidates.
     pub precomputed_obligation: Option<Typed>,
@@ -109,12 +118,13 @@ enum Candidate {
     Nonrecursive,
     Primitive { column: usize, decreasing: usize },
     Course { decreasing: usize },
+    WellFounded,
 }
 
 impl Candidate {
     fn decreasing(self) -> Option<usize> {
         match self {
-            Self::Nonrecursive => None,
+            Self::Nonrecursive | Self::WellFounded => None,
             Self::Primitive { decreasing, .. } | Self::Course { decreasing } => Some(decreasing),
         }
     }
@@ -156,11 +166,31 @@ impl<'a> Checkpoint<'a> {
         context.open_local_recursive_lambdas(&mut build)?;
         let mut candidates = vec![Candidate::Nonrecursive];
         if build.partial {
-            if build.binding.termination.is_some() {
+            if !matches!(
+                build.binding.termination,
+                None | Some(recursion::TerminationHint::Automatic)
+            ) {
                 return Err(NatDefinitionElabError::UnexpectedSyntax {
                     expected: "no termination hint on a partial local function",
                 });
             }
+            return Ok(Self {
+                context: Box::new(context.clone()),
+                build,
+                candidates,
+                next: 0,
+                generalized_parameters: HashSet::new(),
+                precomputed_obligation: None,
+                source_body_complete: false,
+                tasks,
+                values,
+            });
+        }
+        // The pin's `addPreDefinitions` goes straight to well-founded recursion for a
+        // written measure or `decreasing_by`; without a hint it tries structural
+        // recursion first.
+        if let Some(recursion::TerminationHint::WellFounded { .. }) = &build.binding.termination {
+            candidates.push(Candidate::WellFounded);
             return Ok(Self {
                 context: Box::new(context.clone()),
                 build,
@@ -232,6 +262,18 @@ impl<'a> Checkpoint<'a> {
         }
         candidates.extend(course_candidates);
         candidates.extend(primitive_candidates);
+        // A bounded source seed without the imported fixpoint keeps the structural
+        // diagnostic, as a top-level definition does.
+        if matches!(
+            build.binding.termination,
+            Some(recursion::TerminationHint::Automatic)
+        ) && context
+            .txn
+            .env
+            .contains(&Name::from_components(["WellFounded", "Nat", "fix"]))
+        {
+            candidates.push(Candidate::WellFounded);
+        }
         Ok(Self {
             context: Box::new(context.clone()),
             build,
@@ -256,6 +298,10 @@ impl<'a> Checkpoint<'a> {
             Candidate::Course { decreasing } => {
                 build.course_parameter = Some(decreasing);
                 build.precomputed_obligation = self.precomputed_obligation.clone();
+                None
+            }
+            Candidate::WellFounded => {
+                build.well_founded = true;
                 None
             }
         };
@@ -406,6 +452,7 @@ impl Context {
         lift_name: Option<Name>,
         partial_marker: Option<FVarId>,
         attributes: scope::simp::LocalAttributes,
+        well_founded: Option<recursion::WellFoundedExecutable>,
     ) -> Result<Typed, NatDefinitionElabError> {
         let locals = self.txn.lctx.decls().to_vec();
         let mut capture_names = std::collections::HashMap::new();
@@ -484,6 +531,7 @@ impl Context {
             partial_marker,
             capture_names,
             attributes,
+            well_founded,
         });
         Ok(Typed {
             value: reference,
@@ -497,14 +545,21 @@ impl Context {
     /// grants no admission authority: the resulting closed declaration still
     /// passes the ordinary kernel and independent checker.
     pub(super) fn complete_local_functions(&mut self) -> Result<(), NatDefinitionElabError> {
-        if self.deferred_local_functions.is_empty() {
+        // A well-founded local's own body completes only the functions it contains.
+        let first = self.local_function_lifting.first_deferred;
+        if self.deferred_local_functions.len() <= first {
             return Ok(());
         }
         self.resolve_instances(true)?;
         self.flush(true)?;
-        let deferred = std::mem::take(&mut self.deferred_local_functions);
+        let deferred = self.deferred_local_functions.split_off(first);
         for pending in deferred {
             self.tick()?;
+            if pending.well_founded.is_some() && !self.local_function_lifting.inspecting {
+                // It becomes a constant once the declaration's universes are known.
+                self.deferred_local_functions.push(pending);
+                continue;
+            }
             if pending.partial_marker.is_some() {
                 // The parent and every helper close together, after all
                 // delayed body constraints have settled. Inlining here would
@@ -524,7 +579,9 @@ impl Context {
                     local.binder_info,
                 );
             }
-            if let Some(name) = pending.lift_name {
+            if pending.well_founded.is_some() {
+                // Only a temporary view gets here; nothing is lifted from it.
+            } else if let Some(name) = pending.lift_name {
                 self.local_function_lifting.closed.push(lifting::Closed {
                     name,
                     term: pending.value,
@@ -576,6 +633,7 @@ impl Context {
         let mvars = self.txn.mvars.clone();
         let deferred = self.deferred_local_functions.clone();
         let lifting = self.local_function_lifting.clone();
+        self.local_function_lifting.inspecting = true;
         let result = self.complete_local_functions().and_then(|()| freeze(self));
         self.txn.mvars = mvars;
         self.deferred_local_functions = deferred;
@@ -636,6 +694,8 @@ impl Context {
             matched_columns: Vec::new(),
             generalized_parameters: HashSet::new(),
             course_parameter: None,
+            well_founded: false,
+            executable: None,
             precomputed_obligation: None,
             omitted,
             lambdas_opened: false,
@@ -876,7 +936,7 @@ impl Context {
             body = inner;
         }
         let marker = if let Some(decreasing) = build.course_parameter {
-            if let Some(hint) = &build.binding.termination
+            if let Some(recursion::TerminationHint::Structural(hint)) = &build.binding.termination
                 && self.structural_hint_parameter(
                     hint,
                     &build.parameters,
@@ -922,7 +982,7 @@ impl Context {
             recursion.reference.clone()
         } else if let Some(column) = column {
             let columns = &build.matched_columns;
-            if let Some(hint) = &build.binding.termination {
+            if let Some(recursion::TerminationHint::Structural(hint)) = &build.binding.termination {
                 let parameter = self.structural_hint_parameter(
                     hint,
                     &build.parameters,
@@ -1255,6 +1315,8 @@ mod tests {
             matched_columns: Vec::new(),
             generalized_parameters: HashSet::new(),
             course_parameter: None,
+            well_founded: false,
+            executable: None,
             precomputed_obligation: None,
             omitted: None,
             lambdas_opened: false,

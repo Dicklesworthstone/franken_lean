@@ -316,6 +316,15 @@ fn unresolved_opaque_proof_arguments_remain_obligations() {
     let f = local(&mut tx, "f", pi(p.clone(), p.clone()));
     let goal = hole(&mut tx, "proof_goal", p, MetavarKind::SyntheticOpaque);
     let before = tx.clone();
+    // Recovering a function head over a fixed proof argument must not
+    // turn a direct unowned proof equation into a successful discharge.
+    for (left, right) in [
+        (Expr::mvar(goal.clone()), h.clone()),
+        (h.clone(), Expr::mvar(goal.clone())),
+    ] {
+        assert!(tx.unify(&left, &right, budget()).is_err());
+        unchanged(&tx, &before);
+    }
     assert!(
         tx.unify(&Expr::app(f, Expr::mvar(goal.clone())), &h, budget())
             .is_err()

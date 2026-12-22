@@ -12,6 +12,7 @@ pub(super) struct MatchPlan {
     /// The selected matcher before its discriminant. A recursor name alone is shared by
     /// unrelated source matches and cannot identify the occurrences to generalize.
     prefix: Expr,
+    motive_position: usize,
     position: usize,
     recursor: Name,
     constructors: Vec<Name>,
@@ -33,6 +34,42 @@ pub(super) fn has_annotation(env: &fln_env::environment::Environment, expr: &Exp
     split_info::matches_schema_size(data, recursor)
         && data.contains(&split_info::key())
         && is_match_recursor_major_closed(env, expr)
+}
+
+fn strip_mdata(mut expr: &Expr) -> &Expr {
+    while let ExprNode::MData { expr: inner, .. } = expr.node() {
+        expr = inner;
+    }
+    expr
+}
+
+fn is_eq_refl_of(arg: &Expr, expected: &Expr) -> bool {
+    let cur = strip_mdata(arg);
+    let (head, args) = spine(cur);
+    let ExprNode::Const { name, .. } = head.node() else {
+        return false;
+    };
+    if *name != Name::from_components(["Eq", "refl"]) || args.len() != 2 {
+        return false;
+    }
+    strip_mdata(&args[1]) == strip_mdata(expected)
+}
+
+fn motive_expects_discriminant_eq(motive: Option<&Expr>, expected: &Expr) -> bool {
+    let Some(motive) = motive else {
+        return false;
+    };
+    let ExprNode::Lam { body, .. } = strip_mdata(motive).node() else {
+        return false;
+    };
+    let ExprNode::ForallE { binder_type, .. } = strip_mdata(body).node() else {
+        return false;
+    };
+    let Some((_, _, lhs, rhs)) = equality_target(strip_mdata(binder_type)) else {
+        return false;
+    };
+    strip_mdata(&lhs) == strip_mdata(expected)
+        && matches!(strip_mdata(&rhs).node(), ExprNode::BVar { idx: 0 })
 }
 
 fn unsupported() -> NatDefinitionElabError {
@@ -95,9 +132,9 @@ impl Context {
                 return Err(unsupported());
             }
         }
-        let position = usize::try_from(rec.num_params)
-            .ok()
-            .and_then(|parameters| parameters.checked_add(1))
+        let motive_position = usize::try_from(rec.num_params).map_err(|_| unsupported())?;
+        let position = motive_position
+            .checked_add(1)
             .and_then(|prefix| prefix.checked_add(rec.num_minors as usize))
             .and_then(|prefix| prefix.checked_add(rec.num_indices as usize))
             .ok_or_else(unsupported)?;
@@ -182,6 +219,7 @@ impl Context {
                 type_,
             },
             prefix,
+            motive_position,
             position,
             recursor: name.clone(),
             constructors: family.ctors,
@@ -300,14 +338,14 @@ impl Context {
         }
         let discriminant_name = self.fresh_inaccessible(&name(&["x"]))?;
         let equation = self.fresh_inaccessible(&name(&["h"]))?;
-        let (mut goal, id) = self.generalized_proof_goal_with(
+        let (mut goal, id) = self.generalized_proof_goal_with_eq(
             proof,
             goal,
             discriminant_name,
             Some(equation),
             plan.discriminant.clone(),
-            |context, target, expression, marker| {
-                context.split_generalize_match(target, plan, expression, marker)
+            |context, target, expression, marker, eq_marker| {
+                context.split_generalize_match(target, plan, expression, marker, eq_marker)
             },
         )?;
         goal.lctx = self.txn.lctx.clone();
@@ -321,6 +359,7 @@ impl Context {
         selected: &MatchPlan,
         expression: &Expr,
         marker: &Expr,
+        eq_marker: Option<&Expr>,
     ) -> Result<Expr, NatDefinitionElabError> {
         let prefix = self.instantiate(&selected.prefix)?;
         let mut done = HashMap::<usize, Expr>::new();
@@ -371,6 +410,16 @@ impl Context {
                     };
                     let (head, mut arguments) = spine(inner);
                     arguments[selected.position] = marker.clone();
+                    if let Some(eq_var) = eq_marker
+                        && motive_expects_discriminant_eq(
+                            arguments.get(selected.motive_position),
+                            expression,
+                        )
+                        && let Some(eq_arg) = arguments.get(selected.position + 1)
+                        && self.is_refl_proof_of(eq_arg, expression)?
+                    {
+                        arguments[selected.position + 1] = eq_var.clone();
+                    }
                     value = Expr::mdata(data.clone(), arguments.into_iter().fold(head, Expr::app));
                     found = true;
                 }
@@ -382,6 +431,29 @@ impl Context {
         }
         done.remove(&target.allocation_identity())
             .ok_or_else(unsupported)
+    }
+
+    fn is_refl_proof_of(
+        &mut self,
+        arg: &Expr,
+        expected: &Expr,
+    ) -> Result<bool, NatDefinitionElabError> {
+        if is_eq_refl_of(arg, expected) {
+            return Ok(true);
+        }
+        if arg.has_loose_bvars() {
+            return Ok(false);
+        }
+        let Some(ty) = self.known_type(arg)? else {
+            return Ok(false);
+        };
+        let ty_nf =
+            self.whnf_with_transparency(&ty, UnificationTransparency::Abbreviations, false)?;
+        let Some((_, _, lhs, rhs)) = equality_target(strip_mdata(&ty_nf)) else {
+            return Ok(false);
+        };
+        Ok(self.rewrite_same(strip_mdata(&lhs), strip_mdata(expected))?
+            && self.rewrite_same(strip_mdata(&rhs), strip_mdata(expected))?)
     }
 
     /// `simpMatchTargetCore`: reduce this matcher where simp congruence reaches. Only admitted

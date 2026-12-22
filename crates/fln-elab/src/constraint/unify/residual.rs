@@ -131,6 +131,14 @@ fn common_lctx_prefix(
     Ok(common)
 }
 
+pub(super) struct PreparedValueCheck {
+    pub value: PreparedValue,
+    pub reused: usize,
+    pub verified_mask: Vec<bool>,
+    pub arrow_formed_locals: HashSet<usize>,
+    pub telescope: LocalContext,
+}
+
 impl Engine<'_> {
     /// Narrow out-of-scope natural residual metavariables blocking an otherwise
     /// valid pattern assignment (mirroring Lean 4's `CheckAssignment.checkMVar`,
@@ -715,18 +723,21 @@ impl Engine<'_> {
         raw_type: &Expr,
         locals: &LocalContext,
         depth: u32,
-    ) -> Result<(PreparedValue, usize, HashSet<usize>), UnificationError> {
+    ) -> Result<PreparedValueCheck, UnificationError> {
         let mut roots = self.binding_reads(raw_value)?;
         roots.extend(self.binding_reads(raw_type)?);
         let local_positions = self.index_local_context(locals)?;
         // A captured context can be built by callers without type checking.
         // Validate even unused fields. Referenced locals always enter via the
         // dependency walk, regardless of how their type was formed.
-        let checked = self.checked_prefix(locals)?;
+        let (checked, verified_mask) = self.checked_locals_mask(locals)?;
         let mut arrow_formed_locals = HashSet::new();
         if checked < locals.len() {
             let mut formed = HashSet::new();
             for local in &locals.decls()[checked..] {
+                if verified_mask[local.index] {
+                    continue;
+                }
                 if !local.is_let()
                     && self.formed_by_arrows(
                         &local.type_,
@@ -828,7 +839,13 @@ impl Engine<'_> {
         let value = self.validation_instantiate(raw_value, &validation_store)?;
         let type_ = self.validation_instantiate(raw_type, &validation_store)?;
         let (value, type_) = closure::close(value, type_, &telescope, &mut self.meter)?;
-        Ok(((value, type_, residuals), checked, arrow_formed_locals))
+        Ok(PreparedValueCheck {
+            value: (value, type_, residuals),
+            reused: checked,
+            verified_mask,
+            arrow_formed_locals,
+            telescope,
+        })
     }
 }
 

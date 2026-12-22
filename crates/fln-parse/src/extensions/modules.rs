@@ -30,6 +30,25 @@ impl FileGrammar {
         self.module.as_ref()
     }
 
+    /// Lexical position and name of a category's generated quotation during
+    /// parser-only preflight. Checked publication resolves the name again
+    /// against its declaration environment and admits both companions.
+    pub fn preflight_category_quotation(&self, category: &Name) -> (usize, Name) {
+        let parts = components(category);
+        let prefix = match parts.as_slice() {
+            [root, rest @ ..] if root == "_root_" => {
+                Name::from_components(rest.iter().map(String::as_str))
+            }
+            _ => self.top().namespace.append_core(category),
+        };
+        let position = self
+            .declared
+            .iter()
+            .filter(|decl| !self.local_declared.contains(&decl.decl))
+            .count();
+        (position, Name::str(prefix, "quot"))
+    }
+
     /// Parser declarations available for checked source macro registration.
     /// Physical keys enter only through an independently checked source projection.
     pub fn macro_key_declarations(&self) -> impl Iterator<Item = &SyntaxDecl> {
@@ -123,34 +142,89 @@ impl FileGrammar {
         Ok(module)
     }
 
+    /// A census entry reserves a name even in own-syntax mode. Only the
+    /// original module can supply that entry, once, with the same runtime
+    /// description. An active parser or an already imported alias is taken.
+    fn matches_reservation(&self, declaration: &SyntaxDecl) -> bool {
+        let name = &declaration.decl;
+        if self.imports_entered
+            || self.interpolation_kinds.contains(name)
+            || self.scoped_expansion_kinds.contains(name)
+            || self.artifact.owners.contains(name)
+        {
+            return false;
+        }
+        if declaration.category.is_none() {
+            // The abbreviation table stores only descriptions. Recover the
+            // owner from the census, which is ordered by declaration name.
+            let rows = extension_census().decls();
+            return !self.native_abbreviations.contains(name)
+                && !self.declared.iter().any(|d| d.decl == *name)
+                && self.abbreviations.get(name) == Some(&declaration.descr)
+                && rows
+                    .binary_search_by(|d| d.decl.cmp(name))
+                    .is_ok_and(|i| rows[i].as_ref() == declaration);
+        }
+        let entries = match &declaration.scope {
+            Some(namespace) if self.top().is_active(namespace) => return false,
+            Some(namespace) => self.scoped.get(namespace).map_or(&[][..], Vec::as_slice),
+            None => &self.imported,
+        };
+        // Filtering the ordered census by scope preserves declaration order.
+        entries
+            .binary_search_by(|d| d.decl.cmp(name))
+            .is_ok_and(|i| entries[i].as_ref() == declaration)
+    }
+
     /// Replay an exact predecessor's grammar product, in the import graph's
     /// dependency order. A collision is refused before changing this grammar.
     /// No scoped namespace is activated merely by importing its declarations.
     pub fn import_native(&mut self, module: &NativeSyntaxModule) -> Result<(), &'static str> {
         let mut names = BTreeSet::new();
-        for name in module.categories.keys() {
+        let mut reserved_categories = BTreeSet::new();
+        for (name, behavior) in &module.categories {
             if self.categories.contains_key(name) {
-                return Err("an imported syntax category is already declared");
+                if self.imports_entered
+                    || self.native_categories.contains(name)
+                    || self.artifact.categories.contains(name)
+                    || self.declared_categories.contains_key(name)
+                    || !matches!(extension_census().categories.get(name),
+                        Some((expected, Some(_))) if expected == behavior)
+                {
+                    return Err("an imported syntax category is already declared");
+                }
+                reserved_categories.insert(name.clone());
             }
             if !matches!(name.leaf_view(), LeafView::Str(_)) {
                 return Err("an imported syntax category has no string name");
             }
         }
-        // A source import can itself be a module in the grammar census.
-        // In own_syntax_only mode an unscoped census parser reserves its
-        // name for command parsing, but has not been entered as source
-        // syntax. Only its exact owner and description can supply it.
-        let mut reserved = BTreeMap::new();
-        for decl in &module.declarations {
+        // Compare the expanded runtime descriptions. The journal retains
+        // constant references where the census contains an expanded alias.
+        let declarations = self.expand_native_declarations(module)?;
+        let mut replace_census = false;
+        for decl in &declarations {
             if self.artifact_macro_keys.contains_key(&decl.decl) || !names.insert(decl.decl.clone())
             {
                 return Err("an imported syntax declaration is already declared");
             }
             if self.constants.contains(&decl.decl) {
-                if self.imports_entered || self.interpolation_kinds.contains(&decl.decl) {
+                if !self.matches_reservation(decl) {
                     return Err("an imported syntax declaration is already declared");
                 }
-                reserved.insert(&decl.decl, decl);
+                replace_census = true;
+                // A category row by itself has no owner. Its exact census
+                // quotation supplies both the category and the module.
+                if !reserved_categories.is_empty()
+                    && matches!(&decl.descr, Descr::Node { kind, .. }
+                        if *kind == Name::from_components(["Lean", "Parser", "Term", "quot"]))
+                    && let Ok((_, category)) =
+                        artifacts::category_quotation(decl, &reserved_categories)
+                    && matches!(extension_census().categories.get(&category),
+                        Some((_, Some(owner))) if *owner == decl.module)
+                {
+                    reserved_categories.remove(&category);
+                }
             }
             if decl.category.as_ref().is_some_and(|category| {
                 !self.categories.contains_key(category) && !module.categories.contains_key(category)
@@ -158,23 +232,9 @@ impl FileGrammar {
                 return Err("an imported syntax declaration names an unavailable category");
             }
         }
-        let replace_census = !reserved.is_empty();
-        if replace_census {
-            for known in &self.imported {
-                if let Some(requested) = reserved.remove(&known.decl)
-                    && requested != known
-                {
-                    return Err("an imported syntax declaration is already declared");
-                }
-            }
-            if !reserved.is_empty() {
-                return Err("an imported syntax declaration is already declared");
-            }
+        if !reserved_categories.is_empty() {
+            return Err("an imported syntax category is already declared");
         }
-        // Logical parser declarations retain constant references to syntax
-        // abbreviations. Resolve those references for the runtime grammar only,
-        // against earlier declarations, before installing any part of a module.
-        let declarations = self.expand_native_declarations(module)?;
         if module.rules.keys().any(|kind| {
             !names.contains(kind)
                 && !self.native_rule_counts.contains_key(kind)
@@ -289,6 +349,9 @@ impl FileGrammar {
         // and a second import finds an occupied name with no reservation.
         if replace_census {
             self.imported.retain(|decl| !names.contains(&decl.decl));
+            for entries in self.scoped.values_mut() {
+                entries.retain(|decl| !names.contains(&decl.decl));
+            }
         }
         for (name, behavior) in &module.categories {
             self.categories.insert(name.clone(), *behavior);
@@ -517,6 +580,79 @@ mod tests {
     }
 
     #[test]
+    fn dormant_category_needs_its_own_quoter_and_scoped_activation_is_unique() {
+        let notation = Name::from_components(["Init", "Notation"]);
+        let category = Name::from_components(["rawStx"]);
+        let namespace = Name::from_components(["Lean"]);
+        let key = Name::str(namespace.clone(), "withAnnotateTerm");
+        let row = |parts: &[&str]| {
+            let name = Name::from_components(parts.iter().copied());
+            extension_census()
+                .decls()
+                .iter()
+                .find(|row| row.decl == name && row.module == notation)
+                .cloned()
+                .unwrap()
+        };
+        let module = NativeSyntaxModule {
+            categories: BTreeMap::from([(category.clone(), IdentBehavior::Default)]),
+            declarations: vec![
+                row(&["Lean", "rawStx", "quot"]),
+                row(&["Lean", "withAnnotateTerm"]),
+                row(&["Lean", "binderIdent"]),
+            ],
+            ..NativeSyntaxModule::default()
+        };
+        let header = FileGrammar::new(true, &[notation], None).unwrap();
+        assert!(header.clone().import_native(&module).is_err());
+        let mut file = header.own_syntax_only();
+        let before = file.grammar();
+        let mut missing = module.clone();
+        missing.declarations.remove(0);
+        assert!(file.import_native(&missing).is_err());
+        let mut altered = module.clone();
+        altered.categories.insert(category, IdentBehavior::Both);
+        assert!(file.import_native(&altered).is_err());
+        // A census expansion cannot resolve the alias being declared.
+        let mut recursive = module.clone();
+        let alias = Arc::make_mut(&mut recursive.declarations[2]);
+        alias.descr = Descr::Parser(alias.decl.clone());
+        assert!(file.import_native(&recursive).is_err());
+        for i in 0..module.declarations.len() {
+            let mut foreign = module.clone();
+            Arc::make_mut(&mut foreign.declarations[i]).module = Name::from_components(["Other"]);
+            assert!(file.import_native(&foreign).is_err());
+            let mut changed = module.clone();
+            Arc::make_mut(&mut changed.declarations[i]).priority += 1;
+            assert!(file.import_native(&changed).is_err());
+        }
+        assert!(Rc::ptr_eq(&file.grammar(), &before));
+        let mut open = file.clone();
+        open.apply(&ScopeCommand::OpenScoped(vec![namespace.clone()]));
+        assert!(open.import_native(&module).is_err());
+        file.import_native(&module).unwrap();
+        assert!(file.import_native(&module).is_err());
+        for decl in &module.declarations {
+            let single = NativeSyntaxModule {
+                declarations: vec![Arc::clone(decl)],
+                ..NativeSyntaxModule::default()
+            };
+            assert!(file.import_native(&single).is_err());
+        }
+        assert!(!file.grammar().decls.iter().any(|d| d.decl == key));
+        file.apply(&ScopeCommand::OpenScoped(vec![namespace]));
+        assert_eq!(
+            file.grammar()
+                .decls
+                .iter()
+                .filter(|d| d.decl == key)
+                .count(),
+            1
+        );
+        assert!(file.export_native().unwrap().is_empty());
+    }
+
+    #[test]
     fn malformed_native_import_is_atomic_even_after_a_valid_category() {
         let mut consumer = grammar("Main");
         let mut invalid = NativeSyntaxModule::default();
@@ -537,6 +673,91 @@ mod tests {
         assert!(
             consumer.import_native(&invalid).is_err(),
             "real duplicate stays a refusal"
+        );
+    }
+
+    #[test]
+    fn dynamic_quotation_binds_the_full_parser_name_in_both_macro_checks() {
+        let mut file = grammar("Example");
+        for command in [
+            "namespace Other",
+            r#"syntax pieces := "[" withoutPosition(term,*,?) "]""#,
+            "end Other",
+            "namespace Ops",
+            r#"syntax pieces := "[" withoutPosition(term,*,?) "]""#,
+            r#"syntax (name := takePiece) "takePiece! " pieces : term"#,
+        ] {
+            declare(&mut file, command);
+        }
+        let source = br#"macro (name := givePiece) "givePiece! " x:term : term => do
+  let xs <- `(pieces| [$x])
+  `(takePiece! $xs:pieces)"#;
+        let parsed = file.parse_source_command(source).unwrap();
+        let (checks, _) = file
+            .macro_command_requirements(parsed.syntax(), &|_| None)
+            .unwrap();
+        assert!(
+            checks
+                .kind_literals
+                .contains(&Name::from_components(["Ops", "pieces"]))
+        );
+        assert!(
+            !checks
+                .kind_literals
+                .contains(&Name::from_components(["pieces"]))
+        );
+        file.declare(parsed.syntax()).unwrap();
+        assert!(
+            file.rules
+                .contains_key(&Name::from_components(["Ops", "givePiece"]))
+        );
+        let other = br#"macro "wrongPiece! " x:term : term => do
+  let xs <- `(Other.pieces| [$x])
+  `(takePiece! $xs:pieces)"#;
+        let parsed = file.parse_source_command(other).unwrap();
+        assert!(
+            file.macro_command_requirements(parsed.syntax(), &|_| None)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn dynamic_quotation_resolves_the_live_abbreviation_scope() {
+        fn contains(syntax: &Syntax, kind: &Name) -> bool {
+            syntax.kind() == Some(kind)
+                || node_args(syntax).is_some_and(|args| args.iter().any(|arg| contains(arg, kind)))
+        }
+
+        let mut file = grammar("Lib");
+        let command = b"def quoted := `(pieces| [1, 2])";
+        let kind = Name::from_components(["Ops", "pieces"]);
+        declare(&mut file, "namespace Ops");
+        assert!(file.parse_source_command(command).is_err());
+        declare(
+            &mut file,
+            r#"syntax pieces := "[" withoutPosition(term,*,?) "]""#,
+        );
+        let parsed = file.parse_source_command(command).unwrap();
+        assert!(contains(parsed.syntax(), &kind));
+        declare(&mut file, "end Ops");
+        assert!(file.parse_source_command(command).is_err());
+        let parsed = file
+            .parse_source_command(b"def quoted := `(Ops.pieces| [1, 2])")
+            .unwrap();
+        assert!(contains(parsed.syntax(), &kind));
+
+        let mut consumer = grammar("Main");
+        consumer
+            .import_native(&file.export_native().unwrap())
+            .unwrap();
+        assert!(consumer.parse_source_command(command).is_err());
+        declare(&mut consumer, "open Ops");
+        let parsed = consumer.parse_source_command(command).unwrap();
+        assert!(contains(parsed.syntax(), &kind));
+        assert!(
+            consumer
+                .parse_source_command(b"def quoted := `(pieces| [1,,2])")
+                .is_err()
         );
     }
 

@@ -1111,15 +1111,14 @@ impl Context {
         if !parts.generalizing && (recursive || well_founded) {
             return Err(error(MatchError::UnsupportedGeneralization));
         }
-        if well_founded && parts.equation.is_some() {
-            // That backend substitutes the whole local dependency cone. A
-            // well-founded call must preserve original captured arguments;
-            // named-equation support needs the same dedicated treatment.
-            return Err(error(MatchError::UnrefinedIndices));
-        }
         if well_founded && parts.generated && parts.conditional.is_none() {
             major = self.well_founded_match_input(major)?;
         }
+        // When `parts.equation.is_some()` inside a well-founded definition
+        // (e.g. `match hwi : w - k with ... termination_by w - k`),
+        // `start_refined_match` generalizes ONLY a fresh local `name` plus
+        // `equality : major = name`, leaving all original captured arguments
+        // and the well-founded continuation untouched in every branch.
         let matrix_alias_major = !recursive
             && !well_founded
             && explicit_motive.is_none()
@@ -1957,6 +1956,11 @@ impl Context {
                 if !constructors.contains(&constructor_name) {
                     return Err(error(MatchError::InvalidPattern));
                 }
+                // Observe the actual member selected in the scrutinee's family.
+                // Synthetic matrix rows have no written constructor occurrence.
+                if self.references.is_some() && !parts.generated {
+                    self.record_constant_use(head, &constructor_name)?;
+                }
                 // Explicit constructor parameters, which only a promoted index has,
                 // take a written argument each; the pin makes them inaccessible
                 // (`isNextArgAccessible`, vendored Lean/Elab/PatternVar.lean:178-188),
@@ -2158,12 +2162,51 @@ impl Context {
                 return Err(error(MatchError::DuplicateConstructor));
             }
         }
+        let is_nested_matrix = |mut syntax: &Syntax| -> bool {
+            let alias_kind = parser_kind(&["Term", "matrixAlias"]);
+            let matrix_kind = parser_kind(&["Term", "matchMatrix"]);
+            while let Syntax::Node { kind, args, .. } = syntax {
+                if kind == &matrix_kind {
+                    return true;
+                }
+                if kind == &alias_kind && args.len() == 3 {
+                    syntax = &args[2];
+                } else {
+                    break;
+                }
+            }
+            false
+        };
+        let flat_nat_literal_match = (nat_lit_zero || nat_offset_succ)
+            && fallback.is_none()
+            && patterns.len() == constructors.len()
+            && order.len() == constructors.len()
+            && patterns.values().all(|(_, body)| match body {
+                BranchBody::Syntax(syn) => !is_nested_matrix(syn),
+                BranchBody::NestedAnonymous { .. } => false,
+            });
         let split_info =
-            (!parts.generated && parts.equation.is_none() && fallback.is_none()).then(|| {
+            ((!parts.generated || flat_nat_literal_match) && fallback.is_none()).then(|| {
+                let cleaned: Vec<(&Name, Vec<Option<Name>>)> = order
+                    .iter()
+                    .map(|constructor| {
+                        let fields = patterns[constructor]
+                            .0
+                            .iter()
+                            .map(|field| {
+                                field.clone().filter(|name| {
+                                    !(name.parent().is_anonymous()
+                                        && matches!(name.leaf_view(), LeafView::Num(_)))
+                                })
+                            })
+                            .collect();
+                        (constructor, fields)
+                    })
+                    .collect();
                 split_info::encode(
-                    order
+                    cleaned
                         .iter()
-                        .map(|constructor| (constructor, patterns[constructor].0.as_slice())),
+                        .map(|(constructor, fields)| (*constructor, fields.as_slice())),
                 )
             });
         Ok(MatchPatterns {
@@ -2465,9 +2508,12 @@ impl Context {
                 Name::anonymous()
             };
             let id = FVarId(self.fresh_name()?);
-            if branch.fields.is_some() && name.is_anonymous() {
-                // A constructor wildcard has the field's inaccessible name
-                // in the goal display. Keep the actual local unnameable.
+            if branch.fields.is_some()
+                && (name.is_anonymous()
+                    || matches!(name.leaf_view(), fln_core::name::LeafView::Num(_)))
+            {
+                // A constructor wildcard (or internal matrix projection root) has the
+                // field's inaccessible name in the goal display. Keep the actual local unnameable.
                 self.trace_hygienic_name(&id, binder_name);
             }
             if recursive_field {

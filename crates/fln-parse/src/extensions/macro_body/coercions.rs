@@ -7,10 +7,11 @@
 use super::*;
 
 pub(in crate::extensions) fn macro_command_requirements(
+    file: Option<&FileGrammar>,
     command: &Syntax,
     builtin: &dyn Fn(&Name) -> Option<MacroBuiltin>,
 ) -> Result<(ScalarMacroCoercions, Vec<MacroRuleRegistration>), &'static str> {
-    let mut compiler = Compiler::new(builtin);
+    let mut compiler = Compiler::new(file, builtin);
     let direct = notation_application_head(command).is_some();
     if direct || kind_is(command, &["Lean", "Parser", "Command", "notation"]) {
         // elabNotation always generates a term quotation. Only the direct
@@ -38,6 +39,7 @@ pub(in crate::extensions) fn macro_command_requirements(
         let mut registrations: Vec<MacroRuleRegistration> = Vec::new();
         let mut conversions = BTreeSet::new();
         let mut raw_results = BTreeSet::new();
+        let mut raw_input = false;
         for alternative in alternatives {
             let Some([_, patterns, _, rhs]) = node_args(alternative) else {
                 return Err("a macro_rules alternative");
@@ -81,12 +83,15 @@ pub(in crate::extensions) fn macro_command_requirements(
             let registration = &mut registrations[index];
             registration.clauses += 1;
             registration.uses_scalar_coercions |= !compiler.coercions.is_empty();
-            registration.uses_raw_coercions |= !compiler.raw_results.is_empty();
+            registration.uses_raw_coercions |=
+                compiler.raw_input || !compiler.raw_results.is_empty();
+            raw_input |= std::mem::take(&mut compiler.raw_input);
             conversions.append(&mut compiler.coercions);
             raw_results.append(&mut compiler.raw_results);
         }
         compiler.coercions = conversions;
         compiler.raw_results = raw_results;
+        compiler.raw_input = raw_input;
         return Ok((requirements(compiler), registrations));
     }
     if !kind_is(command, &["Lean", "Parser", "Command", "macro"]) {
@@ -105,7 +110,7 @@ pub(in crate::extensions) fn macro_command_requirements(
         let variable = macro_variable(&ident_name(variable).ok_or("a macro variable")?);
         let item = macro_item(stx_item(item)?, true);
         let family = capture_kinds::item_kind(&item, &mut compiler.visited, 0)?;
-        compiler.capture(&variable, family, item_category(&item))?;
+        compiler.capture(&variable, family, item_category(file, &item))?;
     }
     let Some([_, category, _, rhs]) = node_args(tail) else {
         return Err("a macro's tail");
@@ -116,7 +121,7 @@ pub(in crate::extensions) fn macro_command_requirements(
     let rhs = node_args(rhs)
         .and_then(|rhs| rhs.first())
         .ok_or("a macro's right-hand side")?;
-    compiler.finish(rhs, Some(&category))?;
+    compiler.finish_direct(rhs, &category)?;
     Ok((requirements(compiler), Vec::new()))
 }
 
@@ -125,6 +130,7 @@ fn requirements(compiler: Compiler<'_>) -> ScalarMacroCoercions {
         conversions: compiler.coercions.into_iter().collect(),
         kind_literals: compiler.kind_literals.into_iter().collect(),
         raw_results: compiler.raw_results.into_iter().collect(),
+        raw_input: compiler.raw_input,
     }
 }
 

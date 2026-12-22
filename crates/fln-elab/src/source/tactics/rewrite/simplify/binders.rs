@@ -87,8 +87,13 @@ impl Context {
             return Ok(evidence.map(|evidence| (evidence, target.clone(), false, place)));
         }
         if let SimpRule::Conditional { depth, ite, dite } = rule {
-            if !self.simp_target_may_contain_conditional_indexed(
-                target, premises, post_index, *ite, *dite,
+            if !self.simp_target_may_contain_conditional_cached(
+                target,
+                premises,
+                post_index,
+                *ite,
+                *dite,
+                no_match.as_deref_mut(),
             )? {
                 self.simp_reach_limit = None;
                 return Ok(None);
@@ -188,7 +193,7 @@ impl Context {
             };
         if try_closed {
             let term = self.selected_simp_term(rule)?;
-            let failed_discharges = no_match.map(|cache| FailedDischargeCache {
+            let failed_discharges = no_match.as_deref_mut().map(|cache| FailedDischargeCache {
                 failed_discharges: &mut cache.failed_discharges,
                 no_match_entries: &cache.entries,
                 scope: 0,
@@ -230,7 +235,14 @@ impl Context {
             return Ok(None);
         }
         Ok(self
-            .simp_binder_rule_with_key(target, rule, premises, Some(key.as_ref()))?
+            .simp_binder_rule_indexed(
+                target,
+                rule,
+                premises,
+                Some(key.as_ref()),
+                post_index,
+                no_match,
+            )?
             .map(|evidence| {
                 (
                     evidence,
@@ -474,6 +486,11 @@ impl Context {
             return Ok(None);
         }
         let term = self.selected_simp_term(rule)?;
+        let failed_discharges = no_match.map(|cache| FailedDischargeCache {
+            failed_discharges: &mut cache.failed_discharges,
+            no_match_entries: &cache.entries,
+            scope: scope_id,
+        });
         let Some(found) = self.instantiate_simp_rule(
             term,
             body,
@@ -482,7 +499,7 @@ impl Context {
             premises,
             key,
             post_index.filter(|pi| pi.groups.len() == premises.len()),
-            None,
+            failed_discharges,
         )?
         else {
             return Ok(None);
@@ -833,8 +850,7 @@ impl Context {
                     Some(index) => frame_scopes[index],
                     None => Some(0),
                 };
-                let (local, child_scope) = if matches!(rule, SimpRule::Conditional { .. })
-                    && let Some(p_scope) = parent_scope
+                let (local, child_scope) = if let Some(p_scope) = parent_scope
                     && let Some((child_scope, id)) = no_match.as_deref_mut().and_then(|cache| {
                         cache.open_binder(p_scope, binder_type, binder_info, value, &enclosing)
                     }) {
@@ -908,22 +924,13 @@ impl Context {
                             body_cache,
                             body_scope,
                         ) {
-                            Ok(Some((mut next, mut evidence))) => {
-                                let mut current = Some(index);
-                                while let Some(at) = current {
-                                    self.tick()?;
-                                    let frame = &frames[at];
-                                    let lifted =
-                                        self.simp_close_binder_equality(frame, next, evidence)?;
-                                    (next, evidence) = self.simp_occurrence_equality(
-                                        &frame.root,
-                                        &frame.binder,
-                                        lifted,
-                                        false,
-                                    )?;
-                                    current = frame.parent;
+                            Ok(Some((next, evidence))) => {
+                                if let Some((_, evidence)) =
+                                    self.simp_lift_binder_frames(&frames, index, next, evidence)?
+                                {
+                                    return Ok(Some(evidence));
                                 }
-                                return Ok(Some(evidence));
+                                self.restore_simp_trial(before);
                             }
                             Ok(None) => self.restore_simp_trial(before),
                             Err(problem) => return Err(problem),
@@ -1002,23 +1009,16 @@ impl Context {
                                     dom_cache,
                                     dom_scope,
                                 ) {
-                                    Ok(Some((mut next, mut evidence))) => {
-                                        let mut current = Some(domain_index);
-                                        while let Some(at) = current {
-                                            self.tick()?;
-                                            let frame = &frames[at];
-                                            let lifted = self.simp_close_binder_equality(
-                                                frame, next, evidence,
-                                            )?;
-                                            (next, evidence) = self.simp_occurrence_equality(
-                                                &frame.root,
-                                                &frame.binder,
-                                                lifted,
-                                                false,
-                                            )?;
-                                            current = frame.parent;
+                                    Ok(Some((next, evidence))) => {
+                                        if let Some((_, evidence)) = self.simp_lift_binder_frames(
+                                            &frames,
+                                            domain_index,
+                                            next,
+                                            evidence,
+                                        )? {
+                                            return Ok(Some(evidence));
                                         }
-                                        return Ok(Some(evidence));
+                                        self.restore_simp_trial(before);
                                     }
                                     Ok(None) => self.restore_simp_trial(before),
                                     Err(problem) => return Err(problem),
@@ -1103,23 +1103,16 @@ impl Context {
                                     dom_cache,
                                     dom_scope,
                                 ) {
-                                    Ok(Some((mut next, mut evidence))) => {
-                                        let mut current = Some(domain_index);
-                                        while let Some(at) = current {
-                                            self.tick()?;
-                                            let frame = &frames[at];
-                                            let lifted = self.simp_close_binder_equality(
-                                                frame, next, evidence,
-                                            )?;
-                                            (next, evidence) = self.simp_occurrence_equality(
-                                                &frame.root,
-                                                &frame.binder,
-                                                lifted,
-                                                false,
-                                            )?;
-                                            current = frame.parent;
+                                    Ok(Some((next, evidence))) => {
+                                        if let Some((_, evidence)) = self.simp_lift_binder_frames(
+                                            &frames,
+                                            domain_index,
+                                            next,
+                                            evidence,
+                                        )? {
+                                            return Ok(Some(evidence));
                                         }
-                                        return Ok(Some(evidence));
+                                        self.restore_simp_trial(before);
                                     }
                                     Ok(None) => self.restore_simp_trial(before),
                                     Err(problem) => return Err(problem),
@@ -1274,21 +1267,13 @@ impl Context {
                             &contextual_premises,
                             key.as_ref(),
                         ) {
-                            Ok(Some((mut next, mut evidence))) => {
-                                let mut current = Some(index);
-                                while let Some(at) = current {
-                                    self.tick()?;
-                                    let frame = &frames[at];
-                                    let lifted =
-                                        self.simp_close_binder_equality(frame, next, evidence)?;
-                                    (next, evidence) = self.simp_occurrence_equality(
-                                        &frame.root,
-                                        &frame.binder,
-                                        lifted,
-                                        false,
-                                    )?;
-                                    current = frame.parent;
-                                }
+                            Ok(Some((next, evidence))) => {
+                                let Some((_, evidence)) =
+                                    self.simp_lift_binder_frames(&frames, index, next, evidence)?
+                                else {
+                                    self.restore_simp_trial(before);
+                                    continue;
+                                };
                                 self.txn.lctx = outer.clone();
                                 return match self
                                     .rewrite_transport(goal, evidence, &target, false, false)
@@ -1452,23 +1437,14 @@ impl Context {
                     self.simp_congr_theorem_expr(&opened, strategy, None)?
                 {
                     match self.simp_occurrence_equality(&opened, &occurrence, evidence, false) {
-                        Ok((mut next, mut evidence)) => {
-                            let mut current = Some(frame_index);
-                            while let Some(at) = current {
-                                self.tick()?;
-                                let frame = &frames[at];
-                                let lifted =
-                                    self.simp_close_binder_equality(frame, next, evidence)?;
-                                (next, evidence) = self.simp_occurrence_equality(
-                                    &frame.root,
-                                    &frame.binder,
-                                    lifted,
-                                    false,
-                                )?;
-                                current = frame.parent;
+                        Ok((next, evidence)) => {
+                            if let Some((_, evidence)) =
+                                self.simp_lift_binder_frames(&frames, frame_index, next, evidence)?
+                            {
+                                self.txn.lctx = outer;
+                                return Ok(Some(evidence));
                             }
-                            self.txn.lctx = outer;
-                            return Ok(Some(evidence));
+                            self.restore_simp_trial(before);
                         }
                         Err(e) if is_simp_template_nonmatch(&e) => {
                             self.restore_simp_trial(before);
@@ -1517,23 +1493,17 @@ impl Context {
                                 evidence,
                                 false,
                             ) {
-                                Ok((mut next, mut evidence)) => {
-                                    let mut current = Some(domain_index);
-                                    while let Some(at) = current {
-                                        self.tick()?;
-                                        let frame = &frames[at];
-                                        let lifted =
-                                            self.simp_close_binder_equality(frame, next, evidence)?;
-                                        (next, evidence) = self.simp_occurrence_equality(
-                                            &frame.root,
-                                            &frame.binder,
-                                            lifted,
-                                            false,
-                                        )?;
-                                        current = frame.parent;
+                                Ok((next, evidence)) => {
+                                    if let Some((_, evidence)) = self.simp_lift_binder_frames(
+                                        &frames,
+                                        domain_index,
+                                        next,
+                                        evidence,
+                                    )? {
+                                        self.txn.lctx = outer;
+                                        return Ok(Some(evidence));
                                     }
-                                    self.txn.lctx = outer;
-                                    return Ok(Some(evidence));
+                                    self.restore_simp_trial(before);
                                 }
                                 Err(e) if is_simp_template_nonmatch(&e) => {
                                     self.restore_simp_trial(before);
@@ -1677,6 +1647,17 @@ impl Context {
                 (local, None)
             }
         };
+        if let (Some(child_scope), Some(cache)) = (child_scope, no_match.as_deref_mut())
+            && !is_forall
+            && value.is_none()
+            && binder_info != BinderInfo::InstImplicit
+            && !self.simp_known_proposition(binder_type)?
+        {
+            let registry = self.instance_registry()?;
+            if !self.ac_is_class(binder_type, &registry)? {
+                cache.set_inheritable_parent(child_scope, scope_id);
+            }
+        }
         let opened = self.substitute(body, &Expr::fvar(local.id.clone()))?;
         eliminate::add_local(&mut self.txn.lctx, &local);
         let frame = BinderFrame {
@@ -1739,7 +1720,12 @@ impl Context {
             }
             NodeFirstExpr::NoClosedMatch => {
                 self.restore_simp_trial(before);
-                if self.has_open_congr_candidate(&opened)? {
+                let opened_is_handled_lam =
+                    matches!(
+                        opened.node(),
+                        ExprNode::Lam { body, .. } if body.has_loose_bvars()
+                    ) && self.txn.env.contains(&Name::from_components(["funext"]));
+                if !opened_is_handled_lam && self.has_open_congr_candidate(&opened)? {
                     let retry = self.rewrite_trial();
                     self.txn.lctx = frame.inner.clone();
                     if let Some((next, evidence)) =
@@ -1846,10 +1832,141 @@ impl Context {
         Ok(NodeFirstExpr::NoClosedMatch)
     }
 
+    /// Simplify the proposition domain `P` of `@Exists P (fun h : P => Q h)` in
+    /// post-order using the caller's `no_match` cache and `scope_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn simp_post_node_first_exists_prop_domain(
+        &mut self,
+        term: &Expr,
+        rules: &[SimpRule<'_>],
+        premise_rules: &[SimpRule<'_>],
+        post_index: &PostRuleIndex,
+        permute: bool,
+        no_match: Option<&mut SimpNoMatchCache>,
+        scope_id: usize,
+        fixed_point_nodes: Option<&HashSet<Expr>>,
+    ) -> Result<NodeFirstExpr, NatDefinitionElabError> {
+        let Some((exists_domain, _)) = quantifiers::exists_prop_app(term) else {
+            return Ok(NodeFirstExpr::NoClosedMatch);
+        };
+        if !self.has_canonical_exists_prop_congr_dom()
+            || !self.simp_known_proposition(exists_domain)?
+        {
+            return Ok(NodeFirstExpr::NoClosedMatch);
+        }
+        let exists_domain = exists_domain.clone();
+        let outer = self.txn.lctx.clone();
+        let before = self.rewrite_trial();
+        let frame = BinderFrame {
+            parent: None,
+            root: term.clone(),
+            binder: term.clone(),
+            local: None,
+            outer: outer.clone(),
+            inner: outer.clone(),
+        };
+        match self.simp_post_node_first_expr_cached(
+            &exists_domain,
+            rules,
+            premise_rules,
+            post_index,
+            permute,
+            no_match,
+            scope_id,
+            fixed_point_nodes,
+            true,
+        )? {
+            NodeFirstExpr::Matched(evidence, occurrence, reverse, rule_idx) => {
+                match self
+                    .simp_occurrence_equality(&exists_domain, &occurrence, evidence, reverse)
+                    .and_then(|(next, evidence)| {
+                        self.simp_close_binder_equality(&frame, next, evidence)
+                    }) {
+                    Ok(lifted) => {
+                        self.txn.lctx = outer;
+                        Ok(NodeFirstExpr::Matched(
+                            lifted,
+                            term.clone(),
+                            false,
+                            rule_idx,
+                        ))
+                    }
+                    Err(e) if is_simp_template_nonmatch(&e) => {
+                        self.restore_simp_trial(before);
+                        let retry = self.rewrite_trial();
+                        self.txn.lctx = outer.clone();
+                        if let Some((next, evidence)) =
+                            self.simp_try_open_congr(&exists_domain, rules, Some(post_index))?
+                        {
+                            let lifted = self.simp_close_binder_equality(&frame, next, evidence)?;
+                            self.txn.lctx = outer;
+                            return Ok(NodeFirstExpr::Matched(lifted, term.clone(), false, None));
+                        }
+                        self.restore_simp_trial(retry);
+                        Ok(NodeFirstExpr::FallbackFull)
+                    }
+                    Err(e) => {
+                        self.restore_simp_trial(before);
+                        Err(e)
+                    }
+                }
+            }
+            NodeFirstExpr::NoClosedMatch => {
+                self.restore_simp_trial(before);
+                if self.has_open_congr_candidate(&exists_domain)? {
+                    let retry = self.rewrite_trial();
+                    self.txn.lctx = outer.clone();
+                    if let Some((next, evidence)) =
+                        self.simp_try_open_congr(&exists_domain, rules, Some(post_index))?
+                    {
+                        let lifted = self.simp_close_binder_equality(&frame, next, evidence)?;
+                        self.txn.lctx = outer;
+                        return Ok(NodeFirstExpr::Matched(lifted, term.clone(), false, None));
+                    }
+                    self.restore_simp_trial(retry);
+                }
+                Ok(NodeFirstExpr::NoClosedMatch)
+            }
+            NodeFirstExpr::FallbackFull => {
+                self.restore_simp_trial(before);
+                Ok(NodeFirstExpr::FallbackFull)
+            }
+        }
+    }
+
     /// Node-first post-order dispatch beneath binders: opens each visited
     /// binder (`Lam`, `ForallE`, non-dep `LetE`) at most once and runs
     /// `simp_post_node_first_expr` on the opened body (and dependent Prop
     /// `ForallE` domain), lifting the first rewrite back to `target`.
+    /// Close and lift a binder rewrite back through `frames` to the outer `target`.
+    /// Returns `Ok(None)` when an enclosing dependent application (such as `@decide p inst`
+    /// or `ite`/`dite`) refuses direct occurrence abstraction so the caller can hand off to
+    /// congruence-theorem rewriting instead of failing with `RewriteNoMatch`.
+    fn simp_lift_binder_frames(
+        &mut self,
+        frames: &[BinderFrame],
+        start: usize,
+        mut next: Expr,
+        mut evidence: Typed,
+    ) -> Result<Option<(Expr, Typed)>, NatDefinitionElabError> {
+        let mut current = Some(start);
+        while let Some(at) = current {
+            self.tick()?;
+            let frame = &frames[at];
+            let lifted = self.simp_close_binder_equality(frame, next, evidence)?;
+            match self.simp_occurrence_equality(&frame.root, &frame.binder, lifted, false) {
+                Ok((lifted_next, lifted_ev)) => {
+                    next = lifted_next;
+                    evidence = lifted_ev;
+                }
+                Err(e) if is_simp_template_nonmatch(&e) => return Ok(None),
+                Err(e) => return Err(e),
+            }
+            current = frame.parent;
+        }
+        Ok(Some((next, evidence)))
+    }
+
     pub(super) fn simp_post_node_first_binder(
         &mut self,
         target: &Expr,
@@ -1932,75 +2049,66 @@ impl Context {
                     permute,
                 )? {
                     NodeFirstExpr::Matched(evidence, occurrence, reverse, rule_idx) => {
-                        let lifted_body = match self.simp_occurrence_equality(
+                        let (lifted_body, rollback) = match self.simp_occurrence_equality(
                             &opened,
                             &occurrence,
                             evidence,
                             reverse,
                         ) {
-                            Ok(pair) => Some((pair, rule_idx)),
+                            Ok(pair) => (Some((pair, rule_idx)), before),
                             Err(e) if is_simp_template_nonmatch(&e) => {
                                 self.restore_simp_trial(before);
+                                let retry = self.rewrite_trial();
                                 self.txn.lctx = frames[frame_index].inner.clone();
-                                self.simp_try_open_congr(&opened, rules, Some(post_index))?
-                                    .map(|pair| (pair, None))
+                                let pair = self
+                                    .simp_try_open_congr(&opened, rules, Some(post_index))?
+                                    .map(|pair| (pair, None));
+                                (pair, retry)
                             }
                             Err(e) => return Err(e),
                         };
-                        let Some(((mut next, mut evidence), rule_idx)) = lifted_body else {
+                        let Some(((next, evidence), rule_idx)) = lifted_body else {
                             self.txn.lctx = outer;
                             return Ok(NodeFirstExpr::FallbackFull);
                         };
-                        let mut current = Some(frame_index);
-                        while let Some(at) = current {
-                            self.tick()?;
-                            let frame = &frames[at];
-                            let lifted = self.simp_close_binder_equality(frame, next, evidence)?;
-                            (next, evidence) = self.simp_occurrence_equality(
-                                &frame.root,
-                                &frame.binder,
-                                lifted,
+                        if let Some((_, evidence)) =
+                            self.simp_lift_binder_frames(&frames, frame_index, next, evidence)?
+                        {
+                            self.txn.lctx = outer;
+                            return Ok(NodeFirstExpr::Matched(
+                                evidence,
+                                target.clone(),
                                 false,
-                            )?;
-                            current = frame.parent;
+                                rule_idx,
+                            ));
                         }
-                        self.txn.lctx = outer;
-                        return Ok(NodeFirstExpr::Matched(
-                            evidence,
-                            target.clone(),
-                            false,
-                            rule_idx,
-                        ));
+                        self.restore_simp_trial(rollback);
+                        continue;
                     }
                     NodeFirstExpr::NoClosedMatch => {
                         self.restore_simp_trial(before);
                         if self.has_open_congr_candidate(&opened)? {
                             let retry = self.rewrite_trial();
                             self.txn.lctx = frames[frame_index].inner.clone();
-                            if let Some((mut next, mut evidence)) =
+                            if let Some((next, evidence)) =
                                 self.simp_try_open_congr(&opened, rules, Some(post_index))?
                             {
-                                let mut current = Some(frame_index);
-                                while let Some(at) = current {
-                                    self.tick()?;
-                                    let frame = &frames[at];
-                                    let lifted =
-                                        self.simp_close_binder_equality(frame, next, evidence)?;
-                                    (next, evidence) = self.simp_occurrence_equality(
-                                        &frame.root,
-                                        &frame.binder,
-                                        lifted,
-                                        false,
-                                    )?;
-                                    current = frame.parent;
-                                }
-                                self.txn.lctx = outer;
-                                return Ok(NodeFirstExpr::Matched(
+                                if let Some((_, evidence)) = self.simp_lift_binder_frames(
+                                    &frames,
+                                    frame_index,
+                                    next,
                                     evidence,
-                                    target.clone(),
-                                    false,
-                                    None,
-                                ));
+                                )? {
+                                    self.txn.lctx = outer;
+                                    return Ok(NodeFirstExpr::Matched(
+                                        evidence,
+                                        target.clone(),
+                                        false,
+                                        None,
+                                    ));
+                                }
+                                self.restore_simp_trial(retry);
+                                continue;
                             }
                             self.restore_simp_trial(retry);
                         }
@@ -2045,50 +2153,48 @@ impl Context {
                             permute,
                         )? {
                             NodeFirstExpr::Matched(evidence, occurrence, reverse, rule_idx) => {
-                                let lifted_dom = match self.simp_occurrence_equality(
+                                let (lifted_dom, rollback) = match self.simp_occurrence_equality(
                                     binder_type,
                                     &occurrence,
                                     evidence,
                                     reverse,
                                 ) {
-                                    Ok(pair) => Some((pair, rule_idx)),
+                                    Ok(pair) => (Some((pair, rule_idx)), before),
                                     Err(e) if is_simp_template_nonmatch(&e) => {
                                         self.restore_simp_trial(before);
+                                        let retry = self.rewrite_trial();
                                         self.txn.lctx = frames[domain_index].outer.clone();
-                                        self.simp_try_open_congr(
-                                            binder_type,
-                                            rules,
-                                            Some(post_index),
-                                        )?
-                                        .map(|pair| (pair, None))
+                                        let pair = self
+                                            .simp_try_open_congr(
+                                                binder_type,
+                                                rules,
+                                                Some(post_index),
+                                            )?
+                                            .map(|pair| (pair, None));
+                                        (pair, retry)
                                     }
                                     Err(e) => return Err(e),
                                 };
-                                let Some(((mut next, mut evidence), rule_idx)) = lifted_dom else {
+                                let Some(((next, evidence), rule_idx)) = lifted_dom else {
                                     self.txn.lctx = outer;
                                     return Ok(NodeFirstExpr::FallbackFull);
                                 };
-                                let mut current = Some(domain_index);
-                                while let Some(at) = current {
-                                    self.tick()?;
-                                    let frame = &frames[at];
-                                    let lifted =
-                                        self.simp_close_binder_equality(frame, next, evidence)?;
-                                    (next, evidence) = self.simp_occurrence_equality(
-                                        &frame.root,
-                                        &frame.binder,
-                                        lifted,
-                                        false,
-                                    )?;
-                                    current = frame.parent;
-                                }
-                                self.txn.lctx = outer;
-                                return Ok(NodeFirstExpr::Matched(
+                                if let Some((_, evidence)) = self.simp_lift_binder_frames(
+                                    &frames,
+                                    domain_index,
+                                    next,
                                     evidence,
-                                    target.clone(),
-                                    false,
-                                    rule_idx,
-                                ));
+                                )? {
+                                    self.txn.lctx = outer;
+                                    return Ok(NodeFirstExpr::Matched(
+                                        evidence,
+                                        target.clone(),
+                                        false,
+                                        rule_idx,
+                                    ));
+                                }
+                                self.restore_simp_trial(rollback);
+                                continue;
                             }
                             NodeFirstExpr::NoClosedMatch => {
                                 self.restore_simp_trial(before);
@@ -2141,33 +2247,34 @@ impl Context {
                         permute,
                     )? {
                         NodeFirstExpr::Matched(evidence, occurrence, reverse, rule_idx) => {
-                            let (mut next, mut evidence) = self.simp_occurrence_equality(
+                            let lifted_dom = match self.simp_occurrence_equality(
                                 &exists_domain,
                                 &occurrence,
                                 evidence,
                                 reverse,
-                            )?;
-                            let mut current = Some(domain_index);
-                            while let Some(at) = current {
-                                self.tick()?;
-                                let frame = &frames[at];
-                                let lifted =
-                                    self.simp_close_binder_equality(frame, next, evidence)?;
-                                (next, evidence) = self.simp_occurrence_equality(
-                                    &frame.root,
-                                    &frame.binder,
-                                    lifted,
+                            ) {
+                                Ok(pair) => Some(pair),
+                                Err(e) if is_simp_template_nonmatch(&e) => None,
+                                Err(e) => return Err(e),
+                            };
+                            if let Some((next, evidence)) = lifted_dom
+                                && let Some((_, evidence)) = self.simp_lift_binder_frames(
+                                    &frames,
+                                    domain_index,
+                                    next,
+                                    evidence,
+                                )?
+                            {
+                                self.txn.lctx = outer;
+                                return Ok(NodeFirstExpr::Matched(
+                                    evidence,
+                                    target.clone(),
                                     false,
-                                )?;
-                                current = frame.parent;
+                                    rule_idx,
+                                ));
                             }
-                            self.txn.lctx = outer;
-                            return Ok(NodeFirstExpr::Matched(
-                                evidence,
-                                target.clone(),
-                                false,
-                                rule_idx,
-                            ));
+                            self.restore_simp_trial(before);
+                            continue;
                         }
                         NodeFirstExpr::NoClosedMatch => {
                             self.restore_simp_trial(before);

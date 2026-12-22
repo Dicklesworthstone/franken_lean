@@ -51,7 +51,7 @@ fn has_required_prelude(env: &Environment) -> bool {
     REQUIRED_PRELUDE
         .iter()
         .all(|parts| env.contains(&Name::from_components(parts.iter().copied())))
-        && crate::instances::InstanceRegistry::read(env)
+        && crate::instances::InstanceRegistry::read_arc(env)
             .is_ok_and(|registry| registry.is_class(&Name::from_components(["SizeOf"])))
 }
 

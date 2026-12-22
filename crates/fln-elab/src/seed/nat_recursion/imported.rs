@@ -642,16 +642,46 @@ fn power_root() -> Declaration {
 
 /// Complete finite closures, ordered for independent dual-checker admission.
 /// No definition is accepted merely because it has one of these names.
+///
+/// The 6 fixed model closures are pure constants cached in process-lifetime
+/// `OnceLock`s so repeated `#eval` preparation never reconstructs `Nat.brecOn`
+/// and `OfNat` seed declarations on every call.
 pub(super) fn declarations(wanted: &Name) -> Option<Vec<Declaration>> {
-    let pred = wanted == &name("Nat.pred");
-    let beq = wanted == &name("Nat.beq");
-    let ble = wanted == &name("Nat.ble");
-    let mul = wanted == &name("Nat.mul");
-    let sub = wanted == &name("Nat.sub");
-    let pow = wanted == &name("Nat.pow");
-    if !pred && !beq && !ble && !mul && !sub && !pow {
+    use std::sync::OnceLock;
+    let slot = if wanted == &name("Nat.pred") {
+        0usize
+    } else if wanted == &name("Nat.beq") {
+        1
+    } else if wanted == &name("Nat.ble") {
+        2
+    } else if wanted == &name("Nat.mul") {
+        3
+    } else if wanted == &name("Nat.sub") {
+        4
+    } else if wanted == &name("Nat.pow") {
+        5
+    } else {
         return None;
-    }
+    };
+    static CACHE: [OnceLock<Vec<Declaration>>; 6] = [
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+    ];
+    let decls = CACHE[slot].get_or_init(|| build_declarations(slot));
+    Some(decls.clone())
+}
+
+fn build_declarations(slot: usize) -> Vec<Declaration> {
+    let pred = slot == 0;
+    let beq = slot == 1;
+    let ble = slot == 2;
+    let mul = slot == 3;
+    let sub = slot == 4;
+    let pow = slot == 5;
     let mut declarations = vec![super::super::nat_inductive_seed_declaration()];
     if mul || pow {
         declarations.extend(nat_add_support_seed_declarations());
@@ -662,7 +692,7 @@ pub(super) fn declarations(wanted: &Name) -> Option<Vec<Declaration>> {
             declarations.extend(unit_declarations());
             declarations.extend([unary_match(), power_functional(), power_root()]);
         }
-        return Some(declarations);
+        return declarations;
     }
     if beq || ble {
         declarations.push(super::super::bool_seed_declaration());
@@ -688,5 +718,5 @@ pub(super) fn declarations(wanted: &Name) -> Option<Vec<Declaration>> {
     } else if sub {
         declarations.extend([binary_match(), binary_functional(false), binary_root(false)]);
     }
-    Some(declarations)
+    declarations
 }

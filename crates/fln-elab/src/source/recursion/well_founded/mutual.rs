@@ -413,28 +413,9 @@ impl Context {
             for parameter in parameters.iter().skip(fixed) {
                 self.tick()?;
                 let argument = Expr::fvar(parameter.id.clone());
-                let target = self
-                    .mutual_apply(&["SizeOf"], [parameter.type_.clone()])?
-                    .value;
-                let dictionary = self.coercion_instance(target)?.ok_or_else(|| {
-                    failure(SourceInferenceError::InstanceSynthesisRequired(None))
-                })?;
-                let size = self
-                    .mutual_apply(
-                        &["SizeOf", "sizeOf"],
-                        [parameter.type_.clone(), dictionary, argument.clone()],
-                    )?
-                    .value;
-                let size = self.instantiate(&size)?;
-                self.require_resolved_terms(std::slice::from_ref(&size))?;
-                // The pin tests whnfD, not syntactic occurrence of the parameter.
-                // Prop, Type and custom constant SizeOf instances are ignored only
-                // when their actual selected computation produces a literal.
-                let reduced =
-                    self.reduce_source_head(&size, UnificationTransparency::Default, true)?;
-                if matches!(reduced.node(), ExprNode::Lit { .. }) {
+                let Some(Typed { value: size, .. }) = self.size_measure(parameter)? else {
                     continue;
-                }
+                };
                 let type_ = self.reduce_source_head(
                     &parameter.type_,
                     UnificationTransparency::Abbreviations,
@@ -446,7 +427,7 @@ impl Context {
                     // `mayOmitSizeOf` omits it for Nat, but the pin's call matrix
                     // still compares natFn. Until those are represented separately,
                     // retain the existing boundary for a nonidentity Nat instance.
-                    if !self.well_founded_default_conversion(&reduced, &argument)? {
+                    if !self.well_founded_default_conversion(&size, &argument)? {
                         return Err(unsupported(
                             "inferred measures with a nonstandard Nat SizeOf",
                         ));
@@ -1746,6 +1727,7 @@ impl Context {
                 .iter()
                 .map(|parameter| parameter.id.clone())
                 .collect(),
+            enclosing_lets: HashSet::new(),
             proof_hidden: HashSet::new(),
             conditional_hypotheses: HashSet::new(),
             branch_scopes: Vec::new(),

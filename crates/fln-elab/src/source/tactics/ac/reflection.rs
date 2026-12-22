@@ -138,14 +138,31 @@ impl Context {
             .enumerate()
             .map(|(i, atom)| (atom, i))
             .collect();
-        let mut identities = Vec::new();
-        for atom in &atoms {
-            self.tick()?;
-            let target = apply(
-                Expr::const_(name("Std.LawfulIdentity"), vec![laws.level.clone()]),
-                [laws.alpha.clone(), laws.operator.clone(), atom.clone()],
-            );
-            identities.push(self.ac_instance(target)?);
+        let mut identities = Vec::with_capacity(atoms.len());
+        match &laws.identity {
+            Some(None) => {
+                identities.resize(atoms.len(), None);
+            }
+            Some(Some((id_elem, id_inst))) => {
+                for atom in &atoms {
+                    self.tick()?;
+                    if self.ac_same_operator(atom, id_elem)? {
+                        identities.push(Some(id_inst.clone()));
+                    } else {
+                        identities.push(None);
+                    }
+                }
+            }
+            None => {
+                for atom in &atoms {
+                    self.tick()?;
+                    let target = apply(
+                        Expr::const_(name("Std.LawfulIdentity"), vec![laws.level.clone()]),
+                        [laws.alpha.clone(), laws.operator.clone(), atom.clone()],
+                    );
+                    identities.push(self.ac_instance(target)?);
+                }
+            }
         }
         let mut flat = Vec::new();
         let mut pending = vec![tree.len() - 1];

@@ -58,7 +58,7 @@ pub fn audit_instance_goal(
     kernel: Budget,
 ) -> Result<Option<InstanceGoalAudit>, NatDefinitionElabError> {
     let mut context = Context::new(environment, kernel);
-    let registry = InstanceRegistry::read(environment).map_err(registry_error)?;
+    let registry = InstanceRegistry::read_arc(environment).map_err(registry_error)?;
     let hole = context.hole(goal.clone())?;
     let ExprNode::MVar { id } = hole.node() else {
         return Err(failure(SourceInferenceError::Scope));
@@ -92,7 +92,7 @@ pub fn audit_instance_goal(
     let admitted: BTreeSet<&Name> = order.iter().collect();
     let mut candidates = Vec::new();
     for row in registry.candidates(&class) {
-        let mut trial = frame.base.clone();
+        let mut trial = (*frame.base).clone();
         trial.txn.budget.heartbeats_consumed = 0;
         let candidate = Candidate::Global(row.declaration.clone());
         let selection = match trial.expand_instance(&candidate, &frame.target, false, &registry) {

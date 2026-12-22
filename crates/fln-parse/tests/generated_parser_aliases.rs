@@ -382,15 +382,7 @@ fn imported_combinator_trees_match_the_pinned_reference() {
     assert!(identity.status.success(), "{identity:?}");
     assert_eq!(String::from_utf8(identity.stdout).unwrap().trim(), pin);
 
-    let directory = std::env::temp_dir().join(format!(
-        "fln-imported-combinator-trees-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir(&directory).unwrap();
+    let directory = fln_core::scratch::ScratchRoot::suite("imported-combinator-trees").unwrap();
     let declarations = ARTIFACT_COMBINATORS.join("\n");
     let queries = ARTIFACT_COMBINATOR_CASES
         .iter()

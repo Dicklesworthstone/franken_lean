@@ -216,6 +216,7 @@ pub(in crate::source) fn recoverable(problem: &NatDefinitionElabError) -> bool {
             | SourceInferenceError::AmbiguousTerm { .. }
             | SourceInferenceError::AmbiguousSyntax { .. }
             | SourceInferenceError::AmbiguousEmptyBraces
+            | SourceInferenceError::EmptyBraces(..)
             | SourceInferenceError::OverloadFailed { .. }
             | SourceInferenceError::SyntaxChoiceFailed { .. }
             | SourceInferenceError::ExpectedFunction

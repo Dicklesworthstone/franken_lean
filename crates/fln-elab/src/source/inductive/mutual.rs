@@ -105,8 +105,11 @@ fn elaborate_mutual_core(
             kernel,
             budget,
             scope,
-            allow_auxiliary_declarations,
-            aux_names,
+            HeaderSetup {
+                allow_auxiliary_declarations,
+                aux_names,
+                ..Default::default()
+            },
         )?;
         aux_names = parsed.context.aux_names.clone();
         auxiliary_environment = parsed.context.txn.env.clone();

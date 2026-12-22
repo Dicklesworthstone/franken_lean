@@ -402,7 +402,7 @@ fn is_class_domain(ctx: &mut Context, domain: &Expr) -> Result<bool, NatDefiniti
     let ExprNode::Const { name, .. } = head.node() else {
         return Ok(false);
     };
-    let registry = crate::instances::InstanceRegistry::read(&ctx.txn.env)
+    let registry = crate::instances::InstanceRegistry::read_arc(&ctx.txn.env)
         .map_err(instances::registry_error)?;
     Ok(registry.is_class(name))
 }

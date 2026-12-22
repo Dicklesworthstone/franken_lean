@@ -26,8 +26,8 @@ mod journal;
 mod recovery;
 pub mod tags;
 pub use journal::{
-    ComputedFieldEntry, decode_entry, families, families_with_work, journal_name, register,
-    register_projected, supports, validated_family, validated_family_with_work,
+    ComputedFieldEntry, claim_with_work, decode_entry, families, families_with_work, journal_name,
+    register, register_projected, supports, validated_family, validated_family_with_work,
 };
 pub use recovery::{RECOVERY_PHASES, recover_imported};
 

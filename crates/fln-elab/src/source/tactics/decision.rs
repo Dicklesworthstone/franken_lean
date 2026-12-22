@@ -2,6 +2,7 @@
 //! Case branches are checked functions; an evaluated dictionary never permits
 //! an unselected source branch or written annotation to disappear.
 use super::*;
+use std::collections::HashSet;
 
 pub(super) fn constant(name: &str, levels: Vec<Level>) -> Expr {
     Expr::const_(Name::from_components(name.split('.')), levels)
@@ -14,6 +15,11 @@ pub(super) enum DecideMode {
     Elaboration,
     Kernel,
     Native,
+}
+
+pub(super) struct DecideConfig {
+    pub(super) mode: DecideMode,
+    pub(super) revert: bool,
 }
 
 /// The pin's `DeclNameGenerator` (vendored Lean/CoreM.lean:74-141) for the declaration being
@@ -217,6 +223,141 @@ impl Context {
         goal: ProofGoal,
     ) -> Result<(), NatDefinitionElabError> {
         self.decide_goal(goal, false)
+    }
+
+    /// Execute `by bv_decide` through the Rank-9 [`crate::solver_ports::BvDecideProvider`]
+    /// port (wired at Rank 19 in `fln` to `fln-verdict`: 41/41 BitblastConstruct ops +
+    /// owned CDCL + independent streaming LRAT/RUP/Resolution checker, zero CaDiCaL).
+    ///
+    /// FL-INV-06 law: `fln-verdict` never grants admission authority. A SAT model
+    /// immediately rejects the goal; a verified UNSAT proof closes the goal ONLY
+    /// through an ordinary Lean `Expr` proof term checked by Crucible K1 and
+    /// `fln-checker` (direct `Bool.casesOn`/`Eq.refl`, definitional `Eq.refl`, or
+    /// `@of_decide_eq_true`).
+    pub(super) fn bv_decide_proof_goal(
+        &mut self,
+        proof: &mut ProofState<'_>,
+        goal: ProofGoal,
+    ) -> Result<(), NatDefinitionElabError> {
+        let Some(provider) = self.source_scope.bv_decide else {
+            return Err(error(TacticError::UnsupportedTactic(parser_kind(&[
+                "Tactic", "bvDecide",
+            ]))));
+        };
+        let goal = self.decide_cleanup_and_revert(proof, goal)?;
+        self.txn.lctx = goal.lctx.clone();
+        let proposition = self.instantiate(&goal.target)?;
+        self.require_resolved(std::slice::from_ref(&proposition))?;
+        let proposition = self.zeta_locals(&proposition)?;
+
+        let lctx_entries: Vec<(FVarId, Name, Expr)> = goal
+            .lctx
+            .decls()
+            .iter()
+            .map(|d| (d.id.clone(), d.user_name.clone(), d.type_.clone()))
+            .collect();
+        let mode = if self.source_scope.frontier_recursors {
+            fln_core::mode::Mode::Frontier
+        } else {
+            fln_core::mode::Mode::Sound
+        };
+
+        match (provider.0)(&self.txn.env, &lctx_entries, &proposition, mode) {
+            crate::solver_ports::BvDecidePortOutcome::Counterexample { .. } => {
+                Err(error(TacticError::DecisionNotTrue))
+            }
+            crate::solver_ports::BvDecidePortOutcome::Proved { direct_proof, .. } => {
+                if let Some(proof_expr) = direct_proof {
+                    return self.close_proof_goal(goal, proof_expr);
+                }
+                if let Some(refl) = self.try_definitional_eq_refl(&proposition)? {
+                    return self.close_proof_goal(goal, refl);
+                }
+                self.decide_goal(goal, false)
+            }
+            crate::solver_ports::BvDecidePortOutcome::Unsupported(_)
+            | crate::solver_ports::BvDecidePortOutcome::Inconclusive(_) => {
+                Err(error(TacticError::UnsupportedTactic(parser_kind(&[
+                    "Tactic", "bvDecide",
+                ]))))
+            }
+        }
+    }
+
+    /// Execute `by norm_num` through the Rank-9 [`crate::solver_ports::NormNumProvider`]
+    /// port (wired at Rank 19 in `fln` to `fln-anvil::norm_num` with independent
+    /// `FLNNORMN` certificate verification).
+    ///
+    /// FL-INV-06 law: a verified `FLNNORMN` certificate never bypasses Crucible K1;
+    /// goals close only via definitional `@Eq.refl` or `@of_decide_eq_true`.
+    pub(super) fn norm_num_proof_goal(
+        &mut self,
+        goal: ProofGoal,
+    ) -> Result<(), NatDefinitionElabError> {
+        let Some(provider) = self.source_scope.norm_num else {
+            return Err(error(TacticError::UnsupportedTactic(parser_kind(&[
+                "Tactic", "normNum",
+            ]))));
+        };
+        self.txn.lctx = goal.lctx.clone();
+        let proposition = self.instantiate(&goal.target)?;
+        self.require_resolved(std::slice::from_ref(&proposition))?;
+        let proposition = self.zeta_locals(&proposition)?;
+
+        match (provider.0)(&proposition) {
+            crate::solver_ports::NormNumPortOutcome::PropFalse { .. } => {
+                Err(error(TacticError::DecisionNotTrue))
+            }
+            crate::solver_ports::NormNumPortOutcome::PropTrue { .. } => {
+                if let Some(refl) = self.try_definitional_eq_refl(&proposition)? {
+                    return self.close_proof_goal(goal, refl);
+                }
+                self.decide_goal(goal, false)
+            }
+            crate::solver_ports::NormNumPortOutcome::Normalized { .. }
+            | crate::solver_ports::NormNumPortOutcome::Unsupported(_)
+            | crate::solver_ports::NormNumPortOutcome::Inconclusive(_) => {
+                Err(error(TacticError::UnsupportedTactic(parser_kind(&[
+                    "Tactic", "normNum",
+                ]))))
+            }
+        }
+    }
+
+    /// If `proposition` is `@Eq.{u} α lhs rhs` and `lhs ≡ rhs` definitionally,
+    /// construct `@Eq.refl.{u} α lhs`.
+    fn try_definitional_eq_refl(
+        &mut self,
+        proposition: &Expr,
+    ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        let mut args = Vec::new();
+        let mut cur = proposition;
+        loop {
+            match cur.node() {
+                ExprNode::App { f, a } => {
+                    args.push(a);
+                    cur = f;
+                }
+                ExprNode::MData { expr: inner, .. } => cur = inner,
+                _ => break,
+            }
+        }
+        args.reverse();
+        let ExprNode::Const { name, levels } = cur.node() else {
+            return Ok(None);
+        };
+        if name != &Name::from_components(["Eq"]) || args.len() != 3 {
+            return Ok(None);
+        }
+        if self.proof_types_match(args[1], args[2])? {
+            let refl = apps(
+                constant("Eq.refl", levels.clone()),
+                [args[0].clone(), args[1].clone()],
+            );
+            Ok(Some(refl))
+        } else {
+            Ok(None)
+        }
     }
 
     pub(super) fn kernel_decide_proof_goal(
@@ -641,12 +782,43 @@ impl Context {
         }
     }
 
-    pub(super) fn expose_auxiliary_declaration(
+    pub(in crate::source) fn expose_auxiliary_declaration(
         &mut self,
         declaration: Declaration,
     ) -> Result<(), NatDefinitionElabError> {
         let base = self.txn.env.clone();
-        self.txn.env = self.admit_auxiliary_into_env(&base, declaration.clone())?;
+        let added = match &declaration {
+            Declaration::Axiom(v) => Some(v.base.name.clone()),
+            Declaration::Defn(v) => Some(v.base.name.clone()),
+            Declaration::Thm(v) => Some(v.base.name.clone()),
+            Declaration::Opaque(v) => Some(v.base.name.clone()),
+            Declaration::Mutual(_) | Declaration::Inductive(_) | Declaration::Quotient(_) => None,
+        };
+        let next = self.admit_auxiliary_into_env(&base, declaration.clone())?;
+        self.registry_cache
+            .advance_for_new_declaration(&base, &next);
+        self.txn
+            .registry_cache
+            .advance_for_new_declaration(&base, &next);
+        if let Some(added) = &added {
+            self.simp_key_cache
+                .advance_for_new_declaration(&base, &next, added);
+        }
+        if base.has_same_extensions(&next)
+            && base.has_same_metadata_validation(&next)
+            && next.len() > base.len()
+            && self
+                .synth_instance_cache
+                .snapshot
+                .as_ref()
+                .is_some_and(|(env, ..)| env.has_same_snapshot(&base))
+        {
+            let cache = std::sync::Arc::make_mut(&mut self.synth_instance_cache);
+            if let Some((env, ..)) = cache.snapshot.as_mut() {
+                *env = next.clone();
+            }
+        }
+        self.txn.env = next;
         self.auxiliary_declarations.push(declaration);
         Ok(())
     }
@@ -655,13 +827,15 @@ impl Context {
     #[inline(never)]
     pub(super) fn decision_instruction(
         &mut self,
-        goal: ProofGoal,
+        proof: &mut ProofState<'_>,
+        mut goal: ProofGoal,
         instruction: &Syntax,
         keyword: &Syntax,
         config: &Syntax,
         native_tactic: bool,
     ) -> Result<(), NatDefinitionElabError> {
-        let mode = self.decide_mode(config, native_tactic)?;
+        let cfg = self.decide_config(config, native_tactic)?;
+        let saved_work = proof.work.len();
         let checkpoint = match self.guarded_binding_decision.as_ref() {
             Some(GuardedBindingDecision::Pending(at))
                 if deprecated::syntax_span(instruction).is_some_and(|(start, _)| start == at.0) =>
@@ -670,7 +844,10 @@ impl Context {
             }
             _ => None,
         };
-        let Err(mut problem) = (match mode {
+        if cfg.revert {
+            goal = self.decide_cleanup_and_revert(proof, goal)?;
+        }
+        let Err(mut problem) = (match cfg.mode {
             DecideMode::Elaboration => self.decide_proof_goal(goal),
             DecideMode::Kernel => self.kernel_decide_proof_goal(goal),
             DecideMode::Native => self.native_decide_proof_goal(
@@ -709,6 +886,7 @@ impl Context {
         let spent = self.txn.budget.heartbeats_consumed;
         *self = snapshot;
         self.txn.budget.heartbeats_consumed = spent;
+        proof.work.truncate(saved_work);
         self.txn.lctx = goal.lctx.clone();
         let sorry = self.labeled_sorry(instruction, goal.target.clone(), true)?;
         self.close_proof_goal(goal, sorry.value)?;
@@ -716,11 +894,122 @@ impl Context {
         Ok(())
     }
 
-    fn decide_mode(
+    /// Mirror `Lean.Elab.Tactic.evalDecideCore`'s `if cfg.revert` branch
+    /// (`Lean/Elab/Tactic/Decide.lean:84-89` + `Lean/Meta/Tactic/Cleanup.lean`):
+    /// clean up irrelevant hypotheses (keeping indirect propositions and let-values
+    /// mentioning relevant locals), then revert all remaining non-aux locals into
+    /// a closed proposition for `decide`.
+    fn decide_cleanup_and_revert(
+        &mut self,
+        proof: &mut ProofState<'_>,
+        mut goal: ProofGoal,
+    ) -> Result<ProofGoal, NatDefinitionElabError> {
+        self.txn.lctx = goal.lctx.clone();
+        self.flush(false)?;
+        let target = self.instantiate(&goal.target)?;
+        let mut used = HashSet::new();
+        let mut queue: Vec<FVarId> = self.elimination_reads(&target)?.into_iter().collect();
+        let expand_queue = |this: &mut Self,
+                            used: &mut HashSet<FVarId>,
+                            queue: &mut Vec<FVarId>|
+         -> Result<bool, NatDefinitionElabError> {
+            let mut grew = false;
+            while let Some(id) = queue.pop() {
+                this.tick()?;
+                if !used.insert(id.clone()) {
+                    continue;
+                }
+                grew = true;
+                if let Some(local) = goal.lctx.find(&id).cloned() {
+                    let ty = this.instantiate(&local.type_)?;
+                    for dep in this.elimination_reads(&ty)? {
+                        if !used.contains(&dep) {
+                            queue.push(dep);
+                        }
+                    }
+                    if let Some(val) = &local.value {
+                        let val = this.instantiate(val)?;
+                        for dep in this.elimination_reads(&val)? {
+                            if !used.contains(&dep) {
+                                queue.push(dep);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(grew)
+        };
+        expand_queue(self, &mut used, &mut queue)?;
+        // `collectProps` fixed point (`Cleanup.lean:45-61`): include any proposition
+        // hypothesis or let-binding whose type/value mentions a relevant local.
+        loop {
+            let mut added_any = false;
+            for local in goal.lctx.decls() {
+                self.tick()?;
+                if used.contains(&local.id) || self.is_matrix_hypothesis(local) {
+                    continue;
+                }
+                let ty = self.instantiate(&local.type_)?;
+                let is_prop = match self.known_type(&ty)? {
+                    Some(sort) => matches!(
+                        self.whnf(&sort)?.node(),
+                        ExprNode::Sort { level } if level.normalize().is_zero()
+                    ),
+                    None => false,
+                };
+                let mut include = is_prop && !self.elimination_reads(&ty)?.is_disjoint(&used);
+                if !include && let Some(val) = &local.value {
+                    let val = self.instantiate(val)?;
+                    include = !self.elimination_reads(&val)?.is_disjoint(&used);
+                }
+                if include {
+                    queue.push(local.id.clone());
+                    added_any |= expand_queue(self, &mut used, &mut queue)?;
+                }
+            }
+            if !added_any {
+                break;
+            }
+        }
+        let to_clear: HashSet<FVarId> = goal
+            .lctx
+            .decls()
+            .iter()
+            .filter(|local| !used.contains(&local.id))
+            .map(|local| local.id.clone())
+            .collect();
+        if !to_clear.is_empty() && self.clear_blocker(&goal, &to_clear)?.is_none() {
+            goal = self.cleared_proof_goal(proof, goal, &to_clear)?;
+        }
+        let aux_to_clear: Vec<FVarId> = goal
+            .lctx
+            .decls()
+            .iter()
+            .filter(|local| self.is_matrix_hypothesis(local))
+            .map(|local| local.id.clone())
+            .collect();
+        if !aux_to_clear.is_empty() {
+            goal = self.try_clear_proof_locals(proof, goal, &aux_to_clear)?;
+        }
+        let to_revert: HashSet<FVarId> = goal
+            .lctx
+            .decls()
+            .iter()
+            .filter(|local| !self.is_matrix_hypothesis(local))
+            .map(|local| local.id.clone())
+            .collect();
+        if !to_revert.is_empty() {
+            let (child, _) = self.reverted_proof_goal(proof, goal, to_revert)?;
+            goal = child;
+        }
+        Ok(goal)
+    }
+
+    fn decide_config(
         &mut self,
         config: &Syntax,
         native_tactic: bool,
-    ) -> Result<DecideMode, NatDefinitionElabError> {
+    ) -> Result<DecideConfig, NatDefinitionElabError> {
         let [items] = expect_node(
             config,
             &parser_kind(&["Tactic", "optConfig"]),
@@ -732,8 +1021,10 @@ impl Context {
         };
         let native_field = Name::from_components(["native"]);
         let kernel_field = Name::from_components(["kernel"]);
+        let revert_field = Name::from_components(["revert"]);
         let mut native = false;
         let mut kernel = false;
+        let mut revert = false;
         for item in expect_null_args(items, "decide config items")? {
             self.tick()?;
             let [item] = expect_node(
@@ -778,16 +1069,21 @@ impl Context {
                 native = enabled;
             } else if field == &kernel_field {
                 kernel = enabled;
+            } else if field == &revert_field {
+                revert = enabled;
             } else {
                 return Err(error(TacticError::MalformedScript));
             }
         }
-        match (native || native_tactic, kernel) {
-            (true, true) => Err(error(TacticError::DecideConflictingModes { native_tactic })),
-            (true, false) => Ok(DecideMode::Native),
-            (false, true) => Ok(DecideMode::Kernel),
-            (false, false) => Ok(DecideMode::Elaboration),
-        }
+        let mode = match (native || native_tactic, kernel) {
+            (true, true) => {
+                return Err(error(TacticError::DecideConflictingModes { native_tactic }));
+            }
+            (true, false) => DecideMode::Native,
+            (false, true) => DecideMode::Kernel,
+            (false, false) => DecideMode::Elaboration,
+        };
+        Ok(DecideConfig { mode, revert })
     }
 
     /// `expr` with every let-bound local of the current context replaced by its value (the pin's
@@ -1236,8 +1532,10 @@ impl Context {
             .activate(&self.txn.env, &Name::from_components(["Classical"]))
             .map_err(instances::registry_error)?;
         let saved = std::mem::replace(&mut self.source_scope.instance_scopes, scopes);
+        let saved_synth_cache = std::sync::Arc::clone(&self.synth_instance_cache);
         let dictionary = self.decision_dictionary(&proposition);
         self.source_scope.instance_scopes = saved;
+        self.synth_instance_cache = saved_synth_cache;
         let dictionary = dictionary?;
         let target_type = self
             .known_type(&goal.target)?

@@ -115,6 +115,10 @@ pub struct SourceScope {
     /// `attribute [local simp] x`'s rules, in order: `simp`'s default set until this scope ends.
     /// They are never registered, as the pin keeps local attributes out of the `.olean`.
     pub local_simp: Vec<simp::SimpEntry>,
+    /// Declarations erased from the default `simp` set within the current nested
+    /// lexical scope (e.g. `attribute [-simp] x in ...` or inside `section`/`namespace`).
+    /// Automatically restored when the enclosing scope frame ends.
+    pub local_simp_erased: BTreeSet<Name>,
     /// Validated `@[congr]` theorems active in this scope for `simp` congruence.
     pub congr_theorems: Vec<congr::CongrEntry>,
     /// Named-set registration, namespace activation and erasure are lexical.
@@ -129,6 +133,25 @@ pub struct SourceScope {
     /// The embedding engine's untrusted arithmetic accelerator. This capability
     /// is inherited by lexical scopes but is never exported as module metadata.
     pub arithmetic: Option<crate::arithmetic::ArithmeticProvider>,
+    /// The embedding engine's untrusted `bv_decide` SAT/LRAT accelerator
+    /// (`fln-verdict`, wired at Rank 19 in `fln`). Never exported as metadata.
+    pub bv_decide: Option<crate::solver_ports::BvDecideProvider>,
+    /// The embedding engine's untrusted `norm_num` numeric normalizer
+    /// (`fln-anvil::norm_num`, wired at Rank 19 in `fln`). Never exported.
+    pub norm_num: Option<crate::solver_ports::NormNumProvider>,
+    /// The embedding engine's Roaring+Leapfrog `CompiledDTree` candidate index
+    /// (`fln-anvil::roaring_leapfrog`, wired at Rank 19 in `fln`). Never exported.
+    pub rewrite_index: Option<crate::solver_ports::RewriteIndexProvider>,
+    /// The embedding engine's Slotted+Colored E-Graph congruence hook for `grind`
+    /// (`fln-anvil::egraph::SlottedColoredEGraph`, wired at Rank 19 in `fln`).
+    pub grind_hook: Option<crate::solver_ports::GrindHookProvider>,
+    /// The embedding engine's Roaring+Leapfrog `CompiledDTree` subsumption index
+    /// for Subsumption-Tabled SLG `synthInstance` (`fln-anvil::roaring_leapfrog`,
+    /// wired at Rank 19 in `fln`; bead `fln-rc1218-bridge-program-gtxv.55`).
+    pub subsumption_index: Option<crate::solver_ports::SubsumptionIndexProvider>,
+    /// True strictly in `Mode::Faithful`, locking Synod to upstream variant-only
+    /// tabling (zero subsumption or universe-semiring collapse).
+    pub synod_faithful: bool,
     /// Checked imported implementation material for compiler dependency analysis.
     /// The provider receives the current transaction on each query; its result
     /// never replaces the logical environment used by elaboration or admission.
@@ -145,6 +168,9 @@ pub struct SourceScope {
     /// Per-command side-channel collecting `simp`/`simp_all` argument usage for
     /// `linter.unusedSimpArgs`. Presentation-only; excluded from scope equality.
     pub simp_arg_lint: Option<simp::lint::SimpArgLintSink>,
+    /// Observer-only Palimpsest trace sink (`fln-core::trace_port`, plan §15).
+    /// Excluded from scope equality and carries zero semantic/admission authority.
+    pub trace_sink: Option<fln_core::trace_port::TraceSinkHandle>,
     /// Options `set_option` set and [`options::admit`] honors, until the end of the enclosing
     /// section or namespace. Every elaboration in this scope starts with them.
     pub options: KVMap,
@@ -174,17 +200,25 @@ impl PartialEq for SourceScope {
             ext_scopes,
             custom_eliminator_scopes,
             local_simp,
+            local_simp_erased,
             congr_theorems,
             named_simp,
             local_reducibility,
             frontier_recursors,
             arithmetic,
+            bv_decide: _,
+            norm_num: _,
+            rewrite_index: _,
+            grind_hook: _,
+            subsumption_index: _,
+            synod_faithful: _,
             computability,
             // The evaluator `native_decide` reaches is per-command plumbing the lean door
             // supplies, never a scope effect: two scopes differing only by it are equal.
             native: _,
             tactic_macros: _,
             simp_arg_lint: _,
+            trace_sink: _,
             options,
         } = self;
         namespace == &other.namespace
@@ -204,6 +238,7 @@ impl PartialEq for SourceScope {
             && ext_scopes == &other.ext_scopes
             && custom_eliminator_scopes == &other.custom_eliminator_scopes
             && local_simp == &other.local_simp
+            && local_simp_erased == &other.local_simp_erased
             && congr_theorems == &other.congr_theorems
             && named_simp == &other.named_simp
             && local_reducibility == &other.local_reducibility
@@ -767,6 +802,29 @@ impl Context {
         specialized: bool,
     ) -> Result<(), NatDefinitionElabError> {
         use fln_syntax::tree::Preresolved;
+        use std::sync::LazyLock;
+
+        // Only the parser names are invariant. The same syntax can be visited
+        // as an ordinary term or under a specialized pattern or tactic.
+        struct BoundaryKinds {
+            tactic: Name,
+            exact: Name,
+            apply: Name,
+            term_match: Name,
+            match_discr: Name,
+            match_alt: Name,
+            decl_val_eqns: Name,
+        }
+        static KINDS: LazyLock<BoundaryKinds> = LazyLock::new(|| BoundaryKinds {
+            tactic: parser_kind(&["Tactic"]),
+            exact: parser_kind(&["Tactic", "exact"]),
+            apply: parser_kind(&["Tactic", "apply"]),
+            term_match: parser_kind(&["Term", "match"]),
+            match_discr: parser_kind(&["Term", "matchDiscr"]),
+            match_alt: parser_kind(&["Term", "matchAlt"]),
+            decl_val_eqns: parser_kind(&["Command", "declValEqns"]),
+        });
+        let kinds = &*KINDS;
         let mut pending = vec![(syntax, specialized)];
         while let Some((syntax, specialized)) = pending.pop() {
             self.tick()?;
@@ -776,10 +834,7 @@ impl Context {
                     // elaborator, which preserves declaration metadata and
                     // local-name priority. Neither extracts identifier spelling
                     // without resolution.
-                    if (kind == &parser_kind(&["Tactic", "exact"])
-                        || kind == &parser_kind(&["Tactic", "apply"]))
-                        && args.len() == 2
-                    {
+                    if (kind == &kinds.exact || kind == &kinds.apply) && args.len() == 2 {
                         pending.push((&args[0], true));
                         pending.push((&args[1], false));
                         continue;
@@ -791,14 +846,13 @@ impl Context {
                     // Reset this boundary even inside a generated match or
                     // equation block; nested tactic syntax establishes its own
                     // restrictions when visited below.
-                    let term_child =
-                        if kind == &parser_kind(&["Term", "matchDiscr"]) && args.len() == 2 {
-                            Some(1)
-                        } else if kind == &parser_kind(&["Term", "matchAlt"]) && args.len() == 4 {
-                            Some(3)
-                        } else {
-                            None
-                        };
+                    let term_child = if kind == &kinds.match_discr && args.len() == 2 {
+                        Some(1)
+                    } else if kind == &kinds.match_alt && args.len() == 4 {
+                        Some(3)
+                    } else {
+                        None
+                    };
                     if let Some(term_child) = term_child {
                         pending.extend(
                             args.iter()
@@ -808,10 +862,10 @@ impl Context {
                         continue;
                     }
                     let specialized = specialized
-                        || kind.parent() == parser_kind(&["Tactic"])
-                        || kind == &parser_kind(&["Term", "match"])
-                        || kind == &parser_kind(&["Term", "matchAlt"])
-                        || kind == &parser_kind(&["Command", "declValEqns"]);
+                        || kind.parent() == kinds.tactic
+                        || kind == &kinds.term_match
+                        || kind == &kinds.match_alt
+                        || kind == &kinds.decl_val_eqns;
                     pending.extend(args.iter().map(|arg| (arg, specialized)));
                 }
                 Syntax::Ident {
@@ -870,6 +924,8 @@ impl Context {
         // not carry the axioms on to admission must not run `native_decide`.
         context.source_scope.native = None;
         context.txn.options = scope.options.clone();
+        context.txn.budget.max_heartbeats =
+            crate::txn::ElabBudget::command_heartbeats(&scope.options);
         context.txn.lctx = scope.variables.locals().clone();
         scope.variables.restore_inference(&mut context.txn);
         context.next = scope.variables.next();
@@ -930,7 +986,6 @@ impl Context {
         else {
             return Err(failure(SourceInferenceError::Scope));
         };
-        let ordinary = self.resolve_source_candidates(val)?;
         let mut declarations = Vec::new();
         for entry in preresolved {
             self.tick()?;
@@ -939,12 +994,16 @@ impl Context {
             }
         }
         if declarations.is_empty() {
-            return ordinary
+            return self
+                .resolve_source_candidates(val)?
                 .map(|name| (name, false))
                 .map_err(|candidates| error(ScopeError::Ambiguous(val.clone(), candidates)));
         }
-        if let Ok(Some(name)) = &ordinary
-            && !is_root_qualified(val)
+        // An absolute spelling names no local, so its captured targets decide.
+        // It may anchor a private declaration, whose `_private.<module>.0`
+        // prefix is not a name that source lookup accepts.
+        if !is_root_qualified(val)
+            && let Ok(Some(name)) = &self.resolve_source_candidates(val)?
             && ((!val.has_macro_scopes() && self.txn.lctx.find_by_user_name(name).is_some())
                 || self.defining.as_ref() == Some(name)
                 || self
@@ -996,6 +1055,7 @@ impl Context {
             }
             if !self.txn.env.contains(target)
                 && super::equation_theorems::target(&self.txn.env, target).is_none()
+                && super::tactics::fun_ind_target(&self.txn.env, target).is_none()
             {
                 return Err(unsupported("an available exact declaration target"));
             }
@@ -1012,6 +1072,139 @@ impl Context {
             Ok((candidates.pop(), true))
         } else {
             Err(error(ScopeError::Ambiguous(val.clone(), candidates)))
+        }
+    }
+
+    /// `resolveGlobalName written` is `constant` alone, with no field of it.
+    pub(super) fn resolves_globally_to(
+        &mut self,
+        written: &Name,
+        constant: &Name,
+    ) -> Result<bool, NatDefinitionElabError> {
+        // The complete search width of one resolution (`resolve_source_candidates_with_locals`).
+        for _ in 0..self
+            .source_scope
+            .opened
+            .len()
+            .saturating_add(
+                components(&self.source_scope.namespace)
+                    .map_err(error)?
+                    .len(),
+            )
+            .saturating_add(1)
+            .saturating_mul(self.source_scope.import_all_modules.len().saturating_add(1))
+        {
+            self.tick()?;
+        }
+        let aliases = self
+            .alias_cache
+            .read(&self.txn.env)
+            .map_err(|_| failure(SourceInferenceError::Scope))?;
+        let protected = self
+            .protected_cache
+            .read(&self.txn.env)
+            .map_err(|_| failure(SourceInferenceError::Scope))?;
+        let resolved = self.source_scope.resolve_with_aliases(
+            written,
+            |declaration| self.txn.env.contains(declaration),
+            &aliases,
+            &protected,
+        );
+        Ok(matches!(resolved, Ok(Some(found)) if found == *constant))
+    }
+
+    /// `unresolveNameGlobalAvoidingLocals?` (vendored `src/Lean/ResolveName.lean:642-694`): the
+    /// shortest suffix of an `export` alias of `name`, then of `_root_.name`, that resolves to
+    /// exactly `name` and names no local of `lctx`.
+    pub(super) fn unresolve_avoiding_locals(
+        &mut self,
+        name: &Name,
+        lctx: &LocalContext,
+    ) -> Result<Option<Name>, NatDefinitionElabError> {
+        if name.has_macro_scopes() {
+            return Ok(None);
+        }
+        let aliases = self
+            .alias_cache
+            .read(&self.txn.env)
+            .map_err(|_| failure(SourceInferenceError::Scope))?;
+        let user_name = self.source_scope.user_name(name);
+        let namespace = user_name.parent();
+        let mut initials = Vec::new();
+        for (alias, targets) in aliases.entries() {
+            if targets.contains(name) {
+                // Only an alias in a parent namespace of the declaration's.
+                let prefix = alias.parent();
+                let mut cursor = namespace.clone();
+                loop {
+                    if cursor == prefix {
+                        initials.push(alias.clone());
+                        break;
+                    }
+                    if cursor.is_anonymous() {
+                        break;
+                    }
+                    cursor = cursor.parent();
+                }
+            }
+        }
+        initials.push(Name::from_components(["_root_"]).append_core(&user_name));
+        for initial in initials {
+            let mut suffixes = Vec::new();
+            let mut cursor = initial.clone();
+            while !cursor.is_anonymous() {
+                suffixes.push(cursor.clone());
+                cursor = cursor.parent();
+            }
+            let mut candidate = Name::anonymous();
+            for suffix in &suffixes {
+                self.tick()?;
+                let leaf = match suffix.leaf_view() {
+                    LeafView::Str(text) => Name::str(Name::anonymous(), text),
+                    LeafView::Num(value) => Name::num(Name::anonymous(), value),
+                    LeafView::Anonymous => break,
+                };
+                candidate = leaf.append_core(&candidate);
+                if !self.names_local(&candidate, lctx)?
+                    && self.resolves_globally_to(&candidate, name)?
+                {
+                    return Ok(Some(candidate));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// `resolveLocalName` finds `candidate`: a local, a field of one, or the declaration
+    /// being elaborated (its auxiliary local).
+    fn names_local(
+        &mut self,
+        candidate: &Name,
+        lctx: &LocalContext,
+    ) -> Result<bool, NatDefinitionElabError> {
+        let mut prefix = candidate.clone();
+        loop {
+            if lctx.find_by_user_name(&prefix).is_some() {
+                return Ok(true);
+            }
+            if prefix.parent().is_anonymous() {
+                break;
+            }
+            prefix = prefix.parent();
+        }
+        let mut namespace = self.source_scope.namespace.clone();
+        loop {
+            self.tick()?;
+            let full = namespace.append_core(candidate);
+            if self.defining.as_ref() == Some(&full)
+                || self.recursion.as_ref().is_some_and(|r| r.name == full)
+            {
+                return Ok(true);
+            }
+            if namespace.is_anonymous() {
+                return Ok(false);
+            }
+            namespace = namespace.parent();
         }
     }
 
@@ -1153,7 +1346,8 @@ impl Context {
             |candidate| {
                 local(candidate)
                     || (self.txn.env.contains(candidate)
-                        || super::equation_theorems::target(&self.txn.env, candidate).is_some())
+                        || super::equation_theorems::target(&self.txn.env, candidate).is_some()
+                        || super::tactics::fun_ind_target(&self.txn.env, candidate).is_some())
                         && self.private_member_accessible(candidate)
             },
             &aliases,
@@ -1334,6 +1528,48 @@ pub fn elaborate_check(
     scope: &SourceScope,
 ) -> Result<(Declaration, Vec<usize>), NatDefinitionElabError> {
     super::query_scoped(syntax, generated_name, env, kernel, false, scope)
+}
+
+/// Independent checks at one source site. Only the decoded environment
+/// indexes survive between checks. Each query starts with fresh locals,
+/// metavariables, diagnostics and the full per-query budget.
+pub struct CheckQueries<'a> {
+    environment: &'a Environment,
+    scope: &'a SourceScope,
+    kernel: Budget,
+    registry: crate::instances::RegistryCache,
+    protected: crate::protected_names::ProtectedCache,
+}
+
+impl<'a> CheckQueries<'a> {
+    pub fn new(environment: &'a Environment, scope: &'a SourceScope, kernel: Budget) -> Self {
+        Self {
+            environment,
+            scope,
+            kernel,
+            registry: Default::default(),
+            protected: Default::default(),
+        }
+    }
+
+    /// Return a candidate with the same obligations as
+    /// [`crate::elaborate_check_in_scope_with_budget`]. No candidate is cached.
+    pub fn elaborate(
+        &mut self,
+        syntax: &Syntax,
+        generated_name: Name,
+    ) -> Result<(Declaration, Vec<usize>), NatDefinitionElabError> {
+        let mut context = Context::scoped(self.environment, self.kernel, self.scope)
+            .map_err(|error| crate::with_pin_unknown_name_wording(error, self.environment))?;
+        context.registry_cache = self.registry.clone();
+        context.txn.registry_cache = self.registry.clone();
+        context.protected_cache = std::mem::take(&mut self.protected);
+        let result = super::query_in(syntax, generated_name, &mut context, false);
+        self.protected = context.protected_cache;
+        result
+            .map(|query| (query.declaration, query.section_variables))
+            .map_err(|error| crate::with_pin_unknown_name_wording(error, self.environment))
+    }
 }
 
 /// Elaborate an anonymous example as a definition candidate of any sort.
@@ -1523,6 +1759,75 @@ mod tests {
     }
 
     #[test]
+    fn independent_checks_survive_a_failed_query_without_sharing_inference() {
+        let env = Environment::new();
+        let scope = SourceScope::default();
+        let mut checks = CheckQueries::new(&env, &scope, Budget::DEFAULT);
+        for (index, input) in [
+            "#check Type",
+            "#check Missing",
+            "#check Prop",
+            "#check Type",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let parsed = fln_parse::parse_source_command(input.as_bytes()).unwrap();
+            let name = Name::num(Name::anonymous(), index as u64);
+            let expected = crate::elaborate_check_in_scope_with_budget(
+                parsed.syntax(),
+                name.clone(),
+                &env,
+                Budget::DEFAULT,
+                &scope,
+            );
+            let observed = checks.elaborate(parsed.syntax(), name);
+            assert_eq!(observed.is_ok(), index != 1, "{input}: {observed:?}");
+            assert_eq!(observed, expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn preresolved_exact_operand_requires_the_structural_kind_and_arity() {
+        use fln_syntax::source::{ByteSpan, SourceInfo};
+        use fln_syntax::tree::Preresolved;
+
+        let check = |kind, args| {
+            let mut context = Context::new(&Environment::new(), Budget::DEFAULT);
+            let result = context.check_preresolved_pattern_syntax(&Syntax::node(kind, args));
+            (result, context.txn.budget.heartbeats_consumed)
+        };
+        let exact = n("Lean.Parser.Tactic.exact");
+        let lookalike = Name::from_components(["Lean.Parser", "Tactic", "exact"]);
+        assert_eq!(exact.to_display_string(), lookalike.to_display_string());
+        let keyword = Syntax::atom(SourceInfo::None, "exact");
+        let operand = Syntax::Ident {
+            info: SourceInfo::None,
+            raw_val: ByteSpan::default().into(),
+            val: n("shadow"),
+            preresolved: vec![Preresolved::Decl {
+                name: n("target"),
+                fields: vec![],
+            }],
+        };
+        assert_eq!(
+            check(exact.clone(), vec![keyword.clone(), operand.clone()]),
+            (Ok(()), 4)
+        );
+        // The stack visits the operand and its metadata before the keyword.
+        for (kind, args) in [
+            (lookalike, vec![keyword, operand.clone()]),
+            (exact, vec![operand]),
+        ] {
+            let refusal = SourceInferenceError::PreresolvedReference {
+                name: n("shadow"),
+                feature: "pre-resolved identifiers in pattern or tactic syntax",
+            };
+            assert_eq!(check(kind, args), (Err(failure(refusal)), 3));
+        }
+    }
+
+    #[test]
     fn source_locations_do_not_change_semantic_scope_equality() {
         let mut scope = SourceScope {
             source_site: Some(SourceSite::new(
@@ -1589,16 +1894,24 @@ mod tests {
             ext_scopes: crate::ext::ActiveScopes::default(),
             custom_eliminator_scopes: crate::custom_eliminators::ActiveScopes::default(),
             local_simp: Vec::new(),
+            local_simp_erased: BTreeSet::new(),
             congr_theorems: Vec::new(),
             named_simp: simp::named::ActiveScopes::default(),
             local_reducibility: crate::reducibility::LocalReducibility::default(),
             frontier_recursors: false,
             arithmetic: None,
+            bv_decide: None,
+            norm_num: None,
+            rewrite_index: None,
+            grind_hook: None,
+            subsumption_index: None,
+            synod_faithful: false,
             computability: None,
             native: None,
             tactic_macros: None,
             simp_arg_lint: None,
             options: KVMap::new(),
+            trace_sink: None,
         };
         let env = [
             "Decidable.decide",
@@ -1797,16 +2110,24 @@ mod tests {
             ext_scopes: crate::ext::ActiveScopes::default(),
             custom_eliminator_scopes: crate::custom_eliminators::ActiveScopes::default(),
             local_simp: Vec::new(),
+            local_simp_erased: BTreeSet::new(),
             congr_theorems: Vec::new(),
             named_simp: simp::named::ActiveScopes::default(),
             local_reducibility: crate::reducibility::LocalReducibility::default(),
             frontier_recursors: false,
             arithmetic: None,
+            bv_decide: None,
+            norm_num: None,
+            rewrite_index: None,
+            grind_hook: None,
+            subsumption_index: None,
+            synod_faithful: false,
             computability: None,
             native: None,
             tactic_macros: None,
             simp_arg_lint: None,
             options: KVMap::new(),
+            trace_sink: None,
         };
         let resolve = |scope: &SourceScope, name: &str, protected: &ProtectedNames| {
             scope.resolve_with_aliases(&n(name), |x| env.contains(x), &aliases, protected)
@@ -1887,16 +2208,24 @@ mod tests {
             ext_scopes: crate::ext::ActiveScopes::default(),
             custom_eliminator_scopes: crate::custom_eliminators::ActiveScopes::default(),
             local_simp: Vec::new(),
+            local_simp_erased: BTreeSet::new(),
             congr_theorems: Vec::new(),
             named_simp: simp::named::ActiveScopes::default(),
             local_reducibility: crate::reducibility::LocalReducibility::default(),
             frontier_recursors: false,
             arithmetic: None,
+            bv_decide: None,
+            norm_num: None,
+            rewrite_index: None,
+            grind_hook: None,
+            subsumption_index: None,
+            synod_faithful: false,
             computability: None,
             native: None,
             tactic_macros: None,
             simp_arg_lint: None,
             options: KVMap::new(),
+            trace_sink: None,
         };
         let names = [n("Outer.x"), n("A.x"), n("B.x"), n("A.y"), n("B.y"), n("x")];
         let resolve = |name: &str| scope.resolve(&n(name), |x| names.contains(x));

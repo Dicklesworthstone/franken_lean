@@ -132,6 +132,7 @@ pub(super) struct Normalization {
     node_index: HashMap<Expr, usize>,
     atom_index: HashMap<Expr, usize>,
     nonnegative: HashSet<Expr>,
+    nat_sub_le: HashMap<Expr, Expr>,
     divmod: divmod::State,
     pending_facts: Vec<(Expr, Expr)>,
     bytes: usize,
@@ -142,6 +143,7 @@ impl Normalization {
     pub(super) fn collect(
         context: &mut Context,
         facts: Vec<(Expr, Expr)>,
+        nat_sub_le: &HashMap<Expr, Expr>,
         limits: OmegaLimits,
     ) -> Result<Self, NatDefinitionElabError> {
         let mut result = Self {
@@ -151,6 +153,7 @@ impl Normalization {
             node_index: HashMap::new(),
             atom_index: HashMap::new(),
             nonnegative: HashSet::new(),
+            nat_sub_le: nat_sub_le.clone(),
             divmod: divmod::State::default(),
             pending_facts: facts,
             bytes: 0,
@@ -269,6 +272,74 @@ impl Normalization {
         self.nodes[index].expression.clone()
     }
 
+    /// Mirror Lean's `Lean.Meta.canon`: two atoms match if they share the same
+    /// optional `Int.ofNat` wrapper, the same constant head and arity, **exact
+    /// syntactic equality on every explicit (`BinderInfo::Default`) argument**,
+    /// and definitional equality on any differing implicit/instance arguments
+    /// (e.g. `@BitVec.toNat (0 + 1) x` vs `@BitVec.toNat 1 x`). Comparing only
+    /// differing implicit arguments keeps ordinary `BitVec.toNat` atoms O(1).
+    fn same_atom_up_to_implicits(
+        context: &mut Context,
+        left: &Expr,
+        right: &Expr,
+    ) -> Result<bool, NatDefinitionElabError> {
+        fn unwrap_of_nat(expr: &Expr) -> (bool, &Expr) {
+            if let ExprNode::App { f, a } = expr.node()
+                && matches!(f.node(), ExprNode::Const { name, .. }
+                    if *name == Name::from_components(["Int", "ofNat"]))
+            {
+                (true, a)
+            } else {
+                (false, expr)
+            }
+        }
+        let (l_nat, l_inner) = unwrap_of_nat(left);
+        let (r_nat, r_inner) = unwrap_of_nat(right);
+        if l_nat != r_nat {
+            return Ok(false);
+        }
+        let (l_head, l_args) = operators::spine(l_inner);
+        let (r_head, r_args) = operators::spine(r_inner);
+        if l_args.len() != r_args.len() || l_args.is_empty() || l_head != r_head {
+            return Ok(false);
+        }
+        let ExprNode::Const { name, .. } = l_head.node() else {
+            return Ok(false);
+        };
+        let Some(info) = context.txn.env.find(name).cloned() else {
+            return Ok(false);
+        };
+        let mut ty = &info.constant_val().type_;
+        let mut differing_implicits: Vec<(Expr, Expr)> = Vec::new();
+        for (la, ra) in l_args.iter().zip(r_args.iter()) {
+            let binder_info = if let ExprNode::ForallE {
+                binder_info, body, ..
+            } = ty.node()
+            {
+                ty = body;
+                *binder_info
+            } else {
+                BinderInfo::Default
+            };
+            if *la == *ra {
+                continue;
+            }
+            if binder_info == BinderInfo::Default {
+                return Ok(false);
+            }
+            differing_implicits.push(((*la).clone(), (*ra).clone()));
+        }
+        if differing_implicits.is_empty() {
+            return Ok(false);
+        }
+        for (la, ra) in &differing_implicits {
+            if !context.proof_types_match_default(la, ra)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     fn atom(
         &mut self,
         context: &mut Context,
@@ -277,6 +348,52 @@ impl Normalization {
         let coordinate = if let Some(&index) = self.atom_index.get(&expression) {
             index
         } else {
+            // Mirror Lean's `OmegaM.lookup` (`canon e`): merge atoms whose
+            // explicit arguments are syntactically equal and whose implicit /
+            // instance arguments are definitionally equal (e.g.
+            // `@BitVec.toNat (0 + 1) x` vs `@BitVec.toNat 1 x` after
+            // `simp [umulOverflow]`). Emit a definitional `Recipe::Rewrite`
+            // pointing to the canonical atom's node so `defeq_canonical` and
+            // `Binary::Mul` share the same atom too.
+            if !expression.has_expr_mvar() && !expression.has_level_mvar() && self.atoms.len() <= 64
+            {
+                let mut matched_idx = None;
+                for (idx, atom) in self.atoms.iter().enumerate() {
+                    if Self::same_atom_up_to_implicits(context, &expression, atom)? {
+                        matched_idx = Some(idx);
+                        break;
+                    }
+                }
+                if let Some(existing_idx) = matched_idx {
+                    self.atom_index
+                        .try_reserve(1)
+                        .map_err(|_| resource(OmegaResource::Allocation, 0, 1))?;
+                    self.atom_index.insert(expression.clone(), existing_idx);
+                    if let Some(&existing_node) = self.node_index.get(&self.atoms[existing_idx]) {
+                        let affine = self.nodes[existing_node].affine.clone();
+                        return self.node(
+                            context,
+                            expression,
+                            affine,
+                            Recipe::Rewrite {
+                                child: existing_node,
+                                evidence: None,
+                            },
+                        );
+                    }
+                    let mut coefficients = vec![BigInt::zero(); existing_idx + 1];
+                    coefficients[existing_idx] = BigInt::from_u64(1);
+                    return self.node(
+                        context,
+                        expression,
+                        Affine {
+                            constant: BigInt::zero(),
+                            coefficients,
+                        },
+                        Recipe::Atom(existing_idx),
+                    );
+                }
+            }
             if self.atoms.len() >= self.limits.max_variables {
                 return Err(resource(
                     OmegaResource::Variables,
@@ -537,10 +654,34 @@ impl Normalization {
                                         work.push(Work::Visit(next));
                                         continue;
                                     }
-                                    let canonical = apply(
-                                        constant("Int.ofNat"),
-                                        [standard_sub("Nat", left, right)],
-                                    );
+                                    let canonical_sub =
+                                        standard_sub("Nat", left.clone(), right.clone());
+                                    if let Some(h_le) = self.nat_sub_le.get(&canonical_sub).cloned()
+                                        && context
+                                            .txn
+                                            .env
+                                            .contains(&Name::from_components(["Int", "ofNat_sub"]))
+                                    {
+                                        // Known non-underflowing `Nat` subtraction rewrites
+                                        // directly via `Int.ofNat_sub` into `↑left - ↑right`,
+                                        // eliminating a spurious subtraction atom and its
+                                        // equality/nonnegativity rows from the solver & replay.
+                                        let next = standard_sub(
+                                            "Int",
+                                            apply(constant("Int.ofNat"), [left.clone()]),
+                                            apply(constant("Int.ofNat"), [right.clone()]),
+                                        );
+                                        work.push(Work::Rewrite(
+                                            expression,
+                                            Some(apply(
+                                                constant("Int.ofNat_sub"),
+                                                [right, left, h_le],
+                                            )),
+                                        ));
+                                        work.push(Work::Visit(next));
+                                        continue;
+                                    }
+                                    let canonical = apply(constant("Int.ofNat"), [canonical_sub]);
                                     if expression != canonical {
                                         work.push(Work::Rewrite(expression, None));
                                         work.push(Work::Visit(canonical));
@@ -790,6 +931,18 @@ impl Normalization {
                 continue;
             }
             context.tick()?;
+            // A definitional rewrite (`evidence: None`) preserves the exact
+            // kernel type `Eq Int expr eval` of its child handle; reuse the
+            // child binding directly instead of emitting a redundant `let` +
+            // `Eq.trans (Eq.refl ..)`.
+            if let Recipe::Rewrite {
+                child,
+                evidence: None,
+            } = &node.recipe
+            {
+                handles.push(handles[*child]);
+                continue;
+            }
             let mut slots = node.affine.coefficients.len().saturating_add(1);
             match &node.recipe {
                 Recipe::Neg(child) => {
@@ -1171,7 +1324,7 @@ pub(super) fn binary_expression(expression: &Expr, domain: &str) -> Option<(Bina
     None
 }
 
-fn neg_expression(expression: &Expr) -> Option<Expr> {
+pub(super) fn neg_expression(expression: &Expr) -> Option<Expr> {
     let (head, arguments) = named_application(expression)?;
     if head == Name::from_components(["Int", "neg"]) && arguments.len() == 1 {
         Some(arguments[0].clone())
@@ -1193,6 +1346,8 @@ pub(super) fn nat_subtraction(expression: &Expr) -> Option<(Expr, Expr)> {
         _ => None,
     }
 }
+
+pub(super) use divmod::{nat_division, nat_modulo};
 
 pub(super) fn standard_add(domain: &str, left: Expr, right: Expr) -> Expr {
     let alpha = constant(domain);

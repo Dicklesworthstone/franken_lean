@@ -121,11 +121,42 @@ pub fn register(env: &Environment, name: &Name) -> Result<Environment, Noncomput
         .map_err(|_| NoncomputableError::Malformed)
 }
 
+struct CachedNoncomputable {
+    base_env: Environment,
+    last_env: Environment,
+    ext_len: usize,
+    names: std::sync::Arc<BTreeSet<Name>>,
+    hidden_names: BTreeSet<Name>,
+}
+
+thread_local! {
+    static NONCOMPUTABLE_CACHE: std::cell::RefCell<Option<CachedNoncomputable>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn extension_shares_prefix(
+    cached_env: &Environment,
+    current_state: &fln_env::extensions::ExtensionState,
+    prefix_len: usize,
+) -> bool {
+    if current_state.len() < prefix_len {
+        return false;
+    }
+    let Some(old_state) = cached_env.extension(&current_state.descriptor.name) else {
+        return false;
+    };
+    old_state.len() == prefix_len && current_state.shares_structural_prefix(old_state)
+}
+
 /// Every noncomputable declaration the journal records. A name the environment does not hold,
 /// or one tagged twice, is refused, never kept or dropped quietly.
 pub fn read(env: &Environment) -> Result<BTreeSet<Name>, NoncomputableError> {
+    read_arc(env).map(|arc| (*arc).clone())
+}
+
+pub fn read_arc(env: &Environment) -> Result<std::sync::Arc<BTreeSet<Name>>, NoncomputableError> {
     let Some(extension) = env.extension(&extension_name()) else {
-        return Ok(BTreeSet::new());
+        return Ok(std::sync::Arc::new(BTreeSet::new()));
     };
     if extension.descriptor != descriptor() {
         return Err(NoncomputableError::Malformed);
@@ -133,8 +164,44 @@ pub fn read(env: &Environment) -> Result<BTreeSet<Name>, NoncomputableError> {
     if extension.len() > MAX_ROWS {
         return Err(NoncomputableError::Limit);
     }
-    let mut names = BTreeSet::new();
-    for (entry, validation) in env.metadata_validation_entries(&extension_name()) {
+    let cached_hit = NONCOMPUTABLE_CACHE.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let cached = borrow.as_mut()?;
+        if cached.last_env.has_same_snapshot(env) {
+            return Some((
+                cached.ext_len,
+                std::sync::Arc::clone(&cached.names),
+                cached.hidden_names.clone(),
+            ));
+        }
+        let matches_anchor = |anchor: &Environment| {
+            env.is_declaration_extension_of(anchor)
+                && env.has_same_metadata_validation(anchor)
+                && extension_shares_prefix(anchor, extension, cached.ext_len)
+                && env.hidden_names_still_absent(anchor, &cached.hidden_names)
+        };
+        if !matches_anchor(&cached.last_env) && !matches_anchor(&cached.base_env) {
+            return None;
+        }
+        if cached.ext_len == extension.len() {
+            cached.last_env = env.clone();
+        }
+        Some((
+            cached.ext_len,
+            std::sync::Arc::clone(&cached.names),
+            cached.hidden_names.clone(),
+        ))
+    });
+    let (start, mut names, mut hidden_names) = match cached_hit {
+        Some((start, names, _)) if start == extension.len() => return Ok(names),
+        Some((start, names, hidden)) => (start, (*names).clone(), hidden),
+        None => (0usize, BTreeSet::new(), BTreeSet::new()),
+    };
+    let mut suffix_names = Vec::new();
+    for (entry, validation) in env
+        .metadata_validation_entries(&extension_name())
+        .skip(start)
+    {
         if entry.payload.len() > MAX_ENTRY_BYTES {
             return Err(NoncomputableError::Limit);
         }
@@ -150,11 +217,40 @@ pub fn read(env: &Environment) -> Result<BTreeSet<Name>, NoncomputableError> {
         if !validation.contains(&name) {
             return Err(NoncomputableError::UnknownDeclaration(name));
         }
-        if !names.insert(name.clone()) {
+        if hidden_names.contains(&name) || !names.insert(name.clone()) {
             return Err(NoncomputableError::Duplicate(name));
         }
+        if start > 0 {
+            suffix_names.push(name);
+        }
     }
-    names.retain(|name| env.contains(name));
+    if start == 0 {
+        names.retain(|name| {
+            if env.contains(name) {
+                true
+            } else {
+                hidden_names.insert(name.clone());
+                false
+            }
+        });
+    } else {
+        for name in suffix_names {
+            if !env.contains(&name) {
+                names.remove(&name);
+                hidden_names.insert(name);
+            }
+        }
+    }
+    let names = std::sync::Arc::new(names);
+    NONCOMPUTABLE_CACHE.with(|cell| {
+        *cell.borrow_mut() = Some(CachedNoncomputable {
+            base_env: env.clone(),
+            last_env: env.clone(),
+            ext_len: extension.len(),
+            names: std::sync::Arc::clone(&names),
+            hidden_names,
+        });
+    });
     Ok(names)
 }
 
@@ -175,6 +271,22 @@ mod tests {
             is_unsafe: false,
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn cached_names_follow_the_journal_prefix_not_just_its_length() {
+        let base = with_axiom(&with_axiom(&Environment::new(), "a"), "b");
+        let a = Name::from_components(["a"]);
+        let b = Name::from_components(["b"]);
+        let left = register(&base, &a).unwrap();
+        let right = register(&base, &b).unwrap();
+        let both = register(&right, &a).unwrap();
+
+        assert_eq!(read(&left).unwrap(), BTreeSet::from([a.clone()]));
+        assert_eq!(read(&left).unwrap(), BTreeSet::from([a.clone()]));
+        assert_eq!(read(&right).unwrap(), BTreeSet::from([b.clone()]));
+        assert_eq!(read(&both).unwrap(), BTreeSet::from([a.clone(), b]));
+        assert_eq!(read(&left).unwrap(), BTreeSet::from([a]));
     }
 
     #[test]

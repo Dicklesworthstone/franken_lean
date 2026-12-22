@@ -80,6 +80,26 @@ impl Context {
         };
 
         let checkpoint = self.clone();
+        // The pin elaborates the atomic discriminants of a match as written once more, before
+        // the match itself (`deprecated.rs`).
+        if let Syntax::Node { args, .. } = syntax
+            && let [
+                Syntax::Atom { info, .. },
+                _,
+                _,
+                _,
+                _,
+                Syntax::Node { args: rows, .. },
+            ] = args.as_slice()
+            && matches!(info, fln_syntax::source::SourceInfo::Original { .. })
+            && !(discr_syntaxes.len() == 1
+                && matches!(rows.as_slice(), [Syntax::Node { args, .. }]
+                    if self.simple_match(args)))
+        {
+            for discriminant in &discr_syntaxes {
+                self.recheck_identifiers(std::slice::from_ref(discriminant.term))?;
+            }
+        }
         match self.try_elaborate_inline_matcher_in(
             &owner_name,
             &discr_syntaxes,
@@ -245,6 +265,10 @@ impl Context {
             }
             let mut builder = PatternBuilder::default();
             let mut elaborated_pats = Vec::with_capacity(pat_syntaxes.len());
+            // The patterns as the alternative's own type reads them: the pin instantiates the
+            // match type with the terms it elaborated (`elabPatterns`, vendored
+            // `Lean/Elab/Match.lean`), so `k + 1` stays a sum there, not `Nat.succ k`.
+            let mut written_pats = Vec::with_capacity(pat_syntaxes.len());
             for (col, pat_syntax) in pat_syntaxes.iter().enumerate() {
                 let mut col_expected = self.instantiate(&discriminants[col].type_)?;
                 for (earlier, pat) in elaborated_pats.iter().enumerate() {
@@ -252,12 +276,18 @@ impl Context {
                         col_expected = replace(&col_expected, &locals[pos], pat)?;
                     }
                 }
+                let offsets = builder.offsets.len();
                 let Some(pat) =
                     self.capture_pattern(&mut builder, pat_syntax, &col_expected, &wildcard)?
                 else {
                     self.txn.lctx.truncate(opened);
                     return Ok(None);
                 };
+                let mut written = pat.clone();
+                for (value, sum) in builder.offsets[offsets..].iter().rev() {
+                    written = self.replace_exact_expr(&written, value, sum)?;
+                }
+                written_pats.push(written);
                 elaborated_pats.push(pat);
             }
             // A single constructor column needs the family's tagged casesOn
@@ -368,7 +398,7 @@ impl Context {
             let arm_expected = match &known_result {
                 Some(res) => {
                     let mut exp = self.instantiate(res)?;
-                    for (col, pat) in elaborated_pats.iter().enumerate() {
+                    for (col, pat) in written_pats.iter().enumerate() {
                         if let Some(pos) = discriminants[col].parameter {
                             exp = replace(&exp, &locals[pos], pat)?;
                         }

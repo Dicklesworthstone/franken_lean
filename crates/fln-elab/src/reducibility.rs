@@ -10,7 +10,7 @@
 //! what the kernel accepts.
 use crate::instances::{InstanceRegistryError, read_name, write_name};
 use fln_core::name::Name;
-use fln_env::environment::Environment;
+use fln_env::environment::{Environment, MetadataValidationPrefix};
 use fln_env::extensions::{
     CheckpointSemantics, ExtensionDescriptor, MergeSemantics, PayloadProvenance,
 };
@@ -95,7 +95,7 @@ fn codec(error: InstanceRegistryError) -> ReducibilityError {
     }
 }
 
-fn extension_name() -> Name {
+pub(crate) fn extension_name() -> Name {
     Name::from_components(["FrankenLean", "sourceReducibility", "v1"])
 }
 fn descriptor() -> ExtensionDescriptor {
@@ -291,12 +291,116 @@ impl ReducibilityTable {
     /// The table the journal records. A row naming a declaration the environment
     /// does not hold is refused, never kept.
     pub fn read(env: &Environment) -> Result<Self, ReducibilityError> {
-        Self::read_from(env, None)
+        Self::read_from(env, None).map(|(table, _)| table)
     }
 
-    fn read_from(env: &Environment, previous: Option<Cached>) -> Result<Self, ReducibilityError> {
+    /// Validate the entire raw journal as in [`Self::read`], without retaining
+    /// statuses or consulting the instance registry.
+    pub fn validate(env: &Environment) -> Result<(), ReducibilityError> {
+        let ext_name = extension_name();
+        let exts = [&ext_name];
+        let hit = LAST_VALIDATED_ENV
+            .try_with(|cell| {
+                let mut borrow = cell.borrow_mut();
+                let pos = borrow.iter_mut().rposition(|cached| {
+                    if cached.last_env.has_same_snapshot(env) {
+                        return true;
+                    }
+                    if env.preserves_extensions_from(&cached.last_env, &exts)
+                        || env.preserves_extensions_from(&cached.base_env, &exts)
+                    {
+                        cached.last_env = env.clone();
+                        return true;
+                    }
+                    false
+                })?;
+                let last_idx = borrow.len() - 1;
+                if pos != last_idx {
+                    let entry = borrow.remove(pos);
+                    borrow.push(entry);
+                }
+                Some(())
+            })
+            .ok()
+            .flatten();
+        if hit.is_some() {
+            return Ok(());
+        }
+        Self::validate_journal(env)?;
+        record_validated_env(env);
+        Ok(())
+    }
+
+    /// Return the number of already validated rows. A table reader cannot use
+    /// this proof: new declarations can make previously hidden statuses visible.
+    fn validate_journal(env: &Environment) -> Result<usize, ReducibilityError> {
+        // During thread teardown the slot may already have been destroyed.
+        // The ordinary fold is always available.
+        let previous = VALIDATED.try_with(std::cell::Cell::take).ok().flatten();
+        // Bound the one retained name index and journal. Neither declaration
+        // bodies nor the imported implementation are needed between calls.
+        let name = extension_name();
+        let current = env
+            .extension(&name)
+            .filter(|ext| {
+                !ext.is_empty() && env.len() < 32_768 && ext.payload_bytes() <= 1024 * 1024
+            })
+            .and_then(|_| env.metadata_validation_prefix(&name));
+        let mut ignored_hidden = BTreeSet::new();
+        let reused = Self::fold_journal(
+            env,
+            |_| {
+                let count = previous
+                    .as_ref()
+                    .zip(current.as_ref())
+                    .map_or(0, |(old, new)| old.preserved_len(new));
+                (count, count)
+            },
+            &mut ignored_hidden,
+            |_, _, _| {},
+        )?;
+        let _ = VALIDATED.try_with(|slot| slot.set(current));
+        Ok(reused)
+    }
+
+    fn read_from_prefix(
+        env: &Environment,
+        prefix: Option<(ReducibilityTable, usize, BTreeSet<Name>)>,
+    ) -> Result<(Self, BTreeSet<Name>), ReducibilityError> {
+        let mut hidden = BTreeSet::new();
+        let table = Self::fold_journal(
+            env,
+            |hidden| match prefix {
+                Some((table, start, prev_hidden)) => {
+                    *hidden = prev_hidden;
+                    (table, start)
+                }
+                None => (ReducibilityTable::default(), 0),
+            },
+            &mut hidden,
+            Self::record,
+        )?;
+        Ok((table, hidden))
+    }
+
+    fn read_from(
+        env: &Environment,
+        previous: Option<Cached>,
+    ) -> Result<(Self, BTreeSet<Name>), ReducibilityError> {
+        let prefix = previous.and_then(|cached| cached.clone_prefix_for(env));
+        Self::read_from_prefix(env, prefix)
+    }
+
+    /// Check the journal header before reusing any prefix. Only visible rows
+    /// reach the infallible consumer, after validation in their original world.
+    fn fold_journal<T: Default>(
+        env: &Environment,
+        prefix: impl FnOnce(&mut BTreeSet<Name>) -> (T, usize),
+        hidden: &mut BTreeSet<Name>,
+        mut record: impl FnMut(&mut T, Name, Option<Reducibility>),
+    ) -> Result<T, ReducibilityError> {
         let Some(extension) = env.extension(&extension_name()) else {
-            return Ok(Self::default());
+            return Ok(T::default());
         };
         if extension.descriptor != descriptor() {
             return Err(ReducibilityError::Malformed);
@@ -304,9 +408,7 @@ impl ReducibilityTable {
         if extension.len() > MAX_ROWS {
             return Err(ReducibilityError::Limit);
         }
-        let (mut table, start) = previous
-            .and_then(|cached| cached.into_prefix(env))
-            .unwrap_or_default();
+        let (mut state, start) = prefix(hidden);
         for (entry, validation) in env
             .metadata_validation_entries(&extension_name())
             .skip(start)
@@ -318,23 +420,27 @@ impl ReducibilityTable {
             // A checked implementation can validate a row hidden by the public
             // projection. No status for that name may be visible in this table.
             if !std::ptr::eq(validation, env) && !env.contains(&declaration) {
+                hidden.insert(declaration);
                 continue;
             }
-            if let Some(status) = status {
-                if status == Reducibility::Irreducible {
-                    table.opaque_definitions.insert(declaration.clone());
-                } else {
-                    table.opaque_definitions.remove(&declaration);
-                }
-                table.statuses.insert(declaration, status);
-            } else {
-                table
-                    .statuses
-                    .entry(declaration)
-                    .or_insert(Reducibility::Semireducible);
-            }
+            record(&mut state, declaration, status);
         }
-        Ok(table)
+        Ok(state)
+    }
+
+    fn record(&mut self, declaration: Name, status: Option<Reducibility>) {
+        if let Some(status) = status {
+            if status == Reducibility::Irreducible {
+                self.opaque_definitions.insert(declaration.clone());
+            } else {
+                self.opaque_definitions.remove(&declaration);
+            }
+            self.statuses.insert(declaration, status);
+        } else {
+            self.statuses
+                .entry(declaration)
+                .or_insert(Reducibility::Semireducible);
+        }
     }
 
     /// The journal's statuses, plus `InstanceReducible` for each instance declared
@@ -342,15 +448,15 @@ impl ReducibilityTable {
     /// `instance` command gives it (`Lean/Meta/Instances.lean:330`).
     pub fn effective(env: &Environment) -> Result<Self, ReducibilityError> {
         let mut table = Self::read(env)?;
-        table.add_instances(env)?;
+        let registry = crate::instances::InstanceRegistry::read_arc(env)
+            .map_err(ReducibilityError::Instances)?;
+        table.add_instances(registry.native_instances());
         Ok(table)
     }
 
-    fn add_instances(&mut self, env: &Environment) -> Result<Vec<Name>, ReducibilityError> {
-        let registry =
-            crate::instances::InstanceRegistry::read(env).map_err(ReducibilityError::Instances)?;
+    fn add_instances<'a>(&mut self, names: impl Iterator<Item = &'a Name>) -> Vec<Name> {
         let mut inferred = Vec::new();
-        for name in registry.native_instances() {
+        for name in names {
             if let std::collections::hash_map::Entry::Vacant(slot) =
                 self.statuses.entry(name.clone())
             {
@@ -358,7 +464,7 @@ impl ReducibilityTable {
                 slot.insert(Reducibility::InstanceReducible);
             }
         }
-        Ok(inferred)
+        inferred
     }
 
     /// `declaration`'s status: `Semireducible`, the pin's default, when none is
@@ -392,67 +498,174 @@ impl ReducibilityTable {
     }
 }
 
+const MAX_CACHED_TABLES: usize = 4;
+
+struct ValidatedEnv {
+    base_env: Environment,
+    last_env: Environment,
+}
+
 struct Cached {
-    env: Environment,
+    base_env: Environment,
+    last_env: Environment,
     table: Arc<ReducibilityTable>,
     inferred: Vec<Name>,
+    hidden_names: BTreeSet<Name>,
 }
 
 impl Cached {
-    /// Module activation appends journals while the admitted constants stay fixed.
-    /// The same payload allocations in the same order also preserve the exact
-    /// validation prefix selected by Environment::metadata_validation_entries.
-    /// A branch, a different implementation, or a live reader forces a fresh fold.
-    fn into_prefix(self, env: &Environment) -> Option<(ReducibilityTable, usize)> {
-        if !self.env.has_same_declarations(env) || !self.env.has_same_metadata_validation(env) {
-            return None;
+    fn matches_exact(&mut self, env: &Environment, exts: &[&Name]) -> bool {
+        if self.last_env.has_same_snapshot(env) {
+            return true;
         }
+        let matches_anchor = |anchor: &Environment| {
+            env.preserves_extensions_from(anchor, exts)
+                && env.hidden_names_still_absent(anchor, &self.hidden_names)
+        };
+        if matches_anchor(&self.last_env) || matches_anchor(&self.base_env) {
+            self.last_env = env.clone();
+            return true;
+        }
+        false
+    }
+
+    fn prefix_len_for(&self, env: &Environment) -> Option<usize> {
         let name = extension_name();
-        let old = self.env.extension(&name)?;
         let new = env.extension(&name)?;
-        let mut table = Arc::try_unwrap(self.table).ok()?;
-        if old.len() > new.len()
-            || !old
-                .entries()
-                .zip(new.entries())
-                .all(|(a, b)| Arc::ptr_eq(&a.payload, &b.payload))
-        {
-            return None;
-        }
+        let try_anchor = |anchor: &Environment| -> Option<usize> {
+            let decls_compatible = anchor.has_same_declarations(env)
+                || (env.is_declaration_extension_of(anchor)
+                    && env.hidden_names_still_absent(anchor, &self.hidden_names));
+            if !decls_compatible || !anchor.has_same_metadata_validation(env) {
+                return None;
+            }
+            let old = anchor.extension(&name)?;
+            if old.len() > new.len() || !new.shares_structural_prefix(old) {
+                return None;
+            }
+            Some(old.len())
+        };
+        try_anchor(&self.last_env).or_else(|| try_anchor(&self.base_env))
+    }
+
+    /// Clone a validated journal prefix without evicting `self` from the LRU
+    /// cache, so temporary elaboration forks (e.g. `course_of_values_body`)
+    /// never destroy the base environment's warm prefix for sibling commits.
+    fn clone_prefix_for(
+        &self,
+        env: &Environment,
+    ) -> Option<(ReducibilityTable, usize, BTreeSet<Name>)> {
+        let start = self.prefix_len_for(env)?;
+        let mut table = (*self.table).clone();
         // Instance defaults were filled *after* reading the journal. Remove
         // just those additions before replaying a suffix or changing registries.
-        for name in self.inferred {
-            table.statuses.remove(&name);
+        for name in &self.inferred {
+            table.statuses.remove(name);
         }
-        Some((table, old.len()))
+        Some((table, start, self.hidden_names.clone()))
     }
 }
 
+fn record_validated_env(env: &Environment) {
+    let ext_name = extension_name();
+    let exts = [&ext_name];
+    let _ = LAST_VALIDATED_ENV.try_with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        if let Some(pos) = borrow.iter_mut().rposition(|cached| {
+            env.preserves_extensions_from(&cached.last_env, &exts)
+                || env.preserves_extensions_from(&cached.base_env, &exts)
+        }) {
+            borrow[pos].last_env = env.clone();
+            let last_idx = borrow.len() - 1;
+            if pos != last_idx {
+                let entry = borrow.remove(pos);
+                borrow.push(entry);
+            }
+            return;
+        }
+        if borrow.len() >= MAX_CACHED_TABLES {
+            borrow.remove(0);
+        }
+        borrow.push(ValidatedEnv {
+            base_env: env.clone(),
+            last_env: env.clone(),
+        });
+    });
+}
+
 thread_local! {
-    /// One thread's last table. Unification consults statuses on every unfold,
-    /// so the table is re-read only when what it reads can have changed. A failed
-    /// read is never kept.
-    static LAST: std::cell::RefCell<Option<Cached>> = const { std::cell::RefCell::new(None) };
+    /// Raw journal success only. Never used to construct an effective table.
+    static VALIDATED: std::cell::Cell<Option<MetadataValidationPrefix>> = const { std::cell::Cell::new(None) };
+
+    /// Monotone `Environment` LRU snapshots for O(1) `ReducibilityTable::validate`
+    /// reuse across arbitrary environment sizes and sibling forks.
+    static LAST_VALIDATED_ENV: std::cell::RefCell<Vec<ValidatedEnv>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+
+    /// One thread's recent effective tables (LRU, retaining earliest ancestors
+    /// across speculative/auxiliary sibling forks). A failed read is never kept.
+    static LAST: std::cell::RefCell<Vec<Cached>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The environment's effective table, read once per change of what it reads.
 pub fn table(env: &Environment) -> Result<Arc<ReducibilityTable>, ReducibilityError> {
-    if let Some(table) = LAST.with(|last| {
-        last.borrow()
-            .as_ref()
-            .filter(|cached| cached.env.has_same_snapshot(env))
-            .map(|cached| Arc::clone(&cached.table))
-    }) {
+    let red_ext = extension_name();
+    let [inst_ext, imp_ext] = crate::instances::InstanceRegistry::journal_names();
+    let exts = [&red_ext, &inst_ext, &imp_ext];
+    if let Some(table) = LAST
+        .try_with(|last| {
+            let mut borrow = last.borrow_mut();
+            let pos = borrow
+                .iter_mut()
+                .rposition(|cached| cached.matches_exact(env, &exts))?;
+            let last_idx = borrow.len() - 1;
+            if pos != last_idx {
+                let entry = borrow.remove(pos);
+                borrow.push(entry);
+            }
+            Some(Arc::clone(&borrow.last()?.table))
+        })
+        .ok()
+        .flatten()
+    {
+        record_validated_env(env);
         return Ok(table);
     }
-    let mut table = ReducibilityTable::read_from(env, LAST.take())?;
-    let inferred = table.add_instances(env)?;
+    // Non-destructively pick the longest compatible prefix in `LAST` so
+    // temporary auxiliary journals never evict the base `Init` table.
+    let prefix = LAST
+        .try_with(|last| {
+            let borrow = last.borrow();
+            let best_idx = borrow
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, cached)| Some((idx, cached.prefix_len_for(env)?)))
+                .max_by_key(|&(_, len)| len)
+                .map(|(idx, _)| idx)?;
+            borrow[best_idx].clone_prefix_for(env)
+        })
+        .ok()
+        .flatten();
+    let (mut table, mut hidden_names) = ReducibilityTable::read_from_prefix(env, prefix)?;
+    let instances =
+        crate::instances::InstanceReplay::read(env, None).map_err(ReducibilityError::Instances)?;
+    hidden_names.extend(instances.hidden_native_instance_names());
+    let inferred = table.add_instances(instances.native_instances());
     let table = Arc::new(table);
-    LAST.set(Some(Cached {
-        env: env.clone(),
-        table: Arc::clone(&table),
-        inferred,
-    }));
+    let _ = LAST.try_with(|last| {
+        let mut borrow = last.borrow_mut();
+        if borrow.len() >= MAX_CACHED_TABLES {
+            borrow.remove(0);
+        }
+        borrow.push(Cached {
+            base_env: env.clone(),
+            last_env: env.clone(),
+            table: Arc::clone(&table),
+            inferred,
+            hidden_names,
+        });
+    });
+    record_validated_env(env);
     Ok(table)
 }
 
@@ -586,7 +799,13 @@ mod tests {
         let extended = register_default(&opaque, &n("b")).unwrap();
         let changed = register(&extended, &n("a"), Reducibility::Reducible).unwrap();
         drop(table(&opaque).unwrap());
-        let (prefix, count) = LAST.take().unwrap().into_prefix(&changed).unwrap();
+        let (prefix, count, hidden) = LAST
+            .take()
+            .pop()
+            .unwrap()
+            .clone_prefix_for(&changed)
+            .unwrap();
+        assert!(hidden.is_empty());
         assert_eq!(count, 1);
         assert_eq!(prefix, ReducibilityTable::read(&opaque).unwrap());
         for env in [&opaque, &sibling, &extended, &changed, &opaque] {
@@ -603,11 +822,70 @@ mod tests {
             .push_extension_entry(&extension_name(), Vec::new())
             .unwrap();
         assert_eq!(table(&malformed), Err(ReducibilityError::Malformed));
-        assert!(LAST.take().is_none());
+        // A failed read is never cached in `LAST`.
+        assert!(LAST.with(|cell| {
+            !cell.borrow().iter().any(|c| {
+                c.last_env.has_same_snapshot(&malformed) || c.base_env.has_same_snapshot(&malformed)
+            })
+        }));
         assert_eq!(
             *table(&extended).unwrap(),
             ReducibilityTable::read(&extended).unwrap()
         );
+    }
+
+    #[test]
+    fn raw_validation_reuses_only_an_unchanged_prefix_with_all_names_still_present() {
+        let root = Environment::new().register_extension(descriptor()).unwrap();
+        let a = with_axiom(&root, "a");
+        let first = register_default(&a, &n("a")).unwrap();
+        let both = with_axiom(&first, "b");
+        let second = register(&both, &n("b"), Reducibility::Irreducible).unwrap();
+        let check = |env, count| {
+            let expected = ReducibilityTable::read(env).map(|_| count);
+            assert_eq!(ReducibilityTable::validate_journal(env), expected);
+        };
+        check(&first, 0);
+        check(&second, 1);
+        check(&second, 2);
+        check(&first, 0);
+
+        // The very same payload in a sibling with a replacement declaration
+        // must fail, even when the sibling has more names than the original.
+        let other = with_axiom(&with_axiom(&root, "b"), "c")
+            .reset_extension_from(&first, &extension_name())
+            .unwrap();
+        assert_eq!(
+            ReducibilityTable::validate(&other),
+            Err(ReducibilityError::UnknownDeclaration(n("a")))
+        );
+        assert!(VALIDATED.take().is_none());
+        check(&first, 0);
+        let malformed = root
+            .push_extension_entry(&extension_name(), Vec::new())
+            .unwrap();
+        let changed = both
+            .reset_extension_from(&malformed, &extension_name())
+            .unwrap();
+        assert_eq!(
+            ReducibilityTable::validate(&changed),
+            Err(ReducibilityError::Malformed)
+        );
+        check(&first, 0);
+        let broken_suffix = second
+            .push_extension_entry(&extension_name(), Vec::new())
+            .unwrap();
+        assert_eq!(
+            ReducibilityTable::validate(&broken_suffix),
+            Err(ReducibilityError::Malformed)
+        );
+        assert!(VALIDATED.take().is_none());
+        check(&first, 0);
+        check(&root, 0);
+        assert!(VALIDATED.take().is_none());
+        check(&first, 0);
+        check(&Environment::new(), 0);
+        assert!(VALIDATED.take().is_none());
     }
 
     #[test]
@@ -628,6 +906,18 @@ mod tests {
         let bound = public.with_imported_metadata_validation(&complete);
         let unbound = public.with_imported_metadata_validation(&Environment::new());
         let visible = with_axiom(&bound, "hidden");
+        assert_eq!(ReducibilityTable::validate(&journal), Ok(()));
+        assert_eq!(ReducibilityTable::validate_journal(&visible), Ok(0));
+        assert_eq!(ReducibilityTable::validate_journal(&bound), Ok(0));
+        // Raw validation can reuse the imported row across a visibility
+        // change. Effective table reads below must still see that change.
+        assert_eq!(ReducibilityTable::validate_journal(&visible), Ok(1));
+        let rebound = visible.with_imported_metadata_validation(&complete);
+        assert_eq!(ReducibilityTable::validate_journal(&rebound), Ok(0));
+        let local = register_default(&visible, &n("hidden")).unwrap();
+        assert_eq!(ReducibilityTable::validate_journal(&visible), Ok(0));
+        assert_eq!(ReducibilityTable::validate_journal(&local), Ok(1));
+        assert_eq!(ReducibilityTable::validate_journal(&local), Ok(2));
         assert!(table(&bound).unwrap().is_empty());
         assert!(
             table(&visible)
@@ -638,6 +928,12 @@ mod tests {
         assert!(table(&bound).unwrap().opaque_definitions().is_empty());
         for invalid in [
             unbound,
+            // Copying the bytes breaks the exact imported validation prefix.
+            bound
+                .reset_extension_from(&Environment::new(), &extension_name())
+                .unwrap()
+                .push_extension_entry(&extension_name(), row.payload.to_vec())
+                .unwrap(),
             bound
                 .push_extension_entry(&extension_name(), Arc::clone(&row.payload))
                 .unwrap(),
@@ -647,7 +943,46 @@ mod tests {
                 table(&invalid),
                 Err(ReducibilityError::UnknownDeclaration(n("hidden")))
             );
+            // A later malformed row must not mask the first missing target.
+            let suffix = invalid
+                .push_extension_entry(&extension_name(), Vec::new())
+                .unwrap();
+            assert_eq!(ReducibilityTable::validate(&bound), Ok(()));
+            assert_eq!(
+                ReducibilityTable::validate(&suffix),
+                Err(ReducibilityError::UnknownDeclaration(n("hidden")))
+            );
+            assert!(VALIDATED.take().is_none());
         }
+    }
+
+    #[test]
+    fn raw_validation_checks_mixed_rows_without_reading_instance_defaults() {
+        let base = with_axiom(&Environment::new(), "C");
+        let class = crate::instances::register_class(&base, &n("C")).unwrap();
+        let env = class
+            .push_extension_entry(&crate::instances::export::journal_name(), Vec::new())
+            .unwrap();
+        let env = register(&env, &n("C"), Reducibility::Irreducible).unwrap();
+        let env = register_default(&env, &n("C")).unwrap();
+        assert_eq!(
+            ReducibilityTable::effective(&env),
+            Err(ReducibilityError::Instances(
+                InstanceRegistryError::Malformed
+            ))
+        );
+        assert_eq!(ReducibilityTable::validate(&env), Ok(()));
+        let raw = ReducibilityTable::read(&env).unwrap();
+        assert_eq!(raw.get(&n("C")), Some(Reducibility::Irreducible));
+        assert!(raw.opaque_definitions().contains(&n("C")));
+
+        let oversized = env
+            .push_extension_entry(&extension_name(), vec![0; MAX_ENTRY_BYTES + 1])
+            .unwrap();
+        assert_eq!(
+            ReducibilityTable::validate(&oversized),
+            Err(ReducibilityError::Limit)
+        );
     }
 
     #[test]
@@ -703,6 +1038,10 @@ mod tests {
                 .push_extension_entry(&extension_name(), payload)
                 .unwrap();
             assert!(ReducibilityTable::read(&broken).is_err());
+            assert_eq!(
+                ReducibilityTable::validate(&broken),
+                Err(ReducibilityError::Malformed)
+            );
         }
         let mut foreign = descriptor();
         foreign.provenance = PayloadProvenance::Opaque;
@@ -711,5 +1050,47 @@ mod tests {
             ReducibilityTable::read(&env),
             Err(ReducibilityError::Malformed)
         );
+        assert_eq!(
+            ReducibilityTable::validate(&env),
+            Err(ReducibilityError::Malformed)
+        );
+    }
+
+    #[test]
+    fn sibling_fork_with_auxiliary_reducibility_reuses_base_prefix_and_validates_cached() {
+        let base = with_axiom(&with_axiom(&Environment::new(), "a"), "b");
+        let base = register(&base, &n("a"), Reducibility::Reducible).unwrap();
+        let base_table = table(&base).unwrap();
+        assert_eq!(base_table.get(&n("a")), Some(Reducibility::Reducible));
+
+        // Simulate `course_of_values_body`: a temporary auxiliary declaration +
+        // reducibility row forked off `base`, then discarded.
+        let aux = with_axiom(&base, "aux_f");
+        let aux = register(&aux, &n("aux_f"), Reducibility::Reducible).unwrap();
+        let aux_table = table(&aux).unwrap();
+        assert_eq!(aux_table.get(&n("aux_f")), Some(Reducibility::Reducible));
+
+        // Real command commits onto `base` (a sibling fork of `aux`) with no
+        // reducibility change: must still hit `base_table` directly!
+        let committed = with_axiom(&base, "fact");
+        let committed_table = table(&committed).unwrap();
+        assert!(Arc::ptr_eq(&base_table, &committed_table));
+
+        // Adding a reducibility row on `committed` reuses `base`'s prefix cleanly
+        // and populates `validate`'s cache.
+        let committed_red = register(&committed, &n("fact"), Reducibility::Irreducible).unwrap();
+        let committed_red_table = table(&committed_red).unwrap();
+        assert_eq!(
+            committed_red_table.get(&n("fact")),
+            Some(Reducibility::Irreducible)
+        );
+        assert_eq!(
+            committed_red_table.get(&n("a")),
+            Some(Reducibility::Reducible)
+        );
+        assert!(ReducibilityTable::validate(&committed_red).is_ok());
+        // Sibling of `committed_red` with extra decl still validates cleanly.
+        let next = with_axiom(&committed_red, "thm");
+        assert!(ReducibilityTable::validate(&next).is_ok());
     }
 }

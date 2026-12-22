@@ -344,14 +344,29 @@ impl Engine<'_> {
                 ExprNode::Sort { level } => Expr::sort(
                     Level::succ(level.clone()).map_err(|_| UnificationError::ExpressionScope)?,
                 ),
-                ExprNode::Lit {
-                    literal: Literal::Nat(_),
-                } => Expr::const_(Name::from_components(["Nat"]), Vec::new()),
-                _ => {
-                    let Some(type_) = self.eta_neutral_type(&current, &context)? else {
+                ExprNode::Proj {
+                    struct_name,
+                    idx,
+                    expr,
+                } => {
+                    let Some(receiver) = self.eta_neutral_type(expr, &context)? else {
                         return Ok(None);
                     };
-                    type_
+                    let Some(field) =
+                        self.eta_projection_type(receiver, struct_name, *idx, expr, &context)?
+                    else {
+                        return Ok(None);
+                    };
+                    self.instantiate(&field)?
+                }
+                _ => {
+                    // InferType may open a function or projection receiver at
+                    // Default. Leave the result for checkTypesAndAssign to
+                    // compare at its own (possibly stricter) transparency.
+                    let Some(type_) = self.declared_head_type(&current, &context)? else {
+                        return Ok(None);
+                    };
+                    self.instantiate(&type_)?
                 }
             };
             while let Some(frame) = frames.pop() {

@@ -1145,6 +1145,61 @@ fn throwing_actions_and_immutable_aliases_survive_native_module_replay() {
 }
 
 #[test]
+fn direct_argument_match_keeps_the_inner_capture_across_export() {
+    let mut file = grammar();
+    let source = r#"macro "unpack! " x:term : term =>
+  match x with
+  | `(($y)) => `($y)
+  | _ => Macro.throwUnsupported"#;
+    declare(&mut file, source).unwrap();
+    let parsed = with_grammar(&file.grammar(), || parse_source_command(source.as_bytes())).unwrap();
+    file.macro_command_requirements(parsed.syntax(), &builtin)
+        .unwrap();
+    let exported = file.export_native().unwrap();
+    let mut consumer = grammar();
+    consumer.import_native(&exported).unwrap();
+    for grammar in [&mut file, &mut consumer] {
+        let result = expanded(grammar, "def answer := unpack! (supplied)");
+        assert!(identifiers(&result).contains(&name("supplied")));
+        let input = with_grammar(&grammar.grammar(), || {
+            parse_source_command(b"def answer := unpack! bare")
+        })
+        .unwrap();
+        assert_eq!(
+            grammar.expand(input.syntax()),
+            Err("no matching quoted macro rule")
+        );
+    }
+}
+
+#[test]
+fn direct_argument_match_needs_a_real_unsupported_fallback_and_one_bound_subject() {
+    let source = r#"macro "branch! " x:term : term =>
+  match x with
+  | `(($y)) => `($y)
+  | _ => Macro.throwUnsupported"#;
+    for (input, resolved) in [
+        (source.to_owned(), false),
+        (source.replace("match x", "match foreign"), true),
+        (source.replace("Macro.throwUnsupported", "`(0)"), true),
+        (source.replace("| _ =>", "| `(0) =>"), true),
+        (source.replace("=> `($y)", "=> `($unknown)"), true),
+    ] {
+        let mut file = grammar();
+        let parsed =
+            with_grammar(&file.grammar(), || parse_source_command(input.as_bytes())).unwrap();
+        let resolve = |name: &Name| if resolved { builtin(name) } else { None };
+        assert!(
+            file.macro_command_requirements(parsed.syntax(), &resolve)
+                .is_err(),
+            "{input}"
+        );
+        let _ = file.declare_with_macro_builtins(parsed.syntax(), &resolve);
+        assert!(file.rules().next().is_none(), "{input}");
+    }
+}
+
+#[test]
 fn all_throwing_macros_preserve_only_real_builtin_fallbacks() {
     let mut file = grammar();
     declare(

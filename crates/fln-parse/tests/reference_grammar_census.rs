@@ -144,6 +144,49 @@ fn the_closure_rule_reproduces_every_table_the_oracle_measured() {
     );
 }
 
+#[test]
+fn implicit_init_matches_the_explicit_walk_and_preserves_error_order() {
+    let census = reference_census();
+    for mut roots in [
+        vec![],
+        vec![module("Init"), module("Init.Prelude")],
+        vec![module("Std"), module("Std")],
+        vec![module("Missing.First"), module("Missing.Last")],
+    ] {
+        let implicit = census.closure(false, &roots);
+        let tokens = census.tokens_for(false, &roots);
+        roots.push(module("Init"));
+        assert_eq!(implicit, census.closure(true, &roots));
+        assert_eq!(tokens, census.tokens_for(true, &roots));
+    }
+    assert_eq!(
+        census.closure(false, &[module("Missing.First"), module("Missing.Last")]),
+        Err(UnknownModule(module("Missing.Last")))
+    );
+    assert!(census.closure(true, &[]).unwrap().is_empty());
+}
+
+#[test]
+fn implicit_imports_belong_to_their_own_census() {
+    let real = reference_census();
+    let row = GRAMMAR_CENSUS
+        .lines()
+        .find(|line| line.starts_with("module\tInit\timports="))
+        .unwrap();
+    let isolated = GRAMMAR_CENSUS.replacen(row, "module\tInit\timports=", 1);
+    let isolated = TokenCensus::parse(&isolated).unwrap();
+    assert_eq!(
+        isolated.closure(false, &[]).unwrap(),
+        BTreeSet::from([module("Init")])
+    );
+    assert_eq!(
+        isolated.tokens_for(false, &[]),
+        isolated.tokens_for(true, &[module("Init")])
+    );
+    assert!(!isolated.tokens_for(false, &[]).unwrap().contains("≤"));
+    assert!(real.tokens_for(false, &[]).unwrap().contains("≤"));
+}
+
 /// The planted check the bead asks for: the lexer's acceptance of `⟨` is caused by the census
 /// row and by nothing else.
 #[test]
@@ -170,6 +213,8 @@ fn removing_a_census_row_makes_its_token_refuse() {
         .collect();
     assert_eq!(planted.lines().count(), GRAMMAR_CENSUS.lines().count() - 1);
     let mutant = TokenCensus::parse(&planted).expect("a consistent mutant parses");
+    // Init.RCases independently contributes this token to ordinary files.
+    assert!(mutant.tokens_for(false, &[]).unwrap().contains("⟨"));
     let mutant_table = mutant.table_for(true, &[]).expect("no imports");
     assert_eq!(
         lex_one(&mutant_table, "⟨hp, hq⟩"),

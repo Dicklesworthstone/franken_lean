@@ -438,8 +438,19 @@ pub(crate) fn record_declarations_with_member_names(
     let mut used = HashSet::new();
     let mut labels = HashSet::new();
     let mut members = HashSet::from([spec.name.clone(), ctor.clone(), rec.clone()]);
-    for name in projection_names {
+    for (field, name) in spec.fields.iter().zip(projection_names) {
         builder.tick()?;
+        let LeafView::Str(label) = field.user_name.leaf_view() else {
+            return Err(RecordError::InvalidName);
+        };
+        if !field.user_name.parent().is_anonymous() || label.is_empty() {
+            return Err(RecordError::InvalidName);
+        }
+        // Two identical source labels normally generate identical projections.
+        // Diagnose the duplicate before checking generated member collisions.
+        if !labels.insert(&field.user_name) {
+            return Err(RecordError::DuplicateField);
+        }
         if name.is_anonymous() || !members.insert(name.clone()) {
             return Err(RecordError::InvalidName);
         }
@@ -451,17 +462,6 @@ pub(crate) fn record_declarations_with_member_names(
         }
         builder.scan(&local.type_, &used, &spec.name)?;
         used.insert(local.id.clone());
-    }
-    for field in &spec.fields {
-        let LeafView::Str(label) = field.user_name.leaf_view() else {
-            return Err(RecordError::InvalidName);
-        };
-        if !field.user_name.parent().is_anonymous() || label.is_empty() {
-            return Err(RecordError::InvalidName);
-        }
-        if !labels.insert(field.user_name.clone()) {
-            return Err(RecordError::DuplicateField);
-        }
     }
     let params = u32::try_from(spec.parameters.len()).map_err(|_| RecordError::ResourceLimit)?;
     let fields = u32::try_from(spec.fields.len()).map_err(|_| RecordError::ResourceLimit)?;

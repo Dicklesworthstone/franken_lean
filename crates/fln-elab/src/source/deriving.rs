@@ -114,13 +114,32 @@ impl std::error::Error for DerivingError {}
 /// their class head need not be a syntactic identifier (for example, a forall).
 #[derive(Debug, Clone)]
 pub enum DerivingHandler {
-    Named(Name),
+    Named {
+        name: Name,
+        expose: bool,
+    },
     Applied {
         syntax: Syntax,
         /// MutualDef.processDeriving opens the stored leading lambdas before
         /// entering the shared delta handler. Standalone commands do not.
         suffix: bool,
+        expose: bool,
     },
+}
+
+impl DerivingHandler {
+    pub fn named(name: Name) -> Self {
+        Self::Named {
+            name,
+            expose: false,
+        }
+    }
+
+    pub fn has_expose(&self) -> bool {
+        match self {
+            Self::Named { expose, .. } | Self::Applied { expose, .. } => *expose,
+        }
+    }
 }
 
 /// The family syntax with its suffix consumed by a caller that owns derivation.
@@ -184,7 +203,9 @@ pub fn prepare_mutual(
         requests.push(request);
     }
     let same_spelling = |left: &DerivingHandler, right: &DerivingHandler| match (left, right) {
-        (DerivingHandler::Named(left), DerivingHandler::Named(right)) => left == right,
+        (DerivingHandler::Named { name: left, .. }, DerivingHandler::Named { name: right, .. }) => {
+            left == right
+        }
         (
             DerivingHandler::Applied { syntax: left, .. },
             DerivingHandler::Applied { syntax: right, .. },
@@ -199,7 +220,7 @@ pub fn prepare_mutual(
     for request in &requests {
         for handler in &request.handlers {
             context.tick()?;
-            if let DerivingHandler::Named(name) = handler {
+            if let DerivingHandler::Named { name, .. } = handler {
                 let resolved = context
                     .resolve_source_name(name)?
                     .unwrap_or_else(|| name.clone());
@@ -283,7 +304,7 @@ pub fn is_size_of_class_handler(
     scope: &SourceScope,
 ) -> Result<bool, NatDefinitionElabError> {
     match handler {
-        DerivingHandler::Named(name) => is_size_of_handler(name, environment, kernel, scope),
+        DerivingHandler::Named { name, .. } => is_size_of_handler(name, environment, kernel, scope),
         DerivingHandler::Applied { .. } => Ok(false),
     }
 }
@@ -299,17 +320,22 @@ pub fn handler_publication(
 ) -> Result<HandlerPublication, NatDefinitionElabError> {
     let mut context = Context::scoped(environment, kernel, scope)?;
     let handler = context.resolve_source_name(handler)?;
-    Ok(if handler.as_ref() == Some(&named("Nonempty")) {
-        HandlerPublication::Proof
-    } else if handler.as_ref() == Some(&named("Hashable")) {
-        HandlerPublication::HiddenHashHelper
-    } else if handler.as_ref() == Some(&named("Inhabited")) {
-        HandlerPublication::Inhabited
-    } else if handler.as_ref() == Some(&named("SizeOf")) {
-        HandlerPublication::SizeOf
-    } else {
-        HandlerPublication::Exposed
-    })
+    Ok(
+        if handler.as_ref() == Some(&named("Nonempty"))
+            || handler.as_ref() == Some(&named("ReflBEq"))
+            || handler.as_ref() == Some(&named("LawfulBEq"))
+        {
+            HandlerPublication::Proof
+        } else if handler.as_ref() == Some(&named("Hashable")) {
+            HandlerPublication::HiddenHashHelper
+        } else if handler.as_ref() == Some(&named("Inhabited")) {
+            HandlerPublication::Inhabited
+        } else if handler.as_ref() == Some(&named("SizeOf")) {
+            HandlerPublication::SizeOf
+        } else {
+            HandlerPublication::Exposed
+        },
+    )
 }
 
 /// Delta publication follows the selected alias's exposure in the module
@@ -321,7 +347,9 @@ pub fn class_handler_publication(
     scope: &SourceScope,
 ) -> Result<HandlerPublication, NatDefinitionElabError> {
     match handler {
-        DerivingHandler::Named(name) => handler_publication(name, environment, kernel, scope),
+        DerivingHandler::Named { name, .. } => {
+            handler_publication(name, environment, kernel, scope)
+        }
         DerivingHandler::Applied { .. } => Ok(HandlerPublication::Exposed),
     }
 }
@@ -351,16 +379,45 @@ fn command_parts(syntax: &Syntax) -> Result<(&[Syntax], &[Syntax]), NatDefinitio
     Ok((handlers, targets))
 }
 
+/// Parse the optional `@[expose]` prefix in `Command.derivingClass`
+/// (`optional ("@[" >> nonReservedSymbol "expose" >> "]")`).
+fn parse_deriving_expose(attr: &Syntax) -> Result<bool, NatDefinitionElabError> {
+    let args = expect_null_args(attr, "unsupported deriving attributes")?;
+    if args.is_empty() {
+        return Ok(false);
+    }
+    let slice = match args {
+        [inner] => expect_null_args(inner, "unsupported deriving attributes")?,
+        other => other,
+    };
+    if let [
+        Syntax::Atom { val: open, .. },
+        Syntax::Atom { val: kw, .. },
+        Syntax::Atom { val: close, .. },
+    ] = slice
+        && open == "@["
+        && kw == "expose"
+        && close == "]"
+    {
+        return Ok(true);
+    }
+    Err(NatDefinitionElabError::UnexpectedSyntax {
+        expected: "unsupported deriving attributes",
+    })
+}
+
 fn handler_request(
     syntax: &Syntax,
     context: Option<&mut Context>,
     suffix: bool,
     delta: bool,
+    expose: bool,
 ) -> Result<DerivingHandler, NatDefinitionElabError> {
     if delta || !matches!(syntax, Syntax::Ident { .. }) {
         return Ok(DerivingHandler::Applied {
             syntax: syntax.clone(),
             suffix,
+            expose,
         });
     }
     let Syntax::Ident { val: written, .. } = syntax else {
@@ -376,7 +433,7 @@ fn handler_request(
     } else {
         written.clone()
     };
-    Ok(DerivingHandler::Named(name))
+    Ok(DerivingHandler::Named { name, expose })
 }
 
 fn resolve_deriving_target(
@@ -472,12 +529,13 @@ pub fn prepare_existing(
             2,
             "deriving handler",
         )?;
-        expect_empty_null(&class[0], "unsupported deriving attributes")?;
+        let expose = parse_deriving_expose(&class[0])?;
         handlers.push(handler_request(
             &class[1],
             Some(&mut context),
             false,
             delta,
+            expose,
         )?);
     }
     let mut scope = scope.clone();
@@ -586,8 +644,8 @@ pub fn prepare(syntax: &Syntax) -> Result<Option<DerivingRequest>, NatDefinition
                     expect_atom(class, ",", "deriving separator")?;
                     continue;
                 }
-                let class = if is_definition && matches!(class, Syntax::Ident { .. }) {
-                    class
+                let (class, expose) = if is_definition && matches!(class, Syntax::Ident { .. }) {
+                    (class, false)
                 } else {
                     let class = expect_node(
                         class,
@@ -595,10 +653,16 @@ pub fn prepare(syntax: &Syntax) -> Result<Option<DerivingRequest>, NatDefinition
                         2,
                         "deriving handler",
                     )?;
-                    expect_empty_null(&class[0], "unsupported deriving attributes")?;
-                    &class[1]
+                    let expose = parse_deriving_expose(&class[0])?;
+                    (&class[1], expose)
                 };
-                handlers.push(handler_request(class, None, is_definition, is_definition)?);
+                handlers.push(handler_request(
+                    class,
+                    None,
+                    is_definition,
+                    is_definition,
+                    expose,
+                )?);
             }
         }
         _ => return Err(failure(SourceInferenceError::Scope)),
@@ -1098,23 +1162,32 @@ pub fn elaborate_class_handler_with_names(
     kernel: Budget,
     scope: &SourceScope,
 ) -> Result<DerivedInstance, NatDefinitionElabError> {
+    let exposed_scope;
+    let effective_scope = if handler.has_expose() && !scope.expose_definitions {
+        let mut copy = scope.clone();
+        copy.expose_definitions = true;
+        exposed_scope = copy;
+        &exposed_scope
+    } else {
+        scope
+    };
     match handler {
-        DerivingHandler::Named(handler) => elaborate_handler_with_names(
-            handler,
+        DerivingHandler::Named { name, .. } => elaborate_handler_with_names(
+            name,
             type_name,
             is_record,
             environment,
             names,
             kernel,
-            scope,
+            effective_scope,
         ),
-        DerivingHandler::Applied { syntax, suffix } => {
+        DerivingHandler::Applied { syntax, suffix, .. } => {
             let Some(ConstantInfo::Defn(definition)) = environment.find(type_name) else {
                 return Err(NatDefinitionElabError::UnexpectedSyntax {
                     expected: "a named deriving handler for an inductive target",
                 });
             };
-            let mut context = Context::scoped(environment, kernel, scope)?;
+            let mut context = Context::scoped(environment, kernel, effective_scope)?;
             context.generated_name_environment = names.cloned();
             delta::elaborate_application(&mut context, definition, syntax, *suffix)
         }

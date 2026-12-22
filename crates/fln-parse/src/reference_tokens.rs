@@ -127,20 +127,42 @@ struct CensusModule {
     scoped_tokens: BTreeMap<Name, BTreeSet<String>>,
 }
 
+/// A token row may precede its module declaration. Keep validated import
+/// spellings borrowed until all declarations, including forward references,
+/// are available. An empty import list is distinct from a missing row.
+#[derive(Default)]
+struct PendingModule<'a> {
+    imports: Option<Vec<&'a str>>,
+    entry: CensusModule,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ImplicitInit {
+    closure: BTreeSet<Name>,
+    tokens: BTreeSet<String>,
+}
+
 /// The token half of the grammar census.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TokenCensus {
     builtin: BTreeSet<String>,
     header_only: BTreeSet<String>,
     modules: BTreeMap<Name, CensusModule>,
+    // File grammars repeatedly start from the same implicit import. Derive
+    // this from this census only, including the error for a missing Init.
+    implicit_init: Result<ImplicitInit, UnknownModule>,
 }
 
-fn module_name(text: &str) -> Option<Name> {
+fn checked_module_text(text: &str) -> Option<&str> {
     // Init/Std module names need no escaping; one that would is refused rather than guessed.
     if text.is_empty() || text.contains(['«', '»']) || text.split('.').any(str::is_empty) {
         return None;
     }
-    Some(Name::from_components(text.split('.')))
+    Some(text)
+}
+
+fn module_name(text: &str) -> Option<Name> {
+    Some(Name::from_components(checked_module_text(text)?.split('.')))
 }
 
 fn declared(
@@ -172,8 +194,11 @@ impl TokenCensus {
         let mut counts = BTreeMap::new();
         let mut builtin = BTreeSet::new();
         let mut header_only = BTreeSet::new();
-        let mut modules: BTreeMap<Name, CensusModule> = BTreeMap::new();
-        let mut module_rows: BTreeSet<Name> = BTreeSet::new();
+        let mut pending: BTreeMap<Name, PendingModule<'_>> = BTreeMap::new();
+        // Only checked, unescaped, dot-separated string components enter
+        // this index. Equal spellings here imply equal structural names and
+        // vice versa. External Name lookups remain structural.
+        let mut module_rows: BTreeMap<&str, Name> = BTreeMap::new();
         for (index, row) in text.lines().enumerate() {
             let line = index + 1;
             if row.is_empty() || row.starts_with('#') {
@@ -232,22 +257,25 @@ impl TokenCensus {
                     let [_, module, imports] = fields.as_slice() else {
                         return Err(malformed("a module row has three fields"));
                     };
-                    let module = module_name(module).ok_or_else(|| malformed("module name"))?;
+                    let name = module_name(module).ok_or_else(|| malformed("module name"))?;
                     let imports = imports
                         .strip_prefix("imports=")
                         .ok_or_else(|| malformed("a module row lists imports="))?;
                     let imports = imports
                         .split(' ')
                         .filter(|name| !name.is_empty())
-                        .map(|name| module_name(name).ok_or_else(|| malformed("import name")))
+                        .map(|name| {
+                            checked_module_text(name).ok_or_else(|| malformed("import name"))
+                        })
                         .collect::<Result<Vec<_>, _>>()?;
-                    if !module_rows.insert(module.clone()) {
+                    let row = pending.entry(name);
+                    if module_rows.insert(*module, row.key().clone()).is_some() {
                         return Err(CensusError::Duplicate {
                             line,
-                            what: format!("module {}", module.to_display_string()),
+                            what: format!("module {}", row.key().to_display_string()),
                         });
                     }
-                    modules.entry(module).or_default().imports = imports;
+                    row.or_default().imports = Some(imports);
                 }
                 "module-tokens" => {
                     let [_, module, scope, tokens] = fields.as_slice() else {
@@ -255,7 +283,7 @@ impl TokenCensus {
                     };
                     let module = module_name(module).ok_or_else(|| malformed("module name"))?;
                     if *scope == "global" {
-                        let entry = modules.entry(module).or_default();
+                        let entry = &mut pending.entry(module).or_default().entry;
                         if !entry.global_tokens.is_empty() {
                             return Err(CensusError::Duplicate {
                                 line,
@@ -273,7 +301,7 @@ impl TokenCensus {
                         // (`crate::extensions`); never part of a file's base table.
                         let namespace =
                             module_name(namespace).ok_or_else(|| malformed("scoped namespace"))?;
-                        let entry = modules.entry(module).or_default();
+                        let entry = &mut pending.entry(module).or_default().entry;
                         let scoped = entry.scoped_tokens.entry(namespace).or_default();
                         if !scoped.is_empty() {
                             return Err(CensusError::Duplicate {
@@ -300,7 +328,7 @@ impl TokenCensus {
         declared(&counts, "builtin-tokens", builtin.len())?;
         declared(&counts, "header-only-tokens", header_only.len())?;
         declared(&counts, "init-std-modules", module_rows.len())?;
-        if let Some(orphan) = modules.keys().find(|module| !module_rows.contains(*module)) {
+        if let Some((orphan, _)) = pending.iter().find(|(_, row)| row.imports.is_none()) {
             // a module-tokens row for a module that has no module row, hence no imports
             return Err(CensusError::OpenClosure {
                 module: orphan.to_display_string(),
@@ -312,20 +340,37 @@ impl TokenCensus {
                 found: builtin.len(),
             });
         }
-        for (module, entry) in &modules {
-            for import in &entry.imports {
-                if !modules.contains_key(import) {
+        // Resolve in Name order and then in the declared import order, so
+        // the first open edge is unchanged even for unsorted census input.
+        let mut modules = Vec::with_capacity(pending.len());
+        for (module, mut row) in pending {
+            let imports = row
+                .imports
+                .expect("all pending modules have declaration rows");
+            row.entry.imports.reserve_exact(imports.len());
+            for import in imports {
+                let Some(name) = module_rows.get(import) else {
                     return Err(CensusError::OpenClosure {
                         module: module.to_display_string(),
-                        import: import.to_display_string(),
+                        import: import.to_owned(),
                     });
-                }
+                };
+                row.entry.imports.push(name.clone());
             }
+            modules.push((module, row.entry));
         }
+        let modules = modules.into_iter().collect();
+        let init = [Name::from_components(["Init"])];
+        let closure = Self::walk(&modules, BTreeSet::new(), &init);
+        let implicit_init = closure.map(|closure| ImplicitInit {
+            tokens: Self::collect_tokens(&modules, &builtin, &closure),
+            closure,
+        });
         Ok(TokenCensus {
             builtin,
             header_only,
             modules,
+            implicit_init,
         })
     }
 
@@ -344,6 +389,22 @@ impl TokenCensus {
         self.modules.contains_key(module)
     }
 
+    fn init(&self) -> Result<&ImplicitInit, UnknownModule> {
+        self.implicit_init.as_ref().map_err(Clone::clone)
+    }
+
+    fn collect_tokens(
+        modules: &BTreeMap<Name, CensusModule>,
+        builtin: &BTreeSet<String>,
+        closure: &BTreeSet<Name>,
+    ) -> BTreeSet<String> {
+        let mut tokens = builtin.clone();
+        for module in closure {
+            tokens.extend(modules[module].global_tokens.iter().cloned());
+        }
+        tokens
+    }
+
     /// Every token a file with this header sees: the builtin table plus the global token entries
     /// of the reflexive-transitive closure of its imports, where a file without `prelude` also
     /// imports `Init`. A module the census does not describe is refused, never skipped: its
@@ -353,11 +414,11 @@ impl TokenCensus {
         prelude: bool,
         imports: &[Name],
     ) -> Result<BTreeSet<String>, UnknownModule> {
-        let mut tokens = self.builtin.clone();
-        for module in self.closure(prelude, imports)? {
-            tokens.extend(self.modules[&module].global_tokens.iter().cloned());
+        if !prelude && imports.is_empty() {
+            return Ok(self.init()?.tokens.clone());
         }
-        Ok(tokens)
+        let closure = self.closure(prelude, imports)?;
+        Ok(Self::collect_tokens(&self.modules, &self.builtin, &closure))
     }
 
     /// The reflexive-transitive closure of a header's imports, `Init` included without
@@ -367,16 +428,27 @@ impl TokenCensus {
         prelude: bool,
         imports: &[Name],
     ) -> Result<BTreeSet<Name>, UnknownModule> {
-        let mut roots: Vec<Name> = imports.to_vec();
-        if !prelude {
-            roots.push(Name::from_components(["Init"]));
-        }
-        let mut seen = BTreeSet::new();
+        // The original LIFO walk finished Init before any explicit import.
+        // Seed exactly that visited set and preserve the first unknown name.
+        let seen = if prelude {
+            BTreeSet::new()
+        } else {
+            self.init()?.closure.clone()
+        };
+        Self::walk(&self.modules, seen, imports)
+    }
+
+    fn walk(
+        modules: &BTreeMap<Name, CensusModule>,
+        mut seen: BTreeSet<Name>,
+        imports: &[Name],
+    ) -> Result<BTreeSet<Name>, UnknownModule> {
+        let mut roots = imports.to_vec();
         while let Some(module) = roots.pop() {
             if seen.contains(&module) {
                 continue;
             }
-            let Some(entry) = self.modules.get(&module) else {
+            let Some(entry) = modules.get(&module) else {
                 return Err(UnknownModule(module));
             };
             roots.extend(entry.imports.iter().cloned());
@@ -457,4 +529,102 @@ pub fn production_table() -> &'static TokenTable {
 pub fn header_table() -> &'static TokenTable {
     static TABLE: OnceLock<TokenTable> = OnceLock::new();
     TABLE.get_or_init(|| reference_census().header_table())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fln_core::name::LeafView;
+
+    fn parse_modules(rows: &str, count: usize) -> Result<TokenCensus, CensusError> {
+        let mut text = format!(
+            "schema\t{SCHEMA}\n{rows}\ncount\tinit-std-modules\t{count}\n\
+             count\tbuiltin-tokens\t{MIN_BUILTIN_TOKENS}\ncount\theader-only-tokens\t0\n"
+        );
+        for index in 0..MIN_BUILTIN_TOKENS {
+            text.push_str(&format!("builtin-token\tt{index}\tintroducers=\n"));
+        }
+        TokenCensus::parse(&text)
+    }
+
+    #[test]
+    fn forward_imports_keep_duplicate_edges_and_earlier_token_rows() {
+        let census = parse_modules(
+            "module\tInit\timports=A.B  Z A.B\n\
+             module-tokens\tA.B\tglobal\tfoo\n\
+             module\tZ\timports=\n\
+             module\tA.B\timports=",
+            3,
+        )
+        .unwrap();
+        let ab = Name::from_components(["A", "B"]);
+        let imports = &census.modules[&Name::from_components(["Init"])].imports;
+        assert_eq!(imports, &[ab.clone(), Name::from_components(["Z"]), ab]);
+        assert!(census.tokens_for(false, &[]).unwrap().contains("foo"));
+        assert!(!census.knows_module(&Name::from_components(["A.B"])));
+    }
+
+    #[test]
+    fn every_census_edge_shares_the_declared_name_without_reordering() {
+        let modules = &reference_census().modules;
+        let mut checked = 0;
+        for row in GRAMMAR_CENSUS
+            .lines()
+            .filter_map(|s| s.strip_prefix("module\t"))
+        {
+            let (module, imports) = row.split_once("\timports=").unwrap();
+            let module = Name::from_components(module.split('.'));
+            let expected: Vec<_> = imports
+                .split(' ')
+                .filter(|s| !s.is_empty())
+                .map(|s| Name::from_components(s.split('.')))
+                .collect();
+            assert_eq!(modules[&module].imports, expected);
+            for import in &modules[&module].imports {
+                let (target, _) = modules.get_key_value(import).unwrap();
+                let (LeafView::Str(edge), LeafView::Str(decl)) =
+                    (import.leaf_view(), target.leaf_view())
+                else {
+                    panic!("expected string module names");
+                };
+                assert!(std::ptr::eq(edge, decl));
+                checked += 1;
+            }
+        }
+        assert!(checked > 0);
+    }
+
+    #[test]
+    fn module_errors_keep_row_and_structural_name_precedence() {
+        assert_eq!(
+            parse_modules("module\tA\timports=\nmodule\tA\timports=Bad..Name", 1),
+            Err(CensusError::Malformed {
+                line: 3,
+                reason: "import name"
+            })
+        );
+        assert_eq!(
+            parse_modules("module\tA\timports=\nmodule\tA\timports=Missing", 1),
+            Err(CensusError::Duplicate {
+                line: 3,
+                what: "module A".into()
+            })
+        );
+        let open = "module\tA.B\timports=Missing\nmodule\tZ\timports=First Second";
+        // Name compares the shorter component chain first, unlike text order.
+        assert_eq!(
+            parse_modules(open, 2),
+            Err(CensusError::OpenClosure {
+                module: "Z".into(),
+                import: "First".into()
+            })
+        );
+        assert_eq!(
+            parse_modules(&format!("{open}\nmodule-tokens\tOrphan\tglobal\tfoo"), 2),
+            Err(CensusError::OpenClosure {
+                module: "Orphan".into(),
+                import: "<no module row>".into()
+            })
+        );
+    }
 }

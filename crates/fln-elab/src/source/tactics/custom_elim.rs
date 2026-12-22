@@ -25,6 +25,7 @@ impl Context {
         rows: &'a [Syntax],
         induction: bool,
     ) -> Result<CaseBranches, NatDefinitionElabError> {
+        self.realize_fun_ind_theorem(elim_name)?;
         let elim_info = crate::custom_eliminators::extract_elim_info(&self.txn.env, elim_name)
             .map_err(super::scope::eliminators::custom_error)?;
         if elim_info.num_complex_motive_args != 0 {
@@ -395,7 +396,6 @@ impl Context {
                 expect_atom(&lhs[0], "|", "elimination alternative")?;
                 if lhs[1].kind() == Some(&parser_kind(&["Term", "hole"])) {
                     let mut names = Vec::new();
-                    let mut unique = HashSet::new();
                     for field in expect_null_args(&lhs[2], "elimination binders")? {
                         self.tick()?;
                         let name = match field {
@@ -407,9 +407,6 @@ impl Context {
                             }
                             _ => return Err(error(TacticError::MalformedScript)),
                         };
-                        if !name.is_anonymous() && !unique.insert(name.clone()) {
-                            return Err(error(TacticError::EliminationArity));
-                        }
                         names.push(name);
                     }
                     fallback = Some(CustomAlternative { names, body });
@@ -429,7 +426,6 @@ impl Context {
                     return Err(error(TacticError::EliminationCoverage));
                 }
                 let mut names = Vec::new();
-                let mut unique = HashSet::new();
                 for field in expect_null_args(&lhs[2], "elimination binders")? {
                     self.tick()?;
                     let name = match field {
@@ -439,9 +435,6 @@ impl Context {
                         }
                         _ => return Err(error(TacticError::MalformedScript)),
                     };
-                    if !name.is_anonymous() && !unique.insert(name.clone()) {
-                        return Err(error(TacticError::EliminationArity));
-                    }
                     names.push(name);
                 }
                 if scripts

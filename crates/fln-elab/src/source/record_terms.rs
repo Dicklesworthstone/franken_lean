@@ -72,6 +72,78 @@ pub(super) struct RecordParts<'a> {
     ellipsis: bool,
 }
 
+impl RecordParts<'_> {
+    /// Written `{}`: no field, source, annotation or ellipsis.
+    pub(super) fn is_empty_braces(&self) -> bool {
+        self.fields.is_empty()
+            && self.sources.is_empty()
+            && self.annotation.is_none()
+            && !self.ellipsis
+    }
+}
+
+/// The pin's `choice` between the two readings of `{}`: the empty structure instance and
+/// `notation "{" "}" => EmptyCollection.emptyCollection` (`Init/Core.lean:578`). The structure
+/// reading runs first. `∅` is read only after definite evidence that no structure instance is
+/// possible, so a reading this elaborator merely cannot decide is never replaced by the other.
+pub(super) struct EmptyBraces {
+    context: Box<Context>,
+    expected: Expr,
+    structure: Option<Box<NatDefinitionElabError>>,
+    pub(super) tasks: usize,
+    pub(super) values: usize,
+}
+
+impl EmptyBraces {
+    /// Undo the failed reading, keeping the budget it spent.
+    pub(super) fn restore(&self, context: &mut Context) {
+        let spent = context.txn.budget.heartbeats_consumed;
+        *context = (*self.context).clone();
+        context.txn.budget.heartbeats_consumed = spent;
+    }
+
+    /// Whether `problem` is definite evidence against the structure reading: the known type is
+    /// not a structure, or it has a field with neither a value nor a default.
+    pub(super) fn rules_out_structure(&self, problem: &NatDefinitionElabError) -> bool {
+        self.structure.is_none()
+            && matches!(
+                problem,
+                NatDefinitionElabError::Inference(SourceInferenceError::RecordTerm(
+                    RecordTermError::ExpectedRecordType | RecordTermError::MissingField(_),
+                ))
+            )
+    }
+
+    /// The expected type to read `∅` at, or the error that ends the choice.
+    pub(super) fn next_reading(
+        &mut self,
+        problem: NatDefinitionElabError,
+    ) -> Result<Expr, NatDefinitionElabError> {
+        if self.rules_out_structure(&problem) {
+            self.structure = Some(Box::new(problem));
+            return Ok(self.expected.clone());
+        }
+        Err(match self.structure.take() {
+            Some(structure) => failure(SourceInferenceError::EmptyBraces(
+                Box::new(problem),
+                structure,
+            )),
+            None => problem,
+        })
+    }
+}
+
+/// `∅` as the parser builds it, for the second reading of `{}`.
+pub(super) fn empty_collection_notation() -> &'static Syntax {
+    static NOTATION: std::sync::OnceLock<Syntax> = std::sync::OnceLock::new();
+    NOTATION.get_or_init(|| {
+        Syntax::node(
+            Name::from_components(["term∅"]),
+            vec![Syntax::atom(fln_syntax::source::SourceInfo::None, "∅")],
+        )
+    })
+}
+
 /// Keep nested assignments as paths until their expected record type is known.
 /// A group owns only its remaining paths, not a recursive syntax/tree value.
 enum RecordField<'a> {
@@ -1218,7 +1290,8 @@ impl Context {
                     .checked_sub(suffix.len() + 1)
                     .and_then(|last| spans.first().copied().flatten().zip(spans[last]))
                     .map(|((start, _), (_, end))| (start, end));
-                self.note_deprecated(&resolved, head)?;
+                let written = at.map(|at| (&prefix, at.info()));
+                self.note_deprecated_reference(&resolved, written, head)?;
                 (Some(self.constant(&resolved)?), false)
             } else {
                 (None, false)
@@ -1459,66 +1532,90 @@ impl Context {
                 }
             }
             let method = base.append_core(field);
+            let private_method = self.source_scope.private_name(&method);
+            let method_candidates: [&Name; 2] = [&method, &private_method];
+            let candidate_count = if private_method != method { 2 } else { 1 };
             // `l.size` inside `T.size`'s own body is a recursive call: after a structure
             // field and before the environment, the pin searches the local context for the
             // declaration being defined (`LValResolution.localRec`,
-            // `Lean/Elab/App.lean:1557`).
-            if let Some(reference) = self.predefinition_reference(&method) {
-                return Ok(FieldResolution::Method {
-                    function: reference,
-                    receiver,
-                    base,
-                });
-            }
-            if let Some(recursion) = &self.recursion
-                && recursion.name == method
-            {
-                return Ok(FieldResolution::Method {
-                    function: recursion.reference.clone(),
-                    receiver,
-                    base,
-                });
-            }
-            if let Some(recursion) = &self.well_founded
-                && let Some(reference) = recursion.target(&method)
-            {
-                if recursion.proving {
-                    return Err(failure(SourceInferenceError::Recursion(
-                        recursion::RecursionError::RecursionInDecreasingProof,
+            // `Lean/Elab/App.lean:1557`). Check both the public name and the current
+            // module's private name (e.g. `private def BitVec.addRecAux` calling `x.addRecAux`).
+            for &candidate in &method_candidates[..candidate_count] {
+                if let Some(reference) = self.predefinition_reference(candidate) {
+                    return Ok(FieldResolution::Method {
+                        function: reference,
+                        receiver,
+                        base,
+                    });
+                }
+                if let Some(recursion) = &self.recursion
+                    && recursion.name == *candidate
+                {
+                    return Ok(FieldResolution::Method {
+                        function: recursion.reference.clone(),
+                        receiver,
+                        base,
+                    });
+                }
+                if let Some(recursion) = &self.well_founded
+                    && let Some(reference) = recursion.target(candidate)
+                {
+                    if recursion.proving {
+                        return Err(failure(SourceInferenceError::Recursion(
+                            recursion::RecursionError::RecursionInDecreasingProof,
+                        )));
+                    }
+                    return Ok(FieldResolution::Method {
+                        function: reference.clone(),
+                        receiver,
+                        base,
+                    });
+                }
+                // A `partial` or `unsafe` definition has its own private header, not a
+                // recursion context.
+                if let Some(reference) = self
+                    .partial
+                    .as_ref()
+                    .and_then(|state| state.reference.as_ref())
+                    && reference.name == *candidate
+                {
+                    let function = reference.term.clone();
+                    self.refuse_reference_metadata();
+                    return Ok(FieldResolution::Method {
+                        function,
+                        receiver,
+                        base,
+                    });
+                }
+                // Dotted calls to mutually declared getters see the same typed
+                // predefinition as a fully qualified identifier. `constant` first
+                // selects the active structural/WF recursive reference, then the
+                // private header local used by the group's dependency pass.
+                if self
+                    .partial
+                    .as_ref()
+                    .and_then(|state| state.group.as_ref())
+                    .is_some_and(|group| group.names.contains(candidate))
+                {
+                    return Ok(FieldResolution::Method {
+                        function: self.constant(candidate)?,
+                        receiver,
+                        base,
+                    });
+                }
+                // Before the recursion context exists, a reference to the declaration being
+                // defined is reported as the unknown constant it still is, exactly as a direct
+                // `T.size l` is: `definition_body` retries such a failure with the structural
+                // recursion context, where the branch above resolves it.
+                if self.recursion.is_none()
+                    && self.well_founded.is_none()
+                    && self.defining.as_ref() == Some(candidate)
+                    && !self.txn.env.contains(candidate)
+                {
+                    return Err(failure(SourceInferenceError::UnknownConstant(
+                        candidate.clone(),
                     )));
                 }
-                return Ok(FieldResolution::Method {
-                    function: reference.clone(),
-                    receiver,
-                    base,
-                });
-            }
-            // Dotted calls to mutually declared getters see the same typed
-            // predefinition as a fully qualified identifier. `constant` first
-            // selects the active structural/WF recursive reference, then the
-            // private header local used by the group's dependency pass.
-            if self
-                .partial
-                .as_ref()
-                .and_then(|state| state.group.as_ref())
-                .is_some_and(|group| group.names.contains(&method))
-            {
-                return Ok(FieldResolution::Method {
-                    function: self.constant(&method)?,
-                    receiver,
-                    base,
-                });
-            }
-            // Before the recursion context exists, a reference to the declaration being
-            // defined is reported as the unknown constant it still is, exactly as a direct
-            // `T.size l` is: `definition_body` retries such a failure with the structural
-            // recursion context, where the branch above resolves it.
-            if self.recursion.is_none()
-                && self.well_founded.is_none()
-                && self.defining.as_ref() == Some(&method)
-                && !self.txn.env.contains(&method)
-            {
-                return Err(failure(SourceInferenceError::UnknownConstant(method)));
             }
             // An alias owns its method namespace. Only a failed lookup
             // unfolds one definition, so intermediate aliases are not skipped
@@ -2213,10 +2310,7 @@ impl Context {
         expected: Option<Expr>,
         sources: Vec<Typed>,
     ) -> Result<RecordBuild<'a>, NatDefinitionElabError> {
-        let empty_braces = parts.fields.is_empty()
-            && parts.sources.is_empty()
-            && parts.annotation.is_none()
-            && !parts.ellipsis;
+        let empty_braces = parts.is_empty_braces();
         let (frame, structures) = self.start_record_frame(parts, expected, sources)?;
         if let Some(layout) = self.imported_record_layout(&frame, structures)? {
             return Ok(RecordBuild {
@@ -2230,6 +2324,30 @@ impl Context {
             imported: None,
             empty_braces,
         })
+    }
+
+    /// Prepare the choice between the two readings of `{}` at a known type. `None` when the
+    /// type is not known yet, where the structure reading decides how to postpone, and when
+    /// `EmptyCollection` is not in scope, where that reading is the only one.
+    pub(super) fn begin_empty_braces(
+        &mut self,
+        expected: &Expr,
+        tasks: usize,
+        values: usize,
+    ) -> Result<Option<EmptyBraces>, NatDefinitionElabError> {
+        let notation = Name::from_components(["EmptyCollection", "emptyCollection"]);
+        if !self.txn.env.contains(&notation)
+            || self.application_type_unavailable(expected)?.is_some()
+        {
+            return Ok(None);
+        }
+        Ok(Some(EmptyBraces {
+            context: Box::new(self.clone()),
+            expected: expected.clone(),
+            structure: None,
+            tasks,
+            values,
+        }))
     }
 
     /// Whether `{}` that elaborated as the empty structure instance of `type_` is ambiguous at
@@ -2252,10 +2370,11 @@ impl Context {
             let universe = self.level()?;
             let goal = Expr::app(Expr::const_(class, vec![universe]), target);
             let hole = self.instance_hole(goal)?;
-            if self.resolve_instances(false).is_err() {
-                return Ok(false);
+            match self.resolve_instances(false) {
+                Ok(_) => Ok(!self.instantiate(&hole)?.has_expr_mvar()),
+                Err(problem) if super::tactics::backtrack::recoverable(&problem) => Ok(false),
+                Err(problem) => Err(problem),
             }
-            Ok(!self.instantiate(&hole)?.has_expr_mvar())
         })();
         *self = saved;
         result
@@ -2461,6 +2580,10 @@ impl Context {
             }
             let id = FVarId(self.fresh_name()?);
             let user_name = self.fresh_inaccessible(&Name::from_components(["__src"]))?;
+            // StructInst.expandNonAtomicExplicitSources introduces this let
+            // as an implementation detail. Keep the hygienic identity so a
+            // user parameter with the same spelling remains visible.
+            self.hidden_generated_locals.insert(user_name.clone());
             self.txn
                 .lctx
                 .add_let(id.clone(), user_name, source.type_.clone(), source.value);
@@ -2629,11 +2752,10 @@ impl Context {
                 let mut trial = self.clone();
                 let attempt = (|| {
                     trial.flush(false)?;
-                    let registry = crate::instances::InstanceRegistry::read_with_scopes(
-                        &trial.txn.env,
-                        &trial.source_scope.instance_scopes,
-                    )
-                    .map_err(instances::registry_error)?;
+                    let registry = trial
+                        .registry_cache
+                        .read_with_scopes(&trial.txn.env, &trial.source_scope.instance_scopes)
+                        .map_err(instances::registry_error)?;
                     let saved = trial.txn.lctx.clone();
                     let suspended = std::mem::take(&mut trial.equations);
                     let hole = trial.instance_hole(domain.clone())?;

@@ -1074,6 +1074,54 @@ impl Context {
         Some(self.simp_arith_argument_kinds_with_args(&type_, args))
     }
 
+    /// Positions in an application spine `head a_0 ... a_{k-1}` whose binder
+    /// type in `head`'s telescope is a proposition (so the argument is a proof).
+    /// Mirrors Lean 4's `Simp.doNotVisitProofs` / `Simp.simpImpl` (`isProof e`):
+    /// unfolding and `simp_beta_zeta` must not descend into proof arguments such
+    /// as `GetElem.getElem`'s validity proof or `Fin.mk`'s bound proof.
+    pub(in crate::source::tactics::rewrite) fn simp_application_proof_args(
+        &self,
+        head: &Expr,
+        arg_count: usize,
+    ) -> Option<Vec<bool>> {
+        let type_ = match head.node() {
+            ExprNode::Const { name, .. } => &self.txn.env.find(name)?.constant_val().type_,
+            ExprNode::FVar { id } => &self.txn.lctx.find(id)?.type_,
+            _ => return None,
+        };
+        let mut binders: Vec<(&Expr, BinderInfo)> = Vec::new();
+        let mut result = type_;
+        while binders.len() < arg_count {
+            result = cleanup_type_annotations(result);
+            let ExprNode::ForallE {
+                binder_type,
+                body,
+                binder_info,
+                ..
+            } = result.node()
+            else {
+                break;
+            };
+            binders.push((cleanup_type_annotations(binder_type), *binder_info));
+            result = body;
+        }
+        if binders.is_empty() {
+            return None;
+        }
+        let mut proof_args = Vec::with_capacity(arg_count);
+        let mut any_proof = false;
+        for i in 0..binders.len() {
+            let is_proof = self.simp_arith_is_proof_type(binders[i].0, &binders[..i]);
+            any_proof |= is_proof;
+            proof_args.push(is_proof);
+        }
+        if !any_proof {
+            return None;
+        }
+        proof_args.resize(arg_count, false);
+        Some(proof_args)
+    }
+
     /// Universe-instantiated argument kinds, cleaned binder types, and
     /// dependency graph for a complete application whose earlier arguments
     /// actually changed during `rewrite_simp_template`. Used to cast dependent

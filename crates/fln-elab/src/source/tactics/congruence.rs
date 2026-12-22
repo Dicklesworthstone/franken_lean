@@ -5,6 +5,7 @@
 //! use a generated heterogeneous theorem with complete suffix motives; neither
 //! lane changes the kernel's conversion rules or admits unchecked evidence.
 use super::*;
+use fln_env::constants::ConstantInfo;
 mod dependent;
 mod implies;
 #[cfg(test)]
@@ -15,6 +16,11 @@ struct Equation {
     domain: Expr,
     left: Expr,
     right: Expr,
+}
+enum AppCongr {
+    Matched(Expr, Vec<ProofGoal>),
+    NeedsDependent,
+    Inapplicable,
 }
 impl Equation {
     fn target(&self) -> Expr {
@@ -29,8 +35,12 @@ impl Equation {
 
 fn restore(context: &mut Context, before: &Context) {
     let spent = context.txn.budget.heartbeats_consumed;
+    let synth_cache = context.synth_instance_cache.clone();
+    let trial_txn = context.txn.clone();
     *context = before.clone();
     context.txn.budget.heartbeats_consumed = spent;
+    context.txn.adopt_checked_locals(&trial_txn);
+    context.synth_instance_cache = synth_cache;
 }
 
 impl Context {
@@ -141,7 +151,9 @@ impl Context {
         Ok(remaining)
     }
 
-    /// The two congrPre phases have deliberately different transparency.
+    /// The two congrPre phases have deliberately different transparency
+    /// (matching Lean 4's `withReducible mvarId.congrPre` before decomposing and
+    /// default-transparency `post mvarId` at leaves).
     /// A failed comparison is transactional and a resource stop is not false.
     fn congruence_close(
         &mut self,
@@ -149,32 +161,153 @@ impl Context {
         transparency: UnificationTransparency,
     ) -> Result<Option<Expr>, NatDefinitionElabError> {
         self.txn.lctx = goal.lctx.clone();
-        if transparency == UnificationTransparency::Abbreviations
-            && let Some(value) = self.automatic_reflexivity_candidate(goal, true)?
-        {
-            return Ok(Some(value));
-        }
         let target = self.whnf_with_transparency(&goal.target, transparency, true)?;
         let mut budget = UnificationBudget::new(self.kernel);
         budget.transparency = transparency;
-        if let Some((u, alpha, left, right)) = equality_target(&target) {
-            if self.proof_types_match_with_budget(&left, &right, budget)? {
+        budget.zeta_delta = true;
+        let target_eq = equality_target(&target);
+        let target_eq_carrier = target_eq.as_ref().and_then(|(_, alpha, _, _)| {
+            let (head, _) = operators::spine(alpha);
+            match head.node() {
+                ExprNode::Const { name, .. }
+                    if matches!(self.txn.env.find(name), Some(ConstantInfo::Induct(_))) =>
+                {
+                    Some(name.clone())
+                }
+                _ => None,
+            }
+        });
+        let target_is_nat_eq = target_eq_carrier
+            .as_ref()
+            .is_some_and(|name| *name == Name::from_components(["Nat"]));
+        let target_nat_whnf = if transparency == UnificationTransparency::Default
+            && target_is_nat_eq
+            && let Some((_, _, left, right)) = &target_eq
+        {
+            let l_nf = self.whnf_with_transparency(left, transparency, true)?;
+            let r_nf = self.whnf_with_transparency(right, transparency, true)?;
+            Some((l_nf, r_nf))
+        } else {
+            None
+        };
+        if transparency == UnificationTransparency::Default {
+            let skip_refl = target_nat_whnf
+                .as_ref()
+                .is_some_and(|(l, r)| Self::distinct_stuck_nat_binop_heads(l, r));
+            if !skip_refl {
+                let mut refl_budget = budget;
+                refl_budget.offset_constraints = true;
+                if let Some((u, alpha, left, right)) = target_eq.clone() {
+                    if self.rewrite_same(&left, &right)?
+                        || self.proof_types_match_with_budget(&left, &right, refl_budget)?
+                    {
+                        return Ok(Some(equality::reflexivity(u, alpha, left)));
+                    }
+                } else if let Some((u, alpha, left, beta, right)) =
+                    equality::heterogeneous_target(&target)
+                    && (self.rewrite_same(&alpha, &beta)?
+                        || self.proof_types_match_with_budget(&alpha, &beta, refl_budget)?)
+                    && (self.rewrite_same(&left, &right)?
+                        || self.proof_types_match_with_budget(&left, &right, refl_budget)?)
+                {
+                    return Ok(Some([alpha, left].into_iter().fold(
+                        Expr::const_(Name::from_components(["HEq", "refl"]), vec![u]),
+                        Expr::app,
+                    )));
+                }
+            }
+        } else if let Some((u, alpha, left, right)) = target_eq.clone() {
+            let (lhead, _) = operators::spine(&left);
+            let (rhead, _) = operators::spine(&right);
+            if self.rewrite_same(&left, &right)?
+                || (!self.distinct_nonprop_projection_heads(&lhead, &rhead)
+                    && self.proof_types_match_with_budget(&left, &right, budget)?)
+            {
                 return Ok(Some(equality::reflexivity(u, alpha, left)));
             }
         } else if let Some((u, alpha, left, beta, right)) = equality::heterogeneous_target(&target)
-            && self.proof_types_match_with_budget(&alpha, &beta, budget)?
-            && self.proof_types_match_with_budget(&left, &right, budget)?
+            && (self.rewrite_same(&alpha, &beta)?
+                || self.proof_types_match_with_budget(&alpha, &beta, budget)?)
+            && (self.rewrite_same(&left, &right)?
+                || self.proof_types_match_with_budget(&left, &right, budget)?)
         {
             return Ok(Some([alpha, left].into_iter().fold(
                 Expr::const_(Name::from_components(["HEq", "refl"]), vec![u]),
                 Expr::app,
             )));
         }
+        let target_is_eq = target_eq.is_some();
+        let target_is_heq = equality::heterogeneous_target(&target).is_some();
+        let target_eq_heads = target_eq.as_ref().map(|(_, _, left, right)| {
+            (
+                operators::spine(left).0.clone(),
+                operators::spine(right).0.clone(),
+            )
+        });
         for local in goal.lctx.decls().iter().rev() {
             self.tick()?;
-            if !self.is_matrix_hypothesis(local)
-                && self.proof_types_match_with_budget(&local.type_, &target, budget)?
-            {
+            if self.is_matrix_hypothesis(local) {
+                continue;
+            }
+            if target_is_eq || target_is_heq {
+                let mut ltype = &local.type_;
+                while let ExprNode::MData { expr, .. } = ltype.node() {
+                    ltype = expr;
+                }
+                if matches!(
+                    ltype.node(),
+                    ExprNode::ForallE { .. } | ExprNode::Sort { .. }
+                ) {
+                    continue;
+                }
+                let (lhead, largs) = operators::spine(ltype);
+                if let ExprNode::Const { name, .. } = lhead.node()
+                    && matches!(self.txn.env.find(name), Some(ConstantInfo::Induct(_)))
+                {
+                    if target_is_eq && *name != Name::from_components(["Eq"]) {
+                        continue;
+                    }
+                    if target_is_heq && *name != Name::from_components(["HEq"]) {
+                        continue;
+                    }
+                    if let Some(ref target_carrier) = target_eq_carrier
+                        && let Some(local_alpha) = largs.first()
+                    {
+                        let (la_head, _) = operators::spine(local_alpha);
+                        if let ExprNode::Const { name: la_name, .. } = la_head.node()
+                            && matches!(self.txn.env.find(la_name), Some(ConstantInfo::Induct(_)))
+                            && la_name != target_carrier
+                        {
+                            continue;
+                        }
+                    }
+                    if target_is_eq && largs.len() == 3 {
+                        if transparency == UnificationTransparency::Abbreviations
+                            && let Some((ref tl_head, ref tr_head)) = target_eq_heads
+                        {
+                            let (ll_head, _) = operators::spine(&largs[1]);
+                            let (lr_head, _) = operators::spine(&largs[2]);
+                            if self.distinct_nonprop_projection_heads(&ll_head, tl_head)
+                                || self.distinct_nonprop_projection_heads(&lr_head, tr_head)
+                            {
+                                continue;
+                            }
+                        } else if let Some((ref tl_nf, ref tr_nf)) = target_nat_whnf {
+                            let lr_nf =
+                                self.whnf_with_transparency(&largs[2], transparency, true)?;
+                            if Self::distinct_stuck_nat_binop_heads(&lr_nf, tr_nf) {
+                                continue;
+                            }
+                            let ll_nf =
+                                self.whnf_with_transparency(&largs[1], transparency, true)?;
+                            if Self::distinct_stuck_nat_binop_heads(&ll_nf, tl_nf) {
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            if self.proof_types_match_with_budget(&local.type_, &target, budget)? {
                 return Ok(Some(Expr::fvar(local.id.clone())));
             }
         }
@@ -280,8 +413,8 @@ impl Context {
             };
         let before = Box::new(self.clone());
         let (mut value, children) = match self.congruence_application(&left, &right)? {
-            Some(result) => result,
-            None => {
+            AppCongr::Matched(value, children) => (value, children),
+            AppCongr::NeedsDependent => {
                 restore(self, &before);
                 let Some((value, children)) =
                     self.congruence_dependent_application(&left, &right)?
@@ -307,6 +440,19 @@ impl Context {
                     )
                 };
                 return Ok(Some((value, children)));
+            }
+            AppCongr::Inapplicable => {
+                restore(self, &before);
+                return if heterogeneous {
+                    Ok(None)
+                } else {
+                    self.congruence_implication(&Equation {
+                        level: u,
+                        domain: alpha,
+                        left,
+                        right,
+                    })
+                };
             }
         };
         if heterogeneous {
@@ -450,6 +596,67 @@ impl Context {
                 .is_none()
         {
             return Ok(vec![false; arity]);
+        }
+        // Fast pre-scan: `ParamKind::SubsingletonInst` is only ever assigned to
+        // a non-`Default` binder whose telescope head reduces to `Decidable`.
+        // When `head_type` already exposes `arity` explicit `ForallE` binders
+        // and every non-`Default` binder's syntactic telescope head is a
+        // non-`Decidable` rigid constant or sort, no parameter can be a
+        // `Decidable` instance.
+        {
+            let decidable_name = Name::from_components(["Decidable"]);
+            let mut cursor = head_type;
+            let mut maybe_has_decidable = false;
+            for _ in 0..arity {
+                while let ExprNode::MData { expr, .. } = cursor.node() {
+                    cursor = expr;
+                }
+                let ExprNode::ForallE {
+                    binder_type,
+                    body,
+                    binder_info,
+                    ..
+                } = cursor.node()
+                else {
+                    maybe_has_decidable = true;
+                    break;
+                };
+                if !matches!(binder_info, BinderInfo::Default) {
+                    let mut inner = binder_type;
+                    loop {
+                        while let ExprNode::MData { expr, .. } = inner.node() {
+                            inner = expr;
+                        }
+                        match inner.node() {
+                            ExprNode::ForallE { body, .. } => inner = body,
+                            ExprNode::App { f, .. } => inner = f,
+                            _ => break,
+                        }
+                    }
+                    let cannot_be_decidable = match inner.node() {
+                        ExprNode::Sort { .. } => true,
+                        ExprNode::Const { name, .. } if *name != decidable_name => matches!(
+                            self.txn.env.find(name),
+                            Some(
+                                ConstantInfo::Induct(_)
+                                    | ConstantInfo::Ctor(_)
+                                    | ConstantInfo::Axiom(_)
+                                    | ConstantInfo::Quot(_)
+                                    | ConstantInfo::Opaque(_)
+                            )
+                        ),
+                        _ => false,
+                    };
+                    if !cannot_be_decidable {
+                        maybe_has_decidable = true;
+                        break;
+                    }
+                }
+                cursor = body;
+            }
+            if !maybe_has_decidable {
+                return Ok(vec![false; arity]);
+            }
         }
         #[derive(Clone, Copy)]
         enum ParamKind {
@@ -596,28 +803,200 @@ impl Context {
         )
     }
 
+    fn distinct_nonprop_projection_heads(&self, left: &Expr, right: &Expr) -> bool {
+        let (ExprNode::Const { name: n1, .. }, ExprNode::Const { name: n2, .. }) =
+            (left.node(), right.node())
+        else {
+            return false;
+        };
+        if n1 == n2 {
+            return false;
+        }
+        let proj_sig = |name: &Name| -> Option<(usize, Name, u64)> {
+            let ConstantInfo::Defn(defn) = self.txn.env.find(name)? else {
+                return None;
+            };
+            let mut val = &defn.value;
+            let mut lam_depth = 0usize;
+            while let ExprNode::Lam { body, .. } = val.node() {
+                lam_depth += 1;
+                val = body;
+            }
+            let ExprNode::Proj {
+                struct_name,
+                idx,
+                expr,
+            } = val.node()
+            else {
+                return None;
+            };
+            if !matches!(expr.node(), ExprNode::BVar { idx: 0 }) {
+                return None;
+            }
+            if !matches!(
+                self.txn.env.find(struct_name),
+                Some(ConstantInfo::Induct(_))
+            ) {
+                return None;
+            }
+            // Ensure the projected field is not a proof (which could be
+            // equated by proof irrelevance): check that after `lam_depth`
+            // binders the result type is a function type whose codomain is
+            // a non-Prop type parameter or sort (e.g. `HAdd.hAdd`/`HSub.hSub`).
+            let mut ty = &defn.base.type_;
+            let mut non_prop_type_param_depths = Vec::new();
+            for depth in 0..lam_depth {
+                let ExprNode::ForallE {
+                    binder_type, body, ..
+                } = ty.node()
+                else {
+                    return None;
+                };
+                // Unwrap `outParam` / `semiOutParam` / `optParam` wrappers
+                // around type parameters (e.g. `HAdd.{u,v,w} {α : Type u} {β : Type v} {γ : outParam (Type w)}`).
+                let mut bt = binder_type.clone();
+                loop {
+                    while let ExprNode::MData { expr, .. } = bt.node() {
+                        bt = expr.clone();
+                    }
+                    let (bhead, bargs) = operators::spine(&bt);
+                    if let ExprNode::Const { name: bname, .. } = bhead.node()
+                        && (*bname == Name::from_components(["outParam"])
+                            || *bname == Name::from_components(["semiOutParam"]))
+                        && bargs.len() == 1
+                    {
+                        bt = bargs[0].clone();
+                    } else if let ExprNode::Const { name: bname, .. } = bhead.node()
+                        && *bname == Name::from_components(["optParam"])
+                        && bargs.len() == 2
+                    {
+                        bt = bargs[0].clone();
+                    } else {
+                        break;
+                    }
+                }
+                if matches!(
+                    bt.node(),
+                    ExprNode::Sort { level } if level.is_never_zero()
+                ) {
+                    non_prop_type_param_depths.push(depth);
+                }
+                ty = body;
+            }
+            let mut result_depth = lam_depth;
+            while let ExprNode::ForallE { body, .. } = ty.node() {
+                result_depth += 1;
+                ty = body;
+            }
+            let guaranteed_non_prop = match ty.node() {
+                ExprNode::Sort { .. } => true,
+                ExprNode::BVar { idx } => {
+                    let binder_pos = result_depth.checked_sub(1 + *idx as usize);
+                    binder_pos.is_some_and(|pos| non_prop_type_param_depths.contains(&pos))
+                }
+                _ => false,
+            };
+            guaranteed_non_prop.then(|| (lam_depth, struct_name.clone(), *idx))
+        };
+        let (Some((d1, s1, i1)), Some((d2, s2, i2))) = (proj_sig(n1), proj_sig(n2)) else {
+            return false;
+        };
+        d1 == d2 && (s1 != s2 || i1 != i2)
+    }
+
+    /// Sound fast-reject for two `Default`-WHNF'd `Nat` terms whose stuck heads
+    /// cannot be K1-definitionally equal: `Nat.sub` (`Nat.rec` with `Nat.pred`
+    /// minor), `Nat.div`/`Nat.mod` (`WellFounded.fix`), `Nat.add`/`Nat.mul`
+    /// (`Nat.rec` with `Nat.succ`/`Nat.add` minors), and `0` vs `Nat.succ`.
+    /// Note that `Nat.add` and `Nat.mul` are intentionally NOT separated here
+    /// because `Nat.add 0 n` and `Nat.mul 1 n` reduce to `Nat.rec 0 (λ _ ih => Nat.succ ih) n`.
+    fn distinct_stuck_nat_binop_heads(left: &Expr, right: &Expr) -> bool {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum NatWhnfHead {
+            Zero,
+            Succ,
+            AddOrMul,
+            Sub,
+            Div,
+            Mod,
+        }
+        let classify = |mut expr: &Expr| -> Option<NatWhnfHead> {
+            while let ExprNode::MData { expr: inner, .. } = expr.node() {
+                expr = inner;
+            }
+            match expr.node() {
+                ExprNode::Lit {
+                    literal: Literal::Nat(n),
+                } => Some(if n.limbs_le().is_empty() {
+                    NatWhnfHead::Zero
+                } else {
+                    NatWhnfHead::Succ
+                }),
+                _ => {
+                    let (head, args) = operators::spine(expr);
+                    let ExprNode::Const { name, .. } = head.node() else {
+                        return None;
+                    };
+                    if *name == Name::from_components(["Nat", "zero"]) && args.is_empty() {
+                        Some(NatWhnfHead::Zero)
+                    } else if *name == Name::from_components(["Nat", "succ"]) && args.len() == 1 {
+                        Some(NatWhnfHead::Succ)
+                    } else if (*name == Name::from_components(["Nat", "add"])
+                        || *name == Name::from_components(["Nat", "mul"]))
+                        && args.len() == 2
+                    {
+                        Some(NatWhnfHead::AddOrMul)
+                    } else if *name == Name::from_components(["Nat", "sub"]) && args.len() == 2 {
+                        Some(NatWhnfHead::Sub)
+                    } else if *name == Name::from_components(["Nat", "div"]) && args.len() == 2 {
+                        Some(NatWhnfHead::Div)
+                    } else if *name == Name::from_components(["Nat", "mod"]) && args.len() == 2 {
+                        Some(NatWhnfHead::Mod)
+                    } else {
+                        None
+                    }
+                }
+            }
+        };
+        let (Some(h1), Some(h2)) = (classify(left), classify(right)) else {
+            return false;
+        };
+        if h1 == h2 {
+            return false;
+        }
+        use NatWhnfHead::{Div, Mod, Sub, Succ, Zero};
+        matches!(
+            (h1, h2),
+            (Zero, Succ) | (Succ, Zero) | (Sub | Div | Mod, _) | (_, Sub | Div | Mod)
+        )
+    }
+
     fn congruence_application(
         &mut self,
         left: &Expr,
         right: &Expr,
-    ) -> Result<Option<(Expr, Vec<ProofGoal>)>, NatDefinitionElabError> {
+    ) -> Result<AppCongr, NatDefinitionElabError> {
         let (mut left, left_args) = self.congruence_spine(left)?;
         let (mut right, right_args) = self.congruence_spine(right)?;
         if left_args.is_empty() || left_args.len() != right_args.len() {
-            return Ok(None);
+            return Ok(AppCongr::Inapplicable);
         }
+        if self.distinct_nonprop_projection_heads(&left, &right) {
+            return Ok(AppCongr::Inapplicable);
+        }
+        let mut abbrev_budget = UnificationBudget::new(self.kernel);
+        abbrev_budget.transparency = UnificationTransparency::Abbreviations;
         let mut budget = UnificationBudget::new(self.kernel);
         budget.transparency = UnificationTransparency::Default;
-        if !self.proof_types_match_with_budget(&left, &right, budget)? {
-            return Ok(None);
+        if left != right && !self.proof_types_match_with_budget(&left, &right, budget)? {
+            return Ok(AppCongr::Inapplicable);
         }
         let mut type_ = self
             .known_type(&left)?
             .ok_or_else(|| failure(SourceInferenceError::ExpectedType))?;
         let subsingleton_mask =
             self.congruence_subsingleton_decidable_mask(&type_, left_args.len())?;
-        let mut level = self.congruence_sort(&type_)?;
-        let mut value = equality::reflexivity(level.clone(), type_.clone(), left.clone());
+        let mut value: Option<(Level, Expr)> = None;
         let mut children = Vec::new();
         for ((a, b), is_subsingleton_inst) in
             left_args.into_iter().zip(right_args).zip(subsingleton_mask)
@@ -630,38 +1009,71 @@ impl Context {
                 ..
             } = function_type.node()
             else {
-                return Ok(None);
+                return Ok(AppCongr::Inapplicable);
             };
-            let same = self.proof_types_match_with_budget(&a, &b, budget)?;
+            // Mirror Lean 4's `MVarId.congrN`: only run `Default` transparency
+            // defeq here when the parameter is dependent (so we know whether to
+            // stay homogeneous vs switch to dependent congruence). Non-dependent
+            // arguments check syntactic equality / `Abbreviations` here and let
+            // `congruence_frontier` run `Default` closure only at leaves.
+            let same = if a == b {
+                true
+            } else if body.has_loose_bvars() {
+                self.proof_types_match_with_budget(&a, &b, budget)?
+            } else {
+                let (a_head, _) = operators::spine(&a);
+                let (b_head, _) = operators::spine(&b);
+                !self.distinct_nonprop_projection_heads(&a_head, &b_head)
+                    && self.proof_types_match_with_budget(&a, &b, abbrev_budget)?
+            };
             // Varying a dependent argument requires heterogeneous transport of
             // later arguments/results. Never manufacture an Eq at unequal types.
             if !same && body.has_loose_bvars() {
-                return Ok(None);
+                return Ok(AppCongr::NeedsDependent);
             }
             let range = self.substitute(body, &a)?;
-            let range_level = self.congruence_sort(&range)?;
             let next_left = Expr::app(left.clone(), a.clone());
-            let function_equation = Equation {
-                level,
-                domain: type_.clone(),
-                left,
-                right: right.clone(),
-            };
-            let minor =
-                equality::reflexivity(range_level.clone(), range.clone(), next_left.clone());
-            value = self.congruence_transport(
-                &function_equation,
-                value,
-                |f| {
-                    equality::equation(
+            if same && value.is_none() {
+                left = next_left;
+                right = Expr::app(right, b);
+                type_ = range;
+                continue;
+            }
+            let range_level = self.congruence_sort(&range)?;
+            let mut next_value = match value {
+                Some((level, prev_value)) => {
+                    let function_equation = Equation {
+                        level,
+                        domain: type_.clone(),
+                        left,
+                        right: right.clone(),
+                    };
+                    let minor = equality::reflexivity(
                         range_level.clone(),
                         range.clone(),
                         next_left.clone(),
-                        Expr::app(f, a.clone()),
-                    )
-                },
-                minor,
-            )?;
+                    );
+                    self.congruence_transport(
+                        &function_equation,
+                        prev_value,
+                        |f| {
+                            equality::equation(
+                                range_level.clone(),
+                                range.clone(),
+                                next_left.clone(),
+                                Expr::app(f, a.clone()),
+                            )
+                        },
+                        minor,
+                    )?
+                }
+                None => {
+                    // All preceding arguments (and the head) are definitionally
+                    // equal, so `left a ≡ right a` and `Eq.refl (left a)` is
+                    // already a proof of `next_left = right a`.
+                    equality::reflexivity(range_level.clone(), range.clone(), next_left.clone())
+                }
+            };
             if !same {
                 let domain_level = self.congruence_sort(domain)?;
                 let equation = Equation {
@@ -686,7 +1098,7 @@ impl Context {
                     children.push(child);
                     witness
                 };
-                value = self.congruence_transport(
+                next_value = self.congruence_transport(
                     &equation,
                     witness,
                     |argument| {
@@ -697,14 +1109,21 @@ impl Context {
                             Expr::app(right.clone(), argument),
                         )
                     },
-                    value,
+                    next_value,
                 )?;
             }
             left = next_left;
             right = Expr::app(right, b);
             type_ = range;
-            level = range_level;
+            value = Some((range_level, next_value));
         }
-        Ok(Some((value, children)))
+        let value = match value {
+            Some((_, value)) => value,
+            None => {
+                let level = self.congruence_sort(&type_)?;
+                equality::reflexivity(level, type_, left)
+            }
+        };
+        Ok(AppCongr::Matched(value, children))
     }
 }

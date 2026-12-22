@@ -382,15 +382,72 @@ pub(crate) fn validate_capture(
 /// Append completely compiled rows as one transaction. Neither a failed
 /// compilation nor an encoding/validation cutoff publishes a partial batch.
 pub fn register(env: &Environment, rows: &[GrindPattern]) -> Result<Environment, Error> {
-    read(env)?;
+    Activation::default().register(env, rows)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ReadBudget {
+    remaining: usize,
+    bytes: usize,
+}
+
+impl Default for ReadBudget {
+    fn default() -> Self {
+        Self {
+            remaining: MAX_STEPS,
+            bytes: 0,
+        }
+    }
+}
+
+/// During import only unrelated journals may change between batches. Keep the
+/// cost of validating the serialized prefix, including its visible second pass.
+/// The exact persistent state also fixes which payloads use hidden declarations.
+#[derive(Debug, Default)]
+pub(crate) struct Activation(Option<(Environment, ReadBudget)>);
+
+impl Activation {
+    fn prefix(&self, env: &Environment, name: &Name) -> Option<ReadBudget> {
+        let (prior, budget) = self.0.as_ref()?;
+        (prior.has_same_declarations(env)
+            && prior.has_same_metadata_validation(env)
+            && std::ptr::eq(prior.extension(name)?, env.extension(name)?))
+        .then_some(*budget)
+    }
+
+    pub(crate) fn register(
+        &mut self,
+        env: &Environment,
+        rows: &[GrindPattern],
+    ) -> Result<Environment, Error> {
+        let name = journal_name();
+        let mut budget = match self.prefix(env, &name) {
+            Some(budget) => budget,
+            None => {
+                let mut budget = ReadBudget::default();
+                read_entries(env, 0, &mut budget, |_| {})?;
+                budget
+            }
+        };
+        let previous = env.extension(&name).map_or(0, |extension| extension.len());
+        let next = append(env, rows, previous, budget.bytes)?;
+        // Only push_extension_entry can extend this prefix. Decode the actual
+        // new payloads: sharing in the input expressions need not survive encoding.
+        read_entries(&next, previous, &mut budget, |_| {})?;
+        self.0 = Some((next.clone(), budget));
+        Ok(next)
+    }
+}
+
+fn append(
+    env: &Environment,
+    rows: &[GrindPattern],
+    previous: usize,
+    mut total: usize,
+) -> Result<Environment, Error> {
     let name = journal_name();
-    let previous = env.extension(&name).map_or(0, |extension| extension.len());
     if rows.len() > MAX_ROWS.saturating_sub(previous) {
         return Err(Error::Limit);
-    }
-    let mut total = 0usize;
-    for (entry, _) in env.metadata_validation_entries(&name) {
-        total = total.checked_add(entry.payload.len()).ok_or(Error::Limit)?;
     }
     let mut payloads = Vec::new();
     let mut remaining = MAX_STEPS;
@@ -417,9 +474,6 @@ pub fn register(env: &Environment, rows: &[GrindPattern]) -> Result<Environment,
             .push_extension_entry(&name, payload)
             .map_err(|_| Error::Malformed)?;
     }
-    // Validate the exact serialized, cumulative result before publication. A
-    // fresh append budget cannot authorize a journal the reader must refuse.
-    read(&next)?;
     Ok(next)
 }
 
@@ -427,9 +481,20 @@ pub fn register(env: &Environment, rows: &[GrindPattern]) -> Result<Environment,
 /// omits targets that are themselves hidden, but cannot silently discard a
 /// visible theorem's pattern just because one of its symbols is unavailable.
 pub fn read(env: &Environment) -> Result<Vec<GrindPattern>, Error> {
+    let mut rows = Vec::new();
+    read_entries(env, 0, &mut ReadBudget::default(), |row| rows.push(row))?;
+    Ok(rows)
+}
+
+fn read_entries(
+    env: &Environment,
+    start: usize,
+    budget: &mut ReadBudget,
+    mut visible: impl FnMut(GrindPattern),
+) -> Result<(), Error> {
     let name = journal_name();
     let Some(extension) = env.extension(&name) else {
-        return Ok(Vec::new());
+        return Ok(());
     };
     if extension.descriptor != descriptor() {
         return Err(Error::Malformed);
@@ -437,20 +502,20 @@ pub fn read(env: &Environment) -> Result<Vec<GrindPattern>, Error> {
     if extension.len() > MAX_ROWS {
         return Err(Error::Limit);
     }
-    let mut remaining = MAX_STEPS;
-    let mut total = 0usize;
-    let mut rows = Vec::new();
-    for (entry, validation) in env.metadata_validation_entries(&name) {
-        total = total.checked_add(entry.payload.len()).ok_or(Error::Limit)?;
-        if total > MAX_JOURNAL_BYTES {
+    for (entry, validation) in env.metadata_validation_entries(&name).skip(start) {
+        budget.bytes = budget
+            .bytes
+            .checked_add(entry.payload.len())
+            .ok_or(Error::Limit)?;
+        if budget.bytes > MAX_JOURNAL_BYTES {
             return Err(Error::Limit);
         }
         let row = codec::decode(&entry.payload)?;
-        validate_with(validation, &row, &mut remaining)?;
+        validate_with(validation, &row, &mut budget.remaining)?;
         if env.contains(&row.declaration) {
-            validate_with(env, &row, &mut remaining)?;
-            rows.push(row);
+            validate_with(env, &row, &mut budget.remaining)?;
+            visible(row);
         }
     }
-    Ok(rows)
+    Ok(())
 }

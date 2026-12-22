@@ -19,7 +19,7 @@ pub(super) enum MatcherHeadStep {
 }
 
 /// `canUnfoldAtMatcher`'s additions to the ambient transparency (WHNF.lean:498-519).
-fn can_unfold_at_matcher(name: &Name) -> bool {
+pub(crate) fn can_unfold_at_matcher(name: &Name) -> bool {
     matches!(
         name.to_display_string().as_str(),
         "OfNat.ofNat"

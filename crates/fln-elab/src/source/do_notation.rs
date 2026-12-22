@@ -724,6 +724,13 @@ impl Context {
                 vec![parts.remove(0), config, declaration, atom(";"), body],
             ));
         }
+        // `let rec d` followed by the rest of the block is the term `let rec d; rest`
+        // (`elabDoLetRec`, vendored `Lean/Elab/BuiltinDo/Let.lean:216-225`).
+        if element.kind() == Some(&parser_kind(&["Term", "doLetRec"])) {
+            let mut parts = node(element, "doLetRec", 2)?;
+            parts.extend([atom(";"), body]);
+            return Ok(Syntax::node(parser_kind(&["Term", "letrec"]), parts));
+        }
         // `have d` followed by the rest of the block is the term `have d; rest`
         // (`doHave := "have" letConfig letDecl`).
         if element.kind() == Some(&parser_kind(&["Term", "doHave"])) {

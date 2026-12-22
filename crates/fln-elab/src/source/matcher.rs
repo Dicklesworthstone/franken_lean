@@ -1140,7 +1140,7 @@ impl Context {
         // In module mode, a public definition cannot reuse a private matcher
         // (`Match.lean:1101-1107`). Outside module mode, private matchers are
         // visible in the same file, so `pv.match_1` can be shared by later defs.
-        let shared = journal::read(&self.txn.env)?.into_iter().find(|row| {
+        let shared = journal::read_local(&self.txn.env)?.into_iter().find(|row| {
             row.key == key
                 && row.compile == compile
                 && !(self.source_scope.private_module.is_some()
@@ -2831,7 +2831,7 @@ impl Context {
         // `.olean`-imported combinators from `Init` or upstream dependencies.
         let imported_sentinel = journal::imported_key();
         let mut local_sparse_candidates: Vec<Name> = Vec::new();
-        for row in journal::read(&self.txn.env)? {
+        for row in journal::read_local(&self.txn.env)? {
             if row.key == imported_sentinel {
                 continue;
             }

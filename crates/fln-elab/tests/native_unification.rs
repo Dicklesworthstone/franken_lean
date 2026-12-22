@@ -1593,17 +1593,115 @@ fn symbolic_nat_smart_unfolding_respects_reductions_but_closed_arithmetic_is_ind
     assert_semantics_unchanged(&txn, &before);
 }
 
+/// `term` rebuilt node by node: equal, but sharing no node with it. Nodes it shares within
+/// itself stay shared.
+fn reallocated(term: &Expr, copies: &mut std::collections::HashMap<*const ExprNode, Expr>) -> Expr {
+    let key = std::ptr::from_ref(term.node());
+    if let Some(copy) = copies.get(&key) {
+        return copy.clone();
+    }
+    let mut again = |term: &Expr| reallocated(term, copies);
+    let copy = match term.node() {
+        ExprNode::BVar { idx } => bvar(*idx),
+        ExprNode::FVar { id } => Expr::fvar(id.clone()),
+        ExprNode::MVar { id } => Expr::mvar(id.clone()),
+        ExprNode::Sort { level } => Expr::sort(level.clone()),
+        ExprNode::Const { name, levels } => Expr::const_(name.clone(), levels.clone()),
+        ExprNode::App { f, a } => Expr::app(again(f), again(a)),
+        ExprNode::Lam {
+            binder_name,
+            binder_type,
+            body,
+            binder_info,
+        } => Expr::lam(
+            binder_name.clone(),
+            again(binder_type),
+            again(body),
+            *binder_info,
+        ),
+        ExprNode::ForallE {
+            binder_name,
+            binder_type,
+            body,
+            binder_info,
+        } => Expr::forall_e(
+            binder_name.clone(),
+            again(binder_type),
+            again(body),
+            *binder_info,
+        ),
+        ExprNode::LetE {
+            decl_name,
+            type_,
+            value,
+            body,
+            non_dep,
+        } => Expr::let_e(
+            decl_name.clone(),
+            again(type_),
+            again(value),
+            again(body),
+            *non_dep,
+        ),
+        ExprNode::Lit { literal } => Expr::lit(literal.clone()),
+        ExprNode::MData { data, expr } => Expr::mdata(data.clone(), again(expr)),
+        ExprNode::Proj {
+            struct_name,
+            idx,
+            expr,
+        } => Expr::proj(struct_name.clone(), *idx, again(expr)),
+    };
+    copies.insert(key, copy.clone());
+    copy
+}
+
+/// `Nat.sub`'s pinned closure as an import supplies it: equal to the model the unifier compares
+/// against, allocated apart from it. The seed hands every caller the same process-wide
+/// allocation, which the comparison recognizes by address without walking a term: the first
+/// `x - 0 =?= x` then costs 130 steps where this one costs 1,087.
+fn imported_subtraction_model() -> Vec<fln_kernel::Declaration> {
+    use fln_kernel::Declaration;
+    let seed = fln_elab::seed::imported_nat_intrinsic_model_declarations(&Name::from_components([
+        "Nat", "sub",
+    ]))
+    .expect("the pinned subtraction model exists");
+    let mut copies = std::collections::HashMap::new();
+    let mut again = |term: &mut Expr| *term = reallocated(term, &mut copies);
+    // `seed` outlives the copies, so no address in `copies` is ever reused.
+    let mut declarations = seed.clone();
+    for declaration in &mut declarations {
+        match declaration {
+            Declaration::Defn(definition) => {
+                again(&mut definition.base.type_);
+                again(&mut definition.value);
+            }
+            Declaration::Inductive(block) => {
+                for type_ in &mut block.types {
+                    again(&mut type_.base.type_);
+                }
+                for constructor in &mut block.ctors {
+                    again(&mut constructor.base.type_);
+                }
+                for recursor in &mut block.recursors {
+                    again(&mut recursor.base.type_);
+                    for rule in &mut recursor.rules {
+                        again(&mut rule.rhs);
+                    }
+                }
+            }
+            other => panic!("the subtraction model gained a declaration kind: {other:?}"),
+        }
+    }
+    assert_eq!(declarations, seed);
+    declarations
+}
+
 #[test]
 fn symbolic_nat_subtraction_uses_smart_delta_and_keeps_neutral_conversions() {
     // The small arithmetic seed intentionally gives sub/pred axiom headers.
     // Symbolic delta needs their actual logical bodies and helper closure.
     let mut base = ElabTxn::new(fln_env::environment::Environment::new(), KVMap::new(), 17);
-    for declaration in
-        fln_elab::seed::imported_nat_intrinsic_model_declarations(&Name::from_components([
-            "Nat", "sub",
-        ]))
-        .expect("the pinned subtraction model exists")
-    {
+    for declaration in imported_subtraction_model() {
         publish_in(&mut base, declaration);
     }
     let x = local(&mut base, "symbolicSubtractionBase", nat());
@@ -1705,12 +1803,7 @@ fn symbolic_nat_subtraction_uses_smart_delta_and_keeps_neutral_conversions() {
 #[test]
 fn symbolic_nat_subtraction_reuses_only_a_completed_model_check() {
     let mut base = ElabTxn::new(fln_env::environment::Environment::new(), KVMap::new(), 17);
-    for declaration in
-        fln_elab::seed::imported_nat_intrinsic_model_declarations(&Name::from_components([
-            "Nat", "sub",
-        ]))
-        .expect("the pinned subtraction model exists")
-    {
+    for declaration in imported_subtraction_model() {
         publish_in(&mut base, declaration);
     }
     let x = local(&mut base, "cachedSubtractionBase", nat());

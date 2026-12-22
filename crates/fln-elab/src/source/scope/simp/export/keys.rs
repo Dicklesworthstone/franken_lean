@@ -43,7 +43,7 @@ struct Indexer<'a> {
     telescope: HashSet<FVarId>,
     meter: &'a mut Meter,
     reducibility: Option<Arc<ReducibilityTable>>,
-    registry: Option<InstanceRegistry>,
+    registry: Option<Arc<InstanceRegistry>>,
     next_local: u64,
 }
 
@@ -308,7 +308,7 @@ impl<'a> Indexer<'a> {
     fn class(&mut self, name: &Name) -> Result<bool, SimpSetError> {
         self.meter.work(1)?;
         if self.registry.is_none() {
-            self.registry = Some(InstanceRegistry::read(self.env).map_err(registry_error)?);
+            self.registry = Some(InstanceRegistry::read_arc(self.env).map_err(registry_error)?);
         }
         Ok(self
             .registry

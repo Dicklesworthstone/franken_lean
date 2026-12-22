@@ -278,7 +278,7 @@ pub(super) fn elaborate_record_scoped(
     budget: RecordBudget,
     scope: &SourceScope,
 ) -> Result<SourceRecord, NatDefinitionElabError> {
-    elaborate_record_in_world(syntax, environment, None, kernel, budget, scope)
+    elaborate_record_in_world(syntax, environment, None, kernel, budget, scope, None)
 }
 
 /// Elaborate a modern exported record using only public declarations. The
@@ -297,16 +297,17 @@ pub fn elaborate_record_with_private_names(
             expected: "a public record in a module file",
         });
     }
-    elaborate_record_in_world(syntax, public, Some(private), kernel, budget, scope)
+    elaborate_record_in_world(syntax, public, Some(private), kernel, budget, scope, None)
 }
 
-fn elaborate_record_in_world(
+pub(super) fn elaborate_record_in_world(
     syntax: &Syntax,
     environment: &Environment,
     private_names: Option<&Environment>,
     kernel: Budget,
     budget: RecordBudget,
     scope: &SourceScope,
+    references: Option<&mut inspect::ReferenceCollector>,
 ) -> Result<SourceRecord, NatDefinitionElabError> {
     let root = expect_node(
         syntax,
@@ -363,6 +364,7 @@ fn elaborate_record_in_world(
     )?;
     let own = super::own_short_name(name);
     let mut context = Context::scoped(environment, kernel, &scope)?;
+    context.references = references.as_deref().cloned();
     context.auto_bound_private_names = private_names.cloned();
     if is_protected {
         context.check_protected_declaration_name(name)?;
@@ -1199,6 +1201,12 @@ fn elaborate_record_in_world(
     )?;
     context.publish_deprecated_uses()?;
     context.flush_simp_arg_lints();
+    if let Some(out) = references {
+        *out = context
+            .references
+            .take()
+            .expect("collecting record references");
+    }
     Ok(SourceRecord {
         name: name.clone(),
         is_class,

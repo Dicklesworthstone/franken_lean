@@ -47,18 +47,21 @@ pub mod lctx;
 pub mod macro_inline;
 pub mod match_pattern;
 pub mod messages;
+pub mod mirror_port;
 pub mod mvar;
 pub mod namespaces;
 pub mod native;
 pub mod never_extract;
 pub mod noncomputable;
 pub mod original_const_kinds;
+pub mod persistent_uf;
 pub mod perturbation;
 pub mod protected_names;
 pub mod records;
 pub mod reducibility;
 pub mod scheduler;
 pub mod seed;
+pub mod solver_ports;
 pub mod source;
 pub mod symm;
 pub mod tactic_macros;
@@ -112,6 +115,12 @@ pub enum NatDefinitionElabError {
         reason: &'static str,
     },
     UnknownAttribute(Name),
+    /// An attribute the pin refuses on this declaration, in the pin's words, with the start of
+    /// the attribute relative to the command.
+    InvalidAttribute {
+        message: String,
+        offset: Option<BytePos>,
+    },
     AnonymousDeclarationName,
     InvalidGeneratedEvaluationName,
     InvalidGeneratedCheckName,
@@ -130,6 +139,7 @@ impl std::fmt::Display for NatDefinitionElabError {
                 write!(formatter, "unexpected syntax; expected {expected}")
             }
             Self::InvalidModifier { reason } => formatter.write_str(reason),
+            Self::InvalidAttribute { message, .. } => formatter.write_str(message),
             Self::UnknownAttribute(name) => {
                 write!(
                     formatter,
@@ -198,6 +208,7 @@ impl NatDefinitionFrontendError {
             Self::Elaborate(NatDefinitionElabError::Inference(
                 source::SourceInferenceError::UnknownMemberConstantAt { offset, .. },
             )) => Some(*offset),
+            Self::Elaborate(NatDefinitionElabError::InvalidAttribute { offset, .. }) => *offset,
             Self::Elaborate(_) => None,
         }
     }
@@ -267,8 +278,57 @@ pub struct DefinitionCheck {
 }
 
 fn parser_kind(components: &[&str]) -> Name {
-    let mut name = Name::from_components(["Lean", "Parser"]);
-    for component in components {
+    use std::sync::LazyLock;
+
+    // These are immutable names, independent of grammar registration.
+    static PARSER: LazyLock<Name> = LazyLock::new(|| Name::from_components(["Lean", "Parser"]));
+    static TERM: LazyLock<Name> = LazyLock::new(|| Name::str(PARSER.clone(), "Term"));
+    static COMMAND: LazyLock<Name> = LazyLock::new(|| Name::str(PARSER.clone(), "Command"));
+    static TACTIC: LazyLock<Name> = LazyLock::new(|| Name::str(PARSER.clone(), "Tactic"));
+    static ATTR: LazyLock<Name> = LazyLock::new(|| Name::str(PARSER.clone(), "Attr"));
+    static LEVEL: LazyLock<Name> = LazyLock::new(|| Name::str(PARSER.clone(), "Level"));
+    static SYNTAX: LazyLock<Name> = LazyLock::new(|| Name::str(PARSER.clone(), "Syntax"));
+    static TERMINATION: LazyLock<Name> = LazyLock::new(|| Name::str(PARSER.clone(), "Termination"));
+
+    let (prefix, suffix) = match components {
+        ["Term", rest @ ..] => (&*TERM, rest),
+        ["Command", rest @ ..] => (&*COMMAND, rest),
+        ["Tactic", rest @ ..] => (&*TACTIC, rest),
+        ["Attr", rest @ ..] => (&*ATTR, rest),
+        ["Level", rest @ ..] => (&*LEVEL, rest),
+        ["Syntax", rest @ ..] => (&*SYNTAX, rest),
+        ["Termination", rest @ ..] => (&*TERMINATION, rest),
+        _ => (&*PARSER, components),
+    };
+    // Elaboration tests the same short labels many times per command.
+    // Keep at most 16 KiB of leaf text per thread. A hash selects one
+    // candidate only, never a match. TLS can be unavailable during teardown.
+    thread_local! {
+        static KINDS: std::cell::RefCell<[Option<Name>; 256]> =
+            const { std::cell::RefCell::new([const { None }; 256]) };
+    }
+    if components.len() == 2
+        && let [leaf] = suffix
+        && leaf.len() <= 64
+        && let Ok(Some(kind)) = KINDS.try_with(|table| {
+            let mut table = table.try_borrow_mut().ok()?;
+            let index = (prefix.hash() ^ fln_core::lean_hash::string_hash(leaf)) as u8;
+            let slot = &mut table[usize::from(index)];
+            if let Some(kind) = slot
+                && kind.parent_ref() == Some(prefix)
+                && kind.leaf_view() == fln_core::name::LeafView::Str(leaf)
+            {
+                return Some(kind.clone());
+            }
+            let kind = Name::str(prefix.clone(), *leaf);
+            *slot = Some(kind.clone());
+            Some(kind)
+        })
+    {
+        return kind;
+    }
+    let mut name = prefix.clone();
+    for component in suffix {
         name = Name::str(name, *component);
     }
     name
@@ -503,7 +563,9 @@ fn with_pin_unknown_name_wording(
     };
     // A reserved equation name (`f.eq_4` beyond `f`'s equations) resolves as a name at the
     // pin, so it is an unknown identifier even though `f` is a constant.
-    if source::equation_theorems::target(environment, &name).is_some() {
+    if source::equation_theorems::target(environment, &name).is_some()
+        || source::fun_ind_target(environment, &name).is_some()
+    {
         return NatDefinitionElabError::Inference(unknown(name));
     }
     let mut prefix = name.parent();
@@ -1630,6 +1692,60 @@ mod tests {
     use fln_kernel::council::{Council, CouncilOutcome, convene};
     use fln_kernel::verdict::RejectClass;
     use seed::bootstrap_nat_environment;
+
+    #[test]
+    fn parser_kind_collisions_preserve_namespace_and_spelling() {
+        // More distinct short leaves than slots, followed by revisits in
+        // reverse order. Include embedded separators and the byte cutoff.
+        let mut labels: Vec<_> = (0..512).map(|i| format!("a.{i}.λ")).collect();
+        labels.extend([String::new(), "α".repeat(32), "α".repeat(33)]);
+        for label in labels.iter().chain(labels.iter().rev()) {
+            for namespace in ["Term", "Command", "Tactic", "Term"] {
+                let exact = Name::from_components(["Lean", "Parser", namespace, label]);
+                for _ in 0..2 {
+                    let actual = parser_kind(&[namespace, label]);
+                    assert_eq!(actual, exact);
+                    assert_eq!(actual.hash(), exact.hash());
+                    assert_eq!(actual.quick_cmp(&exact), std::cmp::Ordering::Equal);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parser_kind_preserves_exact_string_components() {
+        let check = |components: &[&str]| {
+            let expected = Name::from_components(
+                ["Lean", "Parser"]
+                    .into_iter()
+                    .chain(components.iter().copied()),
+            );
+            let actual = parser_kind(components);
+            assert_eq!(actual, expected);
+            assert_eq!(actual.hash(), expected.hash());
+            assert_eq!(actual.cmp(&expected), std::cmp::Ordering::Equal);
+            assert_eq!(actual.quick_cmp(&expected), std::cmp::Ordering::Equal);
+        };
+        check(&[]);
+        for namespace in [
+            "Term",
+            "Command",
+            "Tactic",
+            "Attr",
+            "Level",
+            "Syntax",
+            "Termination",
+            "equal",
+            "",
+            "Term.app",
+        ] {
+            let dynamic = format!("{namespace}.λ");
+            check(&[namespace]);
+            check(&[namespace, &dynamic]);
+            check(&[namespace, "", "007", "α.β", "_hyg"]);
+        }
+        assert_ne!(parser_kind(&["Term.app"]), parser_kind(&["Term", "app"]));
+    }
 
     fn nat_environment() -> Environment {
         bootstrap_nat_environment(Budget::DEFAULT).expect("the small Nat fixture must publish")

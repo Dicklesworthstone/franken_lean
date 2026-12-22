@@ -40,7 +40,7 @@ pub(in crate::source::tactics::rewrite::simplify) fn exists_prop_app(
 }
 
 impl Context {
-    pub(super) fn simp_known_proposition(
+    pub(in crate::source::tactics::rewrite) fn simp_known_proposition(
         &mut self,
         expression: &Expr,
     ) -> Result<bool, NatDefinitionElabError> {

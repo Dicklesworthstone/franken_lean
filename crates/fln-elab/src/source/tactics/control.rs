@@ -1082,8 +1082,124 @@ impl Context {
 
 /// Native syntax for the expansions of the macro tactics this engine runs as written: atoms,
 /// root-anchored identifiers and tactic sequences, built once.
+/// The error `fail` or `fail "message"` stops with.
+pub(super) fn explicit_failure(
+    args: &[Syntax],
+) -> Result<NatDefinitionElabError, NatDefinitionElabError> {
+    let [keyword, message] = args else {
+        return Err(error(TacticError::MalformedScript));
+    };
+    expect_atom(keyword, "fail", "fail")?;
+    Ok(error(match expect_null_args(message, "failure message")? {
+        [] => TacticError::ExplicitFailure,
+        [message] => TacticError::FailedWith(crate::source::deprecated::string_literal(message)?),
+        _ => return Err(error(TacticError::MalformedScript)),
+    }))
+}
+
 pub(super) mod expansions {
     use super::*;
+
+    /// Parse a macro body from its Lean text, which may use only built-in syntax: `‹_›` is
+    /// written `(by assumption)`, what it stands for. The result carries no source positions, so
+    /// nothing in it can be read as a place in the user's file.
+    fn tactics(text: &str) -> Syntax {
+        fn unplaced(syntax: &Syntax) -> Syntax {
+            let info = fln_syntax::source::SourceInfo::None;
+            match syntax {
+                Syntax::Missing => Syntax::Missing,
+                Syntax::Node { kind, args, .. } => {
+                    Syntax::node(kind.clone(), args.iter().map(unplaced).collect())
+                }
+                Syntax::Atom { val, .. } => Syntax::atom(info, val.as_str()),
+                Syntax::Ident {
+                    val, preresolved, ..
+                } => Syntax::Ident {
+                    info,
+                    raw_val: fln_syntax::source::ByteSpan::default().into(),
+                    val: val.clone(),
+                    preresolved: preresolved.clone(),
+                },
+            }
+        }
+        fn body(syntax: &Syntax) -> Option<&Syntax> {
+            let Syntax::Node { kind, args, .. } = syntax else {
+                return None;
+            };
+            if kind == &parser_kind(&["Term", "byTactic"]) {
+                return args.get(1);
+            }
+            args.iter().find_map(body)
+        }
+        let source = format!("theorem expansion : True := by\n{text}");
+        let parsed = fln_parse::extensions::without_grammar(|| {
+            fln_parse::parse_definition(source.as_bytes())
+        })
+        .expect("a built-in tactic expansion parses");
+        unplaced(body(parsed.syntax()).expect("a built-in tactic expansion is a tactic block"))
+    }
+
+    /// `get_elem_tactic` (vendored src/Init/Tactics.lean).
+    pub(in crate::source) fn get_elem_tactic() -> &'static Syntax {
+        static EXPANSION: std::sync::OnceLock<Syntax> = std::sync::OnceLock::new();
+        EXPANSION.get_or_init(|| {
+            tactics(
+                r#"  first
+    | done
+    | assumption
+    | get_elem_tactic_extensible
+    | fail "failed to prove index is valid, possible solutions:
+  - Use `have`-expressions to prove the index is valid
+  - Use `a[i]!` notation instead, runtime check is performed, and 'Panic' error message is produced if index is not valid
+  - Use `a[i]?` notation instead, result is an `Option` type
+  - Use `a[i]'h` notation instead, where `h` is a proof that index is valid"
+"#,
+            )
+        })
+    }
+
+    /// Init's seven `macro_rules` for `get_elem_tactic_extensible`, the most recent first, as the
+    /// pin tries them: `Init/Data/Range/Polymorphic/GetElemTactic.lean`,
+    /// `Init/Data/Range/Polymorphic/Basic.lean`, `Init/Data/Range/Basic.lean`,
+    /// `Init/GetElem.lean`, then the three in `Init/Tactics.lean` (`trivial`, `simp +arith`,
+    /// `omega`). A lemma whose module is not imported fails its alternative, as the absence of
+    /// that module's rule does.
+    ///
+    /// `omega` comes first here. The most recent rule is `omega` after rewriting range
+    /// membership, `Vector.size` and slice sizes, so on a goal with none of those it is the proof
+    /// the pin finds, and the pin's own last rule is `omega` alone, so nothing more is accepted.
+    pub(in crate::source::tactics) fn get_elem_tactic_extensible() -> &'static Syntax {
+        static EXPANSION: std::sync::OnceLock<Syntax> = std::sync::OnceLock::new();
+        EXPANSION.get_or_init(|| {
+            tactics(
+                r#"  first
+    | omega
+    | try rw [_root_.Std.Rcc.mem_iff] at *
+      try rw [_root_.Std.Rco.mem_iff] at *
+      try rw [_root_.Std.Rci.mem_iff] at *
+      try rw [_root_.Std.Roc.mem_iff] at *
+      try rw [_root_.Std.Roo.mem_iff] at *
+      try rw [_root_.Std.Roi.mem_iff] at *
+      try rw [_root_.Std.Ric.mem_iff] at *
+      try rw [_root_.Std.Rio.mem_iff] at *
+      try rw [_root_.Std.Rii.mem_iff] at *
+      try dsimp +zetaDelta only [_root_.Vector.size] at *
+      try simp only [
+        _root_.Array.size_mkSlice_rco, _root_.Array.size_mkSlice_rcc, _root_.Array.size_mkSlice_rci,
+        _root_.Array.size_mkSlice_roo, _root_.Array.size_mkSlice_roc, _root_.Array.size_mkSlice_roi,
+        _root_.Array.size_mkSlice_rio, _root_.Array.size_mkSlice_ric, _root_.Array.size_mkSlice_rii]
+      omega
+    | apply _root_.Std.Rco.Internal.get_elem_helper_upper_open (by assumption) (by trivial)
+    | apply _root_.Std.Roo.Internal.get_elem_helper_upper_open (by assumption) (by trivial)
+    | apply _root_.Std.Rio.Internal.get_elem_helper_upper_open (by assumption) (by trivial)
+    | apply _root_.Membership.get_elem_helper; assumption; rfl
+    | (with_reducible apply _root_.Fin.val_lt_of_le); get_elem_tactic_extensible; done
+    | trivial
+    | simp +arith; done
+"#,
+            )
+        })
+    }
 
     fn null(args: Vec<Syntax>) -> Syntax {
         Syntax::node(Name::from_components(["null"]), args)
@@ -1153,6 +1269,83 @@ pub(super) mod expansions {
                 parser_kind(&["Tactic", "tacticTry_"]),
                 vec![atom("try"), sequence(vec![simp])],
             )])
+        })
+    }
+
+    /// `bv_omega` (`Init/Tactics.lean:1579`):
+    /// `(try simp only [bitvec_to_nat] at *) <;> omega`.
+    pub(in crate::source::tactics) fn bv_omega() -> &'static Syntax {
+        static EXPANSION: std::sync::OnceLock<Syntax> = std::sync::OnceLock::new();
+        EXPANSION.get_or_init(|| {
+            let bitvec_to_nat = Syntax::Ident {
+                info: fln_syntax::source::SourceInfo::None,
+                raw_val: fln_syntax::source::ByteSpan::default().into(),
+                val: Name::from_components(["bitvec_to_nat"]),
+                preresolved: Vec::new(),
+            };
+            let lemma = Syntax::node(
+                parser_kind(&["Tactic", "simpLemma"]),
+                vec![null(Vec::new()), null(Vec::new()), bitvec_to_nat],
+            );
+            let location = null(vec![Syntax::node(
+                parser_kind(&["Tactic", "location"]),
+                vec![
+                    atom("at"),
+                    Syntax::node(
+                        parser_kind(&["Tactic", "locationWildcard"]),
+                        vec![atom("*")],
+                    ),
+                ],
+            )]);
+            let simp = Syntax::node(
+                parser_kind(&["Tactic", "simp"]),
+                vec![
+                    atom("simp"),
+                    null(Vec::new()),
+                    null(Vec::new()),
+                    null(vec![atom("only")]),
+                    null(vec![atom("["), null(vec![lemma]), atom("]")]),
+                    location,
+                ],
+            );
+            let try_simp = Syntax::node(
+                parser_kind(&["Tactic", "tacticTry_"]),
+                vec![atom("try"), sequence(vec![simp])],
+            );
+            let omega = Syntax::node(
+                parser_kind(&["Tactic", "omega"]),
+                vec![atom("omega"), null(Vec::new())],
+            );
+            sequence(vec![Syntax::node(
+                parser_kind(&["Tactic", "tactic_<;>_"]),
+                vec![try_simp, atom("<;>"), omega],
+            )])
+        })
+    }
+
+    /// The `macro_rules` of `decreasing_trivial` (vendored src/Init/WFTactics.lean:42-44,
+    /// Data/List/BasicAux.lean:238-246 and Data/Array/Mem.lean:33-59), the most recent tried
+    /// first, as the pin does. Those for iterators and string positions are not here.
+    pub(in crate::source) fn decreasing_trivial() -> &'static Syntax {
+        static EXPANSION: std::sync::OnceLock<Syntax> = std::sync::OnceLock::new();
+        EXPANSION.get_or_init(|| {
+            tactics(
+                r#"  first
+    | with_reducible apply Array.sizeOf_lt_of_mem; assumption; done
+    | (with_reducible
+         apply Nat.lt_of_lt_of_le (Array.sizeOf_lt_of_mem ?h)
+         case' h => assumption); simp +arith
+    | (with_reducible apply Nat.lt_of_lt_of_le (Array.sizeOf_get ..)); simp +arith
+    | (with_reducible apply Nat.lt_of_lt_of_le (Array.sizeOf_getElem ..)); simp +arith
+    | with_reducible apply List.sizeOf_lt_of_mem; assumption; done
+    | (with_reducible
+         apply Nat.lt_of_lt_of_le (List.sizeOf_lt_of_mem ?h)
+         case' h => assumption); simp +arith
+    | assumption
+    | omega
+    | (simp +arith -failIfUnchanged) <;> done
+"#,
+            )
         })
     }
 

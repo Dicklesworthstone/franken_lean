@@ -357,7 +357,7 @@ mod tests {
             key: Expr::app(constant("C"), Expr::bvar(0).unwrap()),
             input_mvars: Vec::new(),
             binders: Vec::new(),
-            base,
+            base: Box::new(base),
             candidates: Vec::new(),
             default_application: false,
             cursor: 0,

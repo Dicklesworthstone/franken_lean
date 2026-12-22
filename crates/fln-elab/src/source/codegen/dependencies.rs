@@ -13,27 +13,42 @@ mod well_founded;
 #[derive(Default)]
 pub(super) struct Dependencies {
     environment: fln_env::environment::Environment,
-    names: BTreeSet<Name>,
-    implemented_by: ImplementedByTable,
-    csimp: crate::csimp::Rules,
-    externs: ExternTable,
-    macro_inline: BTreeSet<Name>,
+    names: std::sync::Arc<BTreeSet<Name>>,
+    implemented_by: std::sync::Arc<ImplementedByTable>,
+    csimp: std::sync::Arc<crate::csimp::Rules>,
+    imported_csimp: std::sync::Arc<crate::csimp::Rules>,
+    externs: std::sync::Arc<ExternTable>,
+    macro_inline: std::sync::Arc<BTreeSet<Name>>,
     computable_private_bridges: std::collections::HashSet<Name>,
     well_founded: well_founded::Cache,
 }
 
 impl Dependencies {
+    fn charge(context: &mut Context, amount: usize) -> Result<(), NatDefinitionElabError> {
+        // Without macro work, tick only increments and checks this counter.
+        // A valid final count proves every prefix fits. Otherwise start from
+        // the original state so tick records the exact first failure.
+        let budget = &mut context.txn.budget;
+        if context.equation_macro_work.is_none()
+            && let Ok(ticks) = u64::try_from(amount)
+            && let Some(total) = budget.heartbeats_consumed.checked_add(ticks)
+            && (budget.max_heartbeats == 0 || total <= budget.max_heartbeats)
+        {
+            budget.heartbeats_consumed = total;
+            return Ok(());
+        }
+        for _ in 0..amount {
+            context.tick()?;
+        }
+        Ok(())
+    }
+
     pub(super) fn read(context: &mut Context) -> Result<Self, NatDefinitionElabError> {
         // Hold the same immutable snapshot across the journal reads. Charge row
         // visits and payload bytes before the decoder can allocate their names.
         let logical = context.txn.env.clone();
         let provider = context.source_scope.computability.clone();
-        let mut charge = |amount| {
-            for _ in 0..amount {
-                context.tick()?;
-            }
-            Ok(())
-        };
+        let mut charge = |amount| Self::charge(context, amount);
         // Exported axioms can have independently checked imported code. The
         // compiler's isolated view includes those bodies and the current local
         // metadata suffix; typing, erasure and name resolution still use the
@@ -49,7 +64,7 @@ impl Dependencies {
                 charge(entry.payload.len())?;
             }
         }
-        let names = crate::noncomputable::read(&env).map_err(|error| match error {
+        let names = crate::noncomputable::read_arc(&env).map_err(|error| match error {
             crate::noncomputable::NoncomputableError::Limit => {
                 failure(SourceInferenceError::ResourceLimit)
             }
@@ -58,8 +73,8 @@ impl Dependencies {
         // An empty tag journal does not make an axiom executable. Read the
         // implementation intentions as well, including their failure/budget
         // checks, even when no definition has failed compilation yet.
-        let implemented_by =
-            ImplementedByTable::read_metered(&env, &mut charge).map_err(|error| match error {
+        let implemented_by = ImplementedByTable::read_metered_arc(&env, &mut charge).map_err(
+            |error| match error {
                 ImplementedByReadError::Budget(error) => error,
                 ImplementedByReadError::Registry(
                     crate::implemented_by::ImplementedByError::Limit,
@@ -67,9 +82,10 @@ impl Dependencies {
                 ImplementedByReadError::Registry(error) => {
                     failure(SourceInferenceError::ImplementedByJournal(error))
                 }
-            })?;
+            },
+        )?;
         let externs =
-            ExternTable::read_metered(&env, &mut charge).map_err(|error| match error {
+            ExternTable::read_metered_arc(&env, &mut charge).map_err(|error| match error {
                 ExternReadError::Budget(error) => error,
                 ExternReadError::Registry(crate::externs::ExternError::Limit) => {
                     failure(SourceInferenceError::ResourceLimit)
@@ -84,29 +100,45 @@ impl Dependencies {
                 charge(entry.payload.len())?;
             }
         }
-        let csimp = crate::csimp::read(&env).map_err(|error| match error {
+        let csimp = crate::csimp::read_arc(&env).map_err(|error| match error {
             crate::csimp::Error::Limit => failure(SourceInferenceError::ResourceLimit),
             _ => NatDefinitionElabError::UnexpectedSyntax {
                 expected: "a valid csimp journal",
             },
         })?;
+        if let Some(extension) = env.extension(&crate::csimp::imported_journal_name()) {
+            charge(extension.len())?;
+            for entry in extension.entries() {
+                charge(entry.payload.len())?;
+            }
+        }
+        let imported_csimp =
+            crate::csimp::read_imported_arc(&env).map_err(|error| match error {
+                crate::csimp::Error::Limit => failure(SourceInferenceError::ResourceLimit),
+                _ => NatDefinitionElabError::UnexpectedSyntax {
+                    expected: "a valid imported csimp journal",
+                },
+            })?;
         if let Some(extension) = env.extension(&crate::macro_inline::journal_name()) {
             charge(extension.len())?;
             for entry in extension.entries() {
                 charge(entry.payload.len())?;
             }
         }
-        let macro_inline = crate::macro_inline::read(&env).map_err(|error| match error {
-            crate::macro_inline::MacroInlineError::Limit => {
-                failure(SourceInferenceError::ResourceLimit)
-            }
-            error => failure(SourceInferenceError::MacroInlineJournal(error)),
-        })?;
+        let macro_inline =
+            crate::macro_inline::read_kind_arc(&env, crate::macro_inline::Kind::MacroInline)
+                .map_err(|error| match error {
+                    crate::macro_inline::MacroInlineError::Limit => {
+                        failure(SourceInferenceError::ResourceLimit)
+                    }
+                    error => failure(SourceInferenceError::MacroInlineJournal(error)),
+                })?;
         Ok(Self {
             environment: env,
             names,
             implemented_by,
             csimp,
+            imported_csimp,
             externs,
             macro_inline,
             computable_private_bridges: context
@@ -195,11 +227,21 @@ impl Dependencies {
     }
 
     fn csimp_target(&self, declaration: &Name) -> Result<Option<Name>, NatDefinitionElabError> {
-        let target = self
+        if let Some(target) = self
             .csimp
             .resolve(None, declaration)
-            .map_err(|_| failure(SourceInferenceError::ResourceLimit))?;
-        Ok(target.or_else(|| self.bool_internal_csimp_target(declaration)))
+            .map_err(|_| failure(SourceInferenceError::ResourceLimit))?
+        {
+            return Ok(Some(target));
+        }
+        if let Some(target) = self
+            .imported_csimp
+            .resolve(None, declaration)
+            .map_err(|_| failure(SourceInferenceError::ResourceLimit))?
+        {
+            return Ok(Some(target));
+        }
+        Ok(self.bool_internal_csimp_target(declaration))
     }
 
     /// Lean v4.36+ marks `Bool.and`, `Bool.or`, and `Bool.not` `noncomputable`
@@ -320,6 +362,7 @@ impl Dependencies {
                 .environment
                 .contains(&Name::str(declaration.clone(), "_unsafe_rec"))
             || self.csimp.get(declaration).is_some()
+            || self.imported_csimp.get(declaration).is_some()
             || self.bool_internal_csimp_target(declaration).is_some()
     }
 
@@ -377,6 +420,34 @@ impl Dependencies {
 mod tests {
     use super::*;
     use fln_env::constants::{ConstantVal, DefinitionSafety, DefinitionVal, ReducibilityHints};
+
+    #[test]
+    fn dependency_charges_match_scalar_ticks_at_budget_boundaries() {
+        for active in [false, true] {
+            for (used, limit, amount) in [
+                (7, 5, 0),
+                (7, 5, 3),
+                (4, 5, 1),
+                (2, 5, 3),
+                (2, 5, 8),
+                (5, 0, 256),
+                (u64::MAX - 2, 0, 2),
+                (u64::MAX - 2, 0, 5),
+                (u64::MAX - 2, u64::MAX - 1, 5),
+            ] {
+                let mut context = Context::new(&Environment::new(), Budget::DEFAULT);
+                context.txn.budget.max_heartbeats = limit;
+                context.txn.budget.heartbeats_consumed = used;
+                if active {
+                    context.equation_macro_work = Some(Default::default());
+                }
+                let mut scalar = context.clone();
+                let expected = (0..amount).try_for_each(|_| scalar.tick());
+                assert_eq!(Dependencies::charge(&mut context, amount), expected);
+                assert_eq!(context.txn.budget, scalar.txn.budget);
+            }
+        }
+    }
 
     fn n(s: &str) -> Name {
         Name::from_components(s.split('.'))

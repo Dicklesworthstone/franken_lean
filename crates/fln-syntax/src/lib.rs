@@ -9,6 +9,7 @@
 
 pub mod attach;
 pub mod hygiene;
+pub mod incremental;
 pub mod literal;
 pub mod pin_syntax;
 pub mod recover;

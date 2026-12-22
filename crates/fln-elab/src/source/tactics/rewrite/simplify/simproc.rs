@@ -305,6 +305,10 @@ impl NatSimprocs {
     pub(super) fn is_empty(self) -> bool {
         self.0 == 0
     }
+
+    pub(super) fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
 }
 
 /// How the pin proves a procedure's rewrite. It is built only for the rewrite this engine takes,
@@ -363,7 +367,7 @@ enum EqResult {
 /// Where the pin's simp reaches a subterm: rewriting it (`simp`), or only reducing it
 /// definitionally (`dsimp`, in an argument with forward dependencies or a binder's domain).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum Visit {
+pub(super) enum Visit {
     Simp,
     Dsimp,
 }
@@ -623,15 +627,19 @@ impl Context {
         if self.simp_reach_limit.is_some() {
             return Ok(UnfoldResult::NotDefinition);
         }
-        match self.simp_procedure_step(target, set)? {
-            Some((node, step)) if matches!(step.proof, Proof::Definitional) => {
+        match self.simp_procedure_step_scan(target, set)? {
+            (Some((node, step)), _) if matches!(step.proof, Proof::Definitional) => {
                 Ok(UnfoldResult::Changed(self.simp_procedure_replace(
                     target,
                     &node,
                     &step.replacement,
                 )?))
             }
-            _ => Ok(UnfoldResult::NotDefinition),
+            // A non-definitional closed hit (e.g. `reduceCtorEq`) OR any visited
+            // binder (`Lam`/`ForallE`/`LetE`) must hand off to `simp_rule_evidence_indexed`
+            // so `simp_binder_rule` can run simprocs beneath opened binders.
+            (Some(_), _) | (None, true) => Ok(UnfoldResult::NotDefinition),
+            (None, false) => Ok(UnfoldResult::Unchanged),
         }
     }
 
@@ -650,6 +658,82 @@ impl Context {
             .map(|step| step.replacement))
     }
 
+    /// The `dsimproc`s' rewrite of `term` itself packaged as `Eq.refl` evidence
+    /// (`term = replacement`), for bottom-up node-first `simp` dispatch (including
+    /// dependent arguments reached only by `dsimp`, matching Lean 4's `congrArgs`).
+    pub(super) fn dsimp_procedure_evidence_at(
+        &mut self,
+        term: &Expr,
+        set: NatSimprocs,
+    ) -> Result<Option<Typed>, NatDefinitionElabError> {
+        if set.is_empty() || term.has_loose_bvars() {
+            return Ok(None);
+        }
+        let Some(step) = self.simp_procedure_at(term, set, Visit::Dsimp)? else {
+            return Ok(None);
+        };
+        if !matches!(step.proof, Proof::Definitional | Proof::Reflexive) {
+            return Ok(None);
+        }
+        let value = match &step.proof {
+            Proof::Definitional => reflexivity(step.carrier.clone(), term.clone()),
+            Proof::Reflexive => reflexivity(step.carrier.clone(), step.replacement.clone()),
+            _ => unreachable!(),
+        };
+        let type_ = equation(step.carrier, term.clone(), step.replacement);
+        Ok(Some(Typed { value, type_ }))
+    }
+
+    /// Which skipped (`!visited[i]`) arguments of `head args...` are reached by
+    /// `dsimp` (`Visit::Dsimp`: non-instance, non-proof dependent data arguments).
+    pub(super) fn simp_procedure_app_dsimp_mask(
+        &self,
+        head: &Expr,
+        args: &[&Expr],
+        visited: &[bool],
+    ) -> Vec<bool> {
+        let mut mask = vec![false; args.len()];
+        let type_ = match head.node() {
+            ExprNode::Const { name, .. } => self
+                .txn
+                .env
+                .find(name)
+                .map(|info| info.constant_val().type_.clone()),
+            ExprNode::FVar { id } => self.txn.lctx.find(id).map(|local| local.type_.clone()),
+            _ => None,
+        };
+        let Some(type_) = type_ else {
+            return mask;
+        };
+        let mut binders: Vec<(&Expr, BinderInfo)> = Vec::new();
+        let mut rest = &type_;
+        for index in 0..args.len() {
+            let binder = match rest.node() {
+                ExprNode::ForallE {
+                    binder_type,
+                    body,
+                    binder_info,
+                    ..
+                } => {
+                    rest = body;
+                    Some((binder_type, *binder_info))
+                }
+                _ => None,
+            };
+            if !visited[index]
+                && let Some((binder_type, info)) = binder
+                && info != BinderInfo::InstImplicit
+                && !self.simp_arith_is_proof_type(binder_type, &binders)
+            {
+                mask[index] = true;
+            }
+            if let Some(binder) = binder {
+                binders.push(binder);
+            }
+        }
+        mask
+    }
+
     /// The first node, children before parents, at which a procedure of `set` rewrites, and that
     /// rewrite. A node reached only by `dsimp` admits only the `dsimproc`s.
     fn simp_procedure_step(
@@ -657,14 +741,32 @@ impl Context {
         target: &Expr,
         set: NatSimprocs,
     ) -> Result<Option<(Expr, ProcedureStep)>, NatDefinitionElabError> {
+        Ok(self.simp_procedure_step_scan(target, set)?.0)
+    }
+
+    /// Like [`Self::simp_procedure_step`], also reporting whether the visited
+    /// subterms included any binder (`Lam`/`ForallE`/`LetE`) whose body may
+    /// contain a simproc target reachable via `simp_binder_rule`.
+    fn simp_procedure_step_scan(
+        &mut self,
+        target: &Expr,
+        set: NatSimprocs,
+    ) -> Result<(Option<(Expr, ProcedureStep)>, bool), NatDefinitionElabError> {
         // (term, how it is reached, children pushed)
         let mut stack: Vec<(&Expr, Visit, bool)> = vec![(target, Visit::Simp, false)];
         let mut seen = HashSet::new();
+        let mut saw_binder = false;
         while let Some((term, visit, expanded)) = stack.pop() {
             self.tick()?;
             if !expanded {
                 if !seen.insert((term.allocation_identity(), visit)) {
                     continue;
+                }
+                if matches!(
+                    term.node(),
+                    ExprNode::Lam { .. } | ExprNode::ForallE { .. } | ExprNode::LetE { .. }
+                ) {
+                    saw_binder = true;
                 }
                 stack.push((term, visit, true));
                 for (child, reach) in self.simp_procedure_children(term, visit).into_iter().rev() {
@@ -677,10 +779,10 @@ impl Context {
                 continue;
             }
             if let Some(step) = self.simp_procedure_at(term, set, visit)? {
-                return Ok(Some((term.clone(), step)));
+                return Ok((Some((term.clone(), step)), saw_binder));
             }
         }
-        Ok(None)
+        Ok((None, saw_binder))
     }
 
     /// The subterms of `term` the pin's simp reaches, each with how: an application's `eq`
@@ -689,7 +791,11 @@ impl Context {
     /// (`doNotVisitProofs`); a binder's body is simplified and a dependent binder's domain
     /// `dsimp`ed (`simpForall`, `lambdaTelescopeDSimp`). Under `dsimp` every one of them is
     /// `dsimp`ed. A head whose type is unknown has every part reached.
-    fn simp_procedure_children<'e>(&self, term: &'e Expr, visit: Visit) -> Vec<(&'e Expr, Visit)> {
+    pub(super) fn simp_procedure_children<'e>(
+        &self,
+        term: &'e Expr,
+        visit: Visit,
+    ) -> Vec<(&'e Expr, Visit)> {
         match term.node() {
             ExprNode::App { .. } => {
                 let mut head = term;
@@ -775,7 +881,7 @@ impl Context {
 
     /// `target` with `node` replaced by `replacement` at every position
     /// [`Self::simp_procedure_children`] reaches; the rest keeps its form.
-    fn simp_procedure_replace(
+    pub(super) fn simp_procedure_replace(
         &mut self,
         target: &Expr,
         node: &Expr,
@@ -886,16 +992,60 @@ impl Context {
         visit: Visit,
     ) -> Result<Option<ProcedureStep>, NatDefinitionElabError> {
         use NatSimproc::*;
+        // Zero-alloc precheck before collecting arguments or formatting `head`.
         let mut head = node;
-        let mut args = Vec::new();
-        while let ExprNode::App { f, a } = head.node() {
-            args.push(a);
+        let mut arity = 0usize;
+        while let ExprNode::App { f, .. } = head.node() {
+            arity += 1;
             head = f;
         }
-        args.reverse();
-        let ExprNode::Const { name: head, .. } = head.node() else {
+        if arity == 0 {
+            return Ok(None);
+        }
+        let ExprNode::Const {
+            name: head_name, ..
+        } = head.node()
+        else {
             return Ok(None);
         };
+        let LeafView::Str(leaf) = head_name.leaf_view() else {
+            return Ok(None);
+        };
+        let maybe_match = matches!(
+            (leaf, arity),
+            ("succ" | "natAbs" | "toNat" | "negSucc" | "ofNat", 1)
+                | (
+                    "gcd" | "tdiv" | "tmod" | "fdiv" | "fmod" | "bdiv" | "bmod",
+                    2
+                )
+                | ("ofNat" | "neg" | "Eq" | "Ne" | "natCast" | "cast", 3)
+                | ("lt" | "gt" | "ge" | "le" | "beq" | "bne" | "dvd", 4)
+                | (
+                    "hAdd"
+                        | "hMul"
+                        | "hSub"
+                        | "hDiv"
+                        | "hMod"
+                        | "hPow"
+                        | "hAnd"
+                        | "hXor"
+                        | "hOr"
+                        | "hShiftLeft"
+                        | "hShiftRight",
+                    6
+                )
+        );
+        if !maybe_match {
+            return Ok(None);
+        }
+        let mut cur = node;
+        let mut args = Vec::with_capacity(arity);
+        while let ExprNode::App { f, a } = cur.node() {
+            args.push(a);
+            cur = f;
+        }
+        args.reverse();
+        let head = head_name;
         // The keys' type arguments: `Nat` / `Int`, read as the discrimination tree reads them.
         let nat = |count: usize| {
             args.len() > count && args[..count].iter().all(|a| is_constant(a, "Nat"))

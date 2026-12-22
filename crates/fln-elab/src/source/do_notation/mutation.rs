@@ -373,8 +373,12 @@ fn sequence_binders(sequence: &Syntax, mut bound: Vec<Name>) -> Option<Vec<Name>
         let Some(element) = args.first() else {
             continue;
         };
-        if is(element, "doLetElse") || is(element, "doLetRec") || fallback::is_binding(element) {
+        if is(element, "doLetElse") || fallback::is_binding(element) {
             return None;
+        }
+        if is(element, "doLetRec") {
+            bound.extend(let_rec_names(element).map(root_name));
+            continue;
         }
         let Syntax::Node { args, .. } = element else {
             continue;
@@ -395,6 +399,23 @@ fn sequence_binders(sequence: &Syntax, mut bound: Vec<Name>) -> Option<Vec<Name>
         }
     }
     Some(bound)
+}
+
+/// The names a `doLetRec` declares.
+fn let_rec_names(element: &Syntax) -> impl Iterator<Item = &Name> {
+    // `doLetRec := group("let " "rec ") letRecDecls`, whose one argument lists the declarations.
+    fn argument(syntax: &Syntax, index: usize) -> Option<&Syntax> {
+        match syntax {
+            Syntax::Node { args, .. } => args.get(index),
+            _ => None,
+        }
+    }
+    let declarations = argument(element, 1).and_then(|group| argument(group, 0));
+    let declarations = match declarations {
+        Some(Syntax::Node { args, .. }) => args.as_slice(),
+        _ => &[],
+    };
+    declarations.iter().filter_map(where_declaration_name)
 }
 
 /// Every name a binder or pattern mentions, constructor names included (a superset is safe).
@@ -887,11 +908,14 @@ impl Context {
             return Err(refused());
         }
         if !muts.is_empty()
-            && (facts.handles
-                || is(&element, "doLetElse")
-                || is(&element, "doLetRec")
-                || fallback::is_binding(&element))
-            && shadows(&element, muts)
+            && if is(&element, "doLetRec") {
+                // Its body may read a mutable variable, whose value it captures; only the
+                // names it declares can shadow one (`getLetRecDeclsVars`).
+                let_rec_names(&element).any(|name| muts.contains(name))
+            } else {
+                (facts.handles || is(&element, "doLetElse") || fallback::is_binding(&element))
+                    && shadows(&element, muts)
+            }
         {
             return Err(refused());
         }

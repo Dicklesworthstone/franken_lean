@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use fln_core::diag::ResourceReason;
 use fln_core::expr::{Expr, MVarId};
+use fln_core::name::Name;
 use fln_core::options::KVMap;
 use fln_core::outcome::{Inconclusive, InternalFault, Outcome, ResourceUsage};
 use fln_env::environment::Environment;
@@ -44,6 +45,31 @@ impl Default for ElabBudget {
 }
 
 impl ElabBudget {
+    /// What one command may spend at the pin's default `maxHeartbeats`. Our unit is not the
+    /// pin's allocation count, so this is set from what the pin finishes by default: a command
+    /// of `Init/Data/BitVec/Bitblast.lean` needs between 1.1 and 1.25 million, and one of
+    /// `Init/Data/Iterators/Lemmas/Combinators/Monadic/Attach.lean` between 1.25 and 1.5.
+    const COMMAND_HEARTBEATS: u64 = 2_000_000;
+    /// `Lean.maxHeartbeats`' default (vendored `src/Lean/CoreM.lean:30`).
+    const PIN_DEFAULT_HEARTBEATS: u64 = 200_000;
+
+    /// The heartbeats one command may spend under `options`: `maxHeartbeats` scales our own
+    /// default by as much as it scales the pin's, and `0` lifts the limit, as it does there.
+    pub fn command_heartbeats(options: &KVMap) -> u64 {
+        let requested = options.get_nat(
+            &Name::from_components(["maxHeartbeats"]),
+            Self::PIN_DEFAULT_HEARTBEATS,
+        );
+        // The option table refuses a value below the default; keep ours if one arrives.
+        let scaled = u128::from(Self::COMMAND_HEARTBEATS) * u128::from(requested)
+            / u128::from(Self::PIN_DEFAULT_HEARTBEATS);
+        match requested {
+            0 => 0,
+            1..=Self::PIN_DEFAULT_HEARTBEATS => Self::COMMAND_HEARTBEATS,
+            _ => u64::try_from(scaled).unwrap_or(u64::MAX),
+        }
+    }
+
     pub fn new(max_heartbeats: u64, max_rec_depth: u32) -> Self {
         Self {
             max_heartbeats,
@@ -277,6 +303,7 @@ pub struct ElabTxn {
     /// `fln-checker`.
     pub allow_unsafe: bool,
     pub(crate) checked_locals: Option<std::sync::Arc<crate::constraint::unify::CheckedLocals>>,
+    pub(crate) checked_values_cache: crate::constraint::unify::CheckedValuesCache,
     pub(crate) nat_sub_model_cache: crate::constraint::unify::NatSubModelCache,
     pub(crate) local_facts_cache: crate::constraint::unify::LocalFactsCache,
     pub(crate) registry_cache: crate::instances::RegistryCache,
@@ -304,6 +331,7 @@ impl PartialEq for ElabTxn {
             quasi_pattern_approx,
             allow_unsafe,
             checked_locals: _,
+            checked_values_cache: _,
             nat_sub_model_cache: _,
             local_facts_cache: _,
             registry_cache: _,
@@ -343,13 +371,14 @@ impl ElabTxn {
             quasi_pattern_approx: false,
             allow_unsafe: false,
             checked_locals: None,
+            checked_values_cache: crate::constraint::unify::CheckedValuesCache::default(),
             nat_sub_model_cache: crate::constraint::unify::NatSubModelCache::default(),
             local_facts_cache: crate::constraint::unify::LocalFactsCache::default(),
             registry_cache: crate::instances::RegistryCache::default(),
         }
     }
 
-    /// Retain a strictly longer K1-validated prefix of `self.lctx` from a
+    /// Retain a strictly richer K1-validated subset of `self.lctx` from a
     /// speculative rewrite trial sharing the same environment snapshot.
     pub(crate) fn adopt_checked_locals(&mut self, other: &Self) {
         let Some(candidate) = &other.checked_locals else {
@@ -358,18 +387,26 @@ impl ElabTxn {
         if !candidate.matches_env(&self.env) || candidate.allow_unsafe() != self.allow_unsafe {
             return;
         }
-        let candidate_prefix = candidate.matching_prefix_len(&self.lctx);
-        if candidate_prefix == 0 {
+        let candidate_score = (
+            candidate.matching_verified_count_in(&self.lctx, &self.mvars, &self.universes),
+            candidate.matching_prefix_len_in(&self.lctx, &self.mvars, &self.universes),
+        );
+        if candidate_score.0 == 0 {
             return;
         }
-        let current_prefix = self
+        let current_score = self
             .checked_locals
             .as_ref()
             .filter(|current| {
                 current.matches_env(&self.env) && current.allow_unsafe() == self.allow_unsafe
             })
-            .map_or(0, |current| current.matching_prefix_len(&self.lctx));
-        if candidate_prefix > current_prefix {
+            .map_or((0, 0), |current| {
+                (
+                    current.matching_verified_count_in(&self.lctx, &self.mvars, &self.universes),
+                    current.matching_prefix_len_in(&self.lctx, &self.mvars, &self.universes),
+                )
+            });
+        if candidate_score > current_score {
             self.checked_locals = Some(std::sync::Arc::clone(candidate));
         }
     }
@@ -537,6 +574,7 @@ impl ElabTxn {
                 self.seed = child.seed;
                 self.exposed_candidate = child.exposed_candidate;
                 self.checked_locals = child.checked_locals;
+                self.checked_values_cache = child.checked_values_cache;
                 self.nat_sub_model_cache = child.nat_sub_model_cache;
                 self.local_facts_cache = child.local_facts_cache;
                 self.registry_cache = child.registry_cache;
@@ -820,13 +858,32 @@ mod tests {
     use crate::mvar::MetavarKind;
     use crate::seed::bootstrap_nat_environment;
     use fln_core::level::{LMVarId, Level};
-    use fln_core::name::Name;
     use fln_core::options::DataValue;
     use fln_kernel::verdict::Budget;
 
     fn transaction() -> ElabTxn {
         let env = bootstrap_nat_environment(Budget::for_stack_bytes(1024 * 1024)).unwrap();
         ElabTxn::new(env, KVMap::new(), 42)
+    }
+
+    #[test]
+    fn max_heartbeats_scales_the_command_budget_as_it_scales_the_pins() {
+        let budget = |value: Option<u64>| {
+            let mut options = KVMap::new();
+            if let Some(value) = value {
+                options.insert(
+                    Name::from_components(["maxHeartbeats"]),
+                    DataValue::OfNat(value),
+                );
+            }
+            ElabBudget::command_heartbeats(&options)
+        };
+        let default = budget(None);
+        assert_eq!(budget(Some(200_000)), default);
+        assert_eq!(budget(Some(400_000)), 2 * default);
+        assert_eq!(budget(Some(0)), 0, "zero lifts the limit");
+        assert_eq!(budget(Some(1)), default);
+        assert_eq!(budget(Some(u64::MAX)), u64::MAX, "saturates");
     }
 
     fn declare(txn: &mut ElabTxn, name: &str) -> MVarId {

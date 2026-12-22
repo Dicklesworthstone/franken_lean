@@ -926,9 +926,11 @@ impl Context {
         } else {
             goal
         };
-        let value = self
-            .matching_assumption(&goal)?
-            .ok_or_else(|| error(TacticError::NoMatchingAssumption))?;
+        // `g.assumption` runs outside `withSimpMetaConfig` as well.
+        let previous = self.simp_reductions.take();
+        let value = self.matching_assumption(&goal);
+        self.simp_reductions = previous;
+        let value = value?.ok_or_else(|| error(TacticError::NoMatchingAssumption))?;
         self.close_proof_goal(goal, value)
     }
 

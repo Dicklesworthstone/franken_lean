@@ -481,6 +481,38 @@ fn closed_assignment_types_use_at_least_implicit_transparency() {
 }
 
 #[test]
+fn assignment_compares_the_declared_carrier_before_unfolding() {
+    let mut base = transaction();
+    let carrier = carrier_alias(&mut base, "Counter", nat());
+    let counter = local(&mut base, "count", carrier.clone());
+    let get = local(&mut base, "get", pi(nat(), carrier.clone()));
+    for value in [counter, Expr::app(get, numeral(1))] {
+        for mode in [
+            UnificationTransparency::Abbreviations,
+            UnificationTransparency::Instances,
+            UnificationTransparency::Implicit,
+            UnificationTransparency::Default,
+        ] {
+            let mut limits = budget();
+            limits.transparency = mode;
+            for expected in [nat(), carrier.clone()] {
+                let mut txn = base.clone();
+                let target = goal(&mut txn, "target", expected.clone());
+                let before = txn.clone();
+                let result = txn.unify(&Expr::mvar(target.clone()), &value, limits);
+                if expected == carrier || mode == UnificationTransparency::Default {
+                    result.unwrap();
+                    assert_eq!(txn.mvars.get_assigned_expr(&target), Some(&value));
+                } else {
+                    assert!(matches!(result, Err(UnificationError::Deferred(_))));
+                    unchanged(&txn, &before);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn equal_assignment_result_types_do_not_hide_opaque_argument_conversions() {
     let mut base = transaction();
     let hidden = carrier_alias(&mut base, "HiddenArgument", nat());
@@ -506,6 +538,28 @@ fn equal_assignment_result_types_do_not_hide_opaque_argument_conversions() {
         ));
         unchanged(&txn, &before);
     }
+    // Only the attribute-based opacity restriction disappears in this mode.
+    // A conversion inside the argument still goes through both kernel checks.
+    let mut all = budget();
+    all.transparency = UnificationTransparency::SafeDefinitions;
+    let mut open = base.clone();
+    let result = goal(&mut open, "result", nat());
+    let report = open
+        .unify(&Expr::mvar(result.clone()), &invalid, all)
+        .unwrap();
+    assert_eq!(report.kernel_checks, 2);
+    assert_eq!(open.mvars.get_assigned_expr(&result), Some(&invalid));
+    let mut wrong = base.clone();
+    let result = goal(&mut wrong, "result", nat());
+    let before = wrong.clone();
+    let ill_typed = Expr::app(op.clone(), Expr::sort(Level::zero()));
+    assert!(matches!(
+        wrong.unify(&Expr::mvar(result), &ill_typed, all),
+        Err(UnificationError::AssignmentCheck { outcome, .. })
+            if matches!(*outcome, Outcome::Complete(Verdict::Rejected { .. }))
+    ));
+    unchanged(&wrong, &before);
+
     let mut txn = base;
     let target = goal(&mut txn, "result", nat());
     let valid = Expr::app(op, opaque);
@@ -574,6 +628,42 @@ fn aliased_mvar_head_preserves_reducible_alias_at_instances_transparency() {
 
 #[test]
 fn assignment_value_type_checks_projection_through_semireducible_alias_at_instances_transparency() {
+    let mut txn = transaction();
+    let proj = boxed_field(&mut txn, Expr::sort(Level::one()));
+    let u = LMVarId(name("u"));
+    let target = goal(&mut txn, "carrier", Expr::sort(Level::mvar(u.clone())));
+    let mut limits = budget();
+    limits.transparency = UnificationTransparency::Instances;
+    txn.unify(&Expr::mvar(target.clone()), &proj, limits)
+        .unwrap();
+    assert_eq!(txn.mvars.get_assigned_expr(&target), Some(&proj));
+    assert_eq!(
+        txn.universes.instantiate(&Level::mvar(u)).unwrap(),
+        Level::one()
+    );
+}
+
+#[test]
+fn opening_the_projection_receiver_preserves_the_declared_field_type() {
+    let mut txn = transaction();
+    let carrier = carrier_alias(&mut txn, "FieldCarrier", nat());
+    let proj = boxed_field(&mut txn, carrier.clone());
+    let mut limits = budget();
+    limits.transparency = UnificationTransparency::Instances;
+    let wrong = goal(&mut txn, "wrong", nat());
+    let before = txn.clone();
+    assert!(matches!(
+        txn.unify(&Expr::mvar(wrong), &proj, limits),
+        Err(UnificationError::Deferred(_))
+    ));
+    unchanged(&txn, &before);
+    let target = goal(&mut txn, "field", carrier);
+    txn.unify(&Expr::mvar(target.clone()), &proj, limits)
+        .unwrap();
+    assert_eq!(txn.mvars.get_assigned_expr(&target), Some(&proj));
+}
+
+fn boxed_field(txn: &mut ElabTxn, field_type: Expr) -> Expr {
     use fln_elab::records::{RecordBudget, RecordSpec, record_declarations};
     use fln_env::constants::{
         ConstantInfo, ConstantVal, DefinitionSafety, DefinitionVal, ReducibilityHints,
@@ -583,16 +673,10 @@ fn assignment_value_type_checks_projection_through_semireducible_alias_at_instan
     use fln_kernel::capability::{Published, admit};
     use fln_kernel::council::{Council, CouncilOutcome, convene};
 
-    let mut txn = transaction();
     let mut field_locals = fln_elab::LocalContext::new();
     let type_fvar = FVarId(name("_boxed_type_field"));
     let type_decl = field_locals
-        .add_param(
-            type_fvar,
-            name("type"),
-            Expr::sort(Level::one()),
-            BinderInfo::Default,
-        )
+        .add_param(type_fvar, name("type"), field_type, BinderInfo::Default)
         .clone();
     let spec = RecordSpec {
         name: name("BoxedType"),
@@ -642,17 +726,6 @@ fn assignment_value_type_checks_projection_through_semireducible_alias_at_instan
         Outcome::Complete(Verdict::Accepted { .. })
     ));
     txn.env = txn.env.add_decl(ConstantInfo::Defn(boxed_alias)).unwrap();
-    let boxed = local(&mut txn, "bp", Expr::const_(name("BoxedAlias"), vec![]));
-    let proj = Expr::proj(name("BoxedType"), 0, boxed);
-    let u = LMVarId(name("u"));
-    let target = goal(&mut txn, "carrier", Expr::sort(Level::mvar(u.clone())));
-    let mut limits = budget();
-    limits.transparency = UnificationTransparency::Instances;
-    txn.unify(&Expr::mvar(target.clone()), &proj, limits)
-        .unwrap();
-    assert_eq!(txn.mvars.get_assigned_expr(&target), Some(&proj));
-    assert_eq!(
-        txn.universes.instantiate(&Level::mvar(u)).unwrap(),
-        Level::one()
-    );
+    let boxed = local(txn, "bp", Expr::const_(name("BoxedAlias"), vec![]));
+    Expr::proj(name("BoxedType"), 0, boxed)
 }

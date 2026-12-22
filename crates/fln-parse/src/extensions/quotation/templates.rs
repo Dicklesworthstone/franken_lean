@@ -14,6 +14,16 @@ pub(in crate::extensions) fn checked(
     let mut visited = 0;
     while let Some((syntax, sequence_slot)) = pending.pop() {
         charge(&mut visited)?;
+        if let Some((_, name)) = token_antiquotation(syntax)? {
+            for _ in 0..4 {
+                charge(&mut visited)?;
+            }
+            let key = macro_variable(name);
+            if !variables.iter().any(|(_, variable)| *variable == key) {
+                return Err("an antiquotation of no macro variable");
+            }
+            continue;
+        }
         if let Some(iteration) = repetition::iteration(syntax)?
             && repetition::suffix(syntax)?.is_none()
         {
@@ -109,6 +119,19 @@ fn replace_antiquotations(contents: &Syntax) -> Result<Syntax, &'static str> {
     while let Some(step) = steps.pop() {
         match step {
             Step::Visit(syntax) => {
+                if let Some((_, name)) = token_antiquotation(syntax)? {
+                    let Syntax::Node { info, kind, args } = syntax else {
+                        unreachable!("validated token antiquotation")
+                    };
+                    let mut children = args[..3].to_vec();
+                    children.push(synthetic_ident(macro_variable(name)));
+                    built.push(Syntax::Node {
+                        info: *info,
+                        kind: kind.clone(),
+                        args: children,
+                    });
+                    continue;
+                }
                 if let Some(sequence) = repetition::suffix(syntax)? {
                     built.push(sequence.template()?);
                     continue;
@@ -126,7 +149,16 @@ fn replace_antiquotations(contents: &Syntax) -> Result<Syntax, &'static str> {
                     continue;
                 }
                 match (antiquotation_name(syntax), syntax) {
-                    (Some(name), _) => built.push(synthetic_ident(macro_variable(&name))),
+                    (Some(name), _) => {
+                        let variable = synthetic_ident(macro_variable(&name));
+                        let raw = canonical_antiquotation(syntax).and_then(Syntax::kind)
+                            == Some(&Name::from_components(["rawStx", "pseudo", "antiquot"]));
+                        built.push(if raw {
+                            Syntax::node(raw_input_kind(), vec![variable])
+                        } else {
+                            variable
+                        });
+                    }
                     (None, Syntax::Node { info, kind, args }) => {
                         steps.push(Step::Build(
                             *info,
@@ -219,7 +251,63 @@ pub(in crate::extensions) fn instantiate(
     context: &Name,
     scope: u64,
 ) -> Result<Syntax, &'static str> {
-    instantiate_rhs(rule, &rule.rhs, args, context, scope)
+    instantiate_rhs(rule, &rule.rhs, args, context, scope, None)
+}
+
+// Syntax.getPos? stops at the first token, even if positionless. getTailPos?
+// scans past such tokens. Missing nodes are skipped on both walks. Use a
+// stack of slices so a wide argument cannot allocate ahead of its budget.
+pub(in crate::extensions) fn quotation_span(
+    roots: &[Syntax],
+    canonical: bool,
+    visited: &mut usize,
+) -> Result<Option<SourceInfo>, &'static str> {
+    let mut stack = vec![roots.iter()];
+    let pos = loop {
+        let Some(children) = stack.last_mut() else {
+            return Ok(None);
+        };
+        match children.next() {
+            None => {
+                stack.pop();
+            }
+            Some(node) => {
+                charge(visited)?;
+                match node {
+                    Syntax::Missing => {}
+                    Syntax::Node {
+                        info: SourceInfo::None,
+                        args,
+                        ..
+                    } => stack.push(args.iter()),
+                    _ => match node.info().pos(canonical) {
+                        Some(pos) => break pos,
+                        None => return Ok(None),
+                    },
+                }
+            }
+        }
+    };
+    stack.clear();
+    stack.push(roots.iter());
+    while let Some(children) = stack.last_mut() {
+        let Some(node) = children.next_back() else {
+            stack.pop();
+            continue;
+        };
+        charge(visited)?;
+        if let Some(end_pos) = node.info().end_pos(canonical) {
+            return Ok(Some(SourceInfo::Synthetic {
+                pos,
+                end_pos,
+                canonical,
+            }));
+        }
+        if let Syntax::Node { args, .. } = node {
+            stack.push(args.iter());
+        }
+    }
+    Ok(Some(SourceInfo::None))
 }
 
 pub(in crate::extensions) fn instantiate_rhs(
@@ -228,11 +316,12 @@ pub(in crate::extensions) fn instantiate_rhs(
     args: &[Syntax],
     context: &Name,
     scope: u64,
+    caller: Option<SourceInfo>,
 ) -> Result<Syntax, &'static str> {
     // A pre-resolved name in a notation belongs to the definition's scope,
     // but a diagnostic on its expansion belongs to the invocation. Keep
     // antiquotations and raw identifiers at their own source positions.
-    let reference = if rule.prechecked {
+    let reference = if rule.is_notation() {
         args.first().and_then(|first| {
             Some(SourceInfo::Synthetic {
                 pos: first.info().pos(false)?,
@@ -244,6 +333,13 @@ pub(in crate::extensions) fn instantiate_rhs(
         None
     };
     let mut visited = 0;
+    // A literal keyword in generated syntax is reported at the invocation,
+    // even if the macro was defined in another file. An explicit quotation
+    // reference takes precedence. Captured tokens bypass this substitution.
+    let invocation = match caller {
+        Some(info) => Some(info),
+        None => quotation_span(args, false, &mut visited)?,
+    };
     let bound: BTreeMap<&Name, Cow<'_, Syntax>> = rule
         .variables
         .iter()
@@ -254,24 +350,84 @@ pub(in crate::extensions) fn instantiate_rhs(
         .collect::<Result<_, _>>()?;
     enum Step<'a> {
         Visit(&'a Syntax),
+        Restore(Option<SourceInfo>),
         Raw(&'a Syntax),
         Splice(repetition::Sequence<'a>),
         Iteration(repetition::Iteration<'a>),
         Build(SourceInfo, &'a Name, &'a [Syntax]),
     }
+    let rhs = if let Some(branch) = quotation_missing_case(rhs)? {
+        charge(&mut visited)?;
+        let captured = bound
+            .get(branch.variable)
+            .ok_or("an unbound missing-syntax test")?;
+        if matches!(captured.as_ref(), Syntax::Missing) {
+            branch.missing
+        } else {
+            branch.present
+        }
+    } else {
+        rhs
+    };
     let mut steps = vec![Step::Visit(rhs)];
     let mut built = Vec::new();
+    let mut scoped = None;
     while let Some(step) = steps.pop() {
         match step {
-            Step::Visit(syntax @ Syntax::Node { info, kind, args }) => {
+            Step::Restore(previous) => scoped = previous,
+            Step::Visit(
+                syntax @ Syntax::Node {
+                    info,
+                    kind,
+                    args: children,
+                },
+            ) => {
                 charge(&mut visited)?;
+                if let Some(variable) = quotation_raw_input(syntax)? {
+                    let captured = bound.get(variable).ok_or("an unbound raw syntax capture")?;
+                    built.push(copy_capture(captured.as_ref(), &mut visited)?);
+                    continue;
+                }
+                if let Some((token, variable)) = token_antiquotation(syntax)? {
+                    let captured = bound.get(variable).ok_or("an unbound token reference")?;
+                    let roots = std::slice::from_ref(captured.as_ref());
+                    // fromRef true retries both endpoints together. It does
+                    // not inherit the invocation when the token has no span.
+                    let info = match quotation_span(roots, true, &mut visited)? {
+                        Some(info @ SourceInfo::Synthetic { .. }) => info,
+                        _ => {
+                            quotation_span(roots, false, &mut visited)?.unwrap_or(SourceInfo::None)
+                        }
+                    };
+                    built.push(Syntax::atom(info, token));
+                    continue;
+                }
+                if let Some((variable, body)) = quotation_reference(syntax)? {
+                    let captured = bound
+                        .get(variable)
+                        .ok_or("an unbound quotation reference")?;
+                    let target = quotation_span(
+                        std::slice::from_ref(captured.as_ref()),
+                        false,
+                        &mut visited,
+                    )?;
+                    steps.push(Step::Restore(scoped));
+                    scoped = match target.or(scoped).or(caller) {
+                        Some(info) => Some(info),
+                        None => Some(
+                            quotation_span(args, false, &mut visited)?.unwrap_or(SourceInfo::None),
+                        ),
+                    };
+                    steps.push(Step::Visit(body));
+                    continue;
+                }
                 if repetition::iteration(syntax)?.is_some() || repetition::suffix(syntax)?.is_some()
                 {
                     return Err("a repetition splice outside its sequence");
                 }
-                steps.push(Step::Build(*info, kind, args));
+                steps.push(Step::Build(scoped.unwrap_or(*info), kind, children));
                 let sequence = null_args(syntax).is_some();
-                for (index, child) in args.iter().enumerate().rev() {
+                for (index, child) in children.iter().enumerate().rev() {
                     if sequence
                         && let Some(part) = repetition::iteration(child)?
                         && repetition::suffix(child)?.is_none()
@@ -338,7 +494,13 @@ pub(in crate::extensions) fn instantiate_rhs(
                             Syntax::Atom { info, .. } => *info,
                             _ => SourceInfo::None,
                         };
-                        elements.push(Syntax::atom(info, separator));
+                        // getSepStxFromSplice builds mkNullNode for the bare
+                        // star of an indented enumeration, never an empty atom.
+                        elements.push(if separator.is_empty() {
+                            null_node(vec![])
+                        } else {
+                            Syntax::atom(info, separator)
+                        });
                     }
                     for part in body {
                         elements.push(instantiate_iteration_body(
@@ -388,7 +550,9 @@ pub(in crate::extensions) fn instantiate_rhs(
             }) => {
                 charge(&mut visited)?;
                 built.push(Syntax::Ident {
-                    info: if preresolved.is_empty() {
+                    info: if let Some(info) = scoped {
+                        info
+                    } else if preresolved.is_empty() {
                         *info
                     } else {
                         reference.unwrap_or(*info)
@@ -398,6 +562,13 @@ pub(in crate::extensions) fn instantiate_rhs(
                         .map_err(|_| "a template name that cannot take a macro scope")?,
                     preresolved: preresolved.clone(),
                 });
+            }
+            Step::Visit(Syntax::Atom { info, val }) => {
+                charge(&mut visited)?;
+                built.push(Syntax::atom(
+                    scoped.or(invocation).unwrap_or(*info),
+                    val.clone(),
+                ));
             }
             Step::Visit(leaf) => {
                 charge(&mut visited)?;
@@ -612,6 +783,31 @@ mod tests {
                 Err(repetition::DUPLICATE_ITERATION_CAPTURE)
             );
         }
+    }
+
+    #[test]
+    fn indented_iterations_rebuild_null_separators_between_elements() {
+        let mut rule = zipped_rule();
+        let pair = |x, y| Syntax::node(Name::from_components(["pair"]), vec![x, y]);
+        let rhs = null_node(vec![Syntax::node(
+            Name::from_components(["sepBy", "antiquot_scope"]),
+            vec![
+                null_node(vec![pair(antiquot("xs"), antiquot("ys"))]),
+                Syntax::atom(SourceInfo::None, "*"),
+            ],
+        )]);
+        rule.rhs = checked(&rhs, &rule.variables).unwrap();
+        let atom = |text| Syntax::atom(SourceInfo::None, text);
+        let xs = null_node(vec![atom("a"), atom(";"), atom("b")]);
+        let ys = null_node(vec![atom("c"), null_node(vec![]), atom("d")]);
+        assert_eq!(
+            instantiate(&rule, &[xs, ys], &Name::anonymous(), 9).unwrap(),
+            null_node(vec![
+                pair(atom("a"), atom("c")),
+                null_node(vec![]),
+                pair(atom("b"), atom("d")),
+            ])
+        );
     }
 
     #[test]

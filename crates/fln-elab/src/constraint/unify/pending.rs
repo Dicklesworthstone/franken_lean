@@ -33,6 +33,12 @@ pub trait PendingSynthesis {
         true
     }
 
+    /// Whether a postponed tactic will independently discharge this exact
+    /// proof hole. Instance synthesis alone cannot promise that obligation.
+    fn owns_postponed_proof(&self, _goal: &MVarId) -> bool {
+        false
+    }
+
     /// Synthesize the instance hole `goal` against `state`, the batch's working
     /// transaction; its new assignments are validated only when the batch ends.
     /// `spent` heartbeats of the caller's budget are already used by this batch.
@@ -97,6 +103,12 @@ impl<'a> PendingState<'a> {
 
     pub(super) fn has_owner(&self) -> bool {
         self.owner.is_some()
+    }
+
+    pub(super) fn owns_postponed_proof(&self, goal: &MVarId) -> bool {
+        self.owner
+            .as_deref()
+            .is_some_and(|owner| owner.owns_postponed_proof(goal))
     }
 
     pub(super) fn is_declined(&self, goal: &MVarId, generation: usize) -> bool {
@@ -552,6 +564,7 @@ impl Engine<'_> {
     pub(super) fn instance_assignment_allowed(
         &mut self,
         candidate: &PatternCandidate,
+        pending: &mut VecDeque<Equation>,
     ) -> Result<bool, UnificationError> {
         if !self.work.options.is_empty()
             && !self.work.options.get_bool(
@@ -577,7 +590,7 @@ impl Engine<'_> {
         if self.same_up_to_assignment(&expected, &actual)? {
             return Ok(true);
         }
-        self.try_instance_type_equation((expected, actual, decl.lctx.clone()))
+        self.try_instance_type_equation((expected, actual, decl.lctx.clone()), pending)
     }
 
     /// Unassigned opaque holes of `expr`, first occurrence first.

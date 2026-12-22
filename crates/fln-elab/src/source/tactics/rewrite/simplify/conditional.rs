@@ -117,7 +117,7 @@ impl Context {
             .iter()
             .any(|rule| !rule.post() && !matches!(rule, SimpRule::Conditional { .. }));
         let index = if ordered {
-            self.simp_target_index(target)?
+            self.simp_visited_target_index(target)?
         } else {
             None
         };
@@ -131,6 +131,80 @@ impl Context {
             },
             try_rule,
         )
+    }
+
+    /// Indexed variant of [`Self::simp_pre_rewrite`]: reuses the already-built
+    /// `pre_index` and visits only the pre-theorems admitted by `pre_index` plus
+    /// conditional rules (preserving `SetBoundary` group numbers and mapping the
+    /// winning index back to `rules`) instead of scanning all ~2,000 rules.
+    pub(super) fn simp_pre_rewrite_indexed<T>(
+        &mut self,
+        rules: &[SimpRule<'_>],
+        post_index: Option<&PostRuleIndex>,
+        pre_index: Option<&SimpTargetIndex>,
+        target: &Expr,
+        mut no_match: Option<&mut SimpNoMatchCache>,
+        mut try_rule: impl FnMut(
+            &mut Self,
+            &SimpRule<'_>,
+            Option<&mut SimpNoMatchCache>,
+        ) -> Result<SimpRewrite<T>, NatDefinitionElabError>,
+    ) -> Result<Option<(usize, T)>, NatDefinitionElabError> {
+        let Some(pi) = post_index else {
+            return self.simp_pre_rewrite(rules, target, |this, rule| {
+                try_rule(this, rule, no_match.as_deref_mut())
+            });
+        };
+        let mut active: Vec<(usize, SimpRule<'_>)> = Vec::new();
+        for &(idx, ref key) in &pi.pre_theorems {
+            let admitted = match (pre_index, key) {
+                (Some(index), Some(key)) => index.admits(key),
+                _ => true,
+            };
+            if admitted {
+                active.push((idx, rules[idx].clone()));
+            }
+        }
+        let ordered = !active.is_empty();
+        for (&idx, &(ite, dite)) in pi.conditional_rules.iter().zip(&pi.conditionals) {
+            if self.simp_target_may_contain_conditional_cached(
+                target,
+                rules,
+                Some(pi),
+                ite,
+                dite,
+                no_match.as_deref_mut(),
+            )? {
+                active.push((idx, rules[idx].clone()));
+            }
+        }
+        if active.is_empty() {
+            return Ok(None);
+        }
+        active.sort_unstable_by_key(|(idx, _)| *idx);
+        let mut compact: Vec<SimpRule<'_>> = Vec::with_capacity(active.len());
+        let mut orig_indices: Vec<usize> = Vec::with_capacity(active.len());
+        let mut current_group = 0usize;
+        for (orig_idx, rule) in active {
+            let group = pi.groups[orig_idx];
+            while current_group < group {
+                compact.push(SimpRule::SetBoundary(Arc::new(BTreeSet::new())));
+                orig_indices.push(usize::MAX);
+                current_group += 1;
+            }
+            compact.push(rule);
+            orig_indices.push(orig_idx);
+        }
+        let hit = self.simp_first_rewrite(
+            &compact,
+            ordered,
+            None,
+            |this, rule| {
+                Ok(!rule.post() && this.simp_rule_admitted(rule, pre_index, SimpKeySide::Rewrite))
+            },
+            |this, rule| try_rule(this, rule, no_match.as_deref_mut()),
+        )?;
+        Ok(hit.map(|(slot, value)| (orig_indices[slot], value)))
     }
 
     pub(in crate::source::tactics::rewrite) fn conditional_selections(
@@ -244,13 +318,44 @@ impl Context {
     /// `Decidable.falseTrueCases` head. Skipping `simp_conditional_evidence`
     /// and its binder walk when none is reachable avoids rebuilding
     /// `Selections` and unfolding unrelated definitions on every simp step.
-    pub(super) fn simp_target_may_contain_conditional_indexed(
+    pub(super) fn simp_target_may_contain_conditional_cached(
         &mut self,
         target: &Expr,
         rules: &[SimpRule<'_>],
         post_index: Option<&PostRuleIndex>,
         ite: bool,
         dite: bool,
+        mut no_match: Option<&mut SimpNoMatchCache>,
+    ) -> Result<bool, NatDefinitionElabError> {
+        let ground = !target.has_expr_mvar() && !target.has_level_mvar();
+        if ground
+            && let Some(cache) = no_match.as_deref()
+            && let Some(cached) = cache.get_cond_scan(target, ite, dite)
+        {
+            return Ok(cached);
+        }
+        let result = self.simp_target_may_contain_conditional_core(
+            target,
+            rules,
+            post_index,
+            ite,
+            dite,
+            no_match.as_deref_mut(),
+        )?;
+        if ground && let Some(cache) = no_match {
+            cache.insert_cond_scan(target, ite, dite, result);
+        }
+        Ok(result)
+    }
+
+    fn simp_target_may_contain_conditional_core(
+        &mut self,
+        target: &Expr,
+        rules: &[SimpRule<'_>],
+        post_index: Option<&PostRuleIndex>,
+        ite: bool,
+        dite: bool,
+        no_match: Option<&mut SimpNoMatchCache>,
     ) -> Result<bool, NatDefinitionElabError> {
         const MAX_SCAN_NODES: usize = 4_096;
         let allow_ite = ite
@@ -333,6 +438,15 @@ impl Context {
             if !visited_exprs.insert(term.allocation_identity()) {
                 continue;
             }
+            if !term.has_expr_mvar()
+                && !term.has_level_mvar()
+                && !term.has_loose_bvars()
+                && no_match.as_deref().is_some_and(|cache| {
+                    cache.has_cond_subexpr_absent(&term, allow_ite, allow_dite)
+                })
+            {
+                continue;
+            }
             if visited_exprs.len() > MAX_SCAN_NODES {
                 return Ok(true);
             }
@@ -344,14 +458,17 @@ impl Context {
                     {
                         return Ok(true);
                     }
+                    if no_match.as_deref().is_some_and(|cache| {
+                        cache.has_cond_const_absent(name, allow_ite, allow_dite)
+                    }) {
+                        retained.push(term);
+                        continue;
+                    }
                     let may_unfold = selected_defs.contains(name)
                         || simp_key_unfolds(&self.txn.env, &table, name)
                         || matches!(
                             table.get(name),
-                            Some(
-                                crate::reducibility::Reducibility::Reducible
-                                    | crate::reducibility::Reducibility::ImplicitReducible
-                            )
+                            Some(crate::reducibility::Reducibility::Reducible)
                         );
                     if may_unfold
                         && expanded_defs.insert(name.clone())
@@ -374,11 +491,47 @@ impl Context {
                         work.push(assigned.clone());
                     }
                 }
+                ExprNode::App { .. } => {
+                    let (app_head, app_args) = simp_key_spine(&term);
+                    if let Some(proof_args) =
+                        self.simp_application_proof_args(app_head, app_args.len())
+                    {
+                        for (arg, is_proof) in app_args.into_iter().zip(proof_args).rev() {
+                            if !is_proof {
+                                work.push(arg.clone());
+                            }
+                        }
+                        work.push(app_head.clone());
+                    } else {
+                        work.extend(children(&term).into_iter().rev().flatten().cloned());
+                    }
+                }
+                ExprNode::LetE {
+                    non_dep: true,
+                    type_,
+                    body,
+                    ..
+                } if self.simp_arith_is_proof_type(type_, &[])
+                    || (!type_.has_loose_bvars() && self.simp_known_proposition(type_)?) =>
+                {
+                    work.push(body.clone());
+                    work.push(type_.clone());
+                }
                 _ => {
                     work.extend(children(&term).into_iter().rev().flatten().cloned());
                 }
             }
             retained.push(term);
+        }
+        if let Some(cache) = no_match {
+            for name in expanded_defs {
+                cache.insert_cond_const_absent(name, allow_ite, allow_dite);
+            }
+            for expr in &retained {
+                if !expr.has_expr_mvar() && !expr.has_level_mvar() && !expr.has_loose_bvars() {
+                    cache.insert_cond_subexpr_absent(expr, allow_ite, allow_dite);
+                }
+            }
         }
         Ok(false)
     }

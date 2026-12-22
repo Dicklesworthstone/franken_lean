@@ -53,6 +53,38 @@ fn rule(rhs: Syntax, pattern: Option<Syntax>) -> NotationRule {
 }
 
 #[test]
+fn raw_tokens_are_references_but_never_typed_values() {
+    let word = StxItem::Atom("go ".into());
+    let symbol = StxItem::NonReserved("go ".into());
+    let term = StxItem::Cat(Name::from_components(["term"]), None);
+    let token = Syntax::node(
+        Name::from_components(["token_antiquot"]),
+        vec![
+            Syntax::atom(SourceInfo::None, "run"),
+            Syntax::atom(SourceInfo::None, "%"),
+            Syntax::atom(SourceInfo::None, "$"),
+            synthetic_ident(variable()),
+        ],
+    );
+    let scoped = |body| Syntax::node(reference_kind(), vec![synthetic_ident(variable()), body]);
+    for keyword in [word, symbol] {
+        let input = std::slice::from_ref(&keyword);
+        assert_eq!(direct(&scoped(token.clone()), &variables(), input), Ok(()));
+        let bad = scoped(synthetic_ident(variable()));
+        assert_eq!(direct(&bad, &variables(), input), Err(INCOMPATIBLE_CAPTURE));
+    }
+    assert_eq!(
+        direct(&token, &variables(), std::slice::from_ref(&term)),
+        Err(INCOMPATIBLE_CAPTURE)
+    );
+    let many = StxItem::Postfix("*".into(), Box::new(term));
+    assert_eq!(
+        direct(&scoped(null_node(vec![])), &variables(), &[many]),
+        Err(INCOMPATIBLE_CAPTURE)
+    );
+}
+
+#[test]
 fn direct_macro_types_distinguish_options_arrays_and_scalars() {
     let term = StxItem::Cat(Name::from_components(["term"]), None);
     let cases = [

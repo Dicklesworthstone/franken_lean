@@ -56,17 +56,7 @@ pub(in crate::extensions) fn iteration(
     let Syntax::Atom { val: suffix, .. } = suffix_syntax else {
         unreachable!("scope_parts requires a suffix atom")
     };
-    let parent = kind.parent();
-    let valid = if parent == Name::from_components(["sepBy"]) {
-        suffix
-            .strip_suffix('*')
-            .is_some_and(|separator| !separator.is_empty())
-    } else if parent == Name::from_components(["many"]) {
-        suffix == "*"
-    } else {
-        parent == Name::from_components(["optional"]) && suffix == "?"
-    };
-    if !valid {
+    if !valid_suffix(kind, suffix) {
         return Err("an unsupported bracketed repetition splice");
     }
     Ok(Some(Iteration {
@@ -75,6 +65,27 @@ pub(in crate::extensions) fn iteration(
         kind,
         suffix,
     }))
+}
+
+fn valid_suffix(kind: &Name, suffix: &str) -> bool {
+    let parent = kind.parent();
+    if parent == Name::from_components(["sepBy"]) {
+        // sepByIndent and sepBy1Indent also accept a bare star. The
+        // TSepArray still has separator slots, unlike a `many` array.
+        suffix.ends_with('*')
+    } else if parent == Name::from_components(["many"]) {
+        suffix == "*"
+    } else {
+        parent == Name::from_components(["optional"]) && suffix == "?"
+    }
+}
+
+fn matches_separator(item: &Syntax, separator: &str) -> bool {
+    if separator.is_empty() {
+        matches!(null_args(item), Some([]))
+    } else {
+        matches!(item, Syntax::Atom { val, .. } if val == separator)
+    }
 }
 
 pub(in super::super) struct Sequence<'a> {
@@ -122,17 +133,7 @@ pub(super) fn suffix(suffix_node: &Syntax) -> Result<Option<Sequence<'_>>, &'sta
         }
         _ => return Ok(None),
     };
-    let parent = kind.parent();
-    let valid = if parent == Name::from_components(["sepBy"]) {
-        suffix
-            .strip_suffix('*')
-            .is_some_and(|separator| !separator.is_empty())
-    } else if parent == Name::from_components(["many"]) {
-        suffix == "*"
-    } else {
-        parent == Name::from_components(["optional"]) && suffix == "?"
-    };
-    if !valid {
+    if !valid_suffix(kind, suffix) {
         return Err("an unsupported repetition suffix splice");
     }
     Ok(Some(Sequence {
@@ -254,14 +255,14 @@ pub(super) fn slice(syntax: &Syntax) -> Result<Option<Slice<'_>>, &'static str> 
                 .iter()
                 .skip(1)
                 .step_by(2)
-                .any(|item| !matches!(item, Syntax::Atom { val, .. } if val == separator))
+                .any(|item| !matches_separator(item, separator))
         {
             return Err("a separated repetition tail with malformed prefix framing");
         }
         if fixed_suffix
             .iter()
             .step_by(2)
-            .any(|item| !matches!(item, Syntax::Atom { val, .. } if val == separator))
+            .any(|item| !matches_separator(item, separator))
         {
             return Err("a separated repetition slice with malformed suffix framing");
         }
@@ -558,7 +559,7 @@ impl Sequence<'_> {
                 .iter()
                 .skip(1)
                 .step_by(2)
-                .any(|item| !matches!(item, Syntax::Atom { val, .. } if val == separator))
+                .any(|item| !matches_separator(item, separator))
             {
                 return Ok(false);
             }

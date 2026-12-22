@@ -7,7 +7,10 @@ use fln_env::constants::ConstantInfo;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrintingError {
+    /// `mkFormat` failed: no `Lean.MessageData.ofFormat`, so no `ToExpr` was tried.
     MissingPrinter,
+    /// `mkMessageData` failed, which tries `ToExpr` before `mkFormat`.
+    MissingMessageDataPrinter,
     MissingComponent(Name),
     MessageData,
     Proof,
@@ -19,6 +22,9 @@ impl std::fmt::Display for PrintingError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::MissingPrinter => f.write_str(
+                "#eval could not synthesize a Repr or ToString instance for the result type",
+            ),
+            Self::MissingMessageDataPrinter => f.write_str(
                 "#eval could not synthesize a ToExpr, Repr, or ToString instance for the result type",
             ),
             Self::MissingComponent(name) => write!(
@@ -564,7 +570,11 @@ impl PreparedEvaluation {
             let result = self.context.match_apply(text, string)?;
             self.context.finish(result)?
         } else {
-            return Err(error(PrintingError::MissingPrinter));
+            return Err(error(if message_data {
+                PrintingError::MissingMessageDataPrinter
+            } else {
+                PrintingError::MissingPrinter
+            }));
         };
         let format_name = name("Std.Format");
         if !self.context.txn.env.contains(&format_name) {

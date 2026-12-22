@@ -58,9 +58,16 @@ impl NotationRule {
             return Ok(None);
         };
         let template = literal_source(rule, reference)?;
-        quotation::templates::instantiate_rhs(rule, &template, operands, context, macro_scope)
-            .map(Some)
-            .map_err(Into::into)
+        quotation::templates::instantiate_rhs(
+            rule,
+            &template,
+            operands,
+            context,
+            macro_scope,
+            Some(reference),
+        )
+        .map(Some)
+        .map_err(Into::into)
     }
 
     /// A matched unsupported result exits the entire macro function, not just

@@ -153,6 +153,83 @@ impl Context {
         }
     }
 
+    fn class_parameter_modes(
+        &mut self,
+        class: &Name,
+        type_: &Expr,
+        registry: &InstanceRegistry,
+    ) -> Result<Vec<ParameterMode>, NatDefinitionElabError> {
+        let mut modes = self.instance_parameter_modes(type_)?;
+        if let Some(parameters) = registry.imported_class_parameters(class) {
+            for (index, mode) in modes.iter_mut().enumerate() {
+                self.tick()?;
+                if parameters.out_params.contains(&(index as u32)) {
+                    *mode = ParameterMode::Output;
+                } else if *mode == ParameterMode::Output {
+                    *mode = ParameterMode::Input;
+                }
+            }
+        }
+        Ok(modes)
+    }
+
+    /// Whether this blocked prerequisite reads one of the caller's `unknowns` as an ordinary
+    /// input and its class has an instance to compare with it. The pin holds those unknowns
+    /// read-only, so that comparison throws `isDefEqStuck` out of the whole search; a class
+    /// without instances only fails the candidate.
+    pub(super) fn instance_goal_waits_for(
+        &mut self,
+        goal: &MVarId,
+        unknowns: &std::collections::HashSet<MVarId>,
+        registry: &InstanceRegistry,
+    ) -> Result<bool, NatDefinitionElabError> {
+        let type_ = self
+            .txn
+            .mvars
+            .get_decl(goal)
+            .map(|decl| decl.type_.clone())
+            .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+        let mut head = self.instantiate(&type_)?;
+        while let ExprNode::ForallE { body, .. } = head.node() {
+            self.tick()?;
+            head = body.clone();
+        }
+        let mut arguments = Vec::new();
+        loop {
+            self.tick()?;
+            head = match head.node() {
+                ExprNode::App { f, a } => {
+                    arguments.push(a.clone());
+                    f.clone()
+                }
+                ExprNode::MData { expr, .. } => expr.clone(),
+                _ => break,
+            };
+        }
+        let ExprNode::Const { name, .. } = head.node() else {
+            return Ok(false);
+        };
+        if !registry.is_class(name) || registry.candidates(name).is_empty() {
+            return Ok(false);
+        }
+        let Some(info) = self.txn.env.find(name).cloned() else {
+            return Ok(false);
+        };
+        let modes = self.class_parameter_modes(name, &info.constant_val().type_, registry)?;
+        Ok(arguments
+            .iter()
+            .rev()
+            .zip(modes)
+            .filter(|(_, mode)| *mode == ParameterMode::Input)
+            .any(|(argument, _)| {
+                self.txn
+                    .mvars
+                    .collect_mvars(argument)
+                    .iter()
+                    .any(|id| unknowns.contains(id))
+            }))
+    }
+
     /// `None` is a blocked input, not an exhausted instance search. Callers run
     /// this in a speculative context, so preparation never publishes fresh holes
     /// when a later input is blocked. The class must already be registered.
@@ -185,18 +262,8 @@ impl Context {
             .cloned()
             .ok_or_else(|| failure(SourceInferenceError::UnknownConstant(name.clone())))?;
         let base = info.constant_val();
-        let mut modes = self.instance_parameter_modes(&base.type_)?;
         let imported = registry.imported_class_parameters(name);
-        if let Some(parameters) = imported {
-            for (index, mode) in modes.iter_mut().enumerate() {
-                self.tick()?;
-                if parameters.out_params.contains(&(index as u32)) {
-                    *mode = ParameterMode::Output;
-                } else if *mode == ParameterMode::Output {
-                    *mode = ParameterMode::Input;
-                }
-            }
-        }
+        let modes = self.class_parameter_modes(name, &base.type_, registry)?;
         if arguments.len() != modes.len() {
             return Err(failure(SourceInferenceError::InvalidInstanceBinder));
         }

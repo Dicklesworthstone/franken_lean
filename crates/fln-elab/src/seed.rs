@@ -134,42 +134,47 @@ pub fn nat_seed_declaration() -> Declaration {
 /// source matching instead needs checked constructors and a regenerated eliminator.
 /// This is a fixed candidate, still subject to K1 and the independent checker.
 pub fn nat_inductive_seed_declaration() -> Declaration {
-    use crate::inductive::{ConstructorSpec, InductiveSpec, inductive_declaration};
-    use crate::lctx::LocalDecl;
-    use crate::records::RecordBudget;
-    use fln_core::expr::FVarId;
+    static CACHE: std::sync::OnceLock<Declaration> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            use crate::inductive::{ConstructorSpec, InductiveSpec, inductive_declaration};
+            use crate::lctx::LocalDecl;
+            use crate::records::RecordBudget;
+            use fln_core::expr::FVarId;
 
-    let name = Name::from_components(["Nat"]);
-    inductive_declaration(
-        &InductiveSpec {
-            name: name.clone(),
-            level_params: Vec::new(),
-            parameters: Vec::new(),
-            indices: Vec::new(),
-            constructors: vec![
-                ConstructorSpec {
-                    name: Name::from_components(["zero"]),
-                    fields: Vec::new(),
-                    result_indices: Vec::new(),
+            let name = Name::from_components(["Nat"]);
+            inductive_declaration(
+                &InductiveSpec {
+                    name: name.clone(),
+                    level_params: Vec::new(),
+                    parameters: Vec::new(),
+                    indices: Vec::new(),
+                    constructors: vec![
+                        ConstructorSpec {
+                            name: Name::from_components(["zero"]),
+                            fields: Vec::new(),
+                            result_indices: Vec::new(),
+                        },
+                        ConstructorSpec {
+                            name: Name::from_components(["succ"]),
+                            fields: vec![LocalDecl {
+                                id: FVarId(Name::from_components(["_fln_nat_seed", "n"])),
+                                user_name: Name::from_components(["n"]),
+                                type_: Expr::const_(name, Vec::new()),
+                                value: None,
+                                binder_info: BinderInfo::Default,
+                                index: 0,
+                            }],
+                            result_indices: Vec::new(),
+                        },
+                    ],
+                    result_level: Level::one(),
                 },
-                ConstructorSpec {
-                    name: Name::from_components(["succ"]),
-                    fields: vec![LocalDecl {
-                        id: FVarId(Name::from_components(["_fln_nat_seed", "n"])),
-                        user_name: Name::from_components(["n"]),
-                        type_: Expr::const_(name, Vec::new()),
-                        value: None,
-                        binder_info: BinderInfo::Default,
-                        index: 0,
-                    }],
-                    result_indices: Vec::new(),
-                },
-            ],
-            result_level: Level::one(),
-        },
-        RecordBudget::default(),
-    )
-    .expect("the fixed Nat family has a valid direct-recursive telescope")
+                RecordBudget::default(),
+            )
+            .expect("the fixed Nat family has a valid direct-recursive telescope")
+        })
+        .clone()
 }
 
 /// Construct the equally opaque `String : Sort 1` candidate needed to type
@@ -404,7 +409,19 @@ pub fn has_nat_add_seed_dependencies(environment: &Environment) -> bool {
 /// Runtime recognition can compare these candidates with already admitted
 /// declarations without installing a second seed or executing imported code.
 pub fn nat_add_support_seed_declarations() -> [Declaration; 8] {
-    nat_recursion::nat_add_support_seed_declarations()
+    static CACHE: std::sync::OnceLock<[Declaration; 8]> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(nat_recursion::nat_add_support_seed_declarations)
+        .clone()
+}
+
+/// Direct recursor equivalent of the matcher's functional in a source-built
+/// Prelude. A comparison candidate only, never installed into the seed.
+pub fn nat_add_recursor_functional() -> Declaration {
+    static CACHE: std::sync::OnceLock<Declaration> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(nat_recursion::nat_add_recursor_functional)
+        .clone()
 }
 
 /// Complete pinned logical candidates for imported Nat runtime primitives.
@@ -417,7 +434,10 @@ pub fn imported_nat_intrinsic_model_declarations(name: &Name) -> Option<Vec<Decl
 /// Fixed logical candidates for recognizing admitted List course-of-values
 /// recursion. These declarations are not added to the ordinary source seed.
 pub fn imported_list_recursion_model_declarations() -> Vec<Declaration> {
-    nat_recursion::imported_list_recursion_model_declarations()
+    static CACHE: std::sync::OnceLock<Vec<Declaration>> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(nat_recursion::imported_list_recursion_model_declarations)
+        .clone()
 }
 
 /// Construct the exact `Nat.sub : Nat -> Nat -> Nat` candidate recognized by

@@ -512,6 +512,39 @@ fn nat_add_functional() -> Declaration {
     terms.definition("Nat.add._f", &[], &[value, history, left], nat(), body)
 }
 
+/// The structural source elaborator specializes the two-discriminant
+/// matcher to a direct Nat.rec. The motive generalizes the history, and
+/// the successor branch ignores the recursor IH and uses that history.
+pub(super) fn nat_add_recursor_functional() -> Declaration {
+    let mut terms = Terms::new();
+    let universe = Level::one();
+    let motive = terms.add_motive();
+    let history_type = |n| below(&universe, motive.clone(), n);
+    let value = terms.local("n", nat(), BinderInfo::Default);
+    let history = terms.local("f", history_type(fv(&value)), BinderInfo::Default);
+    let left = terms.local("a", nat(), BinderInfo::Default);
+    let pred = terms.local("b", nat(), BinderInfo::Default);
+    let result = terms.arrow(history_type(fv(&pred)), nat());
+    let rec_motive = terms.lam(std::slice::from_ref(&pred), result.clone());
+    let first_history = terms.local("h", history_type(zero()), BinderInfo::Default);
+    let first = terms.lam(&[first_history], fv(&left));
+    let ih = terms.local("ih", result, BinderInfo::Default);
+    let next_history = terms.local("h", history_type(succ(fv(&pred))), BinderInfo::Default);
+    let previous = Expr::proj(name("PProd"), 0, fv(&next_history));
+    let next = terms.lam(
+        &[pred, ih, next_history],
+        succ(Expr::app(previous, fv(&left))),
+    );
+    // The source elaborator retains the raw maximum for the history → Nat
+    // motive. Match it exactly, without relaxing universe checks elsewhere.
+    let result_level = Level::max(universe.clone(), universe).expect("fixed history arrow level");
+    let body = app(
+        constant("Nat.rec", vec![result_level]),
+        [rec_motive, first, next, fv(&value), fv(&history)],
+    );
+    terms.definition("Nat.add._f", &[], &[value, history, left], nat(), body)
+}
+
 /// Minimal logical dependencies, ordered before every use. The product
 /// projections in these bodies are primitive Proj nodes, so named projection
 /// helpers and the separate brecOn equation theorem are not dependencies.

@@ -265,6 +265,19 @@ pub struct ExternTable {
     entries: HashMap<Name, Vec<ExternEntry>>,
 }
 
+struct CachedExterns {
+    base_env: Environment,
+    last_env: Environment,
+    hidden_names: std::collections::BTreeSet<Name>,
+    charges: Vec<usize>,
+    table: std::sync::Arc<ExternTable>,
+}
+
+thread_local! {
+    static EXTERNS_CACHE: std::cell::RefCell<Option<CachedExterns>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 impl ExternTable {
     pub fn read(env: &Environment) -> Result<Self, ExternError> {
         match Self::read_metered(env, |_| Ok::<(), Infallible>(())) {
@@ -280,11 +293,60 @@ impl ExternTable {
     /// a failed read returns no partial table and never silently means empty.
     pub fn read_metered<E>(
         env: &Environment,
-        mut charge: impl FnMut(usize) -> Result<(), E>,
+        charge: impl FnMut(usize) -> Result<(), E>,
     ) -> Result<Self, ExternReadError<E>> {
-        charge(1).map_err(ExternReadError::Budget)?;
-        let Some(extension) = env.extension(&journal_name()) else {
-            return Ok(Self::default());
+        Self::read_metered_arc(env, charge).map(|arc| (*arc).clone())
+    }
+
+    pub fn read_metered_arc<E>(
+        env: &Environment,
+        mut charge: impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<std::sync::Arc<Self>, ExternReadError<E>> {
+        let ext_name = journal_name();
+        let exts = [&ext_name];
+        if let Some((charges, table)) = EXTERNS_CACHE
+            .try_with(|cell| {
+                let mut borrow = cell.borrow_mut();
+                let cached = borrow.as_mut()?;
+                if cached.last_env.has_same_snapshot(env) {
+                    return Some((cached.charges.clone(), std::sync::Arc::clone(&cached.table)));
+                }
+                let matches_anchor = |anchor: &Environment| {
+                    env.preserves_extensions_from(anchor, &exts)
+                        && env.hidden_names_still_absent(anchor, &cached.hidden_names)
+                };
+                if !matches_anchor(&cached.last_env) && !matches_anchor(&cached.base_env) {
+                    return None;
+                }
+                cached.last_env = env.clone();
+                Some((cached.charges.clone(), std::sync::Arc::clone(&cached.table)))
+            })
+            .ok()
+            .flatten()
+        {
+            for amt in charges {
+                charge(amt).map_err(ExternReadError::Budget)?;
+            }
+            return Ok(table);
+        }
+        let mut recorded_charges = Vec::new();
+        let mut record_charge = |amt: usize| -> Result<(), ExternReadError<E>> {
+            recorded_charges.push(amt);
+            charge(amt).map_err(ExternReadError::Budget)
+        };
+        record_charge(1)?;
+        let Some(extension) = env.extension(&ext_name) else {
+            let empty = std::sync::Arc::new(Self::default());
+            let _ = EXTERNS_CACHE.try_with(|cell| {
+                *cell.borrow_mut() = Some(CachedExterns {
+                    base_env: env.clone(),
+                    last_env: env.clone(),
+                    hidden_names: std::collections::BTreeSet::new(),
+                    charges: recorded_charges,
+                    table: std::sync::Arc::clone(&empty),
+                });
+            });
+            return Ok(empty);
         };
         if !supports(&extension.descriptor) {
             return Err(ExternError::Malformed.into());
@@ -292,13 +354,13 @@ impl ExternTable {
         if extension.len() > MAX_ROWS {
             return Err(ExternError::Limit.into());
         }
-        charge(extension.len()).map_err(ExternReadError::Budget)?;
+        record_charge(extension.len())?;
         let mut table = Self::default();
-        for (entry, validation) in env.metadata_validation_entries(&journal_name()) {
+        for (entry, validation) in env.metadata_validation_entries(&ext_name) {
             if entry.payload.len() > MAX_ENTRY_BYTES {
                 return Err(ExternError::Limit.into());
             }
-            charge(entry.payload.len()).map_err(ExternReadError::Budget)?;
+            record_charge(entry.payload.len())?;
             let (declaration, entries) = decode_entry(&entry.payload)?;
             if !validation.contains(&declaration) {
                 return Err(ExternError::UnknownDeclaration(declaration).into());
@@ -309,7 +371,24 @@ impl ExternTable {
                 .map_err(|_| ExternError::Limit)?;
             table.entries.insert(declaration, entries);
         }
-        table.entries.retain(|name, _| env.contains(name));
+        let mut hidden_names = std::collections::BTreeSet::new();
+        table.entries.retain(|name, _| {
+            let visible = env.contains(name);
+            if !visible {
+                hidden_names.insert(name.clone());
+            }
+            visible
+        });
+        let table = std::sync::Arc::new(table);
+        let _ = EXTERNS_CACHE.try_with(|cell| {
+            *cell.borrow_mut() = Some(CachedExterns {
+                base_env: env.clone(),
+                last_env: env.clone(),
+                hidden_names,
+                charges: recorded_charges,
+                table: std::sync::Arc::clone(&table),
+            });
+        });
         Ok(table)
     }
 

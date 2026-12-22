@@ -67,7 +67,7 @@ fn collect_namespaces(
         insert_ancestors(ns);
     }
     let registry =
-        crate::instances::InstanceRegistry::read(env).map_err(instances::registry_error)?;
+        crate::instances::InstanceRegistry::read_arc(env).map_err(instances::registry_error)?;
     for ns in registry.instance_namespaces() {
         insert_ancestors(ns.clone());
     }
@@ -98,7 +98,7 @@ fn collect_namespaces(
             insert_ancestors(ns);
         }
     }
-    for (name, _) in env.constants() {
+    for name in env.constant_names() {
         let parent = scope.user_name(name).parent();
         if !parent.is_anonymous() {
             insert_ancestors(parent);

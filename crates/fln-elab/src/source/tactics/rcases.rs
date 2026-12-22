@@ -387,6 +387,11 @@ impl Context {
                 }
             }
         }
+        // A field the pattern names is an ordinary accessible hypothesis from here on.
+        if name.is_some() {
+            self.trace_local_names.remove(id);
+            self.unnamed_fields.remove(id);
+        }
         goal.lctx = context.clone();
         self.txn.lctx = context;
     }

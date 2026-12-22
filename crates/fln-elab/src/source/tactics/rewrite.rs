@@ -331,18 +331,89 @@ impl Context {
         let Some((level, alpha, left, right)) = equality_target(&target) else {
             return Ok(None);
         };
+        if self.rewrite_same(&left, &right)? {
+            return Ok(Some(app(
+                Expr::const_(Name::from_components(["Eq", "refl"]), vec![level]),
+                [alpha, left],
+            )));
+        }
         // Source WHNF can select a generated matcher after `rw [f.eq_unfold]`.
         // Keep the original terms as well. Normalization can hide the class
         // operations that the unifier's offset comparison reads by shape.
         let left_nf = self.whnf_with_transparency(&left, transparency, zeta_delta)?;
         let right_nf = self.whnf_with_transparency(&right, transparency, zeta_delta)?;
+        if self.rewrite_same(&left_nf, &right_nf)? {
+            return Ok(Some(app(
+                Expr::const_(Name::from_components(["Eq", "refl"]), vec![level]),
+                [alpha, left_nf],
+            )));
+        }
+        if self.reducible_whnf_heads_irreconcilable(&alpha, &left_nf, &right_nf)? {
+            return Ok(None);
+        }
         let mut budget = UnificationBudget::new(self.kernel);
         budget.zeta_delta = zeta_delta;
         budget.offset_constraints = true;
-        let mut equal = self.proof_types_match_with_budget(&left_nf, &right_nf, budget)?;
-        if !equal && (left_nf != left || right_nf != right) {
-            equal = self.proof_types_match_with_budget(&left, &right, budget)?;
-        }
+        let head_is_matcher = |expr: &Expr| {
+            let mut cur = expr;
+            while let ExprNode::App { f, .. } | ExprNode::MData { expr: f, .. } = cur.node() {
+                cur = f;
+            }
+            matches!(
+                cur.node(),
+                ExprNode::Const { name, .. }
+                    if crate::source::matcher::journal::matcher_shaped(name)
+            )
+        };
+        let retry_unreduced = {
+            let mut alpha_head = &alpha;
+            while let ExprNode::App { f, .. } | ExprNode::MData { expr: f, .. } = alpha_head.node()
+            {
+                alpha_head = f;
+            }
+            let head_is_matcher_or_nat_offset = |expr: &Expr, allow_nat_offset: bool| {
+                let mut cur = expr;
+                while let ExprNode::App { f, .. } | ExprNode::MData { expr: f, .. } = cur.node() {
+                    cur = f;
+                }
+                match cur.node() {
+                    ExprNode::Lit {
+                        literal: Literal::Nat(_),
+                    } => allow_nat_offset,
+                    ExprNode::Const { name, .. } => {
+                        crate::source::matcher::journal::matcher_shaped(name)
+                            || (allow_nat_offset
+                                && (*name == Name::from_components(["HAdd", "hAdd"])
+                                    || *name == Name::from_components(["Add", "add"])
+                                    || *name == Name::from_components(["Nat", "add"])
+                                    || *name == Name::from_components(["Nat", "succ"])
+                                    || *name == Name::from_components(["Nat", "zero"])
+                                    || *name == Name::from_components(["OfNat", "ofNat"])))
+                    }
+                    _ => false,
+                }
+            };
+            match alpha_head.node() {
+                ExprNode::Const { name, .. }
+                    if matches!(self.txn.env.find(name), Some(ConstantInfo::Induct(_))) =>
+                {
+                    let is_nat = *name == Name::from_components(["Nat"]);
+                    head_is_matcher_or_nat_offset(&left, is_nat)
+                        || head_is_matcher_or_nat_offset(&right, is_nat)
+                }
+                _ => true,
+            }
+        };
+        let has_matcher = head_is_matcher(&left) || head_is_matcher(&right);
+        let mut equal = if retry_unreduced && !has_matcher {
+            self.proof_types_match_with_budget(&left, &right, budget)?
+        } else {
+            let mut eq = self.proof_types_match_with_budget(&left_nf, &right_nf, budget)?;
+            if !eq && retry_unreduced && (left_nf != left || right_nf != right) {
+                eq = self.proof_types_match_with_budget(&left, &right, budget)?;
+            }
+            eq
+        };
         // `whnf_with_transparency` only reduces top-level matchers/recursors; when a
         // matcher, recursor (`Nat.rec`/`Nat.casesOn`), or `let` sits inside a congruence
         // argument (e.g. `succ i (f.match_1 ...)` or `succ i (let _; Nat.rec ... (j + 1) ...)`
@@ -371,7 +442,196 @@ impl Context {
         )))
     }
 
+    /// True when two `Abbreviations`-WHNF expressions of non-Prop type `alpha`
+    /// have distinct rigid heads that `dsimp_reduce_reducible` (beta/zeta/iota/proj
+    /// and reducible unfolding) and `offset_constraints` cannot equate, as in
+    /// `Poly.denote ...` vs `HAdd.hAdd Int ...` when checking `eq_self`.
+    fn reducible_whnf_heads_irreconcilable(
+        &mut self,
+        alpha: &Expr,
+        left: &Expr,
+        right: &Expr,
+    ) -> Result<bool, NatDefinitionElabError> {
+        let mut alpha_head = alpha;
+        while let ExprNode::App { f, .. } | ExprNode::MData { expr: f, .. } = alpha_head.node() {
+            alpha_head = f;
+        }
+        let non_prop_alpha = match alpha_head.node() {
+            ExprNode::Sort { .. } => true,
+            ExprNode::Const { name, .. } => {
+                if let Some(ConstantInfo::Induct(ind)) = self.txn.env.find(name) {
+                    // Single-constructor inductives (`Subtype`, `Prod`, `Fin`, `PUnit`,
+                    // etc.) participate in `record_eta` / `unit_like_eta`, where a
+                    // constructor head can be definitionally equal to a neutral head
+                    // (or two neutrals in a unit-like record). Never short-circuit them.
+                    if ind.ctors.len() == 1 {
+                        false
+                    } else {
+                        let mut sort = &ind.base.type_;
+                        loop {
+                            match sort.node() {
+                                ExprNode::ForallE { body, .. } => sort = body,
+                                ExprNode::MData { expr, .. } => sort = expr,
+                                ExprNode::Sort { level } => break level.is_never_zero(),
+                                _ => break false,
+                            }
+                        }
+                    }
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+        if !non_prop_alpha {
+            return Ok(false);
+        }
+        let alpha_may_be_nat = matches!(
+            alpha_head.node(),
+            ExprNode::Const { name, .. } if *name == Name::from_components(["Nat"])
+        );
+        let is_nat_arith_head = |name: &Name| {
+            matches!(
+                name,
+                n if *n == Name::from_components(["Nat", "zero"])
+                    || *n == Name::from_components(["Nat", "succ"])
+                    || *n == Name::from_components(["Nat", "add"])
+                    || *n == Name::from_components(["Nat", "sub"])
+                    || *n == Name::from_components(["Nat", "mul"])
+                    || *n == Name::from_components(["Nat", "div"])
+                    || *n == Name::from_components(["Nat", "mod"])
+                    || *n == Name::from_components(["Nat", "pow"])
+                    || *n == Name::from_components(["Nat", "gcd"])
+                    || *n == Name::from_components(["Nat", "shiftLeft"])
+                    || *n == Name::from_components(["Nat", "shiftRight"])
+                    || *n == Name::from_components(["Nat", "land"])
+                    || *n == Name::from_components(["Nat", "lor"])
+                    || *n == Name::from_components(["Nat", "xor"])
+                    || *n == Name::from_components(["Add", "add"])
+                    || *n == Name::from_components(["HAdd", "hAdd"])
+                    || *n == Name::from_components(["Sub", "sub"])
+                    || *n == Name::from_components(["HSub", "hSub"])
+                    || *n == Name::from_components(["Mul", "mul"])
+                    || *n == Name::from_components(["HMul", "hMul"])
+                    || *n == Name::from_components(["Div", "div"])
+                    || *n == Name::from_components(["HDiv", "hDiv"])
+                    || *n == Name::from_components(["Mod", "mod"])
+                    || *n == Name::from_components(["HMod", "hMod"])
+                    || *n == Name::from_components(["Pow", "pow"])
+                    || *n == Name::from_components(["HPow", "hPow"])
+                    || *n == Name::from_components(["ShiftLeft", "shiftLeft"])
+                    || *n == Name::from_components(["HShiftLeft", "hShiftLeft"])
+                    || *n == Name::from_components(["ShiftRight", "shiftRight"])
+                    || *n == Name::from_components(["HShiftRight", "hShiftRight"])
+                    || *n == Name::from_components(["AndOp", "and"])
+                    || *n == Name::from_components(["HAnd", "hAnd"])
+                    || *n == Name::from_components(["OrOp", "or"])
+                    || *n == Name::from_components(["HOr", "hOr"])
+                    || *n == Name::from_components(["XorOp", "xor"])
+                    || *n == Name::from_components(["HXor", "hXor"])
+                    || *n == Name::from_components(["OfNat", "ofNat"])
+            )
+        };
+        let table = crate::reducibility::table(&self.txn.env).map_err(|error| {
+            failure(SourceInferenceError::Unification(Box::new(
+                UnificationError::Reducibility(error),
+            )))
+        })?;
+        #[derive(PartialEq, Eq)]
+        enum RigidHead {
+            Const(Name),
+            FVar(FVarId),
+            Sort,
+            Lit,
+        }
+        let mut classify = |expr: &Expr| -> Result<Option<RigidHead>, NatDefinitionElabError> {
+            let mut cursor = expr;
+            let mut has_args = false;
+            loop {
+                match cursor.node() {
+                    ExprNode::MData { expr: inner, .. } => cursor = inner,
+                    ExprNode::App { f, .. } => {
+                        has_args = true;
+                        cursor = f;
+                    }
+                    _ => break,
+                }
+            }
+            match cursor.node() {
+                ExprNode::Sort { .. } if !has_args => Ok(Some(RigidHead::Sort)),
+                ExprNode::Lit { .. } if !has_args => {
+                    if alpha_may_be_nat {
+                        Ok(None)
+                    } else {
+                        Ok(Some(RigidHead::Lit))
+                    }
+                }
+                ExprNode::FVar { id } => {
+                    if self
+                        .txn
+                        .lctx
+                        .find(id)
+                        .is_some_and(|local| local.value.is_none())
+                    {
+                        Ok(Some(RigidHead::FVar(id.clone())))
+                    } else {
+                        Ok(None)
+                    }
+                }
+                ExprNode::Const { name, .. } => {
+                    if alpha_may_be_nat && is_nat_arith_head(name) {
+                        return Ok(None);
+                    }
+                    let is_rigid_non_defn = matches!(
+                        self.txn.env.find(name),
+                        Some(
+                            ConstantInfo::Induct(_)
+                                | ConstantInfo::Ctor(_)
+                                | ConstantInfo::Axiom(_)
+                                | ConstantInfo::Opaque(_)
+                        )
+                    );
+                    if is_rigid_non_defn {
+                        return Ok(Some(RigidHead::Const(name.clone())));
+                    }
+                    let is_rigid_defn_candidate = match self.txn.env.find(name) {
+                        Some(ConstantInfo::Defn(def)) if def.safety == DefinitionSafety::Safe => {
+                            table.status(name) != crate::reducibility::Reducibility::Reducible
+                                && !crate::source::matcher::journal::matcher_shaped(name)
+                                && crate::records::projection::generated_projection(
+                                    &self.txn.env,
+                                    def,
+                                    || Ok::<(), NatDefinitionElabError>(()),
+                                )
+                                .ok()
+                                .flatten()
+                                .is_none()
+                        }
+                        _ => false,
+                    };
+                    if is_rigid_defn_candidate && !self.is_auxiliary_recursor(name)? {
+                        Ok(Some(RigidHead::Const(name.clone())))
+                    } else {
+                        Ok(None)
+                    }
+                }
+                _ => Ok(None),
+            }
+        };
+        let left_head = classify(left)?;
+        let right_head = classify(right)?;
+        Ok(match (left_head, right_head) {
+            (Some(l), Some(r)) => l != r,
+            _ => false,
+        })
+    }
+
     fn expr_has_reducible_redex(&mut self, expr: &Expr) -> Result<bool, NatDefinitionElabError> {
+        let table = crate::reducibility::table(&self.txn.env).map_err(|error| {
+            failure(SourceInferenceError::Unification(Box::new(
+                UnificationError::Reducibility(error),
+            )))
+        })?;
         let mut seen = HashSet::new();
         let mut stack = vec![expr];
         while let Some(node) = stack.pop() {
@@ -380,17 +640,95 @@ impl Context {
             }
             self.tick()?;
             match node.node() {
-                ExprNode::Const { name, .. }
-                    if crate::source::matcher::journal::matcher_shaped(name)
-                        || matches!(self.txn.env.find(name), Some(ConstantInfo::Rec(_)))
-                        || self.is_auxiliary_recursor(name)? =>
-                {
-                    return Ok(true);
-                }
                 ExprNode::LetE { .. } => return Ok(true),
                 ExprNode::App { f, a } => {
-                    stack.push(f);
-                    stack.push(a);
+                    if matches!(f.node(), ExprNode::Lam { .. }) {
+                        return Ok(true);
+                    }
+                    let mut head = f;
+                    let mut args = vec![a];
+                    while let ExprNode::App { f: inner, a: arg } = head.node() {
+                        args.push(arg);
+                        head = inner;
+                    }
+                    if let ExprNode::Const { name, .. } = head.node() {
+                        if let Some(ConstantInfo::Rec(rec)) = self.txn.env.find(name) {
+                            let major_pos = (rec.num_params as usize)
+                                + (rec.num_motives as usize)
+                                + (rec.num_minors as usize)
+                                + (rec.num_indices as usize);
+                            if args.len() > major_pos {
+                                let major = args[args.len() - 1 - major_pos];
+                                let mut major_head = major;
+                                while let ExprNode::App { f: mf, .. }
+                                | ExprNode::MData { expr: mf, .. } = major_head.node()
+                                {
+                                    major_head = mf;
+                                }
+                                let stuck_major = match major_head.node() {
+                                    ExprNode::BVar { .. } => true,
+                                    ExprNode::FVar { id } => self
+                                        .txn
+                                        .lctx
+                                        .find(id)
+                                        .is_some_and(|local| local.value.is_none()),
+                                    ExprNode::Const { name: mname, .. } => {
+                                        let is_rigid_non_defn = matches!(
+                                            self.txn.env.find(mname),
+                                            Some(ConstantInfo::Axiom(_) | ConstantInfo::Opaque(_))
+                                        );
+                                        if is_rigid_non_defn {
+                                            true
+                                        } else {
+                                            let is_rigid_defn_candidate = match self
+                                                .txn
+                                                .env
+                                                .find(mname)
+                                            {
+                                                Some(ConstantInfo::Defn(def))
+                                                    if def.safety == DefinitionSafety::Safe =>
+                                                {
+                                                    (major.has_fvar() || major.has_loose_bvars())
+                                                        && table.status(mname)
+                                                            != crate::reducibility::Reducibility::Reducible
+                                                        && !crate::source::matcher::journal::matcher_shaped(mname)
+                                                        && crate::records::projection::generated_projection(
+                                                            &self.txn.env,
+                                                            def,
+                                                            || Ok::<(), NatDefinitionElabError>(()),
+                                                        )
+                                                        .ok()
+                                                        .flatten()
+                                                        .is_none()
+                                                        && *mname
+                                                            != Name::from_components(["OfNat", "ofNat"])
+                                                        && *mname
+                                                            != Name::from_components(["HAdd", "hAdd"])
+                                                        && *mname
+                                                            != Name::from_components(["Add", "add"])
+                                                        && *mname
+                                                            != Name::from_components(["Nat", "add"])
+                                                }
+                                                _ => false,
+                                            };
+                                            is_rigid_defn_candidate
+                                                && !self.is_auxiliary_recursor(mname)?
+                                        }
+                                    }
+                                    _ => false,
+                                };
+                                if !stuck_major {
+                                    return Ok(true);
+                                }
+                            }
+                        } else if crate::source::matcher::journal::matcher_shaped(name)
+                            || self.is_auxiliary_recursor(name)?
+                        {
+                            return Ok(true);
+                        }
+                    }
+                    stack.push(head);
+                    stack.extend(args);
                 }
                 ExprNode::Lam {
                     binder_type, body, ..
@@ -550,6 +888,45 @@ impl Context {
         Ok(())
     }
 
+    pub(super) fn collect_rewrite_refinement_holes(
+        &mut self,
+        parent: &ProofGoal,
+        frame: refine::RefinementFrame,
+        premises: &mut Vec<ProofGoal>,
+    ) -> Result<(), NatDefinitionElabError> {
+        self.tag_refinement_goals(parent, &frame, "rw");
+        // Mirror `Lean/Elab/Tactic/Rewrite.lean:27,36` (`mvarCounterSaved`):
+        // metavariables created before this rewrite rule started (such as a
+        // named synthetic hole `?msb` reused across rules in `rw [r1 ?msb, r2 ?msb]`)
+        // already belong to an earlier goal and must not become duplicate goals here.
+        let source = Name::from_components(["_fln_source"]);
+        premises.retain(|premise| {
+            !(premise.id.0.parent() == source
+                && matches!(premise.id.0.leaf_view(), LeafView::Num(index) if index < frame.first_name))
+        });
+        for (hole_name, mut hole) in frame.holes {
+            self.tick()?;
+            // `matching.rs` collects `implicit_holes` from `rule.value` using raw
+            // `declaration.lctx`, which for a telescoped synthetic hole is empty.
+            // Replace any raw entry with the scoped `ProofGoal` recorded in `frame`.
+            premises.retain(|premise| premise.id != hole.id);
+            if self.txn.mvars.is_assigned(&hole.id) {
+                continue;
+            }
+            hole.target = self.instantiate(&hole.target)?;
+            if let Some(name) = hole_name
+                && self
+                    .named_refinement_holes
+                    .get(&name)
+                    .is_some_and(|existing| existing.id == hole.id)
+            {
+                self.named_refinement_holes.insert(name, hole.clone());
+            }
+            premises.push(hole);
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(in crate::source) fn rewrite_proof_term<'a>(
         &mut self,
@@ -560,10 +937,15 @@ impl Context {
         occs: &RewriteOccs,
         remaining: VecDeque<RewriteRule<'a>>,
         close: bool,
+        refinement_depth: Option<usize>,
     ) -> Result<(), NatDefinitionElabError> {
+        let frame = refinement_depth
+            .map(|depth| self.pop_refinement_frame(depth))
+            .transpose()?;
         self.txn.lctx = goal.lctx.clone();
         self.flush(false)?;
         let original_target = self.instantiate(&goal.target)?;
+        let hb0 = self.txn.budget.heartbeats_consumed;
         let RewriteMatch {
             rule,
             occurrence,
@@ -573,7 +955,12 @@ impl Context {
         } = self
             .instantiate_rewrite_rule_occs(rule, &original_target, reverse, false, &[], occs)?
             .ok_or_else(|| error(TacticError::RewriteNoMatch))?;
+        let hb1 = self.txn.budget.heartbeats_consumed;
         self.settle_rewrite_postponed_tactics(&mut premises)?;
+        let hb2 = self.txn.budget.heartbeats_consumed;
+        if let Some(frame) = frame {
+            self.collect_rewrite_refinement_holes(&goal, frame, &mut premises)?;
+        }
         let (next_goal, value) = self.rewrite_transport_with_template(
             &goal,
             rule,
@@ -582,6 +969,16 @@ impl Context {
             true,
             pre_abstracted,
         )?;
+        let hb3 = self.txn.budget.heartbeats_consumed;
+        if hb3.saturating_sub(hb0) >= 2000 && std::env::var_os("FLN_TRACE_HB").is_some() {
+            eprintln!(
+                "[FLN_TRACE_HB] rw_term match={} settle={} transport={} total={}",
+                hb1 - hb0,
+                hb2 - hb1,
+                hb3 - hb2,
+                hb3
+            );
+        }
         proof.work.push(Work::Close(goal, value));
         // LIFO: the rewritten goal comes first, then this rule's premises in
         // telescope order. A later rule's premises precede earlier ones.
@@ -762,6 +1159,7 @@ impl Context {
                     occs,
                     remaining.clone(),
                     close,
+                    None,
                 )
             });
             match attempt {
@@ -862,10 +1260,14 @@ impl Context {
                     self.rewrite_template(&target, pattern, replacement)?;
                 if replaced
                     && !self.rewrite_same(&target, &next_target)?
+                    && !has_stale_decidable_instance_rewrite(&target, &next_target)
                     && self.known_type(&next_target)?.is_some()
                     && self.proof_types_match_default(&next_target, &target)?
                 {
-                    let (child, next_goal) = self.proof_goal(next_target)?;
+                    let (child, mut next_goal) = self.proof_goal(next_target)?;
+                    if !self.rewrite_same(&target, pattern)? {
+                        next_goal.no_implicit_lambda = goal.no_implicit_lambda;
+                    }
                     if let Some(tag) = self.goal_tags.get(&goal.id).cloned() {
                         self.goal_tags.insert(next_goal.id.clone(), tag);
                     }
@@ -956,7 +1358,10 @@ impl Context {
         let ExprNode::Sort { level: v } = universe.node() else {
             return Err(failure(SourceInferenceError::ExpectedType));
         };
-        let (child, next_goal) = self.proof_goal(next_target)?;
+        let (child, mut next_goal) = self.proof_goal(next_target)?;
+        if !self.rewrite_same(&target, pattern)? {
+            next_goal.no_implicit_lambda = goal.no_implicit_lambda;
+        }
         // Retain the original rule even for definitionally equal endpoints.
         // Its arguments must reach final admission before beta/zeta reduction
         // can erase them, including answers to otherwise unused side goals.
@@ -1354,6 +1759,10 @@ impl Context {
                 visit: Vec<bool>,
             },
             ExitOther(&'e Expr),
+            ExitLet {
+                term: &'e Expr,
+                keep_value: bool,
+            },
         }
 
         let mut done: HashMap<usize, (Expr, bool)> = HashMap::new();
@@ -1393,11 +1802,15 @@ impl Context {
                             let visit = self
                                 .simp_application_argument_kinds(head, &args)
                                 .unwrap_or_else(|| vec![true; args.len()]);
+                            let proof_args = self.simp_application_proof_args(head, args.len());
                             let mut enter_nodes = vec![head];
-                            for (arg, &vis) in args.iter().zip(&visit) {
+                            for (arg_idx, (arg, &vis)) in args.iter().zip(&visit).enumerate() {
                                 if vis {
                                     enter_nodes.push(arg);
-                                } else if !skipped_match && contains_pattern(self, arg, pattern)? {
+                                } else if !skipped_match
+                                    && !proof_args.as_ref().is_some_and(|p| p[arg_idx])
+                                    && contains_pattern(self, arg, pattern)?
+                                {
                                     skipped_match = true;
                                 }
                             }
@@ -1437,14 +1850,23 @@ impl Context {
                             }
                         }
                         ExprNode::LetE {
-                            type_, value, body, ..
+                            type_,
+                            value,
+                            body,
+                            non_dep,
+                            ..
                         } => {
                             if !skipped_match && contains_pattern(self, type_, pattern)? {
                                 skipped_match = true;
                             }
-                            work.push(Step::ExitOther(term));
+                            let keep_value = *non_dep
+                                && !type_.has_loose_bvars()
+                                && self.simp_known_proposition(type_)?;
+                            work.push(Step::ExitLet { term, keep_value });
                             work.push(Step::Enter(body));
-                            work.push(Step::Enter(value));
+                            if !keep_value {
+                                work.push(Step::Enter(value));
+                            }
                         }
                         ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => {
                             work.push(Step::ExitOther(term));
@@ -1553,6 +1975,40 @@ impl Context {
                         }
                         done.insert(key, (acc, true));
                     }
+                }
+                Step::ExitLet { term, keep_value } => {
+                    let key = term.allocation_identity();
+                    let ExprNode::LetE {
+                        decl_name,
+                        type_,
+                        value,
+                        body,
+                        non_dep,
+                    } = term.node()
+                    else {
+                        unreachable!("ExitLet only wraps LetE");
+                    };
+                    let (new_val, val_changed) = if keep_value {
+                        (value.clone(), false)
+                    } else {
+                        done[&value.allocation_identity()].clone()
+                    };
+                    let (new_body, body_changed) = done[&body.allocation_identity()].clone();
+                    let result = if val_changed || body_changed {
+                        (
+                            Expr::let_e(
+                                decl_name.clone(),
+                                type_.clone(),
+                                new_val,
+                                new_body,
+                                *non_dep,
+                            ),
+                            true,
+                        )
+                    } else {
+                        (term.clone(), false)
+                    };
+                    done.insert(key, result);
                 }
                 Step::ExitOther(term) => {
                     let key = term.allocation_identity();
@@ -1899,16 +2355,54 @@ impl Context {
         left: &Expr,
         right: &Expr,
     ) -> Result<bool, NatDefinitionElabError> {
+        self.rewrite_same_core(left, right, false)
+    }
+
+    pub(super) fn rewrite_same_up_to_ascriptions(
+        &mut self,
+        left: &Expr,
+        right: &Expr,
+    ) -> Result<bool, NatDefinitionElabError> {
+        self.rewrite_same_core(left, right, true)
+    }
+
+    fn rewrite_same_core(
+        &mut self,
+        left: &Expr,
+        right: &Expr,
+        strip_ascriptions: bool,
+    ) -> Result<bool, NatDefinitionElabError> {
+        fn peel(mut expr: &Expr, strip: bool) -> &Expr {
+            if strip {
+                while let ExprNode::LetE {
+                    decl_name,
+                    value,
+                    body,
+                    non_dep: false,
+                    ..
+                } = expr.node()
+                    && decl_name.is_anonymous()
+                    && matches!(body.node(), ExprNode::BVar { idx: 0 })
+                {
+                    expr = value;
+                }
+            }
+            expr
+        }
         self.tick()?;
+        let left = peel(left, strip_ascriptions);
+        let right = peel(right, strip_ascriptions);
         if left.allocation_identity() == right.allocation_identity() {
             return Ok(true);
         }
-        if left.hash() != right.hash() {
+        if !strip_ascriptions && left.hash() != right.hash() {
             return Ok(false);
         }
         let mut work = vec![(left, right)];
         let mut seen = HashSet::new();
         while let Some((a, b)) = work.pop() {
+            let a = peel(a, strip_ascriptions);
+            let b = peel(b, strip_ascriptions);
             if a.allocation_identity() == b.allocation_identity() {
                 continue;
             }
@@ -1916,7 +2410,7 @@ impl Context {
                 continue;
             }
             self.tick()?;
-            if a.hash() != b.hash() {
+            if !strip_ascriptions && a.hash() != b.hash() {
                 return Ok(false);
             }
             match (a.node(), b.node()) {
@@ -2652,6 +3146,136 @@ pub(super) fn level_mvars(expr: &Expr) -> HashSet<LMVarId> {
         }
     }
     found
+}
+
+/// Returns `true` when `rewrite_template` mutated the proposition argument of a
+/// `@Decidable.decide p inst` / `@decide p inst` / `@ite α p inst t e` /
+/// `@dite α p inst t e` application without mutating its dependent `Decidable p`
+/// instance `inst`. Allowing the definitional fallback in `rewrite_transport`
+/// would bypass `try_decide_congr_at_node` / `ite_congr` / `dite_congr` and
+/// leave a mismatched `inst : Decidable old_p` that only typechecks at default
+/// transparency (breaking reducible-transparency `simp`/`rw` rules such as
+/// `decide_eq_false_iff_not`).
+fn has_stale_decidable_instance_rewrite(old: &Expr, new: &Expr) -> bool {
+    let decide_name = Name::from_components(["Decidable", "decide"]);
+    let plain_decide = Name::from_components(["decide"]);
+    let ite_name = Name::from_components(["ite"]);
+    let dite_name = Name::from_components(["dite"]);
+    let mut stack = vec![(old, new)];
+    let mut visited = HashSet::new();
+    while let Some((a, b)) = stack.pop() {
+        if a.allocation_identity() == b.allocation_identity()
+            || !visited.insert((a.allocation_identity(), b.allocation_identity()))
+        {
+            continue;
+        }
+        let a = strip_mdata_expr(a);
+        let b = strip_mdata_expr(b);
+        if a == b {
+            continue;
+        }
+        let (a_head, a_args) = collect_app_spine(a);
+        let (b_head, b_args) = collect_app_spine(b);
+        if let (ExprNode::Const { name: a_name, .. }, ExprNode::Const { name: b_name, .. }) = (
+            strip_mdata_expr(a_head).node(),
+            strip_mdata_expr(b_head).node(),
+        ) && a_name == b_name
+            && a_args.len() == b_args.len()
+        {
+            let pair = if (*a_name == decide_name || *a_name == plain_decide) && a_args.len() == 2 {
+                Some((0usize, 1usize))
+            } else if (*a_name == ite_name || *a_name == dite_name) && a_args.len() == 5 {
+                Some((1usize, 2usize))
+            } else {
+                None
+            };
+            if let Some((prop_i, inst_i)) = pair
+                && a_args[prop_i] != b_args[prop_i]
+                && a_args[inst_i] == b_args[inst_i]
+            {
+                return true;
+            }
+        }
+        match (a.node(), b.node()) {
+            (ExprNode::App { f: af, a: aa }, ExprNode::App { f: bf, a: ba }) => {
+                stack.push((af, bf));
+                stack.push((aa, ba));
+            }
+            (
+                ExprNode::Lam {
+                    binder_type: at,
+                    body: ab,
+                    ..
+                },
+                ExprNode::Lam {
+                    binder_type: bt,
+                    body: bb,
+                    ..
+                },
+            )
+            | (
+                ExprNode::ForallE {
+                    binder_type: at,
+                    body: ab,
+                    ..
+                },
+                ExprNode::ForallE {
+                    binder_type: bt,
+                    body: bb,
+                    ..
+                },
+            ) => {
+                stack.push((at, bt));
+                stack.push((ab, bb));
+            }
+            (
+                ExprNode::LetE {
+                    type_: at,
+                    value: av,
+                    body: ab,
+                    ..
+                },
+                ExprNode::LetE {
+                    type_: bt,
+                    value: bv,
+                    body: bb,
+                    ..
+                },
+            ) => {
+                stack.push((at, bt));
+                stack.push((av, bv));
+                stack.push((ab, bb));
+            }
+            (ExprNode::Proj { expr: ae, .. }, ExprNode::Proj { expr: be, .. }) => {
+                stack.push((ae, be));
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn strip_mdata_expr(mut expr: &Expr) -> &Expr {
+    while let ExprNode::MData { expr: inner, .. } = expr.node() {
+        expr = inner;
+    }
+    expr
+}
+
+fn collect_app_spine(mut expr: &Expr) -> (&Expr, Vec<&Expr>) {
+    let mut args = Vec::new();
+    loop {
+        match expr.node() {
+            ExprNode::App { f, a } => {
+                args.push(a);
+                expr = f;
+            }
+            ExprNode::MData { expr: inner, .. } => expr = inner,
+            _ => break,
+        }
+    }
+    args.reverse();
+    (expr, args)
 }
 
 #[cfg(test)]

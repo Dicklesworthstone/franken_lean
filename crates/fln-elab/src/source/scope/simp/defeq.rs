@@ -114,38 +114,52 @@ fn taggable(info: &ConstantInfo) -> bool {
         || matches!(info, ConstantInfo::Defn(value) if value.safety == DefinitionSafety::Safe)
 }
 
-/// Read validated tags; charge bounded name-decoding work before retaining it.
-/// Corrupt, oversized or dangling metadata is an error, never an empty rule set.
-pub fn read(
-    environment: &Environment,
-    tick: impl FnMut() -> Result<(), NatDefinitionElabError>,
-) -> Result<BTreeSet<Name>, NatDefinitionElabError> {
-    read_tags(environment, tick).map(|(strict, _)| strict)
+#[inline]
+fn is_taggable_in(env: &Environment, name: &Name) -> bool {
+    if env.is_thm(name) == Some(true) {
+        return true;
+    }
+    env.find(name).is_some_and(taggable)
 }
 
-/// Read all backward-definitional tags. Strict `defeq` implies backward-defeq,
-/// while a backward-only tag must never make the theorem available to `dsimp`.
-pub fn read_backward(
-    environment: &Environment,
-    tick: impl FnMut() -> Result<(), NatDefinitionElabError>,
-) -> Result<BTreeSet<Name>, NatDefinitionElabError> {
-    let (strict, mut backward) = read_tags(environment, tick)?;
-    backward.extend(strict);
-    Ok(backward)
+struct CachedDefEqTags {
+    env: Environment,
+    ext_len: usize,
+    prefix_ticks: usize,
+    strict: BTreeSet<Name>,
+    backward: BTreeSet<Name>,
+    hidden_strict: BTreeSet<Name>,
+    hidden_backward: BTreeSet<Name>,
 }
 
-/// Validated explicit `defeq` and `backward_defeq` tags, respectively.
-/// A printer needs the recorded attributes before the implication from
-/// strict to backward equality that [`read_backward`] adds for rewriting.
-pub fn read_tags(
+thread_local! {
+    static DEFEQ_TAG_CACHE: std::cell::RefCell<Option<CachedDefEqTags>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn extension_shares_prefix(
+    cached_env: &Environment,
+    current_state: &fln_env::extensions::ExtensionState,
+    prefix_len: usize,
+) -> bool {
+    if current_state.len() < prefix_len {
+        return false;
+    }
+    let Some(old_state) = cached_env.extension(&current_state.descriptor.name) else {
+        return false;
+    };
+    old_state.len() == prefix_len && current_state.shares_structural_prefix(old_state)
+}
+
+fn with_read_tags<R>(
     environment: &Environment,
     mut tick: impl FnMut() -> Result<(), NatDefinitionElabError>,
-) -> Result<(BTreeSet<Name>, BTreeSet<Name>), NatDefinitionElabError> {
-    let mut strict = BTreeSet::new();
-    let mut backward = BTreeSet::new();
+    consume: impl FnOnce(&BTreeSet<Name>, &BTreeSet<Name>) -> R,
+) -> Result<R, NatDefinitionElabError> {
     let descriptor = descriptor();
     let Some(state) = environment.extension(&descriptor.name) else {
-        return Ok((strict, backward));
+        let empty = BTreeSet::new();
+        return Ok(consume(&empty, &empty));
     };
     if state.descriptor != descriptor {
         return Err(malformed());
@@ -153,13 +167,138 @@ pub fn read_tags(
     if state.len() > MAX_ROWS {
         return Err(limit());
     }
+
+    // Fast path 1: exact journal match on a monotone fresh-name declaration
+    // extension where no hidden tag became visible. Charges the exact same
+    // `tick()` count with zero journal decoding and zero `BTreeSet` cloning.
+    let fast_hit = DEFEQ_TAG_CACHE.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let cached = borrow.as_mut()?;
+        if cached.ext_len != state.len()
+            || !environment.is_declaration_extension_of(&cached.env)
+            || !environment.has_same_metadata_validation(&cached.env)
+            || !extension_shares_prefix(&cached.env, state, cached.ext_len)
+            || !environment.hidden_names_still_absent(&cached.env, &cached.hidden_strict)
+            || !environment.hidden_names_still_absent(&cached.env, &cached.hidden_backward)
+        {
+            return None;
+        }
+        cached.env = environment.clone();
+        Some(cached.prefix_ticks)
+    });
+    if let Some(prefix_ticks) = fast_hit {
+        for _ in 0..prefix_ticks {
+            tick()?;
+        }
+        return DEFEQ_TAG_CACHE.with(|cell| {
+            let borrow = cell.borrow();
+            let cached = borrow.as_ref().expect("cache populated on same thread");
+            Ok(consume(&cached.strict, &cached.backward))
+        });
+    }
+
+    // Fast path 2: strictly growing journal suffix over a validated monotone
+    // prefix where no previously hidden tag became visible (the common `:= rfl`
+    // sequence where every theorem appends 1 tag to `FrankenLean.sourceDefEq.v1`).
+    let prefix_match = DEFEQ_TAG_CACHE.with(|cell| {
+        let borrow = cell.borrow();
+        let cached = borrow.as_ref()?;
+        if state.len() < cached.ext_len
+            || !environment.is_declaration_extension_of(&cached.env)
+            || !environment.has_same_metadata_validation(&cached.env)
+            || !extension_shares_prefix(&cached.env, state, cached.ext_len)
+            || !environment.hidden_names_still_absent(&cached.env, &cached.hidden_strict)
+            || !environment.hidden_names_still_absent(&cached.env, &cached.hidden_backward)
+        {
+            return None;
+        }
+        Some((cached.ext_len, cached.prefix_ticks))
+    });
+
+    if let Some((start, prefix_ticks)) = prefix_match {
+        for _ in 0..prefix_ticks {
+            tick()?;
+        }
+        let mut total_ticks = prefix_ticks;
+        let mut suffix_strict = BTreeSet::new();
+        let mut suffix_backward = BTreeSet::new();
+        let mut suffix_hidden_strict = BTreeSet::new();
+        let mut suffix_hidden_backward = BTreeSet::new();
+        for (entry, validation) in environment
+            .metadata_validation_entries(&descriptor.name)
+            .skip(start)
+        {
+            tick()?;
+            total_ticks = total_ticks.saturating_add(1);
+            if entry.payload.len() > MAX_ENTRY_BYTES {
+                return Err(limit());
+            }
+            for _ in entry.payload.chunks(64) {
+                tick()?;
+                total_ticks = total_ticks.saturating_add(1);
+            }
+            let (mut bytes, is_strict) = if let Some(bytes) = entry.payload.strip_prefix(MAGIC) {
+                (bytes, true)
+            } else if let Some(bytes) = entry.payload.strip_prefix(BACKWARD_MAGIC) {
+                (bytes, false)
+            } else {
+                return Err(malformed());
+            };
+            let name = crate::instances::read_name(&mut bytes).map_err(codec)?;
+            let already_in_prefix = DEFEQ_TAG_CACHE.with(|cell| {
+                let borrow = cell.borrow();
+                let cached = borrow.as_ref().expect("cache populated on same thread");
+                if is_strict {
+                    cached.strict.contains(&name) || cached.hidden_strict.contains(&name)
+                } else {
+                    cached.backward.contains(&name) || cached.hidden_backward.contains(&name)
+                }
+            });
+            let (vis_target, hid_target) = if is_strict {
+                (&mut suffix_strict, &mut suffix_hidden_strict)
+            } else {
+                (&mut suffix_backward, &mut suffix_hidden_backward)
+            };
+            if !bytes.is_empty()
+                || already_in_prefix
+                || vis_target.contains(&name)
+                || hid_target.contains(&name)
+                || !is_taggable_in(validation, &name)
+            {
+                return Err(malformed());
+            }
+            if environment.contains(&name) {
+                vis_target.insert(name);
+            } else {
+                hid_target.insert(name);
+            }
+        }
+        return DEFEQ_TAG_CACHE.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let cached = borrow.as_mut().expect("cache populated on same thread");
+            cached.strict.extend(suffix_strict);
+            cached.backward.extend(suffix_backward);
+            cached.hidden_strict.extend(suffix_hidden_strict);
+            cached.hidden_backward.extend(suffix_hidden_backward);
+            cached.env = environment.clone();
+            cached.ext_len = state.len();
+            cached.prefix_ticks = total_ticks;
+            Ok(consume(&cached.strict, &cached.backward))
+        });
+    }
+
+    let mut total_ticks = 0usize;
+    let mut strict = BTreeSet::new();
+    let mut backward = BTreeSet::new();
     for (entry, validation) in environment.metadata_validation_entries(&descriptor.name) {
         tick()?;
+        total_ticks = total_ticks.saturating_add(1);
         if entry.payload.len() > MAX_ENTRY_BYTES {
             return Err(limit());
         }
         for _ in entry.payload.chunks(64) {
             tick()?;
+            total_ticks = total_ticks.saturating_add(1);
         }
         let (mut bytes, names) = if let Some(bytes) = entry.payload.strip_prefix(MAGIC) {
             (bytes, &mut strict)
@@ -169,14 +308,74 @@ pub fn read_tags(
             return Err(malformed());
         };
         let name = crate::instances::read_name(&mut bytes).map_err(codec)?;
-        if !bytes.is_empty() || !validation.find(&name).is_some_and(taggable) || !names.insert(name)
-        {
+        if !bytes.is_empty() || !is_taggable_in(validation, &name) || !names.insert(name) {
             return Err(malformed());
         }
     }
-    strict.retain(|name| environment.contains(name));
-    backward.retain(|name| environment.contains(name));
-    Ok((strict, backward))
+
+    let mut hidden_strict = BTreeSet::new();
+    strict.retain(|name| {
+        let ok = environment.contains(name);
+        if !ok {
+            hidden_strict.insert(name.clone());
+        }
+        ok
+    });
+    let mut hidden_backward = BTreeSet::new();
+    backward.retain(|name| {
+        let ok = environment.contains(name);
+        if !ok {
+            hidden_backward.insert(name.clone());
+        }
+        ok
+    });
+    let out = consume(&strict, &backward);
+    DEFEQ_TAG_CACHE.with(|cell| {
+        *cell.borrow_mut() = Some(CachedDefEqTags {
+            env: environment.clone(),
+            ext_len: state.len(),
+            prefix_ticks: total_ticks,
+            strict,
+            backward,
+            hidden_strict,
+            hidden_backward,
+        });
+    });
+    Ok(out)
+}
+
+/// Read validated tags; charge bounded name-decoding work before retaining it.
+/// Corrupt, oversized or dangling metadata is an error, never an empty rule set.
+pub fn read(
+    environment: &Environment,
+    tick: impl FnMut() -> Result<(), NatDefinitionElabError>,
+) -> Result<BTreeSet<Name>, NatDefinitionElabError> {
+    with_read_tags(environment, tick, |strict, _| strict.clone())
+}
+
+/// Read all backward-definitional tags. Strict `defeq` implies backward-defeq,
+/// while a backward-only tag must never make the theorem available to `dsimp`.
+pub fn read_backward(
+    environment: &Environment,
+    tick: impl FnMut() -> Result<(), NatDefinitionElabError>,
+) -> Result<BTreeSet<Name>, NatDefinitionElabError> {
+    with_read_tags(environment, tick, |strict, backward| {
+        let mut out = backward.clone();
+        out.extend(strict.iter().cloned());
+        out
+    })
+}
+
+/// Validated explicit `defeq` and `backward_defeq` tags, respectively.
+/// A printer needs the recorded attributes before the implication from
+/// strict to backward equality that [`read_backward`] adds for rewriting.
+pub fn read_tags(
+    environment: &Environment,
+    tick: impl FnMut() -> Result<(), NatDefinitionElabError>,
+) -> Result<(BTreeSet<Name>, BTreeSet<Name>), NatDefinitionElabError> {
+    with_read_tags(environment, tick, |strict, backward| {
+        (strict.clone(), backward.clone())
+    })
 }
 
 /// Record an imported module's `Lean.defeqAttr` tag (the pin's `@[defeq]`, which its
@@ -245,8 +444,12 @@ pub fn infer(
         return Ok(environment.clone());
     };
     let mut context = Context::new(environment, kernel);
-    let tagged = read(environment, || context.tick())?;
-    if tagged.contains(name) {
+    let already_tagged = with_read_tags(
+        environment,
+        || context.tick(),
+        |strict, _| strict.contains(name),
+    )?;
+    if already_tagged {
         return Ok(environment.clone());
     }
     let base = info.constant_val();
@@ -759,5 +962,77 @@ mod tests {
             problem,
             NatDefinitionElabError::Inference(SourceInferenceError::ResourceLimit)
         ));
+    }
+
+    #[test]
+    fn incremental_suffix_cache_preserves_ticks_duplicates_and_fork_isolation() {
+        let Declaration::Thm(t1) = reflexivity_declaration("rflA", true, false) else {
+            unreachable!()
+        };
+        let Declaration::Thm(t2) = reflexivity_declaration("rflB", true, false) else {
+            unreachable!()
+        };
+        let Declaration::Thm(t3) = reflexivity_declaration("rflC", true, false) else {
+            unreachable!()
+        };
+        let base = Environment::new()
+            .add_decl(ConstantInfo::Thm(t1))
+            .unwrap()
+            .add_decl(ConstantInfo::Thm(t2))
+            .unwrap()
+            .add_decl(ConstantInfo::Thm(t3))
+            .unwrap();
+        let e1 = register_imported(&base, &name("rflA")).unwrap();
+        let mut ticks1 = 0usize;
+        let s1 = read(&e1, || {
+            ticks1 += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(s1, BTreeSet::from([name("rflA")]));
+        assert!(ticks1 >= 2);
+
+        // Exact cache hit must charge the exact same tick count and fail when exhausted.
+        let mut ticks1_cached = 0usize;
+        let s1_again = read(&e1, || {
+            ticks1_cached += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(s1_again, s1);
+        assert_eq!(ticks1_cached, ticks1);
+        let mut limit_ticks = ticks1 - 1;
+        assert!(matches!(
+            read(&e1, || {
+                if limit_ticks == 0 {
+                    return Err(failure(SourceInferenceError::ResourceLimit));
+                }
+                limit_ticks -= 1;
+                Ok(())
+            }),
+            Err(NatDefinitionElabError::Inference(
+                SourceInferenceError::ResourceLimit
+            ))
+        ));
+
+        // Incremental suffix append over `e1`.
+        let e2 = register_imported(&e1, &name("rflB")).unwrap();
+        let mut ticks2 = 0usize;
+        let s2 = read(&e2, || {
+            ticks2 += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(s2, BTreeSet::from([name("rflA"), name("rflB")]));
+        assert!(ticks2 > ticks1);
+
+        // Duplicate suffix entry must still be rejected as malformed.
+        let dup = register_imported(&e2, &name("rflA")).unwrap();
+        assert!(read(&dup, || Ok(())).is_err());
+
+        // Sibling fork `e1 -> rflC` must never see `rflB`.
+        let fork = register_imported(&e1, &name("rflC")).unwrap();
+        let sf = read(&fork, || Ok(())).unwrap();
+        assert_eq!(sf, BTreeSet::from([name("rflA"), name("rflC")]));
     }
 }

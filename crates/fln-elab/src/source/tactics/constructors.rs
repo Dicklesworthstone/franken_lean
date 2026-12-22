@@ -1197,6 +1197,14 @@ impl Context {
         if !family.family.ctors.is_empty() {
             return Ok(None);
         }
+        // Indexed contradiction search can already have proved the False
+        // subgoal requested by an outer elimination. Keep that proof intact.
+        // The outer conversion to the caller's result still needs its recursor.
+        if target == &evidence.type_
+            && target == &Expr::const_(Name::from_components(["False"]), Vec::new())
+        {
+            return Ok(Some(evidence.value.clone()));
+        }
         Ok(self
             .equality_selector(&family, target, Selection::Empty)?
             .map(|function| Expr::app(function, evidence.value.clone())))

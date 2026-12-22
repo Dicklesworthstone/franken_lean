@@ -43,14 +43,18 @@ mod trace;
 mod trivial;
 mod unfold;
 pub(in crate::source) use auxiliary::{AuxLemmaCache, PrivateDeclState};
+pub(in crate::source) use control::expansions::decreasing_trivial as decreasing_trivial_expansion;
 pub(in crate::source) use decision::AuxNames;
 pub(in crate::source) use fun_ind::FunIndCache;
+pub(crate) use fun_ind::fun_ind_target;
 pub(in crate::source) use refine::RefinementFrame;
 pub(in crate::source) use rewrite::SimpKeyCache;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TacticError {
     ExplicitFailure,
+    /// `fail "message"`: the message is the error, as at the pin.
+    FailedWith(String),
     /// The tactic given to `fail_if_success` succeeded (`evalFailIfSuccess`).
     FailIfSuccessSucceeded,
     /// A tactic this engine does not run, named by its syntax kind. Like a malformed script it
@@ -294,6 +298,7 @@ impl std::fmt::Display for TacticError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::ExplicitFailure => write!(f, "explicit tactic failure"),
+            Self::FailedWith(message) => f.write_str(message),
             Self::SimpSuggestionUnsupported(reason) => write!(
                 f,
                 "simp suggestion outside the fragment this engine reproduces: {reason}"
@@ -1364,7 +1369,17 @@ impl Context {
         goal: &ProofGoal,
         hidden: &std::collections::HashSet<FVarId>,
     ) -> Result<Option<Expr>, NatDefinitionElabError> {
-        self.matching_assumption_in(goal, hidden, true)
+        self.matching_assumption_in_at(goal, hidden, true, UnificationTransparency::Default)
+    }
+
+    /// [`Self::matching_assumption`] at an explicit transparency (e.g. `omega`'s
+    /// `Meta.withReducibleAndInstances (evalAssumption tk)` in `Omega/Frontend.lean:707`).
+    pub(super) fn matching_assumption_with_transparency(
+        &mut self,
+        goal: &ProofGoal,
+        transparency: UnificationTransparency,
+    ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        self.matching_assumption_in_at(goal, &std::collections::HashSet::new(), true, transparency)
     }
 
     /// The `assumption` tactic itself runs `MVarId.assumption` under
@@ -1379,18 +1394,26 @@ impl Context {
         let sides =
             std::iter::once(&goal.target).chain(goal.lctx.decls().iter().map(|local| &local.type_));
         if !self.holds_synthetic_opaque(sides)? {
-            return self.matching_assumption_in(goal, &hidden, true);
+            return self.matching_assumption_in_at(
+                goal,
+                &hidden,
+                true,
+                UnificationTransparency::Default,
+            );
         }
         // Pending elaboration equations are settled first and never run widened.
         self.flush(false)?;
-        self.assigning_synthetic_opaque(|trial| trial.matching_assumption_in(goal, &hidden, false))
+        self.assigning_synthetic_opaque(|trial| {
+            trial.matching_assumption_in_at(goal, &hidden, false, UnificationTransparency::Default)
+        })
     }
 
-    fn matching_assumption_in(
+    fn matching_assumption_in_at(
         &mut self,
         goal: &ProofGoal,
         hidden: &std::collections::HashSet<FVarId>,
         flush_first: bool,
+        transparency: UnificationTransparency,
     ) -> Result<Option<Expr>, NatDefinitionElabError> {
         if flush_first {
             self.flush(false)?;
@@ -1398,16 +1421,107 @@ impl Context {
         let target = self.instantiate(&goal.target)?;
         let target_ground = !target.has_expr_mvar() && !target.has_level_mvar();
         let target_is_prop = target_ground
-            && self.known_type(&target)?.is_some_and(
-                |sort| matches!(sort.node(), ExprNode::Sort { level } if level.is_always_zero()),
-            );
+            && (self.expr_has_constant_prop_head(&target)
+                || self.known_type(&target)?.is_some_and(
+                    |sort| matches!(sort.node(), ExprNode::Sort { level } if level.is_always_zero()),
+                ));
+        let target_rigid_induct: Option<(Name, Option<Name>)> = {
+            let mut t = &target;
+            while let ExprNode::MData { expr, .. } = t.node() {
+                t = expr;
+            }
+            let (thead, targs) = operators::spine(t);
+            match thead.node() {
+                ExprNode::Const { name, .. }
+                    if matches!(
+                        self.txn.env.find(name),
+                        Some(fln_env::constants::ConstantInfo::Induct(_))
+                    ) =>
+                {
+                    let eq_carrier = if *name == Name::from_components(["Eq"])
+                        && let Some(alpha) = targs.first()
+                    {
+                        let mut a = alpha;
+                        while let ExprNode::MData { expr, .. } = a.node() {
+                            a = expr;
+                        }
+                        let (ahead, _) = operators::spine(a);
+                        match ahead.node() {
+                            ExprNode::Const { name: aname, .. }
+                                if matches!(
+                                    self.txn.env.find(aname),
+                                    Some(fln_env::constants::ConstantInfo::Induct(_))
+                                ) =>
+                            {
+                                Some(aname.clone())
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    Some((name.clone(), eq_carrier))
+                }
+                _ => None,
+            }
+        };
         let mut budget = UnificationBudget::new(self.kernel);
-        budget.transparency = UnificationTransparency::Default;
+        budget.transparency = transparency;
         let budget = self.tactic_comparison_budget(budget);
+        // The chosen fvar is observable in the proof term. Test each local
+        // completely before an older exact match, even for propositions.
         for local in goal.lctx.decls().iter().rev() {
             self.tick()?;
             if self.is_matrix_hypothesis(local) || hidden.contains(&local.id) {
                 continue;
+            }
+            if target_ground
+                && !local.type_.has_expr_mvar()
+                && !local.type_.has_level_mvar()
+                && self.rewrite_same(&local.type_, &target)?
+            {
+                return Ok(Some(Expr::fvar(local.id.clone())));
+            }
+            if let Some((ref target_ind, ref target_eq_carrier)) = target_rigid_induct {
+                let mut ltype = &local.type_;
+                while let ExprNode::MData { expr, .. } = ltype.node() {
+                    ltype = expr;
+                }
+                if matches!(
+                    ltype.node(),
+                    ExprNode::ForallE { .. } | ExprNode::Sort { .. }
+                ) {
+                    continue;
+                }
+                let (lhead, largs) = operators::spine(ltype);
+                if let ExprNode::Const { name, .. } = lhead.node()
+                    && matches!(
+                        self.txn.env.find(name),
+                        Some(fln_env::constants::ConstantInfo::Induct(_))
+                    )
+                {
+                    if name != target_ind {
+                        continue;
+                    }
+                    if let Some(target_carrier) = target_eq_carrier
+                        && let Some(local_alpha) = largs.first()
+                    {
+                        let mut la = local_alpha;
+                        while let ExprNode::MData { expr, .. } = la.node() {
+                            la = expr;
+                        }
+                        let (la_head, _) = operators::spine(la);
+                        if let ExprNode::Const { name: la_name, .. } = la_head.node()
+                            && matches!(
+                                self.txn.env.find(la_name),
+                                Some(fln_env::constants::ConstantInfo::Induct(_))
+                            )
+                            && la_name != target_carrier
+                        {
+                            continue;
+                        }
+                    }
+                }
             }
             if target_is_prop {
                 let mut head = &local.type_;
@@ -1424,7 +1538,7 @@ impl Context {
                             while let ExprNode::ForallE { body, .. } = cursor.node() {
                                 cursor = body;
                             }
-                            matches!(cursor.node(), ExprNode::Sort { level } if !level.is_always_zero())
+                            matches!(cursor.node(), ExprNode::Sort { level } if level.is_never_zero())
                         } else {
                             false
                         }
@@ -1434,13 +1548,6 @@ impl Context {
                 if definitely_non_prop {
                     continue;
                 }
-            }
-            if target_ground
-                && !local.type_.has_expr_mvar()
-                && !local.type_.has_level_mvar()
-                && self.rewrite_same(&local.type_, &target)?
-            {
-                return Ok(Some(Expr::fvar(local.id.clone())));
             }
             // `findLocalDeclWithType?` uses ordinary `isDefEq`, not reducible
             // conversion (Lean/Meta/Tactic/Assumption.lean:16-20). The latest
@@ -1805,8 +1912,10 @@ impl Context {
                         proof.cursor += 1;
                         continue;
                     }
-                    if instruction.kind() == Some(&parser_kind(&["Tactic", "fail"])) {
-                        return Err(error(TacticError::ExplicitFailure));
+                    if let Syntax::Node { kind, args, .. } = instruction
+                        && kind == &parser_kind(&["Tactic", "fail"])
+                    {
+                        return Err(control::explicit_failure(args)?);
                     }
                     if let Syntax::Node { kind, args, .. } = instruction
                         && kind == &parser_kind(&["Tactic", "paren"])
@@ -1921,7 +2030,13 @@ impl Context {
                     goal
                 }
                 Work::Close(goal, term) => {
+                    let hb0 = self.txn.budget.heartbeats_consumed;
                     self.close_proof_goal(goal, term)?;
+                    let hb1 = self.txn.budget.heartbeats_consumed;
+                    if hb1.saturating_sub(hb0) >= 2000 && std::env::var_os("FLN_TRACE_HB").is_some()
+                    {
+                        eprintln!("[FLN_TRACE_HB] Close delta={} total={}", hb1 - hb0, hb1);
+                    }
                     continue;
                 }
                 Work::Goal(goal) => goal,
@@ -1974,8 +2089,31 @@ impl Context {
             let Some(Work::Goal(goal)) = proof.work.pop() else {
                 return Err(failure(SourceInferenceError::Scope));
             };
+            let hb0 = self.txn.budget.heartbeats_consumed;
+            let instr_kind = format!("{:?}", instruction.kind());
+            let instr_pos = self.syntax_original_offset(instruction).map_or(0, |p| p.0);
             if let Some(action) = self.advance_builtin_proof(proof, goal, instruction)? {
+                let hb1 = self.txn.budget.heartbeats_consumed;
+                if hb1.saturating_sub(hb0) >= 2000 && std::env::var_os("FLN_TRACE_HB").is_some() {
+                    eprintln!(
+                        "[FLN_TRACE_HB] Tactic(action) kind={} pos={} delta={} total={}",
+                        instr_kind,
+                        instr_pos,
+                        hb1 - hb0,
+                        hb1
+                    );
+                }
                 return Ok(action);
+            }
+            let hb1 = self.txn.budget.heartbeats_consumed;
+            if hb1.saturating_sub(hb0) >= 2000 && std::env::var_os("FLN_TRACE_HB").is_some() {
+                eprintln!(
+                    "[FLN_TRACE_HB] Tactic kind={} pos={} delta={} total={}",
+                    instr_kind,
+                    instr_pos,
+                    hb1 - hb0,
+                    hb1
+                );
             }
         }
     }
@@ -2009,6 +2147,33 @@ impl Context {
         let Syntax::Node { kind, args, .. } = instruction else {
             return Err(error(TacticError::MalformedScript));
         };
+        if let Some(sink) = &self.source_scope.trace_sink {
+            let mut rec = fln_core::trace_port::TraceRecord::new(
+                fln_core::trace_port::TracePhaseTag::Elaborate,
+                fln_core::trace_port::TraceEventKind::TacticStep,
+                fln_core::trace_port::TraceCompleteness::Observed,
+                format!(
+                    "tactic `{}` (step={})",
+                    kind.to_display_string(),
+                    proof.cursor
+                ),
+            )
+            .with_target(kind.clone())
+            .with_cost(1, 0);
+            if let Some(module) = &self.source_scope.source_module {
+                rec = rec.with_module(module.to_display_string());
+            }
+            if !self.source_scope.namespace.is_anonymous() {
+                rec = rec.with_decl(self.source_scope.namespace.clone());
+            }
+            if let Some(site) = &self.source_scope.source_site {
+                let offset = site.syntax_offset(BytePos(0)).unwrap_or(site.offset);
+                if let Some(position) = site.view.normalized().position_of(offset) {
+                    rec = rec.with_pos(position.line as u32, position.scalar_column as u32);
+                }
+            }
+            sink.emit(rec);
+        }
         if let Some(spec) = self.backtrack_instruction(instruction)? {
             proof.work.push(Work::Goal(goal));
             return Ok(Some(ProofAction::Attempt(spec)));
@@ -2100,7 +2265,7 @@ impl Context {
             self.guard_hypothesis(&goal, args)?;
             proof.work.push(Work::Goal(goal));
         } else if kind == &parser_kind(&["Tactic", "fail"]) {
-            return Err(error(TacticError::ExplicitFailure));
+            return Err(control::explicit_failure(args)?);
         } else if kind == &parser_kind(&["Tactic", "done"]) {
             // An unsolved goal reaches `done`: it fails, and `first` may catch that.
             let [keyword] = args.as_slice() else {
@@ -2511,7 +2676,7 @@ impl Context {
                     return Err(failure(SourceInferenceError::UnknownConstant(syntax)));
                 }
             }
-            self.decision_instruction(goal, instruction, keyword, config, native_tactic)?;
+            self.decision_instruction(proof, goal, instruction, keyword, config, native_tactic)?;
         } else if kind == &parser_kind(&["Tactic", "constructor"])
             || kind == &parser_kind(&["Tactic", "left"])
             || kind == &parser_kind(&["Tactic", "right"])
@@ -2559,6 +2724,12 @@ impl Context {
             };
             expect_atom(keyword, "subst_eqs", "equality elimination tactic")?;
             self.substitute_equations(proof, goal)?;
+        } else if kind == &parser_kind(&["Tactic", "substVars"]) {
+            let [keyword] = args.as_slice() else {
+                return Err(error(TacticError::MalformedScript));
+            };
+            expect_atom(keyword, "subst_vars", "variable substitution tactic")?;
+            self.substitute_variables(proof, goal)?;
         } else if kind == &parser_kind(&["Tactic", "subst"]) {
             let [keyword, names] = args.as_slice() else {
                 return Err(error(TacticError::MalformedScript));
@@ -2949,6 +3120,23 @@ impl Context {
             self.and_intros_proof_goal(proof, goal, args)?;
         } else if kind == &parser_kind(&["Tactic", "tacticExists_,,"]) {
             self.exists_proof_goal(proof, goal, args)?;
+        } else if kind == &parser_kind(&["Tactic", "tacticBv_omega"]) {
+            let [keyword] = args.as_slice() else {
+                return Err(error(TacticError::MalformedScript));
+            };
+            expect_atom(keyword, "bv_omega", "bitvector omega tactic")?;
+            self.require_declared_tactic(&["Lean", "Parser", "Tactic", "tacticBv_omega"])?;
+            let body = self.proof_instructions(control::expansions::bv_omega())?;
+            proof.work.push(Work::Goal(goal));
+            self.start_macro_scope(proof, body)?;
+        } else if let Some((word, expansion)) = self.index_macro_expansion(kind)? {
+            let [keyword] = args.as_slice() else {
+                return Err(error(TacticError::MalformedScript));
+            };
+            expect_atom(keyword, word, "index bound tactic")?;
+            let body = self.proof_instructions(expansion)?;
+            proof.work.push(Work::Goal(goal));
+            self.start_macro_scope(proof, body)?;
         } else if let Some((word, expansion)) = self.wf_macro_expansion(kind, &goal)? {
             let [keyword] = args.as_slice() else {
                 return Err(error(TacticError::MalformedScript));
@@ -3209,6 +3397,36 @@ impl Context {
             expect_atom(keyword, "omega", "linear arithmetic tactic")?;
             expect_default_config(config, "omega configuration")?;
             self.omega_proof_goal(goal)?;
+        } else if kind == &parser_kind(&["Tactic", "bvDecide"]) {
+            match args.as_slice() {
+                [keyword] => {
+                    expect_atom(keyword, "bv_decide", "bitvector decision tactic")?;
+                }
+                [keyword, config] | [keyword, config, _] => {
+                    expect_atom(keyword, "bv_decide", "bitvector decision tactic")?;
+                    expect_default_config(config, "bv_decide configuration")?;
+                }
+                _ => return Err(error(TacticError::MalformedScript)),
+            }
+            self.bv_decide_proof_goal(proof, goal)?;
+        } else if kind == &parser_kind(&["Tactic", "normNum"])
+            || kind == &Name::from_components(["Mathlib", "Tactic", "NormNum", "normNum"])
+            || kind == &Name::from_components(["tacticNorm_num"])
+        {
+            match args.as_slice() {
+                [keyword] => {
+                    expect_atom(keyword, "norm_num", "numeric normalization tactic")?;
+                }
+                [keyword, config] => {
+                    expect_atom(keyword, "norm_num", "numeric normalization tactic")?;
+                    expect_default_config(config, "norm_num configuration")?;
+                }
+                [keyword, ..] => {
+                    expect_atom(keyword, "norm_num", "numeric normalization tactic")?;
+                }
+                _ => return Err(error(TacticError::MalformedScript)),
+            }
+            self.norm_num_proof_goal(goal)?;
         } else if kind == &parser_kind(&["Tactic", "solveByElim"]) {
             let selection = search::selection(self, args)?;
             self.solve_by_elim_selected_proof_state(proof, goal, &selection)?;
@@ -3257,9 +3475,33 @@ impl Context {
         Ok(None)
     }
 
+    /// `get_elem_tactic`, which proves the bound in `xs[i]` and in the `by get_elem_tactic`
+    /// defaults of `Array.set`, `Array.swap` and the rest, and the extensible tactic it calls.
+    fn index_macro_expansion(
+        &mut self,
+        kind: &Name,
+    ) -> Result<Option<(&'static str, &'static Syntax)>, NatDefinitionElabError> {
+        if kind == &Name::from_components(["tacticGet_elem_tactic"]) {
+            self.require_declared_tactic(&["tacticGet_elem_tactic"])?;
+            return Ok(Some((
+                "get_elem_tactic",
+                control::expansions::get_elem_tactic(),
+            )));
+        }
+        if kind == &Name::from_components(["tacticGet_elem_tactic_extensible"]) {
+            self.require_declared_tactic(&["tacticGet_elem_tactic_extensible"])?;
+            return Ok(Some((
+                "get_elem_tactic_extensible",
+                control::expansions::get_elem_tactic_extensible(),
+            )));
+        }
+        Ok(None)
+    }
+
     /// The well-founded recursion macros this engine expands as written (vendored
     /// src/Init/WFTactics.lean), with their keyword: `decreasing_tactic` as the default
-    /// `decreasing_by` runs it, `decreasing_trivial_pre_omega`'s rules, and `simp_wf`, whose
+    /// `decreasing_by` runs it, the rules of `decreasing_trivial` and of
+    /// `decreasing_trivial_pre_omega`, and `simp_wf`, whose
     /// `try simp +unfoldPartialApp +zetaDelta [invImage, …]` is `try simp` on a target that
     /// mentions none of its seven definitions and no `let` variable. A target that does is
     /// refused, never simplified without them.
@@ -3274,6 +3516,13 @@ impl Context {
             return Ok(Some((
                 "decreasing_tactic",
                 recursion::decreasing_tactic_expansion(),
+            )));
+        }
+        if kind == &root("tacticDecreasing_trivial") {
+            self.require_declared_tactic(&["tacticDecreasing_trivial"])?;
+            return Ok(Some((
+                "decreasing_trivial",
+                control::expansions::decreasing_trivial(),
             )));
         }
         if kind == &root("tacticDecreasing_trivial_pre_omega") {

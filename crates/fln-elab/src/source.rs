@@ -68,10 +68,13 @@ mod record_terms;
 mod recursion;
 mod syntax_quot;
 pub use recursion::RecursionError;
+pub(crate) use recursion::structural_obligation_parameters;
 mod reduce;
+pub(crate) use reduce::{can_unfold_at_matcher, cleanup_nat_offset_major_in_env};
 pub mod size_of;
 mod tactics;
 pub use tactics::TacticError;
+pub(crate) use tactics::fun_ind_target;
 pub mod trace;
 
 use super::*;
@@ -130,12 +133,12 @@ pub struct InstanceSynthesisFailure {
 
 /// The pin's explanatory Note appended to `lean.unknownIdentifier` diagnostics
 /// when auto-binding was disallowed by options or when a matching private
-/// declaration exists in the current module.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// declaration exists in the checked private scope.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UnknownIdentifierNote {
     AutoImplicitDisabled,
     RelaxedAutoImplicitDisabled,
-    PrivateDeclarationInCurrentModule,
+    PrivateDeclaration { imported_from: Option<Name> },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -191,6 +194,8 @@ pub enum SourceInferenceError {
     /// `{}` elaborated both as the empty structure instance and as `∅`; the pin's `choice`
     /// reports the term ambiguous.
     AmbiguousEmptyBraces,
+    /// Neither reading of `{}` elaborates: `∅`, then the empty structure instance.
+    EmptyBraces(Box<NatDefinitionElabError>, Box<NatDefinitionElabError>),
     /// Every interpretation of an overloaded identifier definitely fails.
     OverloadFailed {
         name: Name,
@@ -457,9 +462,15 @@ impl SourceInferenceError {
                     Some(UnknownIdentifierNote::RelaxedAutoImplicitDisabled) => format!(
                         "{base}\n\nNote: It is not possible to treat `{displayed}` as an implicitly bound variable here because it has multiple characters while the `relaxedAutoImplicit` option is set to `Bool.false`."
                     ),
-                    Some(UnknownIdentifierNote::PrivateDeclarationInCurrentModule) => format!(
-                        "{base}\n\nNote: A private declaration `{displayed}` (from the current module) exists but would need to be public to access here."
-                    ),
+                    Some(UnknownIdentifierNote::PrivateDeclaration { imported_from }) => {
+                        let owner = imported_from.as_ref().map_or_else(
+                            || "the current module".to_owned(),
+                            |module| format!("`{}`", module.to_display_string()),
+                        );
+                        format!(
+                            "{base}\n\nNote: A private declaration `{displayed}` (from {owner}) exists but would need to be public to access here."
+                        )
+                    }
                 })
             }
             Self::UnknownMemberConstant(name) | Self::UnknownMemberConstantAt { name, .. } => {
@@ -516,6 +527,9 @@ impl std::fmt::Display for SourceInferenceError {
                     write!(f, "{separator}`{}`", interpretation_name(interpretation))?;
                 }
                 Ok(())
+            }
+            Self::EmptyBraces(notation, structure) => {
+                write!(f, "overloaded, errors \n  {notation}\n  \n  {structure}")
             }
             Self::AmbiguousEmptyBraces => f.write_str(
                 "Ambiguous term `{}`; Possible interpretations: `∅` and the empty structure instance",
@@ -888,13 +902,14 @@ struct PostponedTactic {
 
 /// A ground, local-instance-free `SynthInstance` answer cached across calls
 /// within the same elaboration `Context` (mirroring Lean 4's
-/// `Meta.Cache.synthInstance`).
+/// `Meta.Cache.synthInstance : ExprMap (Option Expr)`).
 #[derive(Clone)]
 struct CachedSynthAnswer {
-    value: Expr,
-    actual: Expr,
-    /// Non-let ambient free variables referenced transitively by
-    /// `(key, value, actual)` together with their exact types.
+    /// `Some((value, actual))` for a solved ground query; `None` for a failed
+    /// ground query with no erased `outParam`s (`key == expected`).
+    answer: Option<(Expr, Expr)>,
+    /// Non-let ambient free variables referenced transitively by the cached
+    /// query (and answer, when solved) together with their exact types.
     fvar_types: Vec<(FVarId, Expr)>,
 }
 
@@ -935,7 +950,13 @@ struct Context {
     trace_pattern_inputs: std::collections::HashSet<Name>,
     trace_pattern_aliases: std::collections::HashSet<FVarId>,
     trace_pattern_cases: std::collections::HashMap<FVarId, trace::PatternCase>,
+    trace_matched_columns: std::collections::HashMap<Name, std::collections::HashSet<Name>>,
+    trace_hidden_columns: std::collections::HashSet<Name>,
     trace_body_binders: std::collections::HashSet<FVarId>,
+    // The parameters of the declaration's header. The pin closes the header with
+    // `mkForallFVars`, which head-beta-reduces each domain (`MkBinding.mkBinding`,
+    // vendored `MetavarContext.lean:1169`), and opens it again for the body.
+    header_parameters: std::collections::HashSet<FVarId>,
     trace_local_function_replay: bool,
     // Declared Pi binder names for equation-column and opened-lambda locals whose
     // `lctx` names are inaccessible or renamed (`| 0 => ...`, `fun y => ...`).
@@ -954,10 +975,10 @@ struct Context {
     // Public proof declarations fix their signatures in the exported world
     // before their bodies may see private imports. Both environments remain
     // untrusted elaborator inputs; complete bodies require ordinary admission.
-    private_proof_body: Option<(Environment, SourceScope)>,
+    private_proof_body: Option<(Environment, std::sync::Arc<SourceScope>)>,
     // Separate private module world retained for `private_decl%` inside exposed
     // public declarations (`Lean/Elab/BuiltinTerm.lean:465-482`).
-    private_decl_world: Option<(Environment, SourceScope)>,
+    private_decl_world: Option<(Environment, std::sync::Arc<SourceScope>)>,
     // An exported data header may deny accidental auto-binding of an existing
     // private name without enabling private lookup or `private_decl%` bodies.
     auto_bound_private_names: Option<Environment>,
@@ -1003,6 +1024,9 @@ struct Context {
     // Opaque assertions remain parameter assumptions until their continuations
     // have been checked. Visibility comes from lctx, including after rollback.
     opaque_locals: std::collections::HashSet<FVarId>,
+    // Generated pattern discriminants and shared record sources stay in
+    // scope for elaboration but are invisible to tactics and goal display.
+    hidden_generated_locals: std::collections::HashSet<Name>,
     // Unlike ordinary `have` values, local recursive definitions remain
     // opaque after leaving their lexical scope, until their enclosing
     // declaration has completed all source constraints.
@@ -1048,6 +1072,9 @@ struct Context {
     where_finally_refinement_depth: Option<usize>,
     // Only compiler-generated aliases may expose their already checked referent.
     matrix_aliases: std::collections::HashMap<FVarId, Expr>,
+    // Synthetic let bindings produced by record-pattern projection destructuring
+    // (`have ⟨a, b⟩ := h`); in Lean 4 these are plain non-let `cdecl` hypotheses.
+    pattern_projection_locals: std::collections::HashSet<FVarId>,
     pattern_equality_aliases: std::collections::HashSet<FVarId>,
     // Private matrix receivers whose constructor is needed to prove x@h:p.
     matrix_equality_columns: std::collections::HashSet<Name>,
@@ -1324,7 +1351,7 @@ fn retries_with_delta(result: &Result<UnificationReport, UnificationError>) -> b
 impl Context {
     fn new(env: &Environment, kernel: Budget) -> Self {
         let mut txn = ElabTxn::new(env.clone(), KVMap::new(), 0);
-        txn.budget.max_heartbeats = 1_000_000;
+        txn.budget.max_heartbeats = crate::txn::ElabBudget::command_heartbeats(&txn.options);
         let registry_cache = txn.registry_cache.clone();
         Self {
             inspection: None,
@@ -1339,7 +1366,10 @@ impl Context {
             trace_pattern_inputs: std::collections::HashSet::new(),
             trace_pattern_aliases: std::collections::HashSet::new(),
             trace_pattern_cases: std::collections::HashMap::new(),
+            trace_matched_columns: std::collections::HashMap::new(),
+            trace_hidden_columns: std::collections::HashSet::new(),
             trace_body_binders: std::collections::HashSet::new(),
+            header_parameters: std::collections::HashSet::new(),
             trace_local_function_replay: false,
             declared_binder_names: std::collections::HashMap::new(),
             unnamed_fields: std::collections::HashSet::new(),
@@ -1367,6 +1397,7 @@ impl Context {
             tactic_macro_terms: 0,
             application_syntax: pattern_typing::ApplicationSyntax::default(),
             opaque_locals: std::collections::HashSet::new(),
+            hidden_generated_locals: std::collections::HashSet::new(),
             deferred_local_functions: Vec::new(),
             local_function_lifting: local_functions::lifting::Lifting::default(),
             txn,
@@ -1390,6 +1421,7 @@ impl Context {
             inaccessible_columns: std::collections::HashSet::new(),
             where_finally_refinement_depth: None,
             matrix_aliases: std::collections::HashMap::new(),
+            pattern_projection_locals: std::collections::HashSet::new(),
             pattern_equality_aliases: std::collections::HashSet::new(),
             matrix_equality_columns: std::collections::HashSet::new(),
             matrix_field_aliases: std::collections::HashMap::new(),
@@ -1636,6 +1668,24 @@ impl Context {
         Ok(Expr::mvar(id))
     }
 
+    fn hole_named(&mut self, user_name: Name, type_: Expr) -> Result<Expr, NatDefinitionElabError> {
+        if user_name.is_anonymous() {
+            return self.hole(type_);
+        }
+        let name = self.fresh_name()?;
+        let id = MVarId(name);
+        self.txn.mvars.declare(
+            id.clone(),
+            user_name,
+            type_,
+            self.txn.lctx.clone(),
+            MetavarKind::Natural,
+            0,
+            None,
+        );
+        Ok(Expr::mvar(id))
+    }
+
     fn instantiate(&mut self, value: &Expr) -> Result<Expr, NatDefinitionElabError> {
         self.tick()?;
         if !self.bound_metavars.is_empty() {
@@ -1736,6 +1786,9 @@ impl Context {
         }
         if let Some(term) = self.partial_group_reference(name)? {
             return Ok(term);
+        }
+        if !self.txn.env.contains(name) {
+            self.realize_fun_ind_theorem(name)?;
         }
         let Some(info) = self.txn.env.find(name).cloned() else {
             return Err(self.missing_equation_theorem(name)?);
@@ -2102,7 +2155,7 @@ impl Context {
                     resolved = Name::from_components(["Bool", "false"]);
                 }
             }
-            self.note_deprecated(&resolved, deprecated::syntax_span(syntax))?;
+            self.note_deprecated_identifier(&resolved, syntax)?;
             return match self.constant(&resolved) {
                 Ok(term) => Ok(term),
                 Err(NatDefinitionElabError::Inference(SourceInferenceError::UnknownConstant(
@@ -2117,9 +2170,7 @@ impl Context {
                 Err(NatDefinitionElabError::Inference(SourceInferenceError::UnknownConstant(
                     missing,
                 ))) => {
-                    let note = self
-                        .auto_bound_name_is_private(&missing)?
-                        .then_some(UnknownIdentifierNote::PrivateDeclarationInCurrentModule);
+                    let note = self.auto_bound_private_note(&missing)?;
                     let offset = self.syntax_original_offset(syntax);
                     let err = failure(match (offset, note) {
                         (None, None) => SourceInferenceError::UnknownConstant(missing.clone()),
@@ -3714,7 +3765,7 @@ impl Context {
                 expected: Option<Expr>,
                 finish: bool,
             },
-            RestoreLocalFunctionRow(Option<Name>),
+            RestoreLocalFunctionRow(Option<Name>, Option<LocalContext>),
             CaptureRecursiveContext,
             MatchMotive(matching::MatchParts<'a>, Option<Expr>),
             MatchDiscriminant(matching::MatchParts<'a>, Option<Expr>, Option<Expr>),
@@ -3739,6 +3790,7 @@ impl Context {
             RecordType(record_terms::RecordParts<'a>, Option<Expr>),
             RecordPrepare(record_terms::RecordParts<'a>, Option<Expr>, Vec<Typed>),
             RecordSource(record_terms::RecordParts<'a>, Option<Expr>, Vec<Typed>),
+            EmptyBracesComplete(usize),
             RecordNext(Box<record_terms::RecordBuild<'a>>),
             RecordField(
                 Box<record_terms::RecordBuild<'a>>,
@@ -3773,6 +3825,7 @@ impl Context {
             BinderNext(binders::Telescope<'a>),
             BinderDomain(binders::Telescope<'a>),
             BinderBody(binders::Telescope<'a>),
+            LocalFunctionPrepared(Box<local_functions::Build<'a>>),
             LocalFunctionAnnotation(Box<local_functions::Build<'a>>),
             LocalFunctionCheck(Box<local_functions::Build<'a>>),
             LocalFunctionStart(Box<local_functions::Build<'a>>, Option<usize>),
@@ -3800,6 +3853,7 @@ impl Context {
                 tactics::RewriteOccs,
                 std::collections::VecDeque<tactics::RewriteRule<'a>>,
                 bool,
+                usize,
             ),
             Proof(tactics::ProofState<'a>),
             ProofAdvanced(tactics::ProofState<'a>, Box<tactics::ProofAction<'a>>),
@@ -3911,6 +3965,7 @@ impl Context {
                 postponed::Queue<'a>,
             ),
             Argument(Box<postponed::Checkpoint<'a>>),
+            EmptyBraces(Box<record_terms::EmptyBraces>, postponed::Queue<'a>),
         }
         fn local_inference_owns(
             context: &mut Context,
@@ -3974,6 +4029,32 @@ impl Context {
                 expected: Option<Expr>,
                 finish: bool,
                 locals: Option<LocalContext>,
+            },
+            // Binding parameter types can reenter term elaboration. Unwind
+            // the task dispatcher first, then resume the same visit.
+            StartLocalFunction(local_functions::Binding<'a>, Option<Expr>),
+            // Both operands of h ▸ e can reenter term elaboration, including
+            // another substitution. Keep only the outer continuation live.
+            Substitute {
+                args: &'a [Syntax],
+                expected: Option<Expr>,
+                finish: bool,
+            },
+            // Eliminator motives and minor premises can themselves contain
+            // eliminators, including those selected by field notation.
+            Eliminator {
+                function: Typed,
+                arguments: &'a [Syntax],
+                info: eliminator::ElimInfo,
+                expected: Option<Expr>,
+            },
+            NamedEliminator(application::NamedApplication<'a>),
+            // Rewritten matches and nested constructors own their syntax.
+            // It cannot be borrowed by a Visit on the caller's worklist.
+            Rewritten {
+                syntax: Syntax,
+                expected: Option<Expr>,
+                finish: bool,
             },
             AdvanceProof(tactics::ProofState<'a>),
         }
@@ -4502,8 +4583,11 @@ impl Context {
                                 }
                                 tasks.push(Task::Visit(body, expected, finish));
                             }
-                            Task::RestoreLocalFunctionRow(row) => {
+                            Task::RestoreLocalFunctionRow(row, locals) => {
                                 self.local_function_lifting.active_matrix_row = row;
+                                if let Some(locals) = locals {
+                                    self.txn.lctx = locals;
+                                }
                             }
                             Task::Observe(syntax, locals) => {
                                 let term = values.last().expect("observed term visit");
@@ -4614,6 +4698,9 @@ impl Context {
                                     tasks.push(Task::Observe(syntax, self.txn.lctx.clone()));
                                 }
                                 if let Some(inner) = parenthesized_inner(syntax)? {
+                                    // The builtin expandParen macro gets its own scope
+                                    // even when it returns the inner syntax unchanged.
+                                    self.header_scope()?;
                                     if self.references.is_some() {
                                         tasks.push(Task::RecordParentheses(syntax));
                                     }
@@ -4997,7 +5084,8 @@ impl Context {
                                         };
                                         self.matrix_rows.insert(val.clone());
                                         let previous = self.enter_local_function_row(val);
-                                        tasks.push(Task::RestoreLocalFunctionRow(previous));
+                                        let locals = self.hide_matched_columns(val)?;
+                                        tasks.push(Task::RestoreLocalFunctionRow(previous, locals));
                                         tasks.push(Task::Visit(body, expected, finish));
                                         continue;
                                     }
@@ -5099,13 +5187,11 @@ impl Context {
                                     if kind == &parser_kind(&["Term", "match"])
                                         && self.complex_pattern_match_for_elab(syntax)?
                                     {
-                                        let compiled =
-                                            self.compile_deferred_pattern_matrix(syntax)?;
-                                        let term = self.term_prepared_with_field(
-                                            &compiled, expected, None, finish,
-                                        )?;
-                                        values.push(term);
-                                        continue;
+                                        return Ok(Step::Rewritten {
+                                            syntax: self.compile_deferred_pattern_matrix(syntax)?,
+                                            expected,
+                                            finish,
+                                        });
                                     }
                                     if kind == &parser_kind(&["Term", "match"])
                                         || kind == &parser_kind(&["Term", "matchMatrix"])
@@ -5158,13 +5244,11 @@ impl Context {
                                         continue;
                                     }
                                     if kind == &parser_kind(&["Term", "subst"]) {
-                                        let term = self.substitution(args, expected.as_ref())?;
-                                        values.push(if finish {
-                                            self.finish_term(term, expected.as_ref())?
-                                        } else {
-                                            term
+                                        return Ok(Step::Substitute {
+                                            args,
+                                            expected,
+                                            finish,
                                         });
-                                        continue;
                                     }
                                     if kind == &Name::from_components(["Lean", "modCast"]) {
                                         let term = self.mod_cast(args, expected.as_ref())?;
@@ -5493,18 +5577,16 @@ impl Context {
                                     }
                                     if kind == &parser_kind(&["Term", "let"])
                                         || kind == &parser_kind(&["Term", "have"])
+                                        || kind == &parser_kind(&["Term", "let_fun"])
                                         || kind == &parser_kind(&["Term", "letrec"])
                                         || kind == &parser_kind(&["Term", "letI"])
                                         || kind == &parser_kind(&["Term", "haveI"])
                                     {
-                                        let opaque = kind == &parser_kind(&["Term", "have"])
-                                            || kind == &parser_kind(&["Term", "haveI"]);
                                         // `letI`/`haveI` elaborate as `let`/`have` and then inline
                                         // the value (`Lean/Elab/BuiltinNotation.lean`).
                                         let inline = kind == &parser_kind(&["Term", "letI"])
                                             || kind == &parser_kind(&["Term", "haveI"]);
-                                        let recursive = kind == &parser_kind(&["Term", "letrec"]);
-                                        let binding = self.let_parts(args, opaque, recursive)?;
+                                        let binding = self.let_parts(kind, args)?;
                                         let parameters = !expect_null_args(
                                             binding.parameters,
                                             "local function parameters",
@@ -5515,32 +5597,12 @@ impl Context {
                                                 expected: "an inlined local without parameters",
                                             });
                                         }
-                                        if recursive || parameters {
-                                            let build = Box::new(
-                                                self.start_local_function(binding, expected)?,
-                                            );
-                                            if let Some(annotation) = build.binding.annotation {
-                                                tasks.push(Task::LocalFunctionAnnotation(build));
-                                                tasks.push(Task::Visit(
-                                                    annotation,
-                                                    Some(self.type_expected()?),
-                                                    true,
-                                                ));
-                                            } else if let Some(omitted) = build.omitted.clone() {
-                                                // The omitted result's hole stands in for the
-                                                // annotation the recursive path expects.
-                                                values.push(Typed {
-                                                    value: omitted.body,
-                                                    type_: omitted.sort,
-                                                });
-                                                tasks.push(Task::LocalFunctionAnnotation(build));
-                                            } else {
-                                                tasks.push(Task::LocalFunctionCheck(build));
-                                            }
-                                            continue;
+                                        if binding.recursive || parameters {
+                                            return Ok(Step::StartLocalFunction(binding, expected));
                                         }
                                         let local_functions::Binding {
                                             name,
+                                            opaque,
                                             annotation,
                                             value,
                                             body,
@@ -5676,10 +5738,11 @@ impl Context {
                                         )) => {
                                             // The pin's rewrite: the extra arguments become one
                                             // `⟨…⟩` for the last explicit field.
-                                            let nested =
-                                                anonymous_ctor::nest_fields(elements, explicit);
-                                            values.push(self.term_prepared(&nested, expected)?);
-                                            continue;
+                                            return Ok(Step::Rewritten {
+                                                syntax: anonymous_ctor::nest_fields(elements, explicit),
+                                                expected,
+                                                finish: true,
+                                            });
                                         }
                                         Ok(function) => function,
                                         Err(problem) => {
@@ -6395,6 +6458,20 @@ impl Context {
                                         }
                                     }
                                     let record_expected = expected.clone();
+                                    if parts.is_empty_braces()
+                                        && let Some(type_) = &record_expected
+                                        && let Some(choice) = self.begin_empty_braces(
+                                            type_,
+                                            tasks.len(),
+                                            values.len(),
+                                        )?
+                                    {
+                                        tasks.push(Task::EmptyBracesComplete(attempts.len()));
+                                        attempts.push(Attempt::EmptyBraces(
+                                            Box::new(choice),
+                                            pending.clone(),
+                                        ));
+                                    }
                                     match self.start_record(parts, expected, sources) {
                                         Ok(record) => {
                                             tasks.push(Task::RecordNext(Box::new(record)))
@@ -6407,6 +6484,18 @@ impl Context {
                                             return Err(problem);
                                         }
                                     }
+                                }
+                            }
+                            Task::EmptyBracesComplete(index) => {
+                                if index + 1 != attempts.len() {
+                                    return Err(failure(SourceInferenceError::Scope));
+                                }
+                                let Some(Attempt::EmptyBraces(choice, _)) = attempts.pop() else {
+                                    return Err(failure(SourceInferenceError::Scope));
+                                };
+                                if choice.tasks != tasks.len() || choice.values + 1 != values.len()
+                                {
+                                    return Err(failure(SourceInferenceError::Scope));
                                 }
                             }
                             Task::RecordSource(parts, expected, mut sources) => {
@@ -6734,6 +6823,7 @@ impl Context {
                                         )?;
                                         tasks.push(Task::Proof(proof));
                                     } else {
+                                        let depth = self.begin_refinement();
                                         tasks.push(Task::RewriteTerm(
                                             proof,
                                             goal,
@@ -6741,6 +6831,7 @@ impl Context {
                                             rule.occs,
                                             remaining,
                                             close,
+                                            depth,
                                         ));
                                         tasks.push(Task::Visit(rule.syntax, None, true));
                                     }
@@ -7015,10 +7106,25 @@ impl Context {
                                 self.specialize_proof_term(&mut proof, goal, term)?;
                                 tasks.push(Task::Proof(proof));
                             }
-                            Task::RewriteTerm(mut proof, goal, reverse, occs, remaining, close) => {
+                            Task::RewriteTerm(
+                                mut proof,
+                                goal,
+                                reverse,
+                                occs,
+                                remaining,
+                                close,
+                                depth,
+                            ) => {
                                 let term = values.pop().expect("rewrite rule visit");
                                 self.rewrite_proof_term(
-                                    &mut proof, goal, term, reverse, &occs, remaining, close,
+                                    &mut proof,
+                                    goal,
+                                    term,
+                                    reverse,
+                                    &occs,
+                                    remaining,
+                                    close,
+                                    Some(depth),
                                 )?;
                                 tasks.push(Task::Proof(proof));
                             }
@@ -7285,14 +7391,12 @@ impl Context {
                                 if let Some(info) =
                                     self.eliminator_info(&function, arguments, explicit)?
                                 {
-                                    let term = self.eliminator_application(
+                                    return Ok(Step::Eliminator {
                                         function,
                                         arguments,
                                         info,
-                                        expected.clone(),
-                                    )?;
-                                    values
-                                        .push(self.finish_explicit_term(term, expected.as_ref())?);
+                                        expected,
+                                    });
                                 } else if application::has_named(arguments) {
                                     tasks.push(Task::NamedNext(self.start_named_application(
                                         function, arguments, expected, explicit,
@@ -7334,11 +7438,7 @@ impl Context {
                                             ));
                                         }
                                     }
-                                    if let Some(term) = self.named_eliminator_application(&state)? {
-                                        values.push(term);
-                                        continue;
-                                    }
-                                    state.start();
+                                    return Ok(Step::NamedEliminator(state));
                                 }
                                 let next = self.next_named_argument(&mut state);
                                 if matches!(
@@ -7766,6 +7866,26 @@ impl Context {
                                 };
                                 values.push(self.finish_term(term, expected.as_ref())?);
                             }
+                            Task::LocalFunctionPrepared(build) => {
+                                if let Some(annotation) = build.binding.annotation {
+                                    tasks.push(Task::LocalFunctionAnnotation(build));
+                                    tasks.push(Task::Visit(
+                                        annotation,
+                                        Some(self.type_expected()?),
+                                        true,
+                                    ));
+                                } else if let Some(omitted) = build.omitted.clone() {
+                                    // The omitted result's hole stands in for the
+                                    // annotation the recursive path expects.
+                                    values.push(Typed {
+                                        value: omitted.body,
+                                        type_: omitted.sort,
+                                    });
+                                    tasks.push(Task::LocalFunctionAnnotation(build));
+                                } else {
+                                    tasks.push(Task::LocalFunctionCheck(build));
+                                }
+                            }
                             Task::LocalFunctionAnnotation(mut build) => {
                                 let annotation =
                                     values.pop().expect("local function annotation visit");
@@ -7864,6 +7984,12 @@ impl Context {
                                 ));
                                 tasks.push(Task::Visit(value, expected, true));
                             }
+                            Task::LocalFunctionStart(mut build, _) if build.well_founded => {
+                                let postponed_start = self.postponed_application_errors.len();
+                                let value = self.well_founded_local_function(&mut build)?;
+                                values.push(value);
+                                tasks.push(Task::LocalFunctionValue(build, postponed_start));
+                            }
                             Task::LocalFunctionStart(mut build, column) => {
                                 self.start_local_function_value(&mut build, column)?;
                                 self.remember_trace_body_binders(build.parameters());
@@ -7944,6 +8070,7 @@ impl Context {
                                 let used_recursion = build.binding.recursive
                                     && (build.partial
                                         || build.course_parameter.is_some()
+                                        || build.well_founded
                                         || self.recursion.is_some());
                                 if used_recursion && build.binding.attributes.macro_inline_requested
                                 {
@@ -7976,6 +8103,7 @@ impl Context {
                                         build.lift_name,
                                         build.partial.then_some(build.marker).flatten(),
                                         build.binding.attributes,
+                                        build.executable,
                                     )?
                                 } else {
                                     value
@@ -8198,6 +8326,8 @@ impl Context {
                                 if let Some(annotation) = annotation {
                                     value.type_ = annotation;
                                 }
+                                value.type_ = self.instantiate(&value.type_)?;
+                                value.value = self.instantiate(&value.value)?;
                                 let saved = self.txn.lctx.clone();
                                 let id = FVarId(self.fresh_name()?);
                                 if matches!(binding_kind, LetKind::LetRec) {
@@ -8586,6 +8716,59 @@ impl Context {
                         Ok(None) => resume = Some(Task::Elaborate(syntax, expected, finish)),
                         Err(problem) => break Err(problem),
                     },
+                    Ok(Step::StartLocalFunction(binding, expected)) => {
+                        match self.start_local_function(binding, expected) {
+                            Ok(build) => {
+                                resume = Some(Task::LocalFunctionPrepared(Box::new(build)));
+                            }
+                            Err(problem) => break Err(problem),
+                        }
+                    }
+                    Ok(Step::Substitute {
+                        args,
+                        expected,
+                        finish,
+                    }) => {
+                        let mut term = self.substitution(args, expected.as_ref());
+                        if finish {
+                            term = term.and_then(|term| self.finish_term(term, expected.as_ref()));
+                        }
+                        match term {
+                            Ok(term) => values.push(term),
+                            Err(problem) => break Err(problem),
+                        }
+                    }
+                    Ok(Step::Eliminator {
+                        function,
+                        arguments,
+                        info,
+                        expected,
+                    }) => match self
+                        .eliminator_application(function, arguments, info, expected.clone())
+                        .and_then(|term| self.finish_explicit_term(term, expected.as_ref()))
+                    {
+                        Ok(term) => values.push(term),
+                        Err(problem) => break Err(problem),
+                    },
+                    Ok(Step::NamedEliminator(mut state)) => {
+                        match self.named_eliminator_application(&state) {
+                            Ok(Some(term)) => values.push(term),
+                            Ok(None) => {
+                                // Resume the same tick after the initial head check.
+                                state.start();
+                                resume = Some(Task::NamedNext(state));
+                            }
+                            Err(problem) => break Err(problem),
+                        }
+                    }
+                    Ok(Step::Rewritten {
+                        syntax,
+                        expected,
+                        finish,
+                    }) => match self.term_prepared_with_field(&syntax, expected, None, finish) {
+                        Ok(term) => values.push(term),
+                        Err(problem) => break Err(problem),
+                    },
                     Ok(Step::AdvanceProof(mut proof)) => match self.advance_proof(&mut proof) {
                         Ok(action) => resume = Some(Task::ProofAdvanced(proof, Box::new(action))),
                         Err(problem) => break Err(problem),
@@ -8727,7 +8910,15 @@ impl Context {
                             }
                         }
                     }
-                    if blocked_application.is_none() && !tactics::backtrack::recoverable(&problem) {
+                    // At a known type `{}` can still be `∅` when it cannot be a structure.
+                    let other_reading = matches!(
+                        attempts.last(),
+                        Some(Attempt::EmptyBraces(choice, _)) if choice.rules_out_structure(&problem)
+                    );
+                    if blocked_application.is_none()
+                        && !other_reading
+                        && !tactics::backtrack::recoverable(&problem)
+                    {
                         return Err(problem);
                     }
                     loop {
@@ -8831,6 +9022,27 @@ impl Context {
                                 self.tick()?;
                                 values.push(continuation);
                                 break;
+                            }
+                            Attempt::EmptyBraces(mut choice, queue) => {
+                                tasks.truncate(choice.tasks);
+                                values.truncate(choice.values);
+                                choice.restore(self);
+                                pending = queue;
+                                self.tick()?;
+                                match choice.next_reading(problem) {
+                                    Ok(expected) => {
+                                        tasks.push(Task::EmptyBracesComplete(attempts.len()));
+                                        attempts
+                                            .push(Attempt::EmptyBraces(choice, pending.clone()));
+                                        tasks.push(Task::Visit(
+                                            record_terms::empty_collection_notation(),
+                                            Some(expected),
+                                            true,
+                                        ));
+                                        break;
+                                    }
+                                    Err(reason) => problem = reason,
+                                }
                             }
                             Attempt::Proof(mut checkpoint, queue) => {
                                 tasks.truncate(checkpoint.tasks);
@@ -8936,10 +9148,14 @@ impl Context {
 
     fn let_parts<'a>(
         &mut self,
+        kind: &Name,
         parts: &'a [Syntax],
-        opaque: bool,
-        recursive: bool,
     ) -> Result<local_functions::Binding<'a>, NatDefinitionElabError> {
+        let recursive = kind == &parser_kind(&["Term", "letrec"]);
+        let let_fun = kind == &parser_kind(&["Term", "let_fun"]);
+        let opaque = let_fun
+            || kind == &parser_kind(&["Term", "have"])
+            || kind == &parser_kind(&["Term", "haveI"]);
         let (declaration, separator, body, termination, attributes) = if recursive {
             let [keywords, declarations, separator, body] = parts else {
                 return Err(failure(SourceInferenceError::Scope));
@@ -8991,8 +9207,25 @@ impl Context {
                 }
             }
             let attributes = scope::simp::local_attributes(&declaration[1])?;
-            let termination = recursion::structural_hint(&declaration[3])?;
+            let termination = recursion::termination_hint(&declaration[3], true)?;
             (&declaration[2], separator, body, termination, attributes)
+        } else if let_fun {
+            let [keyword, declaration, separator, body] = parts else {
+                return Err(failure(SourceInferenceError::Scope));
+            };
+            if !matches!(keyword, Syntax::Atom { val, .. } if val == "let_fun" || val == "let_λ") {
+                return Err(NatDefinitionElabError::UnexpectedSyntax {
+                    expected: "let_fun or let_λ",
+                });
+            }
+            self.note_let_fun(keyword)?;
+            (
+                declaration,
+                separator,
+                body,
+                None,
+                scope::simp::LocalAttributes::default(),
+            )
         } else {
             let [keyword, config, declaration, separator, body] = parts else {
                 return Err(failure(SourceInferenceError::Scope));
@@ -9698,6 +9931,16 @@ pub fn elaborate_public_theorem(
 }
 
 impl Context {
+    // Both views start at the same immutable scope. Keep it off the worker
+    // stack, including when a context is moved into a small-stack thread.
+    // Auxiliary declarations can advance the two environments independently.
+    fn retain_private_worlds(&mut self, worlds: &TheoremWorlds<'_>, hidden_body: bool) {
+        let scope = std::sync::Arc::new(worlds.private_scope.clone());
+        self.generated_name_environment = Some(worlds.private.clone());
+        self.private_proof_body = hidden_body.then(|| (worlds.private.clone(), scope.clone()));
+        self.private_decl_world = Some((worlds.private.clone(), scope));
+    }
+
     fn public_theorem(
         syntax: &Syntax,
         worlds: &TheoremWorlds<'_>,
@@ -9710,9 +9953,7 @@ impl Context {
             });
         }
         let mut context = Self::scoped(worlds.public, kernel, &scope)?;
-        context.generated_name_environment = Some(worlds.private.clone());
-        context.private_decl_world = Some((worlds.private.clone(), worlds.private_scope.clone()));
-        context.private_proof_body = Some((worlds.private.clone(), worlds.private_scope.clone()));
+        context.retain_private_worlds(worlds, true);
         Ok(context)
     }
 
@@ -9728,9 +9969,7 @@ impl Context {
             });
         }
         let mut context = Self::scoped(worlds.public, kernel, &scope)?;
-        context.generated_name_environment = Some(worlds.private.clone());
-        context.private_decl_world = Some((worlds.private.clone(), worlds.private_scope.clone()));
-        context.private_proof_body = Some((worlds.private.clone(), worlds.private_scope.clone()));
+        context.retain_private_worlds(worlds, true);
         Ok(context)
     }
 
@@ -9802,6 +10041,7 @@ impl Context {
                 .ok_or(NatDefinitionElabError::UnexpectedSyntax {
                     expected: "separate public and private predecessors for a hidden proof body",
                 })?;
+        let scope = std::sync::Arc::unwrap_or_clone(scope);
         // Carry forward any private-world auxiliaries already admitted during the
         // public signature (e.g. `by ...` proofs or `private_decl%` in headers).
         if let Some((priv_env, _)) = &self.private_decl_world {
@@ -9868,6 +10108,9 @@ pub struct AuxiliaryVisibility {
     /// Nested auxiliaries synthesized while elaborating inside `private_decl%`:
     /// checked and retained strictly in the private world.
     pub private_only: std::collections::HashSet<Name>,
+    /// Local functions justified by well-founded recursion. An exposed owner calls them
+    /// by name, so its public view needs their checked definitions, not just signatures.
+    pub local_definitions: std::collections::HashSet<Name>,
 }
 
 /// An untrusted source candidate and the effects selected by its successful
@@ -10210,16 +10453,19 @@ impl Context {
     /// implicit parameter. Keep the current namespace/open policy; a private
     /// declaration with the same short name elsewhere is not enough, and an
     /// ambiguous private lookup does not trigger the pin's singleton guard.
-    fn auto_bound_name_is_private(&mut self, name: &Name) -> Result<bool, NatDefinitionElabError> {
+    fn auto_bound_private_note(
+        &mut self,
+        name: &Name,
+    ) -> Result<Option<UnknownIdentifierNote>, NatDefinitionElabError> {
         if !self.source_scope.exports_declaration() {
-            return Ok(false);
+            return Ok(None);
         }
         let Some(environment) = self.auto_bound_private_names.as_ref().or_else(|| {
             self.private_decl_world
                 .as_ref()
                 .map(|(environment, _)| environment)
         }) else {
-            return Ok(false);
+            return Ok(None);
         };
         let environment = environment.clone();
         for _ in 0..self
@@ -10249,12 +10495,19 @@ impl Context {
             |candidate| {
                 environment.contains(candidate)
                     || equation_theorems::target(&environment, candidate).is_some()
+                    || tactics::fun_ind_target(&environment, candidate).is_some()
             },
             &aliases,
             &protected,
         ) {
-            Ok(Some(_)) => Ok(true),
-            Ok(None) | Err(scope::ScopeError::Ambiguous(..)) => Ok(false),
+            Ok(Some(resolved)) => {
+                let imported_from = SourceScope::private_module_of(&resolved)
+                    .filter(|module| Some(module) != self.source_scope.private_identity());
+                Ok(Some(UnknownIdentifierNote::PrivateDeclaration {
+                    imported_from,
+                }))
+            }
+            Ok(None) | Err(scope::ScopeError::Ambiguous(..)) => Ok(None),
             Err(error) => Err(failure(SourceInferenceError::NameScope(error))),
         }
     }
@@ -10592,7 +10845,7 @@ impl Context {
         Ok(auto_bound_name(&root, &self.txn.options)
             && !self.auto_bound_own_names.contains(&root)
             && self.txn.lctx.find_by_user_name(&root).is_none()
-            && !self.auto_bound_name_is_private(&root)?)
+            && self.auto_bound_private_note(&root)?.is_none())
     }
 
     fn header_deferred_placeholder(
@@ -10662,26 +10915,26 @@ impl Context {
                             }
                             _ => unreachable!(),
                         };
-                        let is_private = existing_note
-                            == Some(UnknownIdentifierNote::PrivateDeclarationInCurrentModule)
-                            || self.auto_bound_name_is_private(&found)?;
-                        if own_names.contains(&found)
-                            || autos.iter().any(|auto| auto.user_name == found)
-                            || is_private
+                        let note = match existing_note {
+                            Some(UnknownIdentifierNote::PrivateDeclaration { .. }) => existing_note,
+                            _ => self.auto_bound_private_note(&found)?.or(existing_note),
+                        };
+                        let local = own_names.contains(&found)
+                            || autos.iter().any(|auto| auto.user_name == found);
+                        if local
+                            || matches!(
+                                note,
+                                Some(UnknownIdentifierNote::PrivateDeclaration { .. })
+                            )
                             || !auto_bound_name(&found, &self.txn.options)
                         {
                             if let Some(deferred) = self.header_deferred_error.take() {
                                 return Err(deferred);
                             }
-                            let note = if is_private {
-                                Some(UnknownIdentifierNote::PrivateDeclarationInCurrentModule)
-                            } else if own_names.contains(&found)
-                                || autos.iter().any(|auto| auto.user_name == found)
-                            {
-                                existing_note
+                            let note = if local {
+                                note
                             } else {
-                                existing_note
-                                    .or_else(|| auto_bound_refusal_note(&found, &self.txn.options))
+                                note.or_else(|| auto_bound_refusal_note(&found, &self.txn.options))
                             };
                             return Err(failure(match (offset, note) {
                                 (None, None) => SourceInferenceError::UnknownConstant(found),
@@ -11400,7 +11653,7 @@ fn definition_elaboration(
             own_names.extend(own_short_name(name));
         }
     }
-    if is_instance
+    if (is_instance || (is_opaque && context.mutual_member.is_none()))
         && context
             .partial
             .as_ref()
@@ -11735,6 +11988,9 @@ fn definition_elaboration(
         && !is_axiom
         && root_body.kind() == Some(&parser_kind(&["Term", "match"])))
     .then_some(std::ptr::from_ref(root_body).addr());
+    context
+        .header_parameters
+        .extend(parameters.iter().map(|local| local.id.clone()));
     // The pin cleans the ambient section locals as well as the freshly opened
     // header domains when it enters the declaration's value (MutualDef.lean).
     if context.traces.enabled() {
@@ -11748,6 +12004,11 @@ fn definition_elaboration(
     }
     let where_finally_depth = where_finally.is_some().then(|| context.begin_refinement());
     context.where_finally_refinement_depth = where_finally_depth;
+    // The body shares the declaration's quotation scope supply with its
+    // signature. Anonymous lambda names persist in the private .olean.
+    if is_opaque && context.header_hygiene.is_some() {
+        context.begin_opaque_body(name)?;
+    }
     let body_result = context.definition_body(
         name,
         &parameters,
@@ -11757,6 +12018,9 @@ fn definition_elaboration(
         header_parameters,
     );
     context.where_finally_refinement_depth = None;
+    if is_opaque {
+        context.header_hygiene = None;
+    }
     let where_finally_frame = where_finally_depth
         .map(|depth| context.pop_refinement_frame(depth))
         .transpose()?;
@@ -11807,9 +12071,7 @@ fn definition_elaboration(
     // The pin's `isValidMacroInline` (vendored `Lean/Compiler/InlineAttrs.lean:31`): a
     // recursive definition does not take `[macro_inline]`.
     if context.recursive_definition && scope::simp::macro_inline_requested(syntax)? {
-        return Err(NatDefinitionElabError::UnexpectedSyntax {
-            expected: "a `macro_inline` attribute on a non-recursive definition",
-        });
+        return Err(scope::simp::invalid_macro_inline(syntax));
     }
     if let Some(expected) = expected {
         term.type_ = expected;
@@ -11871,10 +12133,6 @@ fn definition_elaboration(
                 };
             context.txn.lctx = saved_lctx.clone();
             if private_proofs {
-                let mut extra_names = Vec::with_capacity(goals.len().saturating_sub(1));
-                for _ in 1..goals.len() {
-                    extra_names.push(context.reserve_private_proof_name()?);
-                }
                 let state = context.enter_private_proof_tactic(None)?;
                 let mut priv_goals = Vec::with_capacity(goals.len());
                 let mut priv_ids = Vec::with_capacity(goals.len());
@@ -11911,7 +12169,7 @@ fn definition_elaboration(
                         },
                     ));
                 }
-                let bridged = context.finish_private_proof_batch(state, extra_names, solved)?;
+                let bridged = context.finish_private_proof_batch(state, solved)?;
                 for (goal, term) in goals.into_iter().zip(bridged) {
                     context.txn.lctx = goal.lctx.clone();
                     context.close_proof_goal(goal, term.value)?;
@@ -11972,9 +12230,12 @@ fn definition_elaboration(
     }
     universe_roots.extend(context.local_function_lifting.roots());
     universe_roots.extend(context.partial_local_roots());
+    universe_roots.extend(context.well_founded_local_roots());
     context.generalize_declaration_universes(&universe_roots)?;
+    context.publish_well_founded_locals(&universe_roots)?;
     context.close_partial_local_references(&mut term, &parameters, &partial_captures)?;
     let mut term = context.finish(term)?;
+    term.value = context.beta_reduce_local_applications(&term.value)?;
     context.close_partial_reference(&mut term, &parameters, &partial_captures)?;
     // Preserve the source's actual lambda stages. Eta-expanding a computed
     // function moves its strict initializer under a new binder and delays it
@@ -12048,7 +12309,10 @@ fn definition_elaboration(
     } else {
         instance_type.unwrap_or(term.type_)
     };
-    let level_params = match context.partial_local_levels() {
+    let level_params = match context
+        .partial_local_levels()
+        .or_else(|| context.local_function_lifting.levels.take())
+    {
         Some(levels) => levels,
         None => context.declaration_levels(&[type_.clone(), term.value.clone()])?,
     };

@@ -25,6 +25,7 @@ pub(in crate::source) struct Argument<'a> {
     waiting_blocker: Expr,
     blocker: Blocker,
     lctx: LocalContext,
+    private_world: bool,
     options: KVMap,
     source_scope: Box<SourceScope>,
     hole: Expr,
@@ -43,7 +44,9 @@ impl<'a> Queue<'a> {
     pub fn has_current_scope(&self, context: &mut Context) -> Result<bool, NatDefinitionElabError> {
         for argument in &self.arguments {
             context.tick()?;
-            if argument.lctx == context.txn.lctx {
+            if argument.lctx == context.txn.lctx
+                && argument.private_world == context.private_auxiliary_declarations
+            {
                 return Ok(true);
             }
         }
@@ -58,6 +61,7 @@ impl<'a> Queue<'a> {
             context.tick()?;
             let argument = &self.arguments[index];
             if argument.lctx == context.txn.lctx
+                && argument.private_world == context.private_auxiliary_declarations
                 && (context.instantiate(&argument.expected)? != argument.waiting
                     || context.instantiate(&Expr::mvar(argument.blocker.id.clone()))?
                         != argument.waiting_blocker)
@@ -76,6 +80,7 @@ impl<'a> Queue<'a> {
         for argument in &self.arguments {
             context.tick()?;
             if argument.lctx == context.txn.lctx
+                && argument.private_world == context.private_auxiliary_declarations
                 && let Some(blocker) = context
                     .application_type_unavailable(&Expr::mvar(argument.blocker.id.clone()))?
             {
@@ -133,7 +138,9 @@ impl<'a> Queue<'a> {
         let mut index = 0;
         while index < self.arguments.len() {
             context.tick()?;
-            if self.arguments[index].lctx == context.txn.lctx {
+            if self.arguments[index].lctx == context.txn.lctx
+                && self.arguments[index].private_world == context.private_auxiliary_declarations
+            {
                 let argument = self.arguments.remove(index);
                 if !Self::handoff_expected_notation(context, &argument)? {
                     context
@@ -399,6 +406,7 @@ impl<'a> Checkpoint<'a> {
                 problem: problem.clone(),
             },
             lctx: context.txn.lctx.clone(),
+            private_world: context.private_auxiliary_declarations,
             options: self.options.clone(),
             source_scope: self.source_scope.clone(),
             hole: hole.clone(),

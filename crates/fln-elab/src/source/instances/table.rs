@@ -63,6 +63,13 @@ impl Key {
         &self.expected
     }
 
+    pub(super) fn same_scope_and_ancestors(&self, other: &Self) -> bool {
+        self.output_types == other.output_types
+            && self.locals == other.locals
+            && self.root_telescope == other.root_telescope
+            && self.ancestors == other.ancestors
+    }
+
     pub(super) fn with_root_telescope(mut self, binders: &[LocalDecl]) -> Self {
         self.root_telescope = binders.to_vec();
         self
@@ -276,9 +283,30 @@ pub(super) fn shared_key(
     let Some(canonical) = outputs::canonical_with_ancestors(context, pattern, &[])? else {
         return Ok(None);
     };
+    let mode = if context.source_scope.synod_faithful {
+        fln_core::mode::Mode::Faithful
+    } else {
+        fln_core::mode::Mode::Sound
+    };
+    let (expected, output_types) = if crate::instances::slg_table::synod_subsumption_active(mode) {
+        let norm_budget = fln_core::level_norm::LevelNormBudget::default();
+        let norm_exp =
+            crate::instances::slg_table::normalize_expr_levels(&canonical.expected, norm_budget)
+                .unwrap_or(canonical.expected);
+        let norm_outs = canonical
+            .types
+            .into_iter()
+            .map(|t| {
+                crate::instances::slg_table::normalize_expr_levels(&t, norm_budget).unwrap_or(t)
+            })
+            .collect();
+        (norm_exp, norm_outs)
+    } else {
+        (canonical.expected, canonical.types)
+    };
     let key = Key {
-        expected: canonical.expected,
-        output_types: canonical.types,
+        expected,
+        output_types,
         syntax_units: canonical.units,
         locals,
         root_telescope: frame.binders.clone(),
@@ -518,7 +546,7 @@ mod tests {
             key: constant(name),
             input_mvars: vec![],
             binders: vec![],
-            base: context(),
+            base: Box::new(context()),
             candidates: vec![],
             default_application: false,
             cursor: 0,

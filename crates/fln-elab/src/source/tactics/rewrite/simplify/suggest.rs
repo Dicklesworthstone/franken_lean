@@ -1341,6 +1341,14 @@ impl Context {
         } else {
             let mut rules = scope::simp::read(&self.txn.env)
                 .map_err(|e| failure(SourceInferenceError::SimpSet(e)))?;
+            if !self.source_scope.local_simp_erased.is_empty() {
+                rules.retain(|rule| {
+                    !self
+                        .source_scope
+                        .local_simp_erased
+                        .contains(&rule.declaration)
+                });
+            }
             for local in &self.source_scope.local_simp {
                 if !rules
                     .iter()
@@ -3368,119 +3376,11 @@ impl Context {
         if name.has_macro_scopes() || self.source_scope.user_name(name) != *name {
             return refuse("a private or hygienic rule name");
         }
-        let aliases = self
-            .alias_cache
-            .read(&self.txn.env)
-            .map_err(|_| failure(SourceInferenceError::Scope))?;
-        let protected = self
-            .protected_cache
-            .read(&self.txn.env)
-            .map_err(|_| failure(SourceInferenceError::Scope))?;
-        let namespace = name.parent();
-        let mut initials = Vec::new();
-        for (alias, targets) in aliases.entries() {
-            if targets.contains(name) {
-                // Only an alias in a parent namespace of the declaration's.
-                let prefix = alias.parent();
-                let mut cursor = namespace.clone();
-                loop {
-                    if cursor == prefix {
-                        initials.push(alias.clone());
-                        break;
-                    }
-                    if cursor.is_anonymous() {
-                        break;
-                    }
-                    cursor = cursor.parent();
-                }
-            }
-        }
-        initials.push(Name::from_components(["_root_"]).append_core(name));
-        for initial in initials {
-            let mut components = Vec::new();
-            let mut cursor = initial.clone();
-            while !cursor.is_anonymous() {
-                components.push(cursor.clone());
-                cursor = cursor.parent();
-            }
-            let mut candidate = Name::anonymous();
-            for component in &components {
-                self.tick()?;
-                let leaf = match component.leaf_view() {
-                    LeafView::Str(text) => Name::str(Name::anonymous(), text),
-                    LeafView::Num(value) => Name::num(Name::anonymous(), value),
-                    LeafView::Anonymous => break,
-                };
-                candidate = leaf.append_core(&candidate);
-                if self.simulated_names_local(&candidate, goal)? {
-                    continue;
-                }
-                for _ in 0..self
-                    .source_scope
-                    .opened
-                    .len()
-                    .saturating_add(
-                        scope::components(&self.source_scope.namespace)
-                            .map_err(|error| failure(SourceInferenceError::NameScope(error)))?
-                            .len(),
-                    )
-                    .saturating_add(1)
-                    .saturating_mul(self.source_scope.import_all_modules.len().saturating_add(1))
-                {
-                    self.tick()?;
-                }
-                let resolved = self.source_scope.resolve_with_aliases(
-                    &candidate,
-                    |declaration| self.txn.env.contains(declaration),
-                    &aliases,
-                    &protected,
-                );
-                if matches!(resolved, Ok(Some(found)) if found == *name) {
-                    return printable(&candidate).ok_or_else(|| {
-                        error(TacticError::SimpSuggestionUnsupported(
-                            "an unprintable name",
-                        ))
-                    });
-                }
-            }
-        }
-        printable(name).ok_or_else(|| {
+        let shown = self.unresolve_avoiding_locals(name, &goal.lctx)?;
+        printable(shown.as_ref().unwrap_or(name)).ok_or_else(|| {
             error(TacticError::SimpSuggestionUnsupported(
                 "an unprintable name",
             ))
         })
-    }
-
-    /// `resolveLocalName` finds `candidate`: a local, a field of one, or the declaration
-    /// being elaborated (its auxiliary local).
-    fn simulated_names_local(
-        &mut self,
-        candidate: &Name,
-        goal: &ProofGoal,
-    ) -> Result<bool, NatDefinitionElabError> {
-        let mut prefix = candidate.clone();
-        loop {
-            if goal.lctx.find_by_user_name(&prefix).is_some() {
-                return Ok(true);
-            }
-            if prefix.parent().is_anonymous() {
-                break;
-            }
-            prefix = prefix.parent();
-        }
-        let mut namespace = self.source_scope.namespace.clone();
-        loop {
-            self.tick()?;
-            let full = namespace.append_core(candidate);
-            if self.defining.as_ref() == Some(&full)
-                || self.recursion.as_ref().is_some_and(|r| r.name == full)
-            {
-                return Ok(true);
-            }
-            if namespace.is_anonymous() {
-                return Ok(false);
-            }
-            namespace = namespace.parent();
-        }
     }
 }

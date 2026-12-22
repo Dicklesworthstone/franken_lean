@@ -8,8 +8,8 @@
 //! field notation, and an application of a key goes through compiled code this door does not
 //! run, so it is never printed as a structure instance. An unexpander's own declaration is
 //! not recorded: nothing here executes it. Each imported module contributes its own rows in
-//! one entry. Source anonymous-constructor tags have a separate owned journal;
-//! exporting that journal does not authorize losing unexpander registrations.
+//! one entry. Each plain source tag has its own journal. Exporting those
+//! journals does not authorize losing unexpander registrations.
 //! A malformed journal is refused, not read as empty.
 use crate::instances::{InstanceRegistryError, read_name, write_name};
 use fln_core::name::Name;
@@ -26,7 +26,6 @@ const MAGIC: &[u8] = b"FLNDLBT\x01";
 const MAX_ROWS: usize = 65_536;
 const MAX_TAGS: usize = 1 << 20;
 const MAX_ENTRY_BYTES: usize = 16 << 20;
-const SOURCE_MAGIC: &[u8] = b"FLNPPAC\x01";
 pub const MAX_SOURCE_ROWS: usize = 65_536;
 const MAX_SOURCE_ENTRY_BYTES: usize = 65_536;
 
@@ -123,14 +122,40 @@ fn validate(env: &Environment, tag: &DelaboratorTag) -> Result<(), DelaboratorTa
     }
 }
 
-/// Owned source tags, independent of the import-only unexpander/no-dot journal.
-pub fn source_journal_name() -> Name {
-    Name::from_components(["FrankenLean", "sourceAnonymousConstructor", "v1"])
+/// Declaration-owned tags whose module representation is an array of names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourceTag {
+    AnonymousConstructor,
+    NoDot,
 }
 
-fn source_descriptor() -> ExtensionDescriptor {
+impl SourceTag {
+    pub fn journal_name(self) -> Name {
+        let key = match self {
+            Self::AnonymousConstructor => "sourceAnonymousConstructor",
+            Self::NoDot => "sourceNoDot",
+        };
+        Name::from_components(["FrankenLean", key, "v1"])
+    }
+
+    fn magic(self) -> &'static [u8] {
+        match self {
+            Self::AnonymousConstructor => b"FLNPPAC\x01",
+            Self::NoDot => b"FLNPPND\x01",
+        }
+    }
+
+    fn tag(self, name: Name) -> DelaboratorTag {
+        match self {
+            Self::AnonymousConstructor => DelaboratorTag::AnonymousConstructor(name),
+            Self::NoDot => DelaboratorTag::NoDot(name),
+        }
+    }
+}
+
+fn source_descriptor(kind: SourceTag) -> ExtensionDescriptor {
     ExtensionDescriptor {
-        name: source_journal_name(),
+        name: kind.journal_name(),
         merge: MergeSemantics::AppendOrdered,
         checkpoint: CheckpointSemantics::FullJournal,
         provenance: PayloadProvenance::Understood,
@@ -138,68 +163,76 @@ fn source_descriptor() -> ExtensionDescriptor {
 }
 
 pub fn supports_source(candidate: &ExtensionDescriptor) -> bool {
-    *candidate == source_descriptor() || coercions::supports(candidate)
+    *candidate == source_descriptor(SourceTag::AnonymousConstructor)
+        || *candidate == source_descriptor(SourceTag::NoDot)
+        || coercions::supports(candidate)
 }
 
 /// Source admission checks global scope and module ownership before calling this.
 /// Repeated NameSet insertion is idempotent, including an inherited tag.
-pub fn register_anonymous_constructor(
+pub fn register_source(
     env: &Environment,
+    kind: SourceTag,
     name: &Name,
 ) -> Result<Environment, DelaboratorTagError> {
-    validate(env, &DelaboratorTag::AnonymousConstructor(name.clone()))?;
-    if DelaboratorTags::read(env)?.anonymous_constructor(name) {
+    validate(env, &kind.tag(name.clone()))?;
+    let tags = DelaboratorTags::read(env)?;
+    let present = match kind {
+        SourceTag::AnonymousConstructor => tags.anonymous_constructor(name),
+        SourceTag::NoDot => tags.nodot(name),
+    };
+    if present {
         return Ok(env.clone());
     }
-    let mut payload = SOURCE_MAGIC.to_vec();
+    let mut payload = kind.magic().to_vec();
     write_name(name, &mut payload).map_err(codec)?;
     if payload.len() > MAX_SOURCE_ENTRY_BYTES {
         return Err(DelaboratorTagError::Limit);
     }
-    let env = match env.extension(&source_journal_name()) {
+    let journal = kind.journal_name();
+    let env = match env.extension(&journal) {
         Some(state) if state.len() >= MAX_SOURCE_ROWS => {
             return Err(DelaboratorTagError::Limit);
         }
         Some(_) => env.clone(),
         None => env
-            .register_extension(source_descriptor())
+            .register_extension(source_descriptor(kind))
             .map_err(|_| DelaboratorTagError::Malformed)?,
     };
-    env.push_extension_entry(&source_journal_name(), payload)
+    env.push_extension_entry(&journal, payload)
         .map_err(|_| DelaboratorTagError::Malformed)
 }
 
 /// Read the exportable source journal against each row's admitted environment.
 /// Projection-hidden declarations are validated there, then omitted here.
-pub fn source_anonymous_constructors(
+pub fn source_names(
     env: &Environment,
+    kind: SourceTag,
 ) -> Result<BTreeSet<Name>, DelaboratorTagError> {
-    let Some(extension) = env.extension(&source_journal_name()) else {
+    let journal = kind.journal_name();
+    let Some(extension) = env.extension(&journal) else {
         return Ok(BTreeSet::new());
     };
-    if extension.descriptor != source_descriptor() {
+    if extension.descriptor != source_descriptor(kind) {
         return Err(DelaboratorTagError::Malformed);
     }
     if extension.len() > MAX_SOURCE_ROWS {
         return Err(DelaboratorTagError::Limit);
     }
     let mut names = BTreeSet::new();
-    for (entry, validation) in env.metadata_validation_entries(&source_journal_name()) {
+    for (entry, validation) in env.metadata_validation_entries(&journal) {
         if entry.payload.len() > MAX_SOURCE_ENTRY_BYTES {
             return Err(DelaboratorTagError::Limit);
         }
         let mut bytes = entry
             .payload
-            .strip_prefix(SOURCE_MAGIC)
+            .strip_prefix(kind.magic())
             .ok_or(DelaboratorTagError::Malformed)?;
         let name = read_name(&mut bytes).map_err(codec)?;
         if !bytes.is_empty() {
             return Err(DelaboratorTagError::Malformed);
         }
-        validate(
-            validation,
-            &DelaboratorTag::AnonymousConstructor(name.clone()),
-        )?;
+        validate(validation, &kind.tag(name.clone()))?;
         if !names.insert(name.clone()) {
             return Err(DelaboratorTagError::Duplicate(name));
         }
@@ -317,11 +350,13 @@ pub struct DelaboratorTags {
 impl DelaboratorTags {
     /// Validate and read every recorded tag, keeping each unexpander's scope.
     pub fn read(env: &Environment) -> Result<Self, DelaboratorTagError> {
-        let source = source_anonymous_constructors(env)?;
+        let source = source_names(env, SourceTag::AnonymousConstructor)?;
+        let nodot = source_names(env, SourceTag::NoDot)?;
         let coercions = coercions::read(env)?.into_iter().collect();
         let Some(extension) = env.extension(&journal_name()) else {
             return Ok(Self {
                 anonymous_constructor: source,
+                nodot,
                 coercions,
                 ..Self::default()
             });
@@ -336,7 +371,7 @@ impl DelaboratorTags {
             coercions,
             ..Self::default()
         };
-        let mut total = source.len();
+        let mut total = source.len() + nodot.len();
         for (entry, validation) in env.metadata_validation_entries(&journal_name()) {
             if entry.payload.len() > MAX_ENTRY_BYTES {
                 return Err(DelaboratorTagError::Limit);
@@ -389,6 +424,7 @@ impl DelaboratorTags {
         tags.anonymous_constructor.retain(|name| env.contains(name));
         tags.anonymous_constructor.extend(source);
         tags.nodot.retain(|name| env.contains(name));
+        tags.nodot.extend(nodot);
         tags.unexpanded.retain(|name, _| env.contains(name));
         Ok(tags)
     }
@@ -446,11 +482,12 @@ mod tests {
     #[test]
     fn anonymous_constructor_is_a_plain_idempotent_source_and_imported_tag() {
         let (env, name) = axiom();
-        let source = register_anonymous_constructor(&env, &name).unwrap();
-        let repeated = register_anonymous_constructor(&source, &name).unwrap();
+        let kind = SourceTag::AnonymousConstructor;
+        let source = register_source(&env, kind, &name).unwrap();
+        let repeated = register_source(&source, kind, &name).unwrap();
         assert_eq!(repeated, source);
         assert_eq!(
-            source_anonymous_constructors(&source).unwrap(),
+            source_names(&source, kind).unwrap(),
             BTreeSet::from([name.clone()])
         );
         assert!(
@@ -458,41 +495,41 @@ mod tests {
                 .unwrap()
                 .anonymous_constructor(&name)
         );
-        assert_eq!(source.extension(&source_journal_name()).unwrap().len(), 1);
+        assert_eq!(source.extension(&kind.journal_name()).unwrap().len(), 1);
         let imported =
             register_module(&env, &[DelaboratorTag::AnonymousConstructor(name.clone())]).unwrap();
         assert_eq!(
             DelaboratorTags::read(&imported).unwrap(),
             DelaboratorTags::read(&source).unwrap()
         );
-        assert_eq!(
-            register_anonymous_constructor(&imported, &name).unwrap(),
-            imported
-        );
-        assert!(imported.extension(&source_journal_name()).is_none());
+        assert_eq!(register_source(&imported, kind, &name).unwrap(), imported);
+        assert!(imported.extension(&kind.journal_name()).is_none());
     }
 
     #[test]
     fn malformed_source_tags_are_not_ignored_or_repaired() {
         let (env, name) = axiom();
-        for bytes in [Vec::new(), SOURCE_MAGIC.to_vec(), b"broken".to_vec()] {
+        let kind = SourceTag::AnonymousConstructor;
+        let mut other = SourceTag::NoDot.magic().to_vec();
+        write_name(&name, &mut other).unwrap();
+        for bytes in [Vec::new(), kind.magic().to_vec(), b"broken".to_vec(), other] {
             let malformed = env
-                .register_extension(source_descriptor())
+                .register_extension(source_descriptor(kind))
                 .unwrap()
-                .push_extension_entry(&source_journal_name(), bytes)
+                .push_extension_entry(&kind.journal_name(), bytes)
                 .unwrap();
             assert_eq!(
                 DelaboratorTags::read(&malformed),
                 Err(DelaboratorTagError::Malformed)
             );
             assert_eq!(
-                register_anonymous_constructor(&malformed, &name),
+                register_source(&malformed, kind, &name),
                 Err(DelaboratorTagError::Malformed)
             );
         }
         let missing = Name::from_components(["missing"]);
         assert_eq!(
-            register_anonymous_constructor(&env, &missing),
+            register_source(&env, kind, &missing),
             Err(DelaboratorTagError::UnknownDeclaration(missing))
         );
     }

@@ -19,6 +19,7 @@ impl Context {
 
     pub(in crate::source) fn is_matrix_hypothesis(&self, local: &LocalDecl) -> bool {
         self.is_private_self(&local.id)
+            || self.hidden_generated_locals.contains(&local.user_name)
             || self
                 .well_founded
                 .as_ref()

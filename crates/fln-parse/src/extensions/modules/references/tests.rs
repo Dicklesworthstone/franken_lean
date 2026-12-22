@@ -49,6 +49,97 @@ fn abbreviation(name: &str, body: Descr) -> Arc<SyntaxDecl> {
 }
 
 #[test]
+fn parser_choices_keep_distinct_constant_references() {
+    let mut library = grammar("Library");
+    declare(&mut library, "namespace N");
+    declare(&mut library, "syntax left := \"leftToken\"");
+    declare(&mut library, "syntax right := \"rightToken\"");
+    for owner in ["pick", "other"] {
+        let source =
+            format!("public meta def {owner} := left.binary `orelse (right.binary `orelse left)");
+        let parsed = library.parse_source_command(source.as_bytes()).unwrap();
+        let (name, term, public) = FileGrammar::parser_choice_definition(parsed.syntax()).unwrap();
+        assert!(public);
+        library
+            .declare_parser_choice(name, term, |_, _| true)
+            .unwrap()
+            .unwrap();
+    }
+    declare(&mut library, "syntax pair := pick other");
+    declare(
+        &mut library,
+        "syntax (name := wrapped) \"wrapped \" pair : term",
+    );
+    let logical = normalized(&library);
+    let n = |leaf| Name::from_components(["N", leaf]);
+    assert_eq!(
+        references(&logical.declarations[2].descr),
+        [n("left"), n("right"), n("left")]
+    );
+    assert_eq!(
+        references(&logical.declarations[4].descr),
+        [n("pick"), n("other")]
+    );
+    let mut consumer = grammar("Consumer");
+    consumer.import_native(&logical).unwrap();
+    for input in ["leftToken rightToken", "rightToken leftToken"] {
+        let source = format!("def test := wrapped {input}");
+        assert!(parses(&library, &source));
+        assert!(parses(&consumer, &source));
+    }
+    assert!(!parses(&consumer, "def test := wrapped leftToken"));
+}
+
+#[test]
+fn malformed_or_unresolved_choices_never_install_a_parser() {
+    let mut file = grammar("Choices");
+    declare(&mut file, "syntax first := \"one%\"");
+    let before = normalized(&file);
+    for source in [
+        "private meta def pick := first.binary `orelse first",
+        "meta def pick (x : Nat) := first.binary `orelse first",
+        "def pick := first.binary `orelse first",
+    ] {
+        let parsed = file.parse_source_command(source.as_bytes()).unwrap();
+        assert!(FileGrammar::parser_choice_definition(parsed.syntax()).is_none());
+    }
+    for (body, shadow) in [
+        ("first.binary `orelse absent", false),
+        ("first.binary `andthen first", false),
+        ("first.binary `orelse first", true),
+        ("first.binary `orelse first extra", false),
+    ] {
+        let source = format!("meta def pick := {body}");
+        let parsed = file.parse_source_command(source.as_bytes()).unwrap();
+        let (name, term, _) = FileGrammar::parser_choice_definition(parsed.syntax()).unwrap();
+        let result =
+            file.declare_parser_choice(name, term, |_, target| !shadow || target.is_some());
+        assert!(!matches!(result, Ok(Some(_))), "{source}");
+        assert_eq!(normalized(&file), before);
+    }
+    // Repeated sharing can exceed the expansion budget with a tiny input.
+    let mut prior = "first".to_owned();
+    for i in 0..=MAX_DESCR_DEPTH {
+        let source = format!("meta def p{i} := {prior}.binary `orelse {prior}");
+        let parsed = file.parse_source_command(source.as_bytes()).unwrap();
+        let (name, term, _) = FileGrammar::parser_choice_definition(parsed.syntax()).unwrap();
+        let before = file.declared.len();
+        match file.declare_parser_choice(name, term, |_, _| true) {
+            Ok(Some(_)) => prior = format!("p{i}"),
+            Err(error) => {
+                assert!(error.ends_with("past the budget"), "{error}");
+                assert_eq!(file.declared.len(), before);
+                assert!(!file.abbreviations.contains_key(name));
+                assert!(!file.constants.contains(name));
+                return;
+            }
+            Ok(None) => panic!("lost the choice shape"),
+        }
+    }
+    panic!("unbounded parser expansion");
+}
+
+#[test]
 fn logical_alias_edges_survive_imports_while_runtime_parsers_remain_expanded() {
     let mut library = grammar("Library");
     for source in [

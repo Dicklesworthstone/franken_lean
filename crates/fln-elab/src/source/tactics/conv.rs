@@ -1474,9 +1474,18 @@ impl Context {
             };
             let (_, _, lhs, _) = self.conv_sides(&goal)?;
             self.txn.lctx = goal.lctx.clone();
-            let rule = self.term(&parts[1], None)?;
-            let (lhs_new, equality, rule_premises) =
+            let depth = self.begin_refinement();
+            let rule = match self.term(&parts[1], None) {
+                Ok(rule) => rule,
+                Err(problem) => {
+                    let _ = self.pop_refinement_frame(depth);
+                    return Err(problem);
+                }
+            };
+            let frame = self.pop_refinement_frame(depth)?;
+            let (lhs_new, equality, mut rule_premises) =
                 self.conv_rewrite_expression(&lhs, rule, reverse, occs)?;
+            self.collect_rewrite_refinement_holes(&goal, frame, &mut rule_premises)?;
             goal = self.conv_update_lhs(goal, lhs_new, equality)?;
             premises.extend(rule_premises);
         }

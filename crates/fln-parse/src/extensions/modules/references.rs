@@ -120,7 +120,7 @@ enum Mode {
 
 struct References<'a, 'b> {
     existing: &'a BTreeMap<Name, Descr>,
-    earlier: &'a BTreeMap<Name, Arc<SyntaxDecl>>,
+    local: &'a BTreeMap<Name, Option<Arc<SyntaxDecl>>>,
     active: BTreeSet<Name>,
     mode: Mode,
     budget: &'b mut Budget,
@@ -128,10 +128,10 @@ struct References<'a, 'b> {
 
 impl<'a> References<'a, '_> {
     fn lookup(&self, name: &Name) -> Option<&'a Descr> {
-        self.earlier
-            .get(name)
-            .map(|declaration| &declaration.descr)
-            .or_else(|| self.existing.get(name))
+        match self.local.get(name) {
+            Some(declaration) => declaration.as_ref().map(|decl| &decl.descr),
+            None => self.existing.get(name),
+        }
     }
 
     fn rewrite(&mut self, description: &Descr, depth: usize) -> Result<Descr, &'static str> {
@@ -234,6 +234,159 @@ fn with_description(declaration: &SyntaxDecl, descr: Descr) -> SyntaxDecl {
 }
 
 impl FileGrammar {
+    /// Extract an unannotated, binder-free meta definition with no attributes,
+    /// termination hints or auxiliary declarations. Visibility still depends
+    /// on the enclosing section unless explicitly public.
+    pub fn parser_choice_definition(command: &Syntax) -> Option<(&Name, &Syntax, bool)> {
+        fn args<'a>(node: &'a Syntax, leaf: &str) -> Option<&'a [Syntax]> {
+            kind_is(node, &["Lean", "Parser", "Command", leaf])
+                .then(|| node_args(node))
+                .flatten()
+        }
+        let empty = |node: &Syntax| matches!(null_args(node), Some([]));
+        let [modifiers, definition] = args(command, "declaration")? else {
+            return None;
+        };
+        let [_, attrs, visibility, protected, phase, unsafe_, partial] =
+            args(modifiers, "declModifiers")?
+        else {
+            return None;
+        };
+        let public = match null_args(visibility)? {
+            [] => false,
+            [item] if args(item, "public").is_some() => true,
+            _ => return None,
+        };
+        let [meta] = null_args(phase)? else {
+            return None;
+        };
+        args(meta, "meta")?;
+        let [_, id, signature, value, deriving] = args(definition, "definition")? else {
+            return None;
+        };
+        let [Syntax::Ident { val: name, .. }, levels] = args(id, "declId")? else {
+            return None;
+        };
+        let [binders, ty] = args(signature, "optDeclSig")? else {
+            return None;
+        };
+        let [_, body, termination, helpers] = args(value, "declValSimple")? else {
+            return None;
+        };
+        let [measure, proof] = node_args(termination)? else {
+            return None;
+        };
+        (name.parent().is_anonymous()
+            && !name.is_anonymous()
+            && kind_is(termination, &["Lean", "Parser", "Termination", "suffix"])
+            && [
+                attrs, protected, unsafe_, partial, levels, binders, ty, measure, proof, helpers,
+                deriving,
+            ]
+            .into_iter()
+            .all(empty))
+        .then_some((name, body, public))
+    }
+
+    /// Recognize the data-only fragment of `meta def` that combines parser
+    /// descriptions by field notation. The caller checks the name resolution
+    /// against the declaration world (including shadowing of the full field
+    /// spelling). Parsing ahead can supply an unchecked resolver, but cannot
+    /// publish a definition.
+    pub fn declare_parser_choice(
+        &mut self,
+        name: &Name,
+        body: &Syntax,
+        resolves: impl Fn(&Name, Option<&Name>) -> bool,
+    ) -> Result<Option<Arc<SyntaxDecl>>, &'static str> {
+        let mut term = body;
+        let mut lefts = Vec::new();
+        let reference = |written: &Name| {
+            let key = self
+                .abbreviation_name(self.top(), written)
+                .ok_or("a parser choice requires an earlier syntax abbreviation")?;
+            if !resolves(written, Some(&key)) {
+                return Err("a parser choice requires a unique checked parser reference");
+            }
+            Ok(Descr::Parser(key))
+        };
+        let mut result = loop {
+            if let Syntax::Ident { val, .. } = term {
+                if lefts.is_empty() {
+                    return Ok(None);
+                }
+                break reference(val)?;
+            }
+            if kind_is(term, &["Lean", "Parser", "Term", "paren"])
+                && let Some([_, inner, _]) = node_args(term)
+            {
+                term = inner;
+                continue;
+            }
+            if !kind_is(term, &["Lean", "Parser", "Term", "app"]) {
+                return Ok(None);
+            }
+            let Some([Syntax::Ident { val: field, .. }, args]) = node_args(term) else {
+                return Ok(None);
+            };
+            let Some([op, rhs]) = null_args(args) else {
+                return Ok(None);
+            };
+            if !matches!(field.leaf_view(), LeafView::Str("binary"))
+                || field.parent().is_anonymous()
+                || !kind_is(op, &["Lean", "Parser", "Term", "quotedName"])
+                || !matches!(node_args(op), Some([literal])
+                    if kind_is(literal, &["name"])
+                        && matches!(node_args(literal), Some([Syntax::Atom { val, .. }]) if val == "`orelse"))
+                || !resolves(field, None)
+            {
+                return Ok(None);
+            }
+            if lefts.len() >= MAX_DESCR_DEPTH {
+                return Err("native parser choice depth past the budget");
+            }
+            lefts.push(reference(&field.parent())?);
+            term = rhs;
+        };
+        for left in lefts.into_iter().rev() {
+            result = Descr::Binary(
+                Name::from_components(["orelse"]),
+                Box::new(left),
+                Box::new(result),
+            );
+        }
+        let key = self.top().namespace.append_core(name);
+        if self.constants.contains(&key) {
+            return Err("a parser choice with an occupied declaration name");
+        }
+        let declaration = self.register_abbreviation(key, result)?;
+        self.generation += 1;
+        Ok(Some(declaration))
+    }
+
+    /// Keep the actual declaration paired with the unexpanded input. Looking
+    /// up a choice by structural equality would conflate equal definitions.
+    pub(in crate::extensions) fn expand_choice_references(
+        &mut self,
+        declaration: SyntaxDecl,
+    ) -> Result<Arc<SyntaxDecl>, &'static str> {
+        if !has_reference(&declaration.descr) {
+            return Ok(Arc::new(declaration));
+        }
+        let descr = References {
+            existing: &self.abbreviations,
+            local: &BTreeMap::new(),
+            active: BTreeSet::new(),
+            mode: Mode::Expand,
+            budget: &mut Budget::new(),
+        }
+        .rewrite(&declaration.descr, 0)?;
+        let expanded = Arc::new(with_description(&declaration, descr));
+        self.choice_sources
+            .insert(declaration.decl, (Arc::clone(&expanded), declaration.descr));
+        Ok(expanded)
+    }
+
     /// Recover the constant references retained by the pin's
     /// `processNullaryOrCat`, without changing the expanded runtime grammar.
     /// A nested alias is recognized only by equality with its registered value;
@@ -244,15 +397,25 @@ impl FileGrammar {
     ) -> Result<SyntaxDecl, &'static str> {
         let mut budget = Budget::new();
         budget.declaration(declaration)?;
-        let earlier = BTreeMap::new();
+        let mut input = &declaration.descr;
+        if let Some((expanded, source)) = self.choice_sources.get(&declaration.decl) {
+            if !std::ptr::eq(declaration, expanded.as_ref()) {
+                budget.tree(input, 0)?;
+                budget.tree(&expanded.descr, 0)?;
+                if declaration != expanded.as_ref() {
+                    return Err("a native parser differs from its registered choice expansion");
+                }
+            }
+            input = source;
+        }
         let descr = References {
             existing: &self.abbreviations,
-            earlier: &earlier,
+            local: &BTreeMap::new(),
             active: BTreeSet::new(),
             mode: Mode::Preserve,
             budget: &mut budget,
         }
-        .rewrite(&declaration.descr, 0)?;
+        .rewrite(input, 0)?;
         Ok(with_description(declaration, descr))
     }
 
@@ -261,13 +424,21 @@ impl FileGrammar {
         module: &NativeSyntaxModule,
     ) -> Result<Vec<Arc<SyntaxDecl>>, &'static str> {
         let mut budget = Budget::new();
-        let mut earlier = BTreeMap::new();
-        let mut declarations = Vec::new();
+        // Hide any census copies of the incoming aliases until their own
+        // definitions have been expanded. Otherwise a forward or self edge
+        // could resolve through the reservation it is meant to replace.
+        let mut local = BTreeMap::new();
         for declaration in &module.declarations {
             budget.declaration(declaration)?;
+            if declaration.category.is_none() {
+                local.insert(declaration.decl.clone(), None);
+            }
+        }
+        let mut declarations = Vec::new();
+        for declaration in &module.declarations {
             let descr = References {
                 existing: &self.abbreviations,
-                earlier: &earlier,
+                local: &local,
                 active: BTreeSet::new(),
                 mode: Mode::Expand,
                 budget: &mut budget,
@@ -275,17 +446,43 @@ impl FileGrammar {
             .rewrite(&declaration.descr, 0)?;
             if declaration.category.is_none()
                 && !matches!(&descr, Descr::NodeWithAntiquot(_, kind, _) if kind == &declaration.decl)
+                && !(declaration.leading
+                    && declaration.scope.is_none()
+                    && descr.is_parser_choice(true))
             {
                 return Err("an imported syntax abbreviation has no matching root node");
             }
             let expanded = Arc::new(with_description(declaration, descr));
             if declaration.category.is_none() {
-                earlier.insert(declaration.decl.clone(), Arc::clone(&expanded));
+                local.insert(declaration.decl.clone(), Some(Arc::clone(&expanded)));
             }
             declarations.push(expanded);
         }
         Ok(declarations)
     }
+}
+
+fn has_reference(root: &Descr) -> bool {
+    let mut pending = vec![root];
+    while let Some(item) = pending.pop() {
+        match item {
+            Descr::Parser(_) => return true,
+            Descr::Unary(_, body)
+            | Descr::Node { body, .. }
+            | Descr::TrailingNode { body, .. }
+            | Descr::NodeWithAntiquot(_, _, body) => pending.push(body),
+            Descr::Binary(_, left, right) => {
+                pending.push(left);
+                pending.push(right);
+            }
+            Descr::SepBy { item, parser, .. } => {
+                pending.push(item);
+                pending.push(parser);
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 #[cfg(test)]

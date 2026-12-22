@@ -162,8 +162,101 @@ fn compiler_hint(
         1,
         "attribute scope",
     )?;
+    if let CompilerHint::Inlining(kind) = hint
+        && let Some(written) = attribute_scope(&scope[0])
+    {
+        // The pin's `throwAttrMustBeGlobal` (vendored `Lean/Attributes.lean`).
+        return Err(NatDefinitionElabError::InvalidAttribute {
+            message: format!(
+                "Invalid attribute scope: Attribute `[{}]` must be global, not `{written}`",
+                kind.attribute()
+            ),
+            offset: attribute_offset(&instance[1]),
+        });
+    }
     expect_empty_null(&scope[0], "global compiler hint")?;
     Ok(Some(hint))
+}
+
+/// The `local` or `scoped` keyword written in an attribute kind's optional slot.
+fn attribute_scope(slot: &fln_syntax::tree::Syntax) -> Option<&'static str> {
+    ["local", "scoped"]
+        .into_iter()
+        .find(|word| spells(slot, word))
+}
+
+fn spells(syntax: &fln_syntax::tree::Syntax, word: &str) -> bool {
+    match syntax {
+        fln_syntax::tree::Syntax::Atom { val, .. } => val == word,
+        fln_syntax::tree::Syntax::Node { args, .. } => args.len() == 1 && spells(&args[0], word),
+        _ => false,
+    }
+}
+
+fn attribute_offset(attribute: &fln_syntax::tree::Syntax) -> Option<fln_syntax::source::BytePos> {
+    super::super::deprecated::syntax_span(attribute)
+        .map(|(start, _)| fln_syntax::source::BytePos(start))
+}
+
+/// The pin's refusal of `[macro_inline]` where `isValidMacroInline` fails (vendored
+/// `Lean/Compiler/InlineAttrs.lean`): a recursive, mutual, `partial` or opaque declaration.
+/// It names the declaration as written and points at the attribute.
+pub fn invalid_macro_inline(syntax: &fln_syntax::tree::Syntax) -> crate::NatDefinitionElabError {
+    use super::super::*;
+    let refused = || {
+        let declaration = expect_node(
+            syntax,
+            &parser_kind(&["Command", "declaration"]),
+            2,
+            "declaration",
+        )?;
+        let modifiers = expect_node(
+            &declaration[0],
+            &parser_kind(&["Command", "declModifiers"]),
+            7,
+            "declaration modifiers",
+        )?;
+        let mut offset = None;
+        for attribute in super::visibility::attributes(&modifiers[1])? {
+            if compiler_hint(attribute)? == Some(CompilerHint::Inlining(InlineKind::MacroInline)) {
+                let instance = expect_node(
+                    attribute,
+                    &parser_kind(&["Term", "attrInstance"]),
+                    2,
+                    "attribute instance",
+                )?;
+                offset = attribute_offset(&instance[1]);
+                break;
+            }
+        }
+        let name =
+            written_name(&declaration[1]).ok_or(NatDefinitionElabError::UnexpectedSyntax {
+                expected: "a `macro_inline` attribute on a non-recursive definition",
+            })?;
+        Ok::<_, NatDefinitionElabError>(NatDefinitionElabError::InvalidAttribute {
+            message: format!(
+                "Cannot add `[macro_inline]` attribute to `{}`: This attribute does not support \
+                 this kind of declaration; only non-recursive definitions are supported",
+                name.to_display_string()
+            ),
+            offset,
+        })
+    };
+    refused().unwrap_or_else(|error| error)
+}
+
+/// The identifier of the declaration's `declId`, absent on an anonymous instance.
+fn written_name(syntax: &fln_syntax::tree::Syntax) -> Option<&Name> {
+    let fln_syntax::tree::Syntax::Node { kind, args, .. } = syntax else {
+        return None;
+    };
+    if *kind == crate::parser_kind(&["Command", "declId"]) {
+        return match args.first() {
+            Some(fln_syntax::tree::Syntax::Ident { val, .. }) => Some(val),
+            _ => None,
+        };
+    }
+    args.iter().take(4).find_map(written_name)
 }
 
 /// The last kind controls code generation. Every explicit macro request still
@@ -622,9 +715,7 @@ fn registration_with_scope(
             .any(|kind| declaration[1].kind() == Some(&parser_kind(&["Command", kind])))
             || super::super::partial::is_partial(syntax))
     {
-        return Err(NatDefinitionElabError::UnexpectedSyntax {
-            expected: "a `macro_inline` attribute on a non-recursive definition",
-        });
+        return Err(invalid_macro_inline(syntax));
     }
     if norm_cast
         && !["definition", "abbrev", "theorem", "instance", "axiom"]
@@ -1498,6 +1589,32 @@ pub fn update_in_phase(
         return Ok(env.clone());
     }
     append(env, source_payload(declaration, None)?)
+}
+
+/// Compute the transitive erasure closure of `declaration` (itself plus any
+/// registered unfold equation theorems), validating that `declaration` exists
+/// in `env`. Used by nested lexical `attribute [-simp]` (`in` / `section` /
+/// `namespace`) without mutating the persistent environment journal.
+pub fn erase_closure(env: &Environment, declaration: &Name) -> Result<Vec<Name>, SimpSetError> {
+    if !env.contains(declaration) {
+        return Err(SimpSetError::UnknownDeclaration(declaration.clone()));
+    }
+    let state = read_state(env)?;
+    let mut pending = vec![declaration.clone()];
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    let mut work = MAX_JOURNAL_BYTES;
+    while let Some(name) = pending.pop() {
+        work = work.checked_sub(1).ok_or(SimpSetError::Limit)?;
+        if !seen.insert(name.clone()) {
+            continue;
+        }
+        if let Some(theorems) = state.unfold_theorems.get(&name) {
+            pending.extend(theorems.iter().cloned());
+        }
+        out.push(name);
+    }
+    Ok(out)
 }
 
 /// Record a checked auxiliary proof (such as `<decl>._simp_1` for an `Iff` rule)

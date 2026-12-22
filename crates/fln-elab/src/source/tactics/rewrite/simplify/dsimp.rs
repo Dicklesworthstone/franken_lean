@@ -26,6 +26,10 @@ pub(super) struct DsimpSet<'a> {
     pub(super) rewrites_by_head: HashMap<Name, Vec<usize>>,
     /// Rewrite indices without a rigid head key (locals, explicit terms, unkeyed globals).
     pub(super) unkeyed_rewrites: Vec<usize>,
+    /// Pre-order (`!rule.post()`) rewrite indices bucketed by rigid head constant.
+    pub(super) pre_rewrites_by_head: HashMap<Name, Vec<usize>>,
+    /// Pre-order (`!rule.post()`) rewrite indices without a rigid head key.
+    pub(super) pre_unkeyed_rewrites: Vec<usize>,
     /// True when `rewrites_by_head`/`unkeyed_rewrites`/`has_pre_rewrites` are populated.
     pub(super) indexed: bool,
     /// True when any rewrite in `rewrites` is a pre-order rule (`!rule.post()`).
@@ -48,6 +52,8 @@ impl Default for DsimpSet<'_> {
             rewrites: Vec::new(),
             rewrites_by_head: HashMap::new(),
             unkeyed_rewrites: Vec::new(),
+            pre_rewrites_by_head: HashMap::new(),
+            pre_unkeyed_rewrites: Vec::new(),
             indexed: false,
             has_pre_rewrites: false,
             tagged: Arc::new(std::collections::BTreeSet::new()),
@@ -67,13 +73,25 @@ impl<'a> DsimpSet<'a> {
         head_key: Option<Name>,
     ) {
         let index = self.rewrites.len();
-        if !rule.post() {
+        let is_post = rule.post();
+        if !is_post {
             self.has_pre_rewrites = true;
         }
         self.rewrites.push((rule, std::cell::Cell::new(reflexive)));
-        match head_key {
-            Some(head) => self.rewrites_by_head.entry(head).or_default().push(index),
-            None => self.unkeyed_rewrites.push(index),
+        if is_post {
+            match head_key {
+                Some(head) => self.rewrites_by_head.entry(head).or_default().push(index),
+                None => self.unkeyed_rewrites.push(index),
+            }
+        } else {
+            match head_key {
+                Some(head) => self
+                    .pre_rewrites_by_head
+                    .entry(head)
+                    .or_default()
+                    .push(index),
+                None => self.pre_unkeyed_rewrites.push(index),
+            }
         }
     }
 
@@ -123,11 +141,15 @@ impl Context {
         expression: &Expr,
         zeta_delta: bool,
     ) -> Result<Expr, NatDefinitionElabError> {
+        // A simp call compares under its own configuration (`withSimpMetaConfig`): what
+        // `-zetaUnused` or `-beta` keeps, its reflexivity test keeps too.
         let set = DsimpSet {
-            reductions: crate::source::reduce::SimpReductionConfig {
-                zeta_delta,
-                ..Default::default()
-            },
+            reductions: self.simp_active_reductions.unwrap_or(
+                crate::source::reduce::SimpReductionConfig {
+                    zeta_delta,
+                    ..Default::default()
+                },
+            ),
             ..DsimpSet::default()
         };
         self.dsimp_expression(expression, &set)
@@ -297,7 +319,7 @@ impl Context {
 
     /// The pin's wildcard selects non-let, nondependent proposition hypotheses,
     /// not every data variable and not proofs referenced by later declarations.
-    fn dsimp_nondependent_hypotheses(
+    pub(super) fn dsimp_nondependent_hypotheses(
         &mut self,
         goal: &ProofGoal,
     ) -> Result<Vec<FVarId>, NatDefinitionElabError> {
@@ -315,6 +337,12 @@ impl Context {
                 let value = self.instantiate(value)?;
                 for id in self.elimination_reads(&value)? {
                     candidates.remove(&id);
+                }
+                if (self.matrix_aliases.contains_key(&local.id)
+                    || self.pattern_projection_locals.contains(&local.id))
+                    && self.dsimp_is_proposition(&type_)?
+                {
+                    candidates.insert(local.id.clone());
                 }
             } else if self.dsimp_is_proposition(&type_)? {
                 candidates.insert(local.id.clone());
@@ -334,6 +362,12 @@ impl Context {
     }
 
     fn dsimp_is_proposition(&mut self, type_: &Expr) -> Result<bool, NatDefinitionElabError> {
+        if self.dsimp_type_is_syntactic_non_prop(type_) {
+            return Ok(false);
+        }
+        if self.dsimp_type_is_syntactic_prop(type_) {
+            return Ok(true);
+        }
         let Some(sort) = self.known_type(type_)? else {
             return Ok(false);
         };

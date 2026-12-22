@@ -780,7 +780,7 @@ fn leading_term_supported(precedence: u32, body: &Descr, categories: &BTreeSet<N
 /// The native quotation reader builds precisely this envelope, including the
 /// inner category kind and its pseudo-antiquotations. No other reuse of
 /// `Term.quot`, category, delimiter, precedence or sequence is equivalent.
-fn category_quotation(
+pub(super) fn category_quotation(
     declaration: &SyntaxDecl,
     categories: &BTreeSet<Name>,
 ) -> Result<(String, Name), &'static str> {

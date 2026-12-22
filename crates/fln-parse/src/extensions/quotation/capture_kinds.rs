@@ -26,6 +26,7 @@ pub(in crate::extensions) fn registration_error(reason: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::extensions) enum CaptureKind {
     Scalar,
+    Token,
     Optional,
     Many,
     Separated(String),
@@ -42,8 +43,15 @@ fn splice_kind(syntax: &Syntax) -> Result<CaptureKind, &'static str> {
     let Syntax::Node { kind, args, .. } = syntax else {
         return Err(INCOMPATIBLE_CAPTURE);
     };
-    let [_, Syntax::Atom { val: suffix, .. }] = args.as_slice() else {
-        return Err(INCOMPATIBLE_CAPTURE);
+    // A pattern keeps the `$[` body `]` framing of its scope; a compiled template does not.
+    let suffix = match repetition::iteration(syntax)? {
+        Some(iteration) => iteration.suffix,
+        None => {
+            let [_, Syntax::Atom { val: suffix, .. }] = args.as_slice() else {
+                return Err(INCOMPATIBLE_CAPTURE);
+            };
+            suffix.as_str()
+        }
     };
     let parent = kind.parent();
     if parent == Name::from_components(["optional"]) && suffix == "?" {
@@ -53,7 +61,6 @@ fn splice_kind(syntax: &Syntax) -> Result<CaptureKind, &'static str> {
     } else if parent == Name::from_components(["sepBy"]) {
         suffix
             .strip_suffix('*')
-            .filter(|separator| !separator.is_empty())
             .map(|separator| CaptureKind::Separated(separator.to_owned()))
             .ok_or(INCOMPATIBLE_CAPTURE)
     } else {
@@ -79,6 +86,43 @@ fn validate(
     let mut pending = vec![(rhs, 0)];
     while let Some((syntax, depth)) = pending.pop() {
         charge(&mut visited, depth)?;
+        if let Some(name) = quotation_raw_input(syntax)? {
+            charge(&mut visited, depth + 1)?;
+            let path = paths.get(name).ok_or(INCOMPATIBLE_CAPTURE)?;
+            if !matches!(
+                capture_kind(path, &mut visited)?,
+                CaptureKind::Scalar | CaptureKind::Token
+            ) {
+                return Err(INCOMPATIBLE_CAPTURE);
+            }
+            continue;
+        }
+        if let Some((name, body)) = quotation_reference(syntax)? {
+            charge(&mut visited, depth + 1)?;
+            let path = paths.get(name).ok_or(INCOMPATIBLE_CAPTURE)?;
+            if !matches!(
+                capture_kind(path, &mut visited)?,
+                CaptureKind::Scalar | CaptureKind::Token
+            ) {
+                return Err(INCOMPATIBLE_CAPTURE);
+            }
+            pending.push((body, depth + 1));
+            continue;
+        }
+        if let Some((_, name)) = token_antiquotation(syntax)? {
+            let path = paths.get(name).ok_or(INCOMPATIBLE_CAPTURE)?;
+            if capture_kind(path, &mut visited)? != CaptureKind::Token {
+                return Err(INCOMPATIBLE_CAPTURE);
+            }
+            continue;
+        }
+        if let Syntax::Ident { val, .. } = syntax
+            && let Some(path) = paths.get(val)
+            && capture_kind(path, &mut visited)? == CaptureKind::Token
+        {
+            // A raw Syntax captured by %$ is not a TSyntax term.
+            return Err(INCOMPATIBLE_CAPTURE);
+        }
         let Syntax::Node { kind, args, .. } = syntax else {
             continue;
         };
@@ -144,6 +188,7 @@ pub(in crate::extensions) fn item_kind(
 ) -> Result<CaptureKind, &'static str> {
     charge(visited, depth)?;
     Ok(match item {
+        StxItem::Atom(_) | StxItem::NonReserved(_) => CaptureKind::Token,
         StxItem::Postfix(suffix, _) => match suffix.as_str() {
             "?" => CaptureKind::Optional,
             "*" | "+" => CaptureKind::Many,
@@ -166,16 +211,16 @@ pub(in crate::extensions) fn item_kind(
 }
 
 /// Retain MacroArgUtil's generated argument pattern when a direct macro binds
-/// whole arrays. This is the same pattern algebra as `macro_rules`, so native
+/// whole arrays or raw tokens. This is the pattern algebra of `macro_rules`, so native
 /// journals carry the types without adding an independent, unchecked type map.
 /// Unused generated binders are replaced by the pin's unconditional
-/// `patternIgnore`; named token binders and unread alias kinds remain outside
-/// this representation rather than acquiring a guessed syntax type.
+/// `patternIgnore`. Unread alias kinds must not acquire a guessed syntax type.
 pub(in crate::extensions) fn direct_pattern(
     file: &FileGrammar,
     arguments: &Syntax,
     variables: &[(Vec<usize>, Name)],
     items: &[StxItem],
+    matched: bool,
 ) -> Result<Option<Vec<Syntax>>, &'static str> {
     let arguments = null_args(arguments).ok_or("macro arguments")?;
     if arguments.len() != items.len() {
@@ -183,7 +228,7 @@ pub(in crate::extensions) fn direct_pattern(
     }
     let mut visited = 0;
     let mut patterns = Vec::new();
-    let mut has_array = false;
+    let mut needs_pattern = matched;
     for (argument, item) in arguments.iter().zip(items) {
         charge(&mut visited, 0)?;
         let Some([binder, _]) = node_args(argument) else {
@@ -196,13 +241,15 @@ pub(in crate::extensions) fn direct_pattern(
             ));
             continue;
         };
-        let Some((pattern, array)) = argument_pattern(file, item, binder, &mut visited, 0)? else {
+        let Some((pattern, required)) =
+            argument_pattern(file, item, binder, &mut visited, 0, matched)?
+        else {
             return Ok(None);
         };
-        has_array |= array;
+        needs_pattern |= required;
         patterns.push(pattern);
     }
-    if !has_array {
+    if !needs_pattern {
         return Ok(None);
     }
     if super::variables(&patterns)? != variables {
@@ -217,13 +264,14 @@ fn argument_pattern(
     binder: &Syntax,
     visited: &mut usize,
     depth: usize,
+    matched: bool,
 ) -> Result<Option<(Syntax, bool)>, &'static str> {
     charge(visited, depth)?;
     if let StxItem::Unary(alias, items) = item
         && simple(alias).as_deref() == Some("withPosition")
         && let [item] = items.as_slice()
     {
-        return argument_pattern(file, item, binder, visited, depth + 1);
+        return argument_pattern(file, item, binder, visited, depth + 1, matched);
     }
     let family = item_kind(item, visited, depth)?;
     let (element, suffix) = match (&family, item) {
@@ -239,8 +287,31 @@ fn argument_pattern(
         (CaptureKind::Separated(separator), StxItem::SepBy { items, .. }) => {
             (&items[0], Some(("sepBy", format!("{separator}*"))))
         }
+        (CaptureKind::Optional, StxItem::Postfix(_, element)) if matched => {
+            (element.as_ref(), Some(("optional", "?".to_owned())))
+        }
+        (CaptureKind::Optional, StxItem::Unary(_, items)) if matched && items.len() == 1 => {
+            (&items[0], Some(("optional", "?".to_owned())))
+        }
         (CaptureKind::Optional, _) => return Ok(None),
-        (_, StxItem::Atom(_) | StxItem::NonReserved(_) | StxItem::Unicode(..)) => return Ok(None),
+        (CaptureKind::Token, StxItem::Atom(token) | StxItem::NonReserved(token)) => {
+            // MacroArgUtil.expandMacroArg binds the entire keyword as raw
+            // Syntax, preserving the spelling of the declaration's literal.
+            for _ in 0..5 {
+                charge(visited, depth + 1)?;
+            }
+            let pattern = Syntax::node(
+                Name::from_components(["token_antiquot"]),
+                vec![
+                    Syntax::atom(SourceInfo::None, token),
+                    Syntax::atom(SourceInfo::None, "%"),
+                    Syntax::atom(SourceInfo::None, "$"),
+                    binder.clone(),
+                ],
+            );
+            return Ok(Some((pattern, true)));
+        }
+        (_, StxItem::Unicode(..)) => return Ok(None),
         (CaptureKind::Scalar, _) => (item, None),
         _ => return Ok(None),
     };
@@ -299,6 +370,9 @@ fn argument_kind(
             return Ok(Some((declaration, false)));
         }
         return Ok(simple(name).and_then(|alias| {
+            if alias == "tacticSeq" {
+                return Some((crate::parser_kind(&["Tactic", "tacticSeq"]), false));
+            }
             matches!(
                 alias.as_str(),
                 "ident" | "num" | "str" | "char" | "scientific" | "name"
@@ -357,6 +431,9 @@ pub(in crate::extensions) fn pattern_kind(
             .and_then(|args| args.get(*index))
             .ok_or(INCOMPATIBLE_CAPTURE)?;
     }
+    if token_antiquotation(pattern)?.is_some() {
+        return Ok(CaptureKind::Token);
+    }
     let Some(items) = null_args(pattern) else {
         return Ok(CaptureKind::Scalar);
     };
@@ -394,6 +471,7 @@ fn descriptor_slots(
 ) -> Result<(), &'static str> {
     charge(visited, depth)?;
     match descr {
+        Descr::Symbol(_) | Descr::NonReservedSymbol(..) => slots.push(CaptureKind::Token),
         Descr::Binary(name, left, right) if simple(name).as_deref() == Some("andthen") => {
             descriptor_slots(left, slots, visited, depth + 1)?;
             descriptor_slots(right, slots, visited, depth + 1)?;

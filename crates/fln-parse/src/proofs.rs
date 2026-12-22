@@ -361,6 +361,8 @@ pub(crate) fn tactic(
             // `syntax (name := nativeDecide) "native_decide" optConfig : tactic`
             // (`Init/Tactics.lean:1482`).
             "native_decide",
+            "bv_decide",
+            "norm_num",
             "skip",
             "trace_state",
             "trace",
@@ -399,6 +401,8 @@ pub(crate) fn tactic(
             "done",
             // `macro "get_elem_tactic" : tactic`, declared at the root (`tacticGet_elem_tactic`).
             "get_elem_tactic",
+            // `syntax "get_elem_tactic_extensible" : tactic`, likewise.
+            "get_elem_tactic_extensible",
             // The well-founded recursion tactics, declared at the root (`Init/WFTactics.lean`).
             "simp_wf",
             "clean_wf",
@@ -738,9 +742,9 @@ fn local_tactic(
                 vec![leaves.leaf(start + 1)?],
             ));
         }
-        // `decide`, `native_decide`, `omega` and `constructor` are `"…" optConfig`
-        // (`Init/Tactics.lean`); the empty configuration is a node of its own in the pin's tree.
-        "decide" | "native_decide" | "omega" | "constructor" => {
+        // `decide`, `native_decide`, `bv_decide`, `norm_num`, `omega` and `constructor` are
+        // `"…" optConfig`; the empty configuration is a node of its own in the pin's tree.
+        "decide" | "native_decide" | "bv_decide" | "norm_num" | "omega" | "constructor" => {
             let (config, end) = config(leaves, view, tokens, start + 1, range.end)?;
             if end != range.end {
                 return Err(refusal(view, tokens, end));
@@ -769,6 +773,7 @@ fn local_tactic(
         | "done"
         | "subst_eqs"
         | "get_elem_tactic"
+        | "get_elem_tactic_extensible"
         | "simp_wf"
         | "clean_wf"
         | "decreasing_trivial"
@@ -845,6 +850,7 @@ fn local_tactic(
     if matches!(
         keyword,
         "get_elem_tactic"
+            | "get_elem_tactic_extensible"
             | "simp_wf"
             | "clean_wf"
             | "decreasing_trivial"
@@ -882,6 +888,8 @@ fn local_tactic(
         "and_intros" => "tacticAnd_intros",
         "rotate_right" => "rotateRight",
         "native_decide" => "nativeDecide",
+        "bv_decide" => "bvDecide",
+        "norm_num" => "normNum",
         _ => keyword,
     };
     Ok(Syntax::node(parser_kind(&["Tactic", kind]), args))

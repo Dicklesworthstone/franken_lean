@@ -269,22 +269,35 @@ impl Context {
         &mut self,
         expr: &Expr,
     ) -> Result<HashSet<FVarId>, NatDefinitionElabError> {
-        let expr = self.instantiate(expr)?;
-        let mut pending = vec![&expr];
+        let owned;
+        let root = if expr.has_expr_mvar() || expr.has_level_mvar() {
+            owned = self.instantiate(expr)?;
+            &owned
+        } else {
+            expr
+        };
+        if !root.has_fvar() {
+            return Ok(HashSet::new());
+        }
+        let mut pending = vec![root];
         let mut visited = HashSet::new();
         let mut found = HashSet::new();
         while let Some(expr) = pending.pop() {
-            self.tick()?;
-            if !expr.has_fvar() || !visited.insert(expr.allocation_identity()) {
+            if !visited.insert(expr.allocation_identity()) {
                 continue;
             }
+            self.tick()?;
             match expr.node() {
                 ExprNode::FVar { id } => {
                     found.insert(id.clone());
                 }
                 ExprNode::App { f, a } => {
-                    pending.push(a);
-                    pending.push(f);
+                    if a.has_fvar() {
+                        pending.push(a);
+                    }
+                    if f.has_fvar() {
+                        pending.push(f);
+                    }
                 }
                 ExprNode::Lam {
                     binder_type, body, ..
@@ -292,21 +305,93 @@ impl Context {
                 | ExprNode::ForallE {
                     binder_type, body, ..
                 } => {
-                    pending.push(body);
-                    pending.push(binder_type);
+                    if body.has_fvar() {
+                        pending.push(body);
+                    }
+                    if binder_type.has_fvar() {
+                        pending.push(binder_type);
+                    }
                 }
                 ExprNode::LetE {
                     type_, value, body, ..
                 } => {
-                    pending.push(body);
-                    pending.push(value);
-                    pending.push(type_);
+                    if body.has_fvar() {
+                        pending.push(body);
+                    }
+                    if value.has_fvar() {
+                        pending.push(value);
+                    }
+                    if type_.has_fvar() {
+                        pending.push(type_);
+                    }
                 }
-                ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => pending.push(expr),
+                ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } if expr.has_fvar() => {
+                    pending.push(expr);
+                }
                 _ => {}
             }
         }
         Ok(found)
+    }
+
+    pub(in crate::source) fn expr_contains_fvar(
+        &mut self,
+        expr: &Expr,
+        target: &FVarId,
+    ) -> Result<bool, NatDefinitionElabError> {
+        if !expr.has_fvar() {
+            return Ok(false);
+        }
+        let mut pending = vec![expr];
+        let mut visited = HashSet::new();
+        while let Some(node) = pending.pop() {
+            if !visited.insert(node.allocation_identity()) {
+                continue;
+            }
+            self.tick()?;
+            match node.node() {
+                ExprNode::FVar { id } if id == target => return Ok(true),
+                ExprNode::App { f, a } => {
+                    if a.has_fvar() {
+                        pending.push(a);
+                    }
+                    if f.has_fvar() {
+                        pending.push(f);
+                    }
+                }
+                ExprNode::Lam {
+                    binder_type, body, ..
+                }
+                | ExprNode::ForallE {
+                    binder_type, body, ..
+                } => {
+                    if body.has_fvar() {
+                        pending.push(body);
+                    }
+                    if binder_type.has_fvar() {
+                        pending.push(binder_type);
+                    }
+                }
+                ExprNode::LetE {
+                    type_, value, body, ..
+                } => {
+                    if body.has_fvar() {
+                        pending.push(body);
+                    }
+                    if value.has_fvar() {
+                        pending.push(value);
+                    }
+                    if type_.has_fvar() {
+                        pending.push(type_);
+                    }
+                }
+                ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } if expr.has_fvar() => {
+                    pending.push(expr);
+                }
+                _ => {}
+            }
+        }
+        Ok(false)
     }
     pub(in crate::source) fn specialize_locals(
         &mut self,
@@ -394,7 +479,7 @@ impl Context {
             return Err(error(TacticError::UnsupportedEliminator));
         };
         let id = FVarId(self.fresh_name()?);
-        if name.is_anonymous() {
+        if name.is_anonymous() || matches!(name.leaf_view(), fln_core::name::LeafView::Num(_)) {
             self.unnamed_fields.insert(id.clone());
             self.trace_hygienic_name(&id, binder_name);
         }
@@ -1301,9 +1386,62 @@ impl Context {
                 Some(name) => name.clone(),
                 None => self.fresh_name()?,
             };
+            // When matching with an equality binder (`match h : s with ...`) inside
+            // course-of-values (`brecOn`) structural recursion, revert any active
+            // `below` dictionary whose type depends on the discriminant `s` into the
+            // goal before generalizing `s`, then re-introduce the generalized `below`
+            // after `name` and `h`. The enclosing `below` stays in scope too so both
+            // `s'` and deeper subterms can be lowered in `lower_course_call`.
+            let mut reverted_belows: Vec<Name> = Vec::new();
+            if let ExprNode::FVar { id: major_id } = major.value.node() {
+                let course_names: Vec<Name> = self
+                    .recursion
+                    .iter()
+                    .chain(&self.enclosing_recursions)
+                    .filter_map(|r| r.course_name().cloned())
+                    .collect();
+                let mut to_revert: Vec<LocalDecl> = Vec::new();
+                for course_name in course_names {
+                    if let Some(below) = goal
+                        .lctx
+                        .decls()
+                        .iter()
+                        .rev()
+                        .find(|decl| decl.user_name == course_name)
+                        .cloned()
+                        && self.elimination_reads(&below.type_)?.contains(major_id)
+                        && !to_revert.iter().any(|existing| existing.id == below.id)
+                    {
+                        to_revert.push(below);
+                    }
+                }
+                for below in to_revert.into_iter().rev() {
+                    let current_target = self.instantiate(&goal.target)?;
+                    let abstracted = current_target
+                        .abstract_fvar(&below.id, 0)
+                        .map_err(|_| failure(SourceInferenceError::Scope))?;
+                    let reverted_target = Expr::forall_e(
+                        below.user_name.clone(),
+                        below.type_.clone(),
+                        abstracted,
+                        BinderInfo::Default,
+                    );
+                    let (rev_root, rev_goal) = self.proof_goal(reverted_target)?;
+                    self.inherit_goal_tag(&goal, &rev_goal);
+                    proof
+                        .work
+                        .push(Work::Close(goal, Expr::app(rev_root, Expr::fvar(below.id))));
+                    reverted_belows.push(below.user_name);
+                    goal = rev_goal;
+                }
+            }
             let name = self.fresh_name()?;
-            let (child, id) =
+            let (mut child, id) =
                 self.generalized_proof_goal(&mut proof, goal, name, Some(equality), major)?;
+            for below_name in reverted_belows.into_iter().rev() {
+                self.introduce_proof_binder(&mut child, below_name)?;
+                child.lctx = self.txn.lctx.clone();
+            }
             goal = child;
             self.txn
                 .lctx
@@ -1404,6 +1542,12 @@ impl Context {
             // following its alias back to an outer user FVar.
             return Ok(Some(local));
         }
+        // A named pattern proof needs the constructor even when the target
+        // ignores the discriminant. Keep the private receiver before following
+        // aliases. Refining its source variable would also refine the outer
+        // context, allowing the pattern proof to stand for an unrelated term.
+        let receiver = (parts.generated && self.matrix_equality_columns.contains(&local.user_name))
+            .then(|| local.clone());
         if !recursive && (parts.generated || parts.generalizing) {
             // Matrix columns (and pattern-bound source aliases from `fun ⟨a, h⟩ => …`
             // recorded in `self.matrix_aliases`) are checked single-evaluation lets.
@@ -1499,7 +1643,9 @@ impl Context {
         // constructor fact in later generated splits. These names are made by the matrix
         // compiler; ordinary source locals still follow the pin's motive/dependency rule.
         let shared = parts.generated && self.matrix_shared_columns.contains(&local.user_name);
-        Ok((generalized || motive || shared || compound_motive).then_some(local))
+        Ok((generalized || motive || shared || compound_motive)
+            .then_some(local)
+            .or(receiver))
     }
 
     /// Whether `target` certainly lives outside `Prop`: its sort is a successor level.
@@ -2256,7 +2402,6 @@ impl Context {
                 expect_atom(&lhs[0], "|", "elimination alternative")?;
                 if lhs[1].kind() == Some(&parser_kind(&["Term", "hole"])) {
                     let mut names = Vec::new();
-                    let mut unique = HashSet::new();
                     for field in expect_null_args(&lhs[2], "elimination binders")? {
                         self.tick()?;
                         let name = match field {
@@ -2268,9 +2413,6 @@ impl Context {
                             }
                             _ => return Err(error(TacticError::MalformedScript)),
                         };
-                        if !name.is_anonymous() && !unique.insert(name.clone()) {
-                            return Err(error(TacticError::EliminationArity));
-                        }
                         names.push(name);
                     }
                     fallback = Some(Alternative {
@@ -2311,7 +2453,6 @@ impl Context {
                     return Err(error(TacticError::EliminationCoverage));
                 }
                 let mut names = Vec::new();
-                let mut unique = HashSet::new();
                 for field in expect_null_args(&lhs[2], "elimination binders")? {
                     self.tick()?;
                     // `binderIdent := ident <|> hole`: `_` is a `Term.hole`.
@@ -2322,9 +2463,6 @@ impl Context {
                         }
                         _ => return Err(error(TacticError::MalformedScript)),
                     };
-                    if !name.is_anonymous() && !unique.insert(name.clone()) {
-                        return Err(error(TacticError::EliminationArity));
-                    }
                     names.push(name);
                 }
                 if scripts

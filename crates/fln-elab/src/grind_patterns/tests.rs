@@ -279,6 +279,38 @@ fn constant_universe_argument_limit_is_symmetric() {
 }
 
 #[test]
+fn activation_keeps_only_the_exact_validated_prefix_and_its_cumulative_cost() {
+    let (env, row) = fixture();
+    let batch = std::slice::from_ref(&row);
+    let mut activation = Activation::default();
+    let first = activation.register(&env, batch).unwrap();
+    let interleaved = register_fun_cc(&first, &n("g")).unwrap();
+    let key = journal_name();
+    let one = activation.prefix(&interleaved, &key).unwrap();
+    assert!(one.remaining < MAX_STEPS);
+    assert_eq!(one.bytes, codec::encode(&row).unwrap().len());
+
+    // Equal length, same constants, unrelated allocation. A stale budget
+    // here would silently bless the bad first row and publish a second.
+    let sibling = env
+        .register_extension(descriptor())
+        .unwrap()
+        .push_extension_entry(&key, vec![0])
+        .unwrap();
+    assert!(activation.prefix(&sibling, &key).is_none());
+    assert_eq!(
+        activation.register(&sibling, batch).err(),
+        Some(Error::Malformed)
+    );
+    let second = activation.register(&interleaved, batch).unwrap();
+    let both = activation.prefix(&second, &key).unwrap();
+    assert_eq!(both.bytes, 2 * one.bytes);
+    assert_eq!(MAX_STEPS - both.remaining, 2 * (MAX_STEPS - one.remaining));
+    assert_eq!(read(&second).unwrap(), [row.clone(), row.clone()]);
+    assert_eq!(read(&first).unwrap(), [row]);
+}
+
+#[test]
 fn cumulative_registration_never_publishes_an_unreadable_journal() {
     let (env, row) = fixture();
     // Repeated expression handles share work during pre-encoding validation;
@@ -289,6 +321,19 @@ fn cumulative_registration_never_publishes_an_unreadable_journal() {
     };
     let admitted = register(&env, &vec![dense.clone(); 64]).unwrap();
     assert_eq!(read(&admitted).unwrap().len(), 64);
+    let mut activation = Activation::default();
+    let chunk = vec![dense.clone(); 128];
+    let mut prefix = env.clone();
+    for _ in 0..MAX_ROWS / chunk.len() {
+        match activation.register(&prefix, &chunk) {
+            Ok(next) => prefix = next,
+            Err(Error::Limit) => break,
+            Err(error) => panic!("unexpected registration error: {error}"),
+        }
+    }
+    let count = read(&prefix).unwrap().len();
+    assert!(count >= chunk.len() && count + chunk.len() < MAX_ROWS);
+    assert_eq!(register(&prefix, &chunk).err(), Some(Error::Limit));
     assert_eq!(
         register(&env, &vec![dense; MAX_ROWS / 2]).err(),
         Some(Error::Limit)

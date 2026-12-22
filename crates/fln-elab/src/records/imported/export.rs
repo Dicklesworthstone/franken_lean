@@ -312,10 +312,15 @@ pub fn registrations(
         &mut meter,
         |is_owned, payload, validation, meter| {
             let mut bytes = payload;
-            let row = decode(&mut bytes, &mut cells_left)?;
-            let parents = validate(validation, &row, &mut meter.remaining)?;
+            let (row, defaults) = decode(&mut bytes, &mut cells_left)?;
+            let parents = validate(validation, &row, &defaults, &mut meter.remaining)?;
             if is_owned {
                 owned(base, validation, &row)?;
+                for helper in &defaults {
+                    if base.contains(helper) {
+                        return Err(RecordError::InvalidTelescope);
+                    }
+                }
                 projections.extend(projection_functions(validation, result, &row, meter)?);
                 owned_names.insert(row.name.clone());
                 structures.push(row.clone());

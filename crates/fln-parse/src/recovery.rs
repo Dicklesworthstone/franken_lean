@@ -695,6 +695,7 @@ fn normalized_error_position(error: &NatDefinitionParseError, view: &SourceView)
             }),
         NatDefinitionParseError::OutsideSeedGrammar { at, .. }
         | NatDefinitionParseError::ModuleHeader { at, .. }
+        | NatDefinitionParseError::DocCommentLink { at, .. }
         | NatDefinitionParseError::GeneratedParser { at, .. } => *at,
         NatDefinitionParseError::Build(_) => BytePos(view.original_len_bytes()),
     };

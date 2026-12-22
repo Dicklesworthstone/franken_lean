@@ -888,6 +888,219 @@ fn imported_priority_exports_require_the_live_index_and_prerequisite_schedule() 
     }
 }
 
+#[test]
+fn natural_number_offsets_are_wildcards_and_folded_functions_keep_their_names() {
+    use crate::reducibility::{Reducibility, register, register_default};
+    use discr_tree::Key;
+    use fln_core::expr::{Literal, NatLit};
+    let definition = |env: &Environment, name: &str, levels: Vec<Name>, type_, value| {
+        env.add_decl(ConstantInfo::Defn(fln_env::constants::DefinitionVal {
+            base: ConstantVal {
+                name: n(name),
+                level_params: levels,
+                type_,
+            },
+            value,
+            hints: ReducibilityHints::Abbrev,
+            safety: DefinitionSafety::Safe,
+            all: vec![n(name)],
+        }))
+        .unwrap()
+    };
+    let explicit =
+        |name: &str, domain: Expr, body: Expr| pi(name, domain, body, BinderInfo::Default);
+    let implicit =
+        |name: &str, domain: Expr, body: Expr| pi(name, domain, body, BinderInfo::Implicit);
+    let binary = || explicit("a", c("Nat"), explicit("b", c("Nat"), c("Nat")));
+    let env = axiom(&Environment::new(), "Nat", ty());
+    let env = axiom(&env, "Nat.zero", c("Nat"));
+    let env = axiom(&env, "Nat.succ", explicit("n", c("Nat"), c("Nat")));
+    let env = class(&env, "At", explicit("n", c("Nat"), ty()));
+    let env = class(&env, "Op", implicit("A", ty(), explicit("f", b(0), ty())));
+    let level = Expr::sort(Level::param(n("u")));
+    let env = definition(
+        &env,
+        "outParam",
+        vec![n("u")],
+        explicit("A", level.clone(), level.clone()),
+        Expr::lam(n("A"), level, b(0), BinderInfo::Default),
+    );
+    let env = register(&env, &n("outParam"), Reducibility::Reducible).unwrap();
+    let env = definition(&env, "N", vec![], ty(), c("Nat"));
+    let env = register(&env, &n("N"), Reducibility::Reducible).unwrap();
+    let output = Expr::app(
+        Expr::const_(n("outParam"), vec![Level::one().succ().unwrap()]),
+        ty(),
+    );
+    let env = class(
+        &env,
+        "HAdd",
+        explicit(
+            "A",
+            ty(),
+            explicit("B", ty(), explicit("C", output.clone(), ty())),
+        ),
+    );
+    let dictionary = [b(2), b(1), b(0)].into_iter().fold(c("HAdd"), Expr::app);
+    // HAdd.hAdd {A B : Type} {C : outParam Type} [HAdd A B C] : A -> B -> C
+    let env = definition(
+        &env,
+        "HAdd.hAdd",
+        vec![],
+        implicit(
+            "A",
+            ty(),
+            implicit(
+                "B",
+                ty(),
+                implicit(
+                    "C",
+                    output,
+                    pi(
+                        "self",
+                        dictionary,
+                        explicit("a", b(3), explicit("b", b(3), b(3))),
+                        BinderInfo::InstImplicit,
+                    ),
+                ),
+            ),
+        ),
+        c("Nat.zero"),
+    );
+    let env = register_default(&env, &n("HAdd.hAdd")).unwrap();
+    // Structural recursion leaves a smart unfolding beside a function that is
+    // not reducible. Reduction for the index never reaches it.
+    let mut env = env;
+    for function in ["Nat.add", "plus"] {
+        env = definition(&env, function, vec![], binary(), c("Nat.zero"));
+        env = register_default(&env, &n(function)).unwrap();
+        env = axiom(&env, &format!("{function}._sunfold"), binary());
+    }
+    let env = axiom(
+        &env,
+        "dictionary",
+        [c("Nat"), c("Nat"), c("Nat")]
+            .into_iter()
+            .fold(c("HAdd"), Expr::app),
+    );
+    let literal = |value| Expr::lit(Literal::Nat(NatLit::from_u64(value)));
+    let sum = |carrier: &str, args: Vec<Expr>| {
+        [c(carrier), c(carrier), c(carrier), c("dictionary")]
+            .into_iter()
+            .chain(args)
+            .fold(c("HAdd.hAdd"), Expr::app)
+    };
+    let two = |function: &str, left: Expr, right: Expr| Expr::app(app(function, left), right);
+    let expanded = |function: Expr| {
+        Expr::lam(
+            n("a"),
+            c("Nat"),
+            Expr::lam(
+                n("b"),
+                c("Nat"),
+                Expr::app(Expr::app(function, b(1)), b(0)),
+                BinderInfo::Default,
+            ),
+            BinderInfo::Default,
+        )
+    };
+    let nat = || Key::Const(n("Nat"), 0);
+    let add = |arity| Key::Const(n("HAdd.hAdd"), arity);
+    let five = || Key::Lit(Literal::Nat(NatLit::from_u64(5)));
+    // The stored keys of Lean 4.36.0 for the same instances under `Init`.
+    for (name, class, term, expected) in [
+        ("successor", "At", app("Nat.succ", b(0)), vec![Key::Star]),
+        (
+            "successorOfSum",
+            "At",
+            app("Nat.succ", sum("Nat", vec![b(0), b(0)])),
+            vec![Key::Star],
+        ),
+        (
+            "offset",
+            "At",
+            sum("Nat", vec![b(0), literal(1)]),
+            vec![Key::Star],
+        ),
+        (
+            "aliasOffset",
+            "At",
+            sum("N", vec![b(0), literal(3)]),
+            vec![Key::Star],
+        ),
+        (
+            "addOffset",
+            "At",
+            two("Nat.add", b(0), literal(2)),
+            vec![Key::Star],
+        ),
+        (
+            "sum",
+            "At",
+            sum("Nat", vec![b(0), b(0)]),
+            vec![add(6), nat(), nat(), nat(), Key::Star, Key::Star, Key::Star],
+        ),
+        (
+            "literalFirst",
+            "At",
+            sum("Nat", vec![literal(5), b(0)]),
+            vec![add(6), nat(), nat(), nat(), Key::Star, five(), Key::Star],
+        ),
+        (
+            "addVariables",
+            "At",
+            two("Nat.add", b(0), b(0)),
+            vec![Key::Const(n("Nat.add"), 2), Key::Star, Key::Star],
+        ),
+        (
+            "operator",
+            "Op",
+            expanded(sum("Nat", vec![])),
+            vec![add(4), nat(), nat(), nat(), Key::Star],
+        ),
+        (
+            "recursive",
+            "Op",
+            expanded(c("plus")),
+            vec![Key::Const(n("plus"), 0)],
+        ),
+        (
+            "unappliedSuccessor",
+            "Op",
+            Expr::lam(n("a"), c("Nat"), app("Nat.succ", b(0)), BinderInfo::Default),
+            vec![Key::Const(n("Nat.succ"), 0)],
+        ),
+    ] {
+        let (type_, head) = if class == "At" {
+            (
+                explicit("n", c("Nat"), app("At", term)),
+                vec![Key::Const(n("At"), 1)],
+            )
+        } else {
+            let function = if name == "unappliedSuccessor" {
+                explicit("a", c("Nat"), c("Nat"))
+            } else {
+                binary()
+            };
+            (
+                Expr::app(app("Op", function), term),
+                vec![Key::Const(n("Op"), 2), Key::Arrow, nat()],
+            )
+        };
+        let registered = axiom(&env, name, type_);
+        let model =
+            registration_model(&registered, name).unwrap_or_else(|| panic!("{name} has no index"));
+        assert_eq!(model.keys, [head, expected].concat(), "{name}");
+        assert!(model.synth_order.is_empty());
+        // Without the registration-time world, no definition can be keyed.
+        match name {
+            "successor" => assert_eq!(derive(&registered, name), Some(model)),
+            "operator" | "recursive" => assert_eq!(derive(&registered, name), None),
+            _ => {}
+        }
+    }
+}
+
 fn local_alias_fixture() -> Environment {
     use fln_env::constants::DefinitionVal;
     let env = axiom(&Environment::new(), "Nat", ty());

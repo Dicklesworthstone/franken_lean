@@ -239,6 +239,18 @@ pub fn families_with_work(
     Ok((entries.into_keys().collect(), used))
 }
 
+/// Inspect one logical claim after checking the complete journal, including
+/// conflicts. This carries no layout or executable authority. Runtime users
+/// must still regenerate the family with `validated_family_with_work`.
+pub fn claim_with_work(
+    env: &Environment,
+    family: &Name,
+    budget: RecordBudget,
+) -> Result<(Option<ComputedFieldEntry>, usize), ComputedFieldError> {
+    let (mut entries, used) = read_with_work(env, budget)?;
+    Ok((entries.remove(family), used))
+}
+
 pub(super) fn append(
     env: &Environment,
     entry: ComputedFieldEntry,
@@ -321,9 +333,9 @@ pub fn validated_family_with_work(
     max_work: usize,
 ) -> Result<(Option<ComputedFamily>, usize), ComputedFieldError> {
     let mut work = ValidationWork::new(budget, max_work);
-    let (mut entries, used) = read_with_work(env, work.budget())?;
+    let (entry, used) = claim_with_work(env, family, work.budget())?;
     work.charge(used)?;
-    let Some(entry) = entries.remove(family) else {
+    let Some(entry) = entry else {
         return Ok((None, work.used()));
     };
     let (mut model, used) =

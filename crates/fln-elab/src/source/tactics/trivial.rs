@@ -67,8 +67,16 @@ impl Context {
                 // failure and is never passed over.
                 Err(problem) if backtrack::recoverable(&problem) => {
                     let spent = self.txn.budget.heartbeats_consumed;
+                    let synth_cache = self.synth_instance_cache.clone();
+                    let preserve_synth = self.txn.env.has_same_snapshot(&snapshot.txn.env)
+                        && self.source_scope.instance_scopes
+                            == snapshot.source_scope.instance_scopes
+                        && self.txn.options == snapshot.txn.options;
                     *self = *snapshot;
                     self.txn.budget.heartbeats_consumed = spent;
+                    if preserve_synth {
+                        self.synth_instance_cache = synth_cache;
+                    }
                     last = Some(problem);
                 }
                 Err(problem) => return Err(problem),

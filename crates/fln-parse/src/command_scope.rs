@@ -675,6 +675,7 @@ fn line_command(s: &str) -> bool {
             || matches!(
                 s,
                 "grind_pattern"
+                    | "deprecated_syntax"
                     | "seal"
                     | "unseal"
                     | "export"
@@ -713,17 +714,19 @@ fn unvalidated_manual_link(
     // `getDocStringText`: the comment body after the opener's trailing whitespace, without `-/`.
     let body = text.get(3..)?.trim_start_matches([' ', '\n']);
     let docstring = body.strip_suffix("-/").unwrap_or(body);
-    manual_link_refused(docstring).then(|| NatDefinitionParseError::OutsideSeedGrammar {
-        at: view.to_original(token.extent.start()),
-        expected: NatDefinitionExpectation::DocCommentWithoutManualLinks,
+    let (link, message) = refused_manual_link(docstring)?;
+    let start = token.extent.start().0 + (text.len() - body.len()) + link;
+    Some(NatDefinitionParseError::DocCommentLink {
+        at: view.to_original(BytePos(start)),
+        message,
     })
 }
 
-/// Whether `rewriteManualLinksCore` reports an error on `docstring`, scanning exactly as it does:
+/// The first error `rewriteManualLinksCore` reports on `docstring`, scanning exactly as it does:
 /// at each `lean-manual://`, the URL runs over URL characters, and a URL character that ends the
 /// string ends the URL without being part of it; the path must be `section/<id>` or
-/// `errorExplanation/<name>`, one nonempty item after the kind.
-fn manual_link_refused(docstring: &str) -> bool {
+/// `errorExplanation/<name>`, one nonempty item after the kind. The offset is the link's own.
+fn refused_manual_link(docstring: &str) -> Option<(usize, String)> {
     const SCHEME: &str = "lean-manual://";
     let url_char = |c: char| {
         c.is_ascii_alphanumeric()
@@ -765,21 +768,30 @@ fn manual_link_refused(docstring: &str) -> bool {
         }
         // At the very end of the string there is no character to end the URL: no rewrite and
         // no error.
-        let Some(path_end) = path_end else {
-            return false;
-        };
+        let path_end = path_end?;
+        // `rw`
         let path = &rest[..path_end];
         let mut parts = path.split('/');
         let kind = parts.next().unwrap_or("");
         let args: Vec<&str> = parts.collect();
-        let valid = matches!(kind, "section" | "errorExplanation")
-            && matches!(args.as_slice(), [item] if !item.is_empty());
-        if !valid {
-            return true;
-        }
-        at = start + path_end;
+        let message = match (kind, args.as_slice()) {
+            ("", []) => "Missing documentation type".to_owned(),
+            ("section" | "errorExplanation", [""]) => format!("Empty {kind} ID"),
+            ("section" | "errorExplanation", [_]) => {
+                at = start + path_end;
+                continue;
+            }
+            ("section" | "errorExplanation", _) => format!(
+                "Expected one item after `{kind}`, but got [{}]",
+                args.join(", ")
+            ),
+            _ => format!(
+                "Unknown documentation type `{kind}`. Expected one of the following: `section`, `errorExplanation`"
+            ),
+        };
+        return Some((at + found, message));
     }
-    false
+    None
 }
 
 /// Refuses the doc comment at `tokens[index]` unless it is a module doc (a command of its own) or
@@ -923,20 +935,14 @@ fn carries_doc_comment(token: &LexedToken) -> bool {
 fn declaration(s: &str) -> bool {
     matches!(
         s,
-        "def"
-            | "theorem"
-            | "example"
-            | "instance"
-            | "structure"
-            | "class"
-            | "inductive"
-            | "#check"
-            | "#eval"
-            | "#eval!"
-            | "#guard"
-            | "#synth"
-            | "#reduce"
-            | "#print"
+        "def" | "theorem" | "example" | "instance" | "structure" | "class" | "inductive"
+    ) || query(s)
+}
+
+fn query(s: &str) -> bool {
+    matches!(
+        s,
+        "#check" | "#eval" | "#eval!" | "#guard" | "#synth" | "#reduce" | "#print"
     )
 }
 
@@ -1275,16 +1281,19 @@ fn generic_in_with_refusal(
     // global attribute (Lean/Elab/Declaration.lean and Linter/GlobalAttributeIn.lean).
     let local_attribute = keyword == "attribute"
         && matches!(tokens.get(2).map(|t| &t.kind), Some(TokenKind::Symbol(s)) if s == "local");
-    let instance_erasure = keyword == "attribute"
+    let attribute_erasure = keyword == "attribute"
         && matches!(tokens.get(1).map(|t| &t.kind), Some(TokenKind::Symbol(s)) if s == "[")
         && matches!(tokens.get(2).map(|t| &t.kind), Some(TokenKind::Symbol(s)) if s == "-")
-        && tokens
-            .get(3)
-            .is_some_and(|token| view.normalized().span_str(token.extent) == Some("instance"));
+        && tokens.get(3).is_some_and(|token| {
+            matches!(
+                view.normalized().span_str(token.extent),
+                Some("instance" | "simp")
+            )
+        });
     if !matches!(keyword, "variable" | "universe" | "include" | "omit")
         && !explicit_open
         && !local_attribute
-        && !instance_erasure
+        && !attribute_erasure
     {
         return None;
     }
@@ -1607,6 +1616,25 @@ fn guard_msgs_with_refusal(
 /// also leave its layout block; `end` is still a valid local name in a proof.
 /// A token the table lacks ends only the command holding it ([`partition_tokens`]).
 pub fn partition(source: &[u8]) -> Result<Vec<(BytePos, &[u8])>, DefinitionParseError> {
+    crate::extensions::partition_with_history(source, || partition_commands(source, &mut false))
+}
+
+/// Whether the partitioner encountered a query or message guard, including
+/// inside command wrappers. This only selects a frontend. The chosen grammar
+/// must still parse and check the complete command stream.
+pub fn has_query(source: &[u8]) -> Result<bool, DefinitionParseError> {
+    if !source.contains(&b'#') {
+        return Ok(false);
+    }
+    let mut found = false;
+    partition_commands(source, &mut found)?;
+    Ok(found)
+}
+
+fn partition_commands<'a>(
+    source: &'a [u8],
+    has_query: &mut bool,
+) -> Result<Vec<(BytePos, &'a [u8])>, DefinitionParseError> {
     let original = SourceText::from_utf8(source).map_err(NatDefinitionParseError::Source)?;
     let view = SourceView::of(&original);
     let (initial_tokens, initial_refused) = partition_tokens(&view)?;
@@ -1769,6 +1797,7 @@ pub fn partition(source: &[u8]) -> Result<Vec<(BytePos, &[u8])>, DefinitionParse
                     || continues_prefix
                     || (custom_head && open_in))
             {
+                *has_query |= query(symbol) || symbol == "#guard_msgs";
                 if !continues_prefix {
                     if !open_in {
                         starts.push(view.to_original(token.extent.start()).0);
@@ -1870,6 +1899,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn query_routing_follows_command_boundaries() {
+        for source in [
+            "-- #check hidden\ndef text := \"#eval hidden\"\n",
+            "def «#check» := 1 /- #print hidden -/\n",
+            "macro \"test\" : command => `(#check Nat)\n",
+            "#exit\n#check hidden\n",
+        ] {
+            assert!(!has_query(source.as_bytes()).unwrap(), "{source}");
+        }
+        for source in [
+            "def a := 1 #check a",
+            "set_option pp.all true in\n#check Nat",
+            "/-- info: 2 -/\n#guard_msgs in #eval 2",
+            "#guard_msgs in def silent := 1",
+            "open Nat in #print Nat.add",
+        ] {
+            assert!(has_query(source.as_bytes()).unwrap(), "{source}");
+        }
+    }
+
+    #[test]
     fn add_decl_doc_uses_the_generated_command_and_preserves_original_bytes() {
         let source =
             "/-- Existing declaration documentation. -/\r\nadd_decl_doc Ns.«odd target»\r\n";
@@ -1907,6 +1957,30 @@ mod tests {
                     Ok(Some(ScopeCommand::AddDeclDoc(_)))
                 ),
                 "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn syntax_deprecations_are_independent_commands_after_macros() {
+        let source = br#"macro (name := old) "oldVal" : term => `(42)
+deprecated_syntax old
+  "use 42" (since := "v1")
+deprecated_syntax old
+#check oldVal
+"#;
+        let commands = partition(source).unwrap();
+        assert_eq!(commands.len(), 4, "{commands:?}");
+        for (_, command) in &commands[1..3] {
+            let parsed = crate::parse_source_command(command).unwrap();
+            assert_eq!(
+                parsed.syntax().kind(),
+                Some(&Name::from_components([
+                    "Lean",
+                    "Parser",
+                    "Command",
+                    "deprecatedSyntax"
+                ])),
             );
         }
     }
@@ -3042,10 +3116,9 @@ def after : Nat := 3
         let linked = "/-- see [](lean-manual://f) -/\ndef x := 44\n";
         assert!(matches!(
             partition(linked.as_bytes()),
-            Err(NatDefinitionParseError::OutsideSeedGrammar {
-                at: BytePos(0),
-                expected: NatDefinitionExpectation::DocCommentWithoutManualLinks,
-            })
+            Err(NatDefinitionParseError::DocCommentLink { at: BytePos(11), message })
+                if message
+                    == "Unknown documentation type `f`. Expected one of the following: `section`, `errorExplanation`"
         ));
         assert!(parse(b"/-- see [](lean-manual://f) -/").is_err());
         // The links the pin rewrites pass, and the ones it reports refuse ("Expected one item
@@ -3056,14 +3129,27 @@ def after : Nat := 3
             )
             .is_ok()
         );
-        for bad in ["section/a/b", "section/", "f"] {
-            assert!(
-                manual_link_refused(&format!("see [s](lean-manual://{bad}) ")),
+        for (bad, message) in [
+            (
+                "section/a/b",
+                "Expected one item after `section`, but got [a, b]",
+            ),
+            ("section", "Expected one item after `section`, but got []"),
+            ("section/", "Empty section ID"),
+            ("", "Missing documentation type"),
+            (
+                "f",
+                "Unknown documentation type `f`. Expected one of the following: `section`, `errorExplanation`",
+            ),
+        ] {
+            assert_eq!(
+                refused_manual_link(&format!("see [s](lean-manual://{bad}) ")),
+                Some((8, message.to_owned())),
                 "{bad}"
             );
         }
         // A link that reaches the end of the docstring has no character to end it: no error.
-        assert!(!manual_link_refused("trailing lean-manual://"));
+        assert_eq!(refused_manual_link("trailing lean-manual://"), None);
         let module = partition(b"/-! see [](lean-manual://f) -/\ndef x := 44\n").unwrap();
         assert_eq!(parse(module[0].1).unwrap(), Some(ScopeCommand::Trivia));
     }

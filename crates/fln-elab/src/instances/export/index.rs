@@ -581,6 +581,35 @@ impl Indexer<'_> {
                     .map_err(|_| InstanceRegistryError::Limit)?,
                 ))
             }
+            ExprNode::Lam {
+                binder_name,
+                binder_type,
+                body,
+                binder_info,
+            } => {
+                let id = FVarId(Name::num(
+                    Name::from_components(["FrankenLean", "exportInstanceIndex"]),
+                    self.locals.len() as u64,
+                ));
+                let opened = self.substitute(body, &Expr::fvar(id.clone()))?;
+                self.locals.push(Local {
+                    id: id.clone(),
+                    type_: binder_type.clone(),
+                    binder: *binder_info,
+                });
+                let body_type = self.infer(&opened, depth + 1);
+                self.locals.pop();
+                let body_type = body_type?;
+                let abstracted = body_type
+                    .abstract_fvar(&id, 0)
+                    .map_err(|_| Error::Unsupported)?;
+                Ok(Expr::forall_e(
+                    binder_name.clone(),
+                    binder_type.clone(),
+                    abstracted,
+                    *binder_info,
+                ))
+            }
             ExprNode::Lit { literal } => Ok(Expr::const_(
                 Name::from_components([match literal {
                     Literal::Nat(_) => "Nat",
@@ -592,6 +621,44 @@ impl Indexer<'_> {
                 self.infer(expr, depth + 1)
             }
             _ => Err(Error::Unsupported),
+        }
+    }
+
+    /// `isClass?` of a binder's type (vendored Lean/Meta/Basic.lean): the final
+    /// result of its function telescope, where a head that is a definition and
+    /// not itself a class is first reduced at reducible transparency. So the
+    /// binder `{γ : outParam (Type w)}` of `HAdd.hAdd` holds a type, not a
+    /// dictionary.
+    fn is_class_type(&mut self, domain: &Expr) -> Result<bool> {
+        let mut domain = domain.clone();
+        loop {
+            self.tick()?;
+            let (head, _) = self.spine(&domain)?;
+            if let ExprNode::Const { name, .. } = head.node()
+                && self.classes.contains(name)
+            {
+                return Ok(true);
+            }
+            if self.registration {
+                domain = self.registration_head(&domain, false)?;
+                if let ExprNode::ForallE { body, .. } = domain.node() {
+                    domain = body.clone();
+                    continue;
+                }
+            }
+            let (head, _) = self.spine(&domain)?;
+            return match head.node() {
+                ExprNode::Const { name, .. } => {
+                    if !self.registration
+                        && matches!(self.env.find(name), Some(ConstantInfo::Defn(_)))
+                    {
+                        return Err(Error::Unsupported);
+                    }
+                    Ok(self.classes.contains(name))
+                }
+                ExprNode::Sort { .. } | ExprNode::FVar { .. } | ExprNode::BVar { .. } => Ok(false),
+                _ => Err(Error::Unsupported),
+            };
         }
     }
 
@@ -611,27 +678,27 @@ impl Indexer<'_> {
             };
             let binder = *binder_info;
             let body = body.clone();
-            let mut instance = false;
-            if binder != BinderInfo::Default {
-                let (domain, _) = self.spine(binder_type)?;
-                match domain.node() {
-                    ExprNode::Const { name, .. } => {
-                        if matches!(self.env.find(name), Some(ConstantInfo::Defn(_))) {
-                            return Err(Error::Unsupported);
-                        }
-                        instance = self.classes.contains(name);
-                    }
-                    ExprNode::Sort { .. } | ExprNode::FVar { .. } | ExprNode::BVar { .. } => {}
-                    _ => return Err(Error::Unsupported),
-                }
-            }
+            let domain = binder_type.clone();
+            let instance = binder != BinderInfo::Default && self.is_class_type(&domain)?;
             let ignore = if instance {
                 true
             } else {
-                let arg_type = self.infer(arg, 0)?;
+                let mut arg_type = self.infer(arg, 0)?;
+                if self.registration {
+                    arg_type = self.registration_head(&arg_type, false)?;
+                }
                 if matches!(binder, BinderInfo::Implicit | BinderInfo::StrictImplicit) {
                     match arg_type.node() {
                         ExprNode::Sort { .. } => false,
+                        // An applied inductive type such as `List A` is its own
+                        // weak head normal form, and is not a sort.
+                        ExprNode::App { .. }
+                            if matches!(self.spine(&arg_type)?.0.node(),
+                                ExprNode::Const { name, .. }
+                                    if matches!(self.env.find(name), Some(ConstantInfo::Induct(_)))) =>
+                        {
+                            true
+                        }
                         ExprNode::Const { name, .. }
                             if matches!(self.env.find(name), Some(ConstantInfo::Defn(_))) =>
                         {
@@ -645,7 +712,10 @@ impl Indexer<'_> {
                 } else if matches!(arg_type.node(), ExprNode::Sort { .. }) {
                     false
                 } else {
-                    let sort = self.infer(&arg_type, 0)?;
+                    let mut sort = self.infer(&arg_type, 0)?;
+                    if self.registration {
+                        sort = self.registration_head(&sort, false)?;
+                    }
                     let ExprNode::Sort { level } = sort.node() else {
                         return Err(Error::Unsupported);
                     };
@@ -716,6 +786,35 @@ impl Indexer<'_> {
         Ok(Some(Literal::Nat(
             fln_bignum::interop::literal_from_bignat(&value),
         )))
+    }
+
+    /// `isOffset` (vendored Lean/Meta/DiscrTree/Main.lean): `n + k` and
+    /// `Nat.succ n` on `Nat` are stored as a wildcard, so that the numerals they
+    /// match still reach the instance.
+    fn offset(&mut self, function: &Name, args: &[Expr]) -> Result<bool> {
+        self.tick()?;
+        let named = |path: [&str; 2]| *function == Name::from_components(path);
+        let carrier = match args.len() {
+            1 if named(["Nat", "succ"]) => return Ok(true),
+            2 if named(["Nat", "add"]) => None,
+            4 if named(["Add", "add"]) => Some(&args[0]),
+            6 if named(["HAdd", "hAdd"]) => Some(&args[1]),
+            _ => return Ok(false),
+        };
+        if let Some(carrier) = carrier {
+            let carrier = if self.registration {
+                self.registration_head(carrier, false)?
+            } else {
+                carrier.clone()
+            };
+            if !matches!(carrier.node(), ExprNode::Const { name, .. }
+                if *name == Name::from_components(["Nat"]))
+            {
+                return Ok(false);
+            }
+        }
+        let last = args[args.len() - 1].clone();
+        Ok(self.numeral(&last)?.is_some())
     }
 
     /// The reducible delta/beta fragment of the pin's nested `reduceDT`.
@@ -826,18 +925,21 @@ impl Indexer<'_> {
                     let Some(ConstantInfo::Defn(definition)) = self.env.find(name) else {
                         return Ok(current);
                     };
-                    if definition.safety != DefinitionSafety::Safe
-                        || self.env.contains(&Name::str(name.clone(), "_sunfold"))
-                    {
+                    if definition.safety != DefinitionSafety::Safe {
                         return Err(Error::Unsupported);
                     }
                     let parameters = definition.base.level_params.clone();
                     let value = definition.value.clone();
-                    let status = self.known_status(name)?;
-                    match status {
+                    // `getUnfoldableConst?` asks for the status first: a function
+                    // that is not reducible stays folded, whether or not it has a
+                    // smart unfolding.
+                    match self.known_status(name)? {
                         Some(crate::reducibility::Reducibility::Reducible) => {}
                         Some(_) => return Ok(current),
                         None => return Err(Error::Unsupported),
+                    }
+                    if self.env.contains(&Name::str(name.clone(), "_sunfold")) {
+                        return Err(Error::Unsupported);
                     }
                     *self.remaining = self
                         .remaining
@@ -886,6 +988,14 @@ impl Indexer<'_> {
                 keys.push(Key::Lit(literal));
                 continue;
             }
+            // `reduce` keys an eta expansion as its function.
+            if let ExprNode::Lam { .. } = expr.node() {
+                self.walk(&expr)?;
+                if let Some(function) = discr_tree::eta_expanded_strict(&expr) {
+                    todo.push((Some(function), root));
+                    continue;
+                }
+            }
             let (head, args) = self.spine(&expr)?;
             let arity = u32::try_from(args.len()).map_err(|_| InstanceRegistryError::Limit)?;
             let key = match head.node() {
@@ -893,21 +1003,15 @@ impl Indexer<'_> {
                     self.local_index(id)?;
                     Key::Star
                 }
-                ExprNode::Sort { .. } if args.is_empty() => Key::Other,
+                ExprNode::Sort { .. } | ExprNode::Lam { .. } if args.is_empty() => Key::Other,
                 ExprNode::Lit { literal } if args.is_empty() => Key::Lit(literal.clone()),
                 ExprNode::ForallE { binder_type, .. } if args.is_empty() => {
                     todo.push((Some(binder_type.clone()), false));
                     Key::Arrow
                 }
+                // `shouldAddAsStar`; a numeral already has its literal key.
+                ExprNode::Const { name, .. } if !root && self.offset(name, &args)? => Key::Star,
                 ExprNode::Const { name, .. } => {
-                    // These constructors become a numeral or offset Star in
-                    // the pin, never the naive nested constructor keys.
-                    if !root
-                        && (*name == Name::from_components(["Nat", "zero"])
-                            || *name == Name::from_components(["Nat", "succ"]))
-                    {
-                        return Err(Error::Unsupported);
-                    }
                     match self.env.find(name) {
                         Some(ConstantInfo::Axiom(value)) if !value.is_unsafe => {}
                         Some(ConstantInfo::Induct(value)) if !value.is_unsafe => {}

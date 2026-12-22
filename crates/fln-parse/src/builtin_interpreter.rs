@@ -22,8 +22,10 @@ use fln_syntax::token::{TokenKind, TokenTable, lex_token};
 use fln_syntax::tree::Syntax;
 use fln_syntax::trivia::scan_trivia;
 use fln_syntax::view::SourceView;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
+use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher, RandomState};
 use std::ops::Deref;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
@@ -189,6 +191,7 @@ impl CharPred {
 
 /// Executable combinator IR node produced by evaluating a `CombinatorAst` definition.
 #[derive(Debug, Clone)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 enum ParserOp {
     /// Indirect call to a compiled zero-arg generatable definition by index.
     Ref(usize),
@@ -357,24 +360,76 @@ pub struct BuiltinInterpreter {
     antiquot_expr_op: Arc<ParserOp>,
 }
 
+static INTERP: OnceLock<BuiltinInterpreter> = OnceLock::new();
+
+pub(crate) fn builtin_interpreter_ready() -> bool {
+    INTERP.get().is_some()
+}
+
+fn interpreter_worker() -> std::thread::Builder {
+    // Recursive compilation must stay off small caller stacks (e.g. 96 KiB).
+    std::thread::Builder::new()
+        .name("fln-builtin-interp-init".to_owned())
+        .stack_size(8 * 1024 * 1024)
+}
+
+fn compile_builtins() -> Result<BuiltinInterpreter, CompileError> {
+    BuiltinInterpreter::from_table(reference_builtin_parser_table())
+}
+
+/// Load the embedded table and compile it on one worker while the caller
+/// reads headers. Join before parsing commands. Skip an already warm interpreter.
+/// A failed spawn or compilation leaves initialization to the ordinary parser.
+pub fn spawn_builtin_warmup() -> Option<std::thread::JoinHandle<()>> {
+    if INTERP.get().is_some() {
+        return None;
+    }
+    interpreter_worker()
+        .spawn(|| {
+            if let Ok(interpreter) = compile_builtins() {
+                // Another parser may have initialized the same singleton meanwhile.
+                let _ = INTERP.set(interpreter);
+            }
+        })
+        .ok()
+}
+
 /// Cached singleton interpreter built from the checked-in `BUILTIN_PARSER_TABLE`.
 pub fn reference_builtin_interpreter() -> &'static BuiltinInterpreter {
-    static INTERP: OnceLock<BuiltinInterpreter> = OnceLock::new();
     INTERP.get_or_init(|| {
-        // Initialize on an explicit 8 MiB stack so tiny caller threads (e.g.,
-        // 96 KiB heap-frame regression threads) never overflow during one-time
-        // builtin-table compilation.
-        std::thread::Builder::new()
-            .name("fln-builtin-interp-init".to_owned())
-            .stack_size(8 * 1024 * 1024)
+        interpreter_worker()
             .spawn(|| {
-                BuiltinInterpreter::from_table(reference_builtin_parser_table())
+                compile_builtins()
                     .expect("checked-in builtin parser table must compile into an interpreter")
             })
             .expect("failed to spawn builtin interpreter init thread")
             .join()
             .expect("builtin interpreter init thread panicked")
     })
+}
+
+/// A token probe expects at most one message, even for a pair of spellings.
+/// Keep it borrowed until an error needs an owned list for backtracking.
+#[derive(Clone, Copy)]
+enum TokenExpectation<'a> {
+    None,
+    Label(&'a str),
+    Category(&'a Name),
+    Symbol(&'a str),
+    UnicodeSymbol(&'a str, &'a str),
+}
+
+impl TokenExpectation<'_> {
+    fn messages(self) -> Vec<String> {
+        let message = match self {
+            Self::None => return Vec::new(),
+            Self::Label(label) => label.to_owned(),
+            Self::Category(name) => name.to_display_string(),
+            Self::Symbol(sym) => ["'", sym, "'"].concat(),
+            Self::UnicodeSymbol(sym, ascii) => ["'", sym, "', '", ascii, "'"].concat(),
+        };
+        vec![message]
+    }
 }
 
 /// One diagnostic error produced by the interpreter.
@@ -422,22 +477,21 @@ impl InterpError {
 
     /// The pin's `Error.merge` (`Parser/Types.lean:234`) copies the second error's
     /// `unexpectedTk` unconditionally: merged errors are about the same token.
-    fn merge(&self, newer: &Self) -> Self {
+    fn merge(self, newer: Self) -> Self {
         let unexpected = if newer.unexpected.is_empty() {
-            self.unexpected.clone()
+            self.unexpected
         } else {
-            newer.unexpected.clone()
+            newer.unexpected
         };
-        let mut expected = self.expected.clone();
-        expected.extend(newer.expected.iter().cloned());
+        // Backtracking can merge a long chain. Grow the older list in place,
+        // preserving the order and multiplicity of all expectations.
+        let mut expected = self.expected;
+        expected.extend(newer.expected);
         Self {
-            pos: newer.pos,
-            end_pos: newer.end_pos,
             unexpected,
             expected,
             lexical_message: newer.lexical_message.or(self.lexical_message),
-            unexpected_tk: newer.unexpected_tk,
-            at_token_end: newer.at_token_end,
+            ..newer
         }
     }
 
@@ -510,6 +564,126 @@ pub struct ParsedModule {
     pub budget_exhausted: bool,
 }
 
+/// The VM's successful full-buffer result, before any consumer expands the tree.
+#[derive(Clone)]
+pub(super) struct CompletedCommand {
+    root: VmNode,
+    end: BytePos,
+    steps: usize,
+    reads: CommandReads,
+    renamed: Option<(ByteSpan, Name)>,
+}
+
+/// Monotone across *all* alternatives, including failed probes. One bit
+/// per byte of short commands. Longer inputs never use these observations.
+#[derive(Clone, Copy, Default)]
+struct CommandReads {
+    lexed: u128,
+    spelling: u128,
+}
+
+impl CommandReads {
+    fn observe_spelling(&mut self, pos: usize) {
+        self.spelling |= 1u128.wrapping_shl(pos as u32);
+    }
+
+    fn disable(&mut self) {
+        self.spelling = u128::MAX;
+    }
+}
+
+impl CompletedCommand {
+    /// Reuse only a single opaque identifier on the very same interpreter.
+    /// Alphanumeric edits preserve trivia, line/column tests, and direct
+    /// punctuation probes. Re-lex every earlier token start, since a trie
+    /// match can look past its final extent, even in a losing alternative.
+    pub(super) fn replay_rename(
+        &self,
+        interp: &BuiltinInterpreter,
+        previous: &SourceView,
+        current: &SourceView,
+    ) -> Option<Self> {
+        if self.reads.spelling == u128::MAX
+            || self.end.0 > u128::BITS as usize
+            || current.original_len_bytes() != self.end.0
+            || previous.normalized_anything()
+            || current.normalized_anything()
+        {
+            return None;
+        }
+        let old = previous.normalized();
+        let new = current.normalized();
+        let changed = old
+            .as_bytes()
+            .iter()
+            .zip(new.as_bytes())
+            .position(|(a, b)| a != b)?;
+        let mut starts = self.reads.lexed;
+        while starts != 0 {
+            let pos = BytePos(starts.trailing_zeros() as usize);
+            starts &= starts - 1;
+            if pos.0 > changed {
+                return None;
+            }
+            let before = lex_token(old, &interp.builtin_tokens, pos).ok()?;
+            let after = lex_token(new, &interp.builtin_tokens, pos).ok()?;
+            let span = before.extent;
+            let end = span.end().0;
+            if end <= changed {
+                if before != after {
+                    return None;
+                }
+                continue;
+            }
+            // No other lexer may have started inside this token. Chained
+            // renames must keep the same hole in the original immutable DAG.
+            if span != after.extent
+                || (starts.trailing_zeros() as usize) < end
+                || self.reads.spelling & (1 << pos.0) != 0
+                || self
+                    .renamed
+                    .as_ref()
+                    .is_some_and(|(prior, _)| *prior != span)
+                || old.as_bytes()[end..] != new.as_bytes()[end..]
+            {
+                return None;
+            }
+            let (TokenKind::Ident(_), TokenKind::Ident(name)) = (before.kind, after.kind) else {
+                return None;
+            };
+            for text in [old, new] {
+                if !text.as_bytes()[pos.0..end]
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                {
+                    return None;
+                }
+            }
+            return Some(Self {
+                renamed: Some((span, name)),
+                ..self.clone()
+            });
+        }
+        None
+    }
+
+    pub(super) fn tree_nodes(&self) -> usize {
+        self.root.tree_nodes()
+    }
+
+    pub(super) fn materialize(&self) -> (Syntax, ByteSpan, usize) {
+        let mut syntax = self.root.to_syntax_with_rename(self.renamed.as_ref());
+        set_start_of_file_leading(&mut syntax);
+        let tail_end = match get_tail_info(&syntax) {
+            SourceInfo::Original { trailing, .. } => trailing.end(),
+            _ => self.end,
+        };
+        let epilogue =
+            ByteSpan::new(tail_end, self.end).unwrap_or_else(|| ByteSpan::empty_at(self.end));
+        (syntax, epilogue, self.steps)
+    }
+}
+
 /// Value domain used while partially evaluating `CombinatorAst` helpers into `ParserOp`.
 #[derive(Clone)]
 enum EvalVal {
@@ -531,6 +705,64 @@ enum EvalVal {
     },
 }
 
+// Use the cached Lean hash for bucket selection. Structural equality still
+// distinguishes names with the same hash, even when they also print alike.
+#[derive(PartialEq, Eq)]
+struct CallName<'a>(&'a Name);
+
+impl std::hash::Hash for CallName<'_> {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64(Name::hash(self.0));
+    }
+}
+
+// Intercepts and primitives dispatch by spelling, while helpers resolve by
+// structural name. Share the spelling without using it as the lookup key.
+struct CallTarget<'a> {
+    spelling: String,
+    helper: Option<&'a GeneratableEntry>,
+}
+
+struct CallIndex<'a>(HashMap<CallName<'a>, CallTarget<'a>, BuildHasherDefault<DefaultHasher>>);
+
+impl<'a> CallIndex<'a> {
+    fn new(table: &'a BuiltinParserTable) -> Self {
+        let mut calls = HashMap::with_capacity_and_hasher(
+            table.primitives.len() + table.generatables.len(),
+            BuildHasherDefault::default(),
+        );
+        // Preserve helper resolution even for a custom table with overlapping keys.
+        let primitives = table.primitives.keys().map(|name| (name, None));
+        let helpers = table
+            .generatables
+            .iter()
+            .map(|(name, row)| (name, Some(row)));
+        for (name, helper) in primitives.chain(helpers) {
+            calls.insert(
+                CallName(name),
+                CallTarget {
+                    spelling: name.to_display_string(),
+                    helper,
+                },
+            );
+        }
+        Self(calls)
+    }
+
+    fn resolve<'b>(&'b self, name: &'b Name) -> (Cow<'b, str>, Option<&'b GeneratableEntry>) {
+        match self.0.get(&CallName(name)) {
+            Some(target) => (Cow::Borrowed(&target.spelling), target.helper),
+            // External operations such as Eq and id have no parser table row.
+            None => (Cow::Owned(name.to_display_string()), None),
+        }
+    }
+}
+
+fn reference_calls() -> &'static CallIndex<'static> {
+    static CALLS: OnceLock<CallIndex<'static>> = OnceLock::new();
+    CALLS.get_or_init(|| CallIndex::new(reference_builtin_parser_table()))
+}
+
 impl BuiltinInterpreter {
     /// Compile a validated [`BuiltinParserTable`] into an executable interpreter.
     pub fn from_table(table: &BuiltinParserTable) -> Result<Self, CompileError> {
@@ -548,10 +780,18 @@ impl BuiltinInterpreter {
         }
 
         // Compile every parser-valued definition to `ParserOp`.
+        let calls = CallIndex::new(table);
         let mut raw_ops: Vec<(Name, Arc<ParserOp>)> = Vec::with_capacity(parser_entries.len());
         for entry in &parser_entries {
             let mut env = Vec::new();
-            let val = eval_ast(table, &def_index, &entry.name, &entry.ast, &mut env, 0)?;
+            let val = eval_ast(
+                &calls,
+                &mut EvalDefinitions::new(&def_index),
+                &entry.name,
+                &entry.ast,
+                &mut env,
+                0,
+            )?;
             let op = expect_parser(&entry.name, val)?;
             raw_ops.push((entry.name.clone(), op));
         }
@@ -751,6 +991,7 @@ impl BuiltinInterpreter {
         view: &'a SourceView,
         docs: crate::extensions::DocOptions,
         max_steps: usize,
+        file: Option<&'a crate::extensions::FileGrammar>,
     ) -> Result<RuntimeState<'a>, crate::NatDefinitionParseError> {
         let source = view.normalized();
         if max_steps == 0 {
@@ -760,6 +1001,12 @@ impl BuiltinInterpreter {
             });
         }
         let mut st = RuntimeState::new(source, false, max_steps);
+        // Match the streaming module parser. Dynamic quotations resolve a
+        // parser name against the live namespace, opens and abbreviations.
+        // A nested `open … in` builds from the unextended interpreter.
+        if let Some(file) = file {
+            st.open_context = Some((reference_builtin_interpreter(), file, file.scope_snapshot()));
+        }
         st.ctx.verso_docs = docs.verso(false);
         st.ctx.verso_module_docs = docs.verso(true);
         st.skip_whitespace();
@@ -855,8 +1102,20 @@ impl BuiltinInterpreter {
         docs: crate::extensions::DocOptions,
         max_steps: usize,
     ) -> Result<(Syntax, ByteSpan, usize), crate::NatDefinitionParseError> {
+        Ok(self
+            .parse_single_command_in(view, docs, max_steps, None)?
+            .materialize())
+    }
+
+    pub(crate) fn parse_single_command_in(
+        &self,
+        view: &SourceView,
+        docs: crate::extensions::DocOptions,
+        max_steps: usize,
+        file: Option<&crate::extensions::FileGrammar>,
+    ) -> Result<CompletedCommand, crate::NatDefinitionParseError> {
         let source = view.normalized();
-        let mut st = self.exec_single_command(view, docs, max_steps)?;
+        let mut st = self.exec_single_command(view, docs, max_steps, file)?;
         if st.pos < source.len_bytes() {
             match fln_syntax::trivia::scan_trivia(source, BytePos(st.pos)) {
                 Err(err) => {
@@ -888,15 +1147,13 @@ impl BuiltinInterpreter {
                 },
             });
         }
-        let mut cmd_stx = st.pop_or_missing().to_syntax();
-        set_start_of_file_leading(&mut cmd_stx);
-        let tail_end = match get_tail_info(&cmd_stx) {
-            SourceInfo::Original { trailing, .. } => trailing.end(),
-            _ => BytePos(source.len_bytes()),
-        };
-        let epilogue = ByteSpan::new(tail_end, BytePos(source.len_bytes()))
-            .unwrap_or_else(|| ByteSpan::empty_at(BytePos(source.len_bytes())));
-        Ok((cmd_stx, epilogue, st.steps))
+        Ok(CompletedCommand {
+            root: st.pop_or_missing(),
+            end: BytePos(source.len_bytes()),
+            steps: st.steps,
+            reads: st.command_reads,
+            renamed: None,
+        })
     }
 
     /// If `view` starts with a complete valid top-level command followed by
@@ -913,7 +1170,7 @@ impl BuiltinInterpreter {
         max_steps: usize,
     ) -> Result<Option<(BytePos, usize)>, crate::NatDefinitionParseError> {
         let source = view.normalized();
-        let st = self.exec_single_command(view, docs, max_steps)?;
+        let st = self.exec_single_command(view, docs, max_steps, None)?;
         if st.pos >= source.len_bytes() {
             return Ok(None);
         }
@@ -1313,7 +1570,7 @@ impl BuiltinInterpreter {
     fn consume_one_token(&self, source: &SourceText, pos: usize) -> usize {
         let mut st = RuntimeState::new(source, false, 1024);
         st.pos = pos;
-        self.token_fn(&[], &mut st);
+        self.token_fn(TokenExpectation::None, &mut st);
         if st.has_error() || st.pos <= pos {
             advance_one_char(source.as_str(), pos)
         } else {
@@ -1430,8 +1687,7 @@ impl BuiltinInterpreter {
 
     #[inline(never)]
     fn exec_symbol(&self, sym: &str, st: &mut RuntimeState<'_>) {
-        let expected = format!("'{sym}'");
-        self.satisfy_symbol(|s| s == sym, std::slice::from_ref(&expected), st);
+        self.satisfy_symbol(|s| s == sym, TokenExpectation::Symbol(sym), st);
     }
 
     fn exec_doc_comment_open(&self, sym: &str, st: &mut RuntimeState<'_>) {
@@ -1472,9 +1728,10 @@ impl BuiltinInterpreter {
 
     #[inline(never)]
     fn exec_non_reserved_symbol(&self, sym: &str, st: &mut RuntimeState<'_>) {
-        let expected = format!("'{sym}'");
+        st.command_reads.observe_spelling(st.pos);
+        let expected = TokenExpectation::Symbol(sym);
         let ini_pos = st.pos;
-        self.token_fn(std::slice::from_ref(&expected), st);
+        self.token_fn(expected, st);
         if st.has_error() {
             return;
         }
@@ -1485,18 +1742,15 @@ impl BuiltinInterpreter {
                 st.pop();
                 st.push(VmNode::atom(info, sym.to_owned()));
             }
-            _ => {
-                st.mk_unexpected_token_errors(std::slice::from_ref(&expected), Some(ini_pos));
-            }
+            _ => st.mk_unexpected_token_errors(expected, Some(ini_pos)),
         }
     }
 
     #[inline(never)]
     fn exec_unicode_symbol(&self, sym: &str, ascii_sym: &str, st: &mut RuntimeState<'_>) {
-        let expected = format!("'{sym}', '{ascii_sym}'");
         self.satisfy_symbol(
             |s| s == sym || s == ascii_sym,
-            std::slice::from_ref(&expected),
+            TokenExpectation::UnicodeSymbol(sym, ascii_sym),
             st,
         );
     }
@@ -1506,7 +1760,7 @@ impl BuiltinInterpreter {
         let start_pos = st.pos;
         let rest = &st.source.as_str()[start_pos..];
         match rest.chars().next() {
-            None => st.mk_eoi_error(&[]),
+            None => st.mk_eoi_error(TokenExpectation::None),
             Some(curr) if curr == ch => {
                 st.pos = start_pos + curr.len_utf8();
                 self.push_raw_atom(start_pos, trailing_ws, st);
@@ -1570,6 +1824,9 @@ impl BuiltinInterpreter {
         behavior: LeadingIdentBehavior,
         st: &mut RuntimeState<'_>,
     ) -> Vec<(usize, u32)> {
+        if !matches!(behavior, LeadingIdentBehavior::Default) {
+            st.command_reads.observe_spelling(st.pos);
+        }
         let Some(tok) = self.peek_token(st) else {
             return Vec::new();
         };
@@ -1623,7 +1880,7 @@ impl BuiltinInterpreter {
         }
         let ini_sz = st.stack_size();
         let ini_pos = st.pos;
-        self.token_fn(&[], st);
+        self.token_fn(TokenExpectation::None, st);
         if st.has_error() {
             return None;
         }
@@ -1632,7 +1889,7 @@ impl BuiltinInterpreter {
         tok
     }
 
-    fn token_fn(&self, expected: &[String], st: &mut RuntimeState<'_>) {
+    fn token_fn(&self, expected: TokenExpectation<'_>, st: &mut RuntimeState<'_>) {
         let start_pos = st.pos;
         if start_pos >= st.source.len_bytes() {
             st.mk_eoi_error(expected);
@@ -1652,6 +1909,7 @@ impl BuiltinInterpreter {
         } else {
             &self.builtin_tokens
         };
+        st.command_reads.lexed |= 1u128.wrapping_shl(start_pos as u32);
         match lex_token(st.source, tokens, BytePos(start_pos)) {
             Ok(lexed) => {
                 if let TokenKind::Symbol(ref sym) = lexed.kind
@@ -1707,7 +1965,7 @@ impl BuiltinInterpreter {
             }
             Err(err) => {
                 st.pos = err.at().0;
-                st.mk_lexical_error(err.message(), expected.to_vec(), true);
+                st.mk_lexical_error(err.message(), expected.messages(), true);
             }
         }
     }
@@ -1715,7 +1973,7 @@ impl BuiltinInterpreter {
     fn satisfy_symbol(
         &self,
         pred: impl Fn(&str) -> bool,
-        expected: &[String],
+        expected: TokenExpectation<'_>,
         st: &mut RuntimeState<'_>,
     ) {
         let ini_pos = st.pos;
@@ -1732,9 +1990,9 @@ impl BuiltinInterpreter {
     }
 
     fn expect_token_kind(&self, kind: &Name, desc: &str, st: &mut RuntimeState<'_>) {
-        let expected = vec![desc.to_owned()];
+        let expected = TokenExpectation::Label(desc);
         let ini_pos = st.pos;
-        self.token_fn(&expected, st);
+        self.token_fn(expected, st);
         if st.has_error() {
             return;
         }
@@ -1744,14 +2002,14 @@ impl BuiltinInterpreter {
             _ => false,
         };
         if !matches {
-            st.mk_unexpected_token_errors(&expected, Some(ini_pos));
+            st.mk_unexpected_token_errors(expected, Some(ini_pos));
         }
     }
 
     fn raw_ident_fn(&self, st: &mut RuntimeState<'_>) {
         let start_pos = st.pos;
         if start_pos >= st.source.len_bytes() {
-            st.mk_eoi_error(&[]);
+            st.mk_eoi_error(TokenExpectation::None);
             return;
         }
         static EMPTY_TABLE: OnceLock<TokenTable> = OnceLock::new();
@@ -2087,7 +2345,7 @@ impl BuiltinInterpreter {
 fn skip_quoted_char_for_interp(st: &mut RuntimeState<'_>) -> bool {
     let i = st.pos;
     if i >= st.source.len_bytes() {
-        st.mk_eoi_error(&[]);
+        st.mk_eoi_error(TokenExpectation::None);
         return false;
     }
     let ch = st.source.as_str()[i..].chars().next().unwrap_or('\0');
@@ -2146,7 +2404,7 @@ fn skip_quoted_char_for_interp(st: &mut RuntimeState<'_>) -> bool {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct CacheableCtx {
     prec: u32,
     quot_depth: u32,
@@ -2157,12 +2415,85 @@ struct CacheableCtx {
     verso_module_docs: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ParserCacheKey {
     ctx: CacheableCtx,
     parser_name: Name,
     pos: usize,
 }
+
+impl std::hash::Hash for ParserCacheKey {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        // Feed the fixed fields to the runtime's randomized hasher in one write.
+        // This layout is local to the VM. Eq still compares the entire name
+        // and context, including the order of the forbidden tokens.
+        let CacheableCtx {
+            prec,
+            quot_depth,
+            suppress_inside_quot,
+            saved_pos,
+            ref forbidden_tks,
+            verso_docs,
+            verso_module_docs,
+        } = self.ctx;
+        let flags = u64::from(suppress_inside_quot)
+            | (u64::from(verso_docs) << 1)
+            | (u64::from(verso_module_docs) << 2)
+            | (u64::from(saved_pos.is_some()) << 3)
+            | (u64::from(!forbidden_tks.is_empty()) << 4);
+        let fields = [
+            Name::hash(&self.parser_name),
+            self.pos as u64,
+            u64::from(prec) | (u64::from(quot_depth) << 32),
+            saved_pos.unwrap_or_default() as u64,
+            flags,
+        ];
+        std::hash::Hash::hash_slice(&fields, state);
+        if !forbidden_tks.is_empty() {
+            forbidden_tks.hash(state);
+        }
+    }
+}
+
+// Both tables and all saved scopes belong to a single RuntimeState. The
+// hash is computed once for each lookup and travels with the key through
+// active insertion, removal, memoization and table growth. Collisions still
+// compare the complete structural key.
+#[derive(Clone, PartialEq, Eq)]
+struct HashedParserKey {
+    hash: u64,
+    key: ParserCacheKey,
+}
+
+impl std::hash::Hash for HashedParserKey {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash);
+    }
+}
+
+#[derive(Default)]
+struct ParserKeyHasher(u64);
+
+impl std::hash::Hasher for ParserKeyHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write_u64(&mut self, hash: u64) {
+        self.0 = hash;
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        // HashedParserKey only calls write_u64.
+        self.0 = BuildHasherDefault::<DefaultHasher>::default().hash_one((self.0, bytes));
+    }
+}
+
+type ParserCache = HashMap<HashedParserKey, ParserCacheEntry, BuildHasherDefault<ParserKeyHasher>>;
 
 /// Reference-counted syntax tree node used internally by the parser VM so
 /// packrat memoization (`parser_cache`) and Pratt/OrElse backtracking clone
@@ -2202,29 +2533,38 @@ impl Deref for VmNode {
 }
 
 impl Drop for VmNode {
+    #[inline]
     fn drop(&mut self) {
-        let Some(root) = self.0.take() else {
-            return;
-        };
-        if Rc::strong_count(&root) > 1 {
-            return;
-        }
-        let mut work = vec![root];
-        while let Some(node) = work.pop() {
-            if let Ok(mut inner) = Rc::try_unwrap(node)
-                && let VmSyntax::Node { args, .. } = &mut inner
-            {
-                for mut child in std::mem::take(args) {
-                    if let Some(c) = child.0.take() {
-                        work.push(c);
-                    }
-                }
-            }
+        if let Some(args) = self.take_children_for_drop() {
+            Self::drop_children(args);
         }
     }
 }
 
 impl VmNode {
+    // Only the last strong owner descends. Taking the handle also makes the
+    // popped wrapper's own Drop a no-op, regardless of the tree depth.
+    #[inline]
+    fn take_children_for_drop(&mut self) -> Option<Vec<Self>> {
+        match Rc::into_inner(self.0.take()?)? {
+            VmSyntax::Node { args, .. } if !args.is_empty() => Some(args),
+            _ => None,
+        }
+    }
+
+    // The root's arguments already form the rightmost-first work stack.
+    fn drop_children(mut work: Vec<Self>) {
+        while let Some(mut child) = work.pop() {
+            if let Some(mut args) = child.take_children_for_drop() {
+                if work.is_empty() && args.len() >= work.capacity() {
+                    work = args;
+                } else {
+                    work.append(&mut args);
+                }
+            }
+        }
+    }
+
     #[inline]
     fn missing() -> Self {
         Self(Some(Rc::new(VmSyntax::Missing)))
@@ -2345,6 +2685,10 @@ impl VmNode {
 
     /// Iterative O(N) conversion from `VmNode` back to owned `Syntax`.
     pub(super) fn to_syntax(&self) -> Syntax {
+        self.to_syntax_with_rename(None)
+    }
+
+    fn to_syntax_with_rename(&self, rename: Option<&(ByteSpan, Name)>) -> Syntax {
         enum Step<'a> {
             Visit(&'a VmNode),
             FinishNode {
@@ -2371,7 +2715,12 @@ impl VmNode {
                     } => out.push(Syntax::Ident {
                         info: *info,
                         raw_val: raw_val.clone(),
-                        val: val.clone(),
+                        val: match rename {
+                            Some((span, name)) if raw_val.source_span() == Some(*span) => {
+                                name.clone()
+                            }
+                            _ => val.clone(),
+                        },
                         preresolved: preresolved.clone(),
                     }),
                     VmSyntax::Node {
@@ -2412,6 +2761,7 @@ struct ParserCacheEntry {
 
 struct RuntimeState<'a> {
     source: &'a SourceText,
+    command_reads: CommandReads,
     use_header_tokens: bool,
     open_context: Option<(
         &'a BuiltinInterpreter,
@@ -2426,8 +2776,11 @@ struct RuntimeState<'a> {
     error: Option<InterpError>,
     recovered_errors: Vec<InterpError>,
     token_cache: Option<(usize, usize, Vec<String>, VmNode)>,
-    parser_cache: HashMap<ParserCacheKey, ParserCacheEntry>,
-    active_cache_keys: HashSet<ParserCacheKey>,
+    // A reset swaps only the memo table. Active calls span the reset, so
+    // keys made in the inner scope must use the same seed as outer keys.
+    parser_hash: RandomState,
+    parser_cache: ParserCache,
+    active_cache_keys: HashSet<HashedParserKey, BuildHasherDefault<ParserKeyHasher>>,
     depth: usize,
     max_depth: usize,
     max_op_depth: usize,
@@ -2442,6 +2795,7 @@ impl<'a> RuntimeState<'a> {
     fn new(source: &'a SourceText, use_header_tokens: bool, max_steps: usize) -> Self {
         Self {
             source,
+            command_reads: CommandReads::default(),
             use_header_tokens,
             open_context: None,
             ctx: CacheableCtx {
@@ -2460,8 +2814,9 @@ impl<'a> RuntimeState<'a> {
             error: None,
             recovered_errors: Vec::new(),
             token_cache: None,
-            parser_cache: HashMap::new(),
-            active_cache_keys: HashSet::new(),
+            parser_hash: RandomState::new(),
+            parser_cache: ParserCache::default(),
+            active_cache_keys: HashSet::default(),
             depth: 0,
             max_depth: DEFAULT_MAX_DEPTH,
             max_op_depth: 65_536,
@@ -2470,6 +2825,19 @@ impl<'a> RuntimeState<'a> {
             max_steps,
             budget_exhausted: false,
             depth_exhausted: false,
+        }
+    }
+
+    #[inline]
+    fn parser_cache_key(&self, parser_name: &Name) -> HashedParserKey {
+        let key = ParserCacheKey {
+            ctx: self.ctx.clone(),
+            parser_name: parser_name.clone(),
+            pos: self.pos,
+        };
+        HashedParserKey {
+            hash: self.parser_hash.hash_one(&key),
+            key,
         }
     }
 
@@ -2692,11 +3060,15 @@ impl<'a> RuntimeState<'a> {
         }
     }
 
-    fn mk_eoi_error(&mut self, expected: &[String]) {
-        self.mk_unexpected_error("unexpected end of input", expected.to_vec(), true);
+    fn mk_eoi_error(&mut self, expected: TokenExpectation<'_>) {
+        self.mk_unexpected_error("unexpected end of input", expected.messages(), true);
     }
 
-    fn mk_unexpected_token_errors(&mut self, expected: &[String], ini_pos: Option<usize>) {
+    fn mk_unexpected_token_errors(
+        &mut self,
+        expected: TokenExpectation<'_>,
+        ini_pos: Option<usize>,
+    ) {
         let tk = self.pop_or_missing();
         let pos = ini_pos.or_else(|| first_pos_of_vm(&tk)).unwrap_or(self.pos);
         self.pos = pos;
@@ -2705,7 +3077,7 @@ impl<'a> RuntimeState<'a> {
             VmSyntax::Atom { val, .. } => format!("unexpected token '{val}'"),
             _ => "unexpected token".to_owned(),
         };
-        let mut error = InterpError::new(pos, unexpected, expected.to_vec());
+        let mut error = InterpError::new(pos, unexpected, expected.messages());
         error.unexpected_tk = range_of_vm(&tk);
         self.error = Some(error);
         self.push(VmNode::missing());
@@ -2815,9 +3187,28 @@ fn build_mk_antiquot(
     ]))
 }
 
+// The census inlines the same named syntax inside many declarations. Keep
+// just the last lowered body per (kind, depth) for one fixed definition index.
+// Only embedded census trees pay for structural comparison and cloning.
+type CensusNodes = HashMap<(Name, usize), (CombinatorAst, Arc<ParserOp>)>;
+
+struct EvalDefinitions<'a> {
+    indices: &'a BTreeMap<Name, usize>,
+    census_nodes: Option<&'a mut CensusNodes>,
+}
+
+impl<'a> EvalDefinitions<'a> {
+    fn new(indices: &'a BTreeMap<Name, usize>) -> Self {
+        Self {
+            indices,
+            census_nodes: None,
+        }
+    }
+}
+
 fn eval_ast(
-    table: &BuiltinParserTable,
-    def_index: &BTreeMap<Name, usize>,
+    table: &CallIndex<'_>,
+    def_index: &mut EvalDefinitions<'_>,
     owner: &Name,
     ast: &CombinatorAst,
     env: &mut Vec<EvalVal>,
@@ -2910,7 +3301,7 @@ fn eval_ast(
                 eval_ast(table, def_index, owner, else_branch, env, depth + 1)
             }
         }
-        CombinatorAst::Const(name) => eval_const(def_index, owner, name),
+        CombinatorAst::Const(name) => eval_const(def_index.indices, owner, name),
         CombinatorAst::Call { func, args } => {
             eval_call(table, def_index, owner, func, args, env, depth + 1)
         }
@@ -2927,8 +3318,8 @@ fn eval_ast(
 
 #[inline(never)]
 fn eval_seq_spine(
-    table: &BuiltinParserTable,
-    def_index: &BTreeMap<Name, usize>,
+    table: &CallIndex<'_>,
+    def_index: &mut EvalDefinitions<'_>,
     owner: &Name,
     ast: &CombinatorAst,
     env: &mut Vec<EvalVal>,
@@ -2962,8 +3353,8 @@ fn eval_seq_spine(
 
 #[inline(never)]
 fn eval_orelse_spine(
-    table: &BuiltinParserTable,
-    def_index: &BTreeMap<Name, usize>,
+    table: &CallIndex<'_>,
+    def_index: &mut EvalDefinitions<'_>,
     owner: &Name,
     ast: &CombinatorAst,
     env: &mut Vec<EvalVal>,
@@ -2996,8 +3387,8 @@ fn eval_orelse_spine(
 }
 
 fn eval_thunk_or_ast(
-    table: &BuiltinParserTable,
-    def_index: &BTreeMap<Name, usize>,
+    table: &CallIndex<'_>,
+    def_index: &mut EvalDefinitions<'_>,
     owner: &Name,
     ast: &CombinatorAst,
     env: &mut Vec<EvalVal>,
@@ -3014,8 +3405,8 @@ fn eval_thunk_or_ast(
 }
 
 fn apply_closure(
-    table: &BuiltinParserTable,
-    def_index: &BTreeMap<Name, usize>,
+    table: &CallIndex<'_>,
+    def_index: &mut EvalDefinitions<'_>,
     owner: &Name,
     func: EvalVal,
     arg: EvalVal,
@@ -3106,15 +3497,15 @@ fn eval_const(
 
 #[inline(never)]
 fn eval_call(
-    table: &BuiltinParserTable,
-    def_index: &BTreeMap<Name, usize>,
+    table: &CallIndex<'_>,
+    def_index: &mut EvalDefinitions<'_>,
     owner: &Name,
     func: &Name,
     args: &[CombinatorAst],
     env: &mut Vec<EvalVal>,
     depth: usize,
 ) -> Result<EvalVal, CompileError> {
-    let fname = func.to_display_string();
+    let (fname, helper) = table.resolve(func);
 
     // Non-strict special forms whose AST arguments cannot be evaluated eagerly.
     if fname == "Lean.Parser.recover'" && args.len() == 2 {
@@ -3148,7 +3539,7 @@ fn eval_call(
         return Ok(EvalVal::Parser(Arc::new(ParserOp::SkipUntil(pred))));
     }
 
-    // Strict intercepts take precedence over `table.generatables` entries.
+    // Strict intercepts take precedence over generatable entries.
     if is_strict_intercept_call(&fname, args.len()) {
         let mut vals = Vec::with_capacity(args.len());
         for arg in args {
@@ -3158,7 +3549,7 @@ fn eval_call(
     }
 
     // Parameterized (and eta-reduced) generatable helpers in the table.
-    if let Some(helper) = table.generatables.get(func) {
+    if let Some(helper) = helper {
         if helper.params.len() <= args.len() {
             let mut helper_env = Vec::with_capacity(helper.params.len());
             for arg in &args[..helper.params.len()] {
@@ -3179,22 +3570,48 @@ fn eval_call(
             return Ok(val);
         }
         if args.is_empty()
-            && let Some(&id) = def_index.get(func)
+            && let Some(&id) = def_index.indices.get(func)
         {
             return Ok(EvalVal::Parser(Arc::new(ParserOp::Ref(id))));
         }
         return Err(CompileError::ArityMismatch {
             owner: owner.to_display_string(),
-            func: fname,
+            func: fname.into_owned(),
         });
     }
+
+    // NodeWithAntiquot lowers to this primitive with a literal kind. Its
+    // body includes the label and all resolved aliases. Reuse a successful
+    // evaluation only with identical remaining depth and no captured values.
+    // The owner contributes to errors only, which always run in source order.
+    let reusable = if let Some(nodes) = &def_index.census_nodes
+        && env.is_empty()
+        && let [CombinatorAst::LitName(kind), body] = args
+        && fname == "Lean.Parser.withCache"
+    {
+        let key = (kind.clone(), depth);
+        if let Some((previous, op)) = nodes.get(&key)
+            && previous == body
+        {
+            return Ok(EvalVal::Parser(Arc::clone(op)));
+        }
+        Some((key, body))
+    } else {
+        None
+    };
 
     // Evaluate arguments for primitive combinators & external functions.
     let mut vals = Vec::with_capacity(args.len());
     for arg in args {
         vals.push(eval_ast(table, def_index, owner, arg, env, depth)?);
     }
-    eval_primitive_call(owner, &fname, vals)
+    let value = eval_primitive_call(owner, &fname, vals)?;
+    if let (Some((key, body)), Some(nodes), EvalVal::Parser(op)) =
+        (reusable, &mut def_index.census_nodes, &value)
+    {
+        nodes.insert(key, (body.clone(), Arc::clone(op)));
+    }
+    Ok(value)
 }
 
 fn is_strict_intercept_call(fname: &str, arity: usize) -> bool {
@@ -4374,6 +4791,166 @@ mod tests {
     use fln_syntax::pin_syntax;
 
     #[test]
+    fn vm_node_drop_drains_shared_branches_on_a_small_stack() {
+        std::thread::Builder::new()
+            .stack_size(96 * 1024)
+            .spawn(|| {
+                let kept = VmNode::atom(SourceInfo::None, "kept");
+                let mut deep = VmNode::missing();
+                let leaf = Rc::downgrade(deep.0.as_ref().expect("leaf"));
+                for _ in 0..12_000 {
+                    deep = VmNode::node(Name::anonymous(), vec![deep]);
+                }
+                let mut siblings = vec![kept.clone(); 512];
+                siblings.extend([deep.clone(), VmNode(None), deep]);
+                let wide = VmNode::node(Name::anonymous(), siblings);
+                let branch = VmNode::node(Name::anonymous(), vec![VmNode::missing(), wide]);
+                let root = VmNode::node(Name::anonymous(), vec![branch]);
+                drop(root.clone());
+                assert_eq!(leaf.strong_count(), 1);
+
+                // Releasing the last root during unwinding must drain both deep
+                // handles past the empty slot and leave the cached atom alive.
+                let result = std::panic::catch_unwind(move || {
+                    let _root = root;
+                    std::panic::resume_unwind(Box::new(()));
+                });
+                assert!(result.is_err());
+                assert!(leaf.upgrade().is_none());
+                assert_eq!(Rc::strong_count(kept.0.as_ref().expect("cached atom")), 1);
+                assert!(matches!(&*kept, VmSyntax::Atom { val, .. } if val == "kept"));
+            })
+            .expect("spawn small-stack drop test")
+            .join()
+            .expect("drop completes");
+    }
+
+    #[test]
+    fn indexed_calls_resolve_the_same_entries_as_the_reference_table() {
+        let table = reference_builtin_parser_table();
+        let calls = reference_calls();
+        assert_eq!(
+            calls.0.len(),
+            table.generatables.len() + table.primitives.len()
+        );
+        for (name, entry) in &table.generatables {
+            let rebuilt = Name::anonymous().append_core(name);
+            let (spelling, found) = calls.resolve(&rebuilt);
+            assert!(matches!(spelling, Cow::Borrowed(_)));
+            assert_eq!(spelling, rebuilt.to_display_string());
+            assert!(std::ptr::eq(found.expect("generatable name"), entry));
+        }
+        for name in table.primitives.keys() {
+            let rebuilt = Name::anonymous().append_core(name);
+            let (spelling, found) = calls.resolve(&rebuilt);
+            assert!(matches!(spelling, Cow::Borrowed(_)));
+            assert_eq!(spelling, rebuilt.to_display_string());
+            assert!(found.is_none());
+        }
+    }
+
+    #[test]
+    fn unindexed_calls_keep_external_operations_and_diagnostics() {
+        let calls = reference_calls();
+        let owner = Name::from_components(["custom", "owner"]);
+        let defs = BTreeMap::new();
+        let run = |func: &Name| {
+            eval_call(
+                calls,
+                &mut EvalDefinitions::new(&defs),
+                &owner,
+                func,
+                &[CombinatorAst::LitNat(17)],
+                &mut Vec::new(),
+                1,
+            )
+        };
+        let id = Name::from_components(["id"]);
+        assert!(matches!(calls.resolve(&id), (Cow::Owned(_), None)));
+        assert!(matches!(run(&id), Ok(EvalVal::Nat(17))));
+        assert_eq!(
+            run(&Name::from_components(["custom", "unknown"])).err(),
+            Some(CompileError::UnresolvedDecl(
+                "call custom.unknown (arity 1) inside custom.owner".to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn custom_call_uses_the_key_spelling_and_keeps_a_helper_over_a_primitive() {
+        let mut table = reference_builtin_parser_table().clone();
+        let name = Name::from_components(["Lean", "Parser", "symbolNoAntiquot"]);
+        assert!(table.primitives.contains_key(&name));
+        let helper = Name::from_components(["Lean", "Parser", "withoutPosition"]);
+        let row = table.generatables[&helper].clone();
+        table.generatables.insert(name.clone(), row);
+        let calls = CallIndex::new(&table);
+        let (spelling, found) = calls.resolve(&name);
+        assert_eq!(spelling, name.to_display_string());
+        assert!(std::ptr::eq(
+            found.expect("helper"),
+            &table.generatables[&name]
+        ));
+    }
+
+    #[test]
+    fn custom_calls_distinguish_names_with_matching_hash_and_spelling() {
+        let mut table = reference_builtin_parser_table().clone();
+        let prefix = Name::from_components(["custom"]);
+        let plain = Name::num(prefix.clone(), 17);
+        let overflow = Name::num_overflowing(prefix, 17);
+        assert_ne!(plain, overflow);
+        assert_eq!(plain.hash(), overflow.hash());
+        assert_eq!(plain.to_display_string(), overflow.to_display_string());
+
+        for (name, primitive) in [(&plain, "skip"), (&overflow, "eoi")] {
+            table.generatables.insert(
+                name.clone(),
+                GeneratableEntry {
+                    name: name.clone(),
+                    role: GeneratableRole::Helper,
+                    is_trailing: false,
+                    params: Vec::new(),
+                    registrations: Vec::new(),
+                    ast: CombinatorAst::Const(Name::from_components(["Lean", "Parser", primitive])),
+                },
+            );
+        }
+        let header = Name::from_components(["Lean", "Parser", "Module", "header"]);
+        let call = |func| Box::new(CombinatorAst::Call { func, args: vec![] });
+        table.generatables.get_mut(&header).expect("header").ast =
+            CombinatorAst::Seq(call(plain), call(overflow));
+        let interp = BuiltinInterpreter::from_table(&table).expect("compile custom calls");
+        let ParserOp::Seq(ops) = interp.defs[interp.module_header_id].op.as_ref() else {
+            panic!("expected a sequence of two custom helper calls");
+        };
+        assert_eq!(ops.len(), 2);
+        assert!(matches!(ops[0].as_ref(), ParserOp::Skip));
+        assert!(matches!(ops[1].as_ref(), ParserOp::Eoi));
+    }
+
+    #[test]
+    fn builtin_warmup_publishes_the_shared_interpreter_from_a_small_caller() {
+        std::thread::Builder::new()
+            .stack_size(96 * 1024)
+            .spawn(|| {
+                if let Some(worker) = spawn_builtin_warmup() {
+                    worker.join().unwrap();
+                }
+                let warmed = INTERP.get().expect("worker published the interpreter");
+                assert!(spawn_builtin_warmup().is_none());
+                assert!(std::ptr::eq(warmed, reference_builtin_interpreter()));
+                let input = SourceText::from_utf8(b"42").unwrap();
+                warmed
+                    .parse_category("term", &input, DEFAULT_STEP_BUDGET)
+                    .unwrap();
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
     fn checked_in_builtin_table_compiles_all_defs_and_categories() {
         let interp = reference_builtin_interpreter();
         assert_eq!(interp.def_count(), 496);
@@ -4393,6 +4970,451 @@ mod tests {
             term_lead_idx >= 30 && term_trail_idx >= 5,
             "expected rich term tables, got lead={term_lead_idx} trail={term_trail_idx}"
         );
+    }
+
+    #[test]
+    fn parser_cache_keeps_contexts_distinct_and_reuses_restored_contexts() {
+        let interp = reference_builtin_interpreter();
+        let source = SourceText::from_utf8(b"x").expect("utf8");
+        let mut st = RuntimeState::new(&source, false, 100);
+        let parser = ParserOp::WithCache(
+            Name::from_components(["context"]),
+            Arc::new(ParserOp::Optional(Arc::new(ParserOp::Eoi))),
+        );
+        let base = st.ctx.clone();
+        let changes: [fn(&mut CacheableCtx); 10] = [
+            |_| {},
+            |ctx| ctx.prec = u32::MAX,
+            |ctx| ctx.quot_depth = u32::MAX,
+            |ctx| ctx.suppress_inside_quot = true,
+            |ctx| ctx.saved_pos = Some(0),
+            |ctx| ctx.verso_docs = true,
+            |ctx| ctx.verso_module_docs = true,
+            |ctx| ctx.forbidden_tks = vec!["a".into(), "bc".into()],
+            |ctx| ctx.forbidden_tks = vec!["ab".into(), "c".into()],
+            |ctx| ctx.forbidden_tks = vec!["bc".into(), "a".into()],
+        ];
+        // Each first visit runs all three ops. Every restored context must
+        // hit its own entry and consume only the WithCache step.
+        for cost in [3, 1] {
+            for change in changes {
+                st.restore(0, 0);
+                st.ctx = base.clone();
+                change(&mut st.ctx);
+                let before = st.steps;
+                interp.exec_op(&parser, &mut st);
+                assert_eq!(st.steps - before, cost, "{:?}", st.ctx);
+                assert_eq!(st.back().and_then(VmNode::kind), Some(&interp.null_kind));
+                assert!(!st.has_error() && !st.is_exhausted());
+                assert!(st.active_cache_keys.is_empty());
+            }
+            assert_eq!(st.parser_cache.len(), changes.len());
+        }
+    }
+
+    #[test]
+    fn parser_cache_restores_memos_and_keeps_active_calls_across_scopes() {
+        let interp = reference_builtin_interpreter();
+        let source = SourceText::from_utf8(b"x").unwrap();
+        let file = crate::extensions::FileGrammar::new(true, &[], None).unwrap();
+        let mut st = RuntimeState::new(&source, false, 14);
+        st.open_context = Some((interp, &file, file.scope_snapshot()));
+        let name = Name::from_components(["scoped"]);
+        let outer = ParserOp::WithCache(
+            name.clone(),
+            Arc::new(ParserOp::Optional(Arc::new(ParserOp::Eoi))),
+        );
+        let inner = Arc::new(ParserOp::WithCache(name.clone(), Arc::new(ParserOp::Eoi)));
+        interp.exec_op(&outer, &mut st);
+        assert_eq!(st.steps, 3);
+        assert!(!st.has_error());
+
+        // The same key has a different body in each temporary scope. Its
+        // local error must neither reuse nor replace the outer success.
+        let ident = interp.peek_token(&mut st).expect("namespace identifier");
+        let open = VmNode::node(
+            Name::from_components(["Lean", "Parser", "Command", "openSimple"]),
+            vec![VmNode::node(interp.null_kind.clone(), vec![ident])],
+        );
+        for op in [
+            ParserOp::WithResetCache(inner.clone()),
+            ParserOp::WithOpenDecl(inner),
+        ] {
+            st.restore(0, 0);
+            st.push(open.clone());
+            assert!(st.token_cache.is_some());
+            let before = st.steps;
+            interp.exec_op(&op, &mut st);
+            assert_eq!(st.steps - before, 3);
+            // Only a successful grammar switch invalidates the token cache.
+            assert_eq!(
+                st.token_cache.is_none(),
+                matches!(op, ParserOp::WithOpenDecl(_))
+            );
+            assert_eq!(
+                st.error,
+                Some(InterpError::new(0, "", vec!["expected end of file".into()]))
+            );
+            st.restore(0, 0);
+            interp.exec_op(&outer, &mut st);
+            assert_eq!(st.steps - before, 4);
+            assert_eq!(st.back().and_then(VmNode::kind), Some(&interp.null_kind));
+            assert!(!st.has_error());
+            assert!(st.active_cache_keys.is_empty());
+            assert_eq!(st.parser_cache.len(), 1);
+        }
+
+        // Reset clears completed memos only. Re-entering a pending key in
+        // the new scope must still stop at the cycle, before running its body.
+        st.restore(0, 0);
+        st.ctx.prec = 1;
+        let reset = ParserOp::WithResetCache(Arc::new(outer));
+        interp.exec_op(&ParserOp::WithCache(name, Arc::new(reset)), &mut st);
+        assert_eq!(st.steps, 14);
+        assert!(st.depth_exhausted && !st.budget_exhausted);
+        assert_eq!(
+            st.error.expect("cycle").unexpected,
+            "left-recursive cycle in parser scoped at byte 0"
+        );
+        assert!(st.active_cache_keys.is_empty());
+        assert_eq!(st.parser_cache.len(), 1);
+    }
+
+    #[test]
+    fn parser_cache_separates_colliding_names_during_recursion_and_replay() {
+        let interp = reference_builtin_interpreter();
+        let source = SourceText::from_utf8(b"x").expect("utf8");
+        let mut st = RuntimeState::new(&source, false, 8);
+        let plain = Name::num(Name::from_components(["custom"]), 17);
+        let overflow = Name::num_overflowing(Name::from_components(["custom"]), 17);
+        assert_ne!(plain, overflow);
+        assert_eq!(plain.hash(), overflow.hash());
+        assert_eq!(plain.to_display_string(), overflow.to_display_string());
+
+        // Both keys are active at byte zero. Only the inner parser fails.
+        let inner = ParserOp::WithCache(overflow, Arc::new(ParserOp::Eoi));
+        let optional = Arc::new(ParserOp::Optional(Arc::new(inner.clone())));
+        let outer = ParserOp::WithCache(plain, optional);
+        interp.exec_op(&outer, &mut st);
+        assert!(!st.is_exhausted() && !st.has_error());
+        assert_eq!(st.parser_cache.len(), 2);
+        assert!(st.active_cache_keys.is_empty());
+        assert_eq!(st.steps, 4);
+
+        // Each hit costs one step and restores its own syntax and diagnostic.
+        st.restore(0, 0);
+        interp.exec_op(&inner, &mut st);
+        assert_eq!(st.steps, 5);
+        assert_eq!(st.stack_size(), 1);
+        assert!(matches!(
+            st.back().map(Deref::deref),
+            Some(VmSyntax::Missing)
+        ));
+        let expected = InterpError::new(0, "", vec!["expected end of file".to_owned()]);
+        assert_eq!(st.error, Some(expected));
+        st.restore(0, 0);
+        interp.exec_op(&outer, &mut st);
+        assert_eq!(st.steps, 6);
+        assert_eq!(st.stack_size(), 1);
+        assert_eq!(st.back().and_then(VmNode::kind), Some(&interp.null_kind));
+        assert!(!st.has_error());
+
+        // A fresh context misses the memo. An independently rebuilt equal
+        // name must still trip the cycle guard without caching the stop.
+        st.restore(0, 0);
+        st.ctx.prec = 1;
+        let rebuilt = Name::num(Name::from_components(["custom"]), 17);
+        let cycle = ParserOp::WithCache(rebuilt, Arc::new(outer));
+        interp.exec_op(&cycle, &mut st);
+        assert_eq!(st.steps, 8);
+        assert!(st.depth_exhausted && !st.budget_exhausted);
+        assert_eq!(
+            st.error.expect("cycle").unexpected,
+            "left-recursive cycle in parser custom.17 at byte 0"
+        );
+        assert!(st.active_cache_keys.is_empty());
+        assert_eq!(st.parser_cache.len(), 2);
+    }
+
+    #[test]
+    fn error_merge_prefers_newer_locations_and_falls_back_only_for_messages() {
+        let mut older = InterpError::lexical(2, "unterminated string literal", Vec::new());
+        older.end_pos = Some(8);
+        older.at_token_end = true;
+        let newer = InterpError::new(9, "", vec!["identifier".to_owned()]);
+        let merged = older.merge(newer);
+        assert_eq!(
+            merged,
+            InterpError::lexical(
+                9,
+                "unterminated string literal",
+                vec!["identifier".to_owned()],
+            )
+        );
+
+        let mut last = InterpError::lexical(10, "invalid escape sequence", Vec::new());
+        last.end_pos = Some(11);
+        last.at_token_end = true;
+        let mut expected = last.clone();
+        expected.expected.push("identifier".to_owned());
+        assert_eq!(merged.merge(last), expected);
+    }
+
+    #[test]
+    fn opaque_rename_matches_fresh_syntax_and_exact_steps() {
+        let interp = crate::extensions::default_init_interpreter();
+        let view = |s: &str| SourceView::of(&SourceText::from_utf8(s.as_bytes()).unwrap());
+        let parse = |text: &SourceView| {
+            interp
+                .parse_single_command_in(text, Default::default(), DEFAULT_STEP_BUDGET, None)
+                .unwrap()
+        };
+        for (before, after) in [
+            (
+                "def four (x : Nat) : Nat := x",
+                "def five (x : Nat) : Nat := x",
+            ),
+            (
+                "@[expose] public def prev (x : Nat) : Nat := x",
+                "@[expose] public def next (x : Nat) : Nat := x",
+            ),
+        ] {
+            let old = view(before);
+            let new = view(after);
+            let command = parse(&old);
+            let replay = command
+                .replay_rename(interp, &old, &new)
+                .expect("opaque name");
+            assert_eq!(replay.materialize(), parse(&new).materialize());
+            assert_eq!(
+                replay
+                    .replay_rename(interp, &new, &old)
+                    .unwrap()
+                    .materialize(),
+                command.materialize()
+            );
+            assert_eq!(command.materialize(), parse(&old).materialize());
+        }
+    }
+
+    #[test]
+    fn opaque_rename_does_not_hide_lexer_or_parser_dependencies() {
+        let interp = crate::extensions::default_init_interpreter();
+        let view = |s: &str| SourceView::of(&SourceText::from_utf8(s.as_bytes()).unwrap());
+        let parse = |text: &SourceView| {
+            interp
+                .parse_single_command_in(text, Default::default(), DEFAULT_STEP_BUDGET, None)
+                .unwrap()
+        };
+        let old = view("def foo := 17");
+        let command = parse(&old);
+        for new in [
+            "def let := 17",
+            "def foo := 18",
+            "def bar := 18",
+            "def f.x := 17",
+            "def λx := 17",
+        ] {
+            assert!(
+                command.replay_rename(interp, &old, &view(new)).is_none(),
+                "{new}"
+            );
+        }
+        let attr = view("@[expose] def foo := 17");
+        assert!(
+            parse(&attr)
+                .replay_rename(interp, &attr, &view("@[inline] def foo := 17"))
+                .is_none()
+        );
+        let lines = view("def foo := 17\r\n");
+        assert!(
+            parse(&lines)
+                .replay_rename(interp, &lines, &view("def bar := 17\n"))
+                .is_none()
+        );
+        // Both a spelling test in a failed alternative and a raw read
+        // must survive restoration of position and stack at the join.
+        for probe in [
+            ParserOp::NonReservedSymbol {
+                sym: "bar".into(),
+                include_ident: false,
+            },
+            ParserOp::RawCh {
+                ch: 'b',
+                trailing_ws: false,
+            },
+        ] {
+            let mut st = RuntimeState::new(old.normalized(), false, DEFAULT_STEP_BUDGET);
+            st.pos = 4;
+            interp.exec_op(
+                &ParserOp::OrElse(vec![Arc::new(probe), Arc::new(ParserOp::Ident)]),
+                &mut st,
+            );
+            assert!(!st.has_error());
+            assert_ne!(st.command_reads.spelling & (1 << 4), 0);
+        }
+    }
+
+    #[test]
+    fn symbol_expectations_survive_backtracking_and_cache_replay() {
+        let interp = reference_builtin_interpreter();
+        let source = SourceText::from_utf8("α )  ".as_bytes()).expect("utf8");
+        let mut st = RuntimeState::new(&source, false, 9);
+        let parser = ParserOp::WithCache(
+            Name::from_components(["symbols"]),
+            Arc::new(ParserOp::OrElse(vec![
+                Arc::new(ParserOp::Symbol("λ'".into())),
+                Arc::new(ParserOp::UnicodeSymbol {
+                    sym: "→".into(),
+                    ascii_sym: "->".into(),
+                }),
+                Arc::new(ParserOp::NonReservedSymbol {
+                    sym: "λ'".into(),
+                    include_ident: false,
+                }),
+                Arc::new(ParserOp::Ident),
+            ])),
+        );
+        let mut expected = InterpError::new(
+            3,
+            "unexpected token ')'",
+            vec![
+                "'λ''".into(),
+                "'→', '->'".into(),
+                "'λ''".into(),
+                "identifier".into(),
+            ],
+        );
+        expected.unexpected_tk = Some((3, 4));
+        for steps in [6, 7] {
+            st.restore(0, 3);
+            interp.exec_op(&parser, &mut st);
+            assert_eq!((st.steps, st.pos, st.stack_size()), (steps, 3, 1));
+            assert_eq!(st.error.as_ref(), Some(&expected));
+            assert!(matches!(
+                st.back().map(Deref::deref),
+                Some(VmSyntax::Missing)
+            ));
+        }
+
+        // The cached token still matches, unless the forbidden set changed.
+        assert!(st.token_cache.is_some());
+        let close = ParserOp::Symbol(")".into());
+        st.restore(0, 3);
+        interp.exec_op(&close, &mut st);
+        assert_eq!((st.steps, st.pos, st.stack_size()), (8, 6, 1));
+        assert!(!st.has_error());
+        assert!(matches!(
+            st.back().map(Deref::deref),
+            Some(VmSyntax::Atom { val, .. }) if val == ")"
+        ));
+        st.restore(0, 3);
+        st.ctx.forbidden_tks.push(")".into());
+        interp.exec_op(&close, &mut st);
+        assert_eq!((st.steps, st.pos, st.stack_size()), (9, 3, 1));
+        assert_eq!(
+            st.error,
+            Some(InterpError::new(3, "", vec!["forbidden token".into()]))
+        );
+        assert!(!st.is_exhausted());
+    }
+
+    #[test]
+    fn symbol_expectations_distinguish_eoi_lexing_and_trivia_failures() {
+        let interp = reference_builtin_interpreter();
+        let symbol = ParserOp::Symbol("→".into());
+        for (input, expected, missing) in [
+            (
+                "",
+                InterpError::new(0, "unexpected end of input", vec!["'→'".into()]),
+                true,
+            ),
+            (
+                "\"",
+                InterpError::lexical(0, "unterminated string literal", vec!["'→'".into()]),
+                true,
+            ),
+            (
+                ") /-",
+                InterpError::lexical(2, "unterminated comment", vec![]),
+                false,
+            ),
+        ] {
+            let source = SourceText::from_utf8(input.as_bytes()).expect("utf8");
+            let mut st = RuntimeState::new(&source, false, 1);
+            interp.exec_op(&symbol, &mut st);
+            assert_eq!((st.steps, st.pos), (1, expected.pos));
+            assert_eq!(st.error, Some(expected), "{input:?}");
+            assert!(st.token_cache.is_none() && !st.is_exhausted());
+            assert_eq!(st.stack_size(), usize::from(missing));
+            if missing {
+                assert!(matches!(
+                    st.back().map(Deref::deref),
+                    Some(VmSyntax::Missing)
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn or_else_keeps_duplicate_expectations_and_reports_the_last_token_range() {
+        let interp = reference_builtin_interpreter();
+        let source = SourceText::from_utf8("α".as_bytes()).expect("utf8");
+        let mut st = RuntimeState::new(&source, false, 4);
+        let parser = ParserOp::OrElse(vec![
+            Arc::new(ParserOp::Eoi),
+            Arc::new(ParserOp::Eoi),
+            Arc::new(ParserOp::NumLit),
+        ]);
+        interp.exec_op(&parser, &mut st);
+        assert_eq!((st.steps, st.pos, st.stack_size()), (4, 0, 1));
+        assert!(!st.is_exhausted());
+        let error = st.error.take().expect("all alternatives failed");
+        assert_eq!(error.unexpected_tk, Some((0, 2)));
+        let mut expected = InterpError::new(
+            0,
+            "unexpected identifier",
+            vec![
+                "expected end of file".to_owned(),
+                "expected end of file".to_owned(),
+                "numeral".to_owned(),
+            ],
+        );
+        expected.end_pos = Some(2);
+        assert_eq!(st.reported(error), expected);
+    }
+
+    #[test]
+    fn longest_match_merges_only_distinct_tied_errors_and_keeps_exhaustion() {
+        let mut interp = reference_builtin_interpreter().clone();
+        let first = interp.defs.len();
+        for op in [ParserOp::NumLit, ParserOp::Eoi, ParserOp::StrLit] {
+            interp.defs.push(CompiledParser {
+                op: Arc::new(op),
+                first_tokens: FirstTokens::Unknown,
+            });
+        }
+        // Two identical failures, a tie with no token range, then a lower priority.
+        let candidates = [(first, 2), (first, 2), (first + 1, 2), (first + 2, 1)];
+        let source = SourceText::from_utf8(b"x").expect("utf8");
+        let mut st = RuntimeState::new(&source, false, 4);
+        interp.exec_longest_match_vm(None, &candidates, &mut st);
+        assert_eq!((st.steps, st.pos, st.stack_size()), (4, 0, 1));
+        assert!(!st.is_exhausted());
+        assert_eq!(
+            st.error,
+            Some(InterpError::new(
+                0,
+                "unexpected identifier",
+                vec!["numeral".to_owned(), "expected end of file".to_owned()],
+            ))
+        );
+
+        let mut limited = RuntimeState::new(&source, false, 2);
+        interp.exec_longest_match_vm(None, &candidates, &mut limited);
+        assert_eq!(limited.steps, 2);
+        assert!(limited.budget_exhausted && !limited.depth_exhausted);
+        assert_eq!(limited.error, limited.resource_error());
     }
 
     #[test]

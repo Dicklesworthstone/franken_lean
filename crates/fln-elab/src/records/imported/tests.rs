@@ -256,6 +256,35 @@ fn wrong_field_projection_parent_and_binder_metadata_refuse_atomically() {
 }
 
 #[test]
+fn generated_defaults_require_checked_owners_and_bounded_canonical_rows() {
+    let env = base();
+    let row = &rows()[0];
+    let helper = n("Parent.value._default");
+    let encoded = encode(row, std::slice::from_ref(&helper)).unwrap();
+    let read = |payload| {
+        let checked = env
+            .register_extension(descriptor())
+            .unwrap()
+            .push_extension_entry(&extension_name(), payload)
+            .unwrap();
+        ImportedStructures::read(&checked)
+    };
+    // The record and projection exist, but no helper has been admitted.
+    assert_eq!(read(encoded.clone()), Err(RecordError::InvalidTelescope));
+    let foreign = encode(row, &[n("Child.extra._default")]).unwrap();
+    assert_eq!(read(foreign), Err(RecordError::InvalidName));
+    let mut cells = row.fields.len();
+    assert_eq!(
+        decode(&mut encoded.as_slice(), &mut cells),
+        Err(RecordError::ResourceLimit)
+    );
+    let mut empty = encode(row, &[]).unwrap();
+    empty[..MAGIC.len()].copy_from_slice(WITH_DEFAULTS);
+    empty.extend(0u32.to_le_bytes());
+    assert_eq!(read(empty), Err(RecordError::InvalidTelescope));
+}
+
+#[test]
 fn malformed_journals_counts_and_foreign_descriptors_remain_refusals() {
     let env = base();
     let before = env.logical_root(&KVMap::new());
@@ -274,7 +303,7 @@ fn malformed_journals_counts_and_foreign_descriptors_remain_refusals() {
     foreign.provenance = PayloadProvenance::Opaque;
     assert!(ImportedStructures::read(&env.register_extension(foreign).unwrap()).is_err());
     let mut duplicate = env.register_extension(descriptor()).unwrap();
-    let payload = encode(&rows()[0]).unwrap();
+    let payload = encode(&rows()[0], &[]).unwrap();
     for _ in 0..2 {
         duplicate = duplicate
             .push_extension_entry(&extension_name(), payload.clone())
@@ -286,7 +315,7 @@ fn malformed_journals_counts_and_foreign_descriptors_remain_refusals() {
     );
     let mut remaining = 0;
     assert_eq!(
-        validate(&env, &rows()[0], &mut remaining),
+        validate(&env, &rows()[0], &[], &mut remaining),
         Err(RecordError::ResourceLimit)
     );
     assert_eq!(env.logical_root(&KVMap::new()), before);

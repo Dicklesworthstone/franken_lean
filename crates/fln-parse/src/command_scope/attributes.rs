@@ -1044,6 +1044,7 @@ pub(super) fn parse_executable(
                         | "unbox"
                         | "never_extract"
                         | "pp_using_anonymous_constructor"
+                        | "pp_nodot"
                         | "coe"
                         | "coe_decl"
                         | "match_pattern"

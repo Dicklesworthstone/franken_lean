@@ -63,6 +63,7 @@ pub(super) fn is_notation(syntax: &Syntax) -> bool {
             || RANGE_KINDS.iter().any(|form| kind == &range_kind(form))
             || kind == &Name::from_components(["term[_]"])
             || kind == &Name::from_components(["term#[_,]"])
+            || kind == &Name::from_components(["Vector", "term#v[_,]"])
             || kind == &Name::from_components(["term{_:_//_}"])
             || kind == &Name::from_components(["term_::_"])
             || kind == &parser_kind(&["Term", "tuple"])
@@ -78,68 +79,23 @@ fn root_ident(components: &[&str]) -> Syntax {
     }
 }
 
-/// `by first | done | assumption | omega`: the pin's `get_elem_tactic` (`Init/Tactics.lean`)
-/// tries `done`, `assumption`, then `get_elem_tactic_extensible`, whose `macro_rules` include
-/// `omega` (vendored `Init/Tactics.lean:2573`; also `simp +arith; done`, `trivial`, the `Fin`
-/// and range rules). Only `omega` of
-/// those runs here, so an index proved here is proved at the pin; one it does not prove is
-/// refused.
+/// `by get_elem_tactic`, the proof `x[i]` leaves out.
 fn get_elem_tactic() -> Syntax {
-    // `"omega" optConfig`, with no configuration.
-    let omega = || {
-        Syntax::node(
-            Name::from_components(["group"]),
-            vec![
-                atom("|"),
-                Syntax::node(
-                    parser_kind(&["Tactic", "tacticSeq"]),
-                    vec![Syntax::node(
-                        parser_kind(&["Tactic", "tacticSeq1Indented"]),
-                        vec![null(vec![Syntax::node(
-                            parser_kind(&["Tactic", "omega"]),
-                            vec![atom("omega"), null(Vec::new())],
-                        )])],
-                    )],
-                ),
-            ],
-        )
-    };
-    let sequence = |tactic: Syntax| {
-        Syntax::node(
-            parser_kind(&["Tactic", "tacticSeq"]),
-            vec![Syntax::node(
-                parser_kind(&["Tactic", "tacticSeq1Indented"]),
-                vec![null(vec![tactic])],
-            )],
-        )
-    };
-    let alternative = |name: &str| {
-        Syntax::node(
-            Name::from_components(["group"]),
-            vec![
-                atom("|"),
-                sequence(Syntax::node(
-                    parser_kind(&["Tactic", name]),
-                    vec![atom(name)],
-                )),
-            ],
-        )
-    };
+    let tactic = Syntax::node(
+        Name::from_components(["tacticGet_elem_tactic"]),
+        vec![atom("get_elem_tactic")],
+    );
     Syntax::node(
         parser_kind(&["Term", "byTactic"]),
         vec![
             atom("by"),
-            sequence(Syntax::node(
-                parser_kind(&["Tactic", "first"]),
-                vec![
-                    atom("first"),
-                    null(vec![
-                        alternative("done"),
-                        alternative("assumption"),
-                        omega(),
-                    ]),
-                ],
-            )),
+            Syntax::node(
+                parser_kind(&["Tactic", "tacticSeq"]),
+                vec![Syntax::node(
+                    parser_kind(&["Tactic", "tacticSeq1Indented"]),
+                    vec![null(vec![tactic])],
+                )],
+            ),
         ],
     )
 }
@@ -445,8 +401,10 @@ impl Context {
                 preresolved: Vec::new(),
             });
         }
-        // `#[a, b]` is `List.toArray [a, b]` (`Init/Data/Array/Basic.lean`); not a pattern here.
-        let array = kind == &Name::from_components(["term#[_,]"]);
+        // `#[a, b]` is `List.toArray [a, b]` (`Init/Data/Array/Basic.lean`) and `#v[a, b]` is
+        // `Vector.mk (n := 2) #[a, b] rfl` (`Init/Data/Vector/Basic.lean`); not patterns here.
+        let vector = kind == &Name::from_components(["Vector", "term#v[_,]"]);
+        let array = vector || kind == &Name::from_components(["term#[_,]"]);
         if array && pattern {
             return Err(failure(SourceInferenceError::Scope));
         }
@@ -455,7 +413,11 @@ impl Context {
         if literal {
             expect_atom(
                 &args[0],
-                if array { "#[" } else { "[" },
+                match (vector, array) {
+                    (true, _) => "#v[",
+                    (false, true) => "#[",
+                    (false, false) => "[",
+                },
                 "list literal opener",
             )?;
             expect_atom(&args[2], "]", "list literal closer")?;
@@ -472,6 +434,7 @@ impl Context {
             let Syntax::Node { args: elements, .. } = &mut sequence else {
                 return Err(failure(SourceInferenceError::Scope));
             };
+            let count = elements.len().div_ceil(2);
             let mut tail = nil(pattern);
             // Element positions stay even, also with a trailing comma. Reverse
             // folding preserves source order without host-language recursion.
@@ -481,15 +444,33 @@ impl Context {
                     tail = cons(element, tail);
                 }
             }
+            // The macros' quoted names are resolved where they are defined.
             if array {
-                let to_array = Syntax::Ident {
-                    info: SourceInfo::None,
-                    raw_val: ByteSpan::default().into(),
-                    // The macro's quoted `List.toArray` is resolved where it is defined.
-                    val: Name::from_components(["_root_", "List", "toArray"]),
-                    preresolved: Vec::new(),
-                };
-                return Ok(application(to_array, vec![tail]));
+                tail = application(root_ident(&["List", "toArray"]), vec![tail]);
+            }
+            if vector {
+                let size = Syntax::node(
+                    parser_kind(&["Term", "namedArgument"]),
+                    vec![
+                        atom("("),
+                        Syntax::Ident {
+                            info: SourceInfo::None,
+                            raw_val: ByteSpan::default().into(),
+                            val: Name::from_components(["n"]),
+                            preresolved: Vec::new(),
+                        },
+                        atom(":="),
+                        Syntax::node(
+                            Name::from_components(["num"]),
+                            vec![atom(&count.to_string())],
+                        ),
+                        atom(")"),
+                    ],
+                );
+                tail = application(
+                    root_ident(&["Vector", "mk"]),
+                    vec![size, tail, root_ident(&["rfl"])],
+                );
             }
             Ok(tail)
         } else {

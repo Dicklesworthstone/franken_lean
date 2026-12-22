@@ -180,6 +180,13 @@ struct Expansion {
     value: Expr,
     subgoals: Vec<MVarId>,
 }
+
+struct PreparedFrameTarget {
+    goal: MVarId,
+    class: Name,
+    binders: Vec<LocalDecl>,
+    prepared: parameters::PreparedTarget,
+}
 #[derive(Clone)]
 struct Frame {
     goal: MVarId,
@@ -188,7 +195,10 @@ struct Frame {
     key: Expr,
     input_mvars: Vec<MVarId>,
     binders: Vec<LocalDecl>,
-    base: Context,
+    // Moving a frame through the search stack, history and retry paths
+    // must not copy an entire elaboration context onto the native stack.
+    // Pending instance synthesis can re-enter search during unification.
+    base: Box<Context>,
     candidates: Vec<Candidate>,
     cursor: usize,
     chosen: Option<Expansion>,
@@ -390,18 +400,97 @@ impl Context {
         type_: &Expr,
         registry: &InstanceRegistry,
     ) -> Result<Option<Name>, NatDefinitionElabError> {
-        let mut target = self.instance_type(type_)?;
+        fn can_unfold_at_abbrev(
+            env: &Environment,
+            name: &Name,
+            def: &fln_env::constants::DefinitionVal,
+            has_args: bool,
+        ) -> Result<bool, NatDefinitionElabError> {
+            if def.safety != DefinitionSafety::Safe {
+                return Ok(false);
+            }
+            if has_args && crate::source::matcher::journal::matcher_shaped(name) {
+                return Ok(true);
+            }
+            UnificationTransparency::Abbreviations
+                .can_unfold(env, name, def.hints)
+                .map_err(|problem| {
+                    failure(SourceInferenceError::Unification(Box::new(
+                        UnificationError::Reducibility(problem),
+                    )))
+                })
+        }
+        // Fast O(1) syntactic classification before spawning an `Engine::whnf`
+        // call: `instance_type` uses `Abbreviations` transparency with
+        // `zeta_delta = false`, so `Sort`/`Lit`/`BVar`/`FVar`/`Lam` (unapplied),
+        // rigid inductives/axioms/ctors, and semireducible/opaque/irreducible
+        // definitions (e.g. `LE.le`, `LT.lt`, `Dvd.dvd`, `Int`, `Eq`, `And`)
+        // are already in WHNF and cannot unfold to a class or a `ForallE`.
+        let mut unwrapped = type_;
+        while let ExprNode::MData { expr, .. } = unwrapped.node() {
+            unwrapped = expr;
+        }
+        let mut target = match unwrapped.node() {
+            ExprNode::ForallE { .. } => unwrapped.clone(),
+            ExprNode::Sort { .. }
+            | ExprNode::Lit { .. }
+            | ExprNode::BVar { .. }
+            | ExprNode::Lam { .. }
+            | ExprNode::FVar { .. } => return Ok(None),
+            ExprNode::Const { .. } | ExprNode::App { .. } => {
+                let mut outer = unwrapped;
+                let mut has_args = false;
+                loop {
+                    match outer.node() {
+                        ExprNode::App { f, .. } => {
+                            has_args = true;
+                            outer = f;
+                        }
+                        ExprNode::MData { expr, .. } => outer = expr,
+                        _ => break,
+                    }
+                }
+                match outer.node() {
+                    ExprNode::Const { name, .. } => {
+                        if registry.is_class(name) {
+                            return Ok(Some(name.clone()));
+                        }
+                        match self.txn.env.find(name) {
+                            Some(ConstantInfo::Defn(def)) => {
+                                if !can_unfold_at_abbrev(&self.txn.env, name, def, has_args)? {
+                                    return Ok(None);
+                                }
+                                self.instance_type(type_)?
+                            }
+                            Some(ConstantInfo::Rec(_) | ConstantInfo::Quot(_)) => {
+                                self.instance_type(type_)?
+                            }
+                            _ => return Ok(None),
+                        }
+                    }
+                    ExprNode::Sort { .. }
+                    | ExprNode::Lit { .. }
+                    | ExprNode::BVar { .. }
+                    | ExprNode::FVar { .. } => return Ok(None),
+                    _ => self.instance_type(type_)?,
+                }
+            }
+            _ => self.instance_type(type_)?,
+        };
         // `isClassQuick?` can inspect a syntactic class head beneath binders
         // without allocating locals. Most ordinary function types are ruled
         // out here too. Reduce only the uncertain telescope below.
         let mut head = &target;
+        let mut has_args = false;
         loop {
             self.tick()?;
             match head.node() {
                 ExprNode::ForallE { body, .. } | ExprNode::MData { expr: body, .. } => {
+                    has_args = false;
                     head = body;
                 }
                 ExprNode::App { f, .. } => {
+                    has_args = true;
                     head = f;
                     while let ExprNode::App { f, .. } = head.node() {
                         self.tick()?;
@@ -420,8 +509,10 @@ impl Context {
                     if registry.is_class(name) {
                         return Ok(Some(name.clone()));
                     }
-                    if !matches!(self.txn.env.find(name), Some(ConstantInfo::Defn(_))) {
-                        return Ok(None);
+                    match self.txn.env.find(name) {
+                        Some(ConstantInfo::Defn(def))
+                            if can_unfold_at_abbrev(&self.txn.env, name, def, has_args)? => {}
+                        _ => return Ok(None),
                     }
                     break;
                 }
@@ -1025,7 +1116,14 @@ impl Context {
             .map_err(registry_error)?;
         loop {
             let before = self.txn.mvars.assignments().len();
-            let goals: Vec<MVarId> = self.instance_goals.get(start..).unwrap_or(&[]).to_vec();
+            let goals: Vec<MVarId> = self
+                .instance_goals
+                .get(start..)
+                .unwrap_or(&[])
+                .iter()
+                .filter(|id| !self.txn.mvars.is_assigned(id))
+                .cloned()
+                .collect();
             for id in goals {
                 self.tick()?;
                 if self.txn.mvars.is_assigned(&id) {
@@ -1053,8 +1151,13 @@ impl Context {
                             self.settle_bound_metavars()?;
                         }
                     }
-                    Ok(SearchResult::Stuck) => {}
+                    Ok(SearchResult::Stuck) => {
+                        self.txn.adopt_checked_locals(&trial.txn);
+                        self.synth_instance_cache = trial.synth_instance_cache;
+                    }
                     Ok(SearchResult::Failed) => {
+                        self.txn.adopt_checked_locals(&trial.txn);
+                        self.synth_instance_cache = trial.synth_instance_cache;
                         if !scoped {
                             self.failed_instance_search(&id)?;
                         }
@@ -1123,6 +1226,13 @@ impl Context {
     /// after ordinary synthesis, while postponing unrelated instance goals.
     pub(super) fn resolve_instances_with_defaults(&mut self) -> Result<(), NatDefinitionElabError> {
         self.resolve_instances(false)?;
+        if self
+            .instance_goals
+            .iter()
+            .all(|id| self.txn.mvars.is_assigned(id))
+        {
+            return Ok(());
+        }
         let registry = self
             .registry_cache
             .read_with_scopes(&self.txn.env, &self.source_scope.instance_scopes)
@@ -1142,6 +1252,13 @@ impl Context {
     /// pending numeral, so defaulting all goals before resuming is too early.
     /// The caller first reaches ordinary synthesis's fixed point.
     pub(super) fn resolve_next_default_instance(&mut self) -> Result<bool, NatDefinitionElabError> {
+        if self
+            .instance_goals
+            .iter()
+            .all(|id| self.txn.mvars.is_assigned(id))
+        {
+            return Ok(false);
+        }
         let registry = self
             .registry_cache
             .read_with_scopes(&self.txn.env, &self.source_scope.instance_scopes)
@@ -1156,17 +1273,29 @@ impl Context {
         &mut self,
         registry: &InstanceRegistry,
     ) -> Result<bool, NatDefinitionElabError> {
-        let defaults = crate::instances::defaults::read(&self.txn.env).map_err(registry_error)?;
+        let unassigned: Vec<MVarId> = self
+            .instance_goals
+            .iter()
+            .filter(|id| !self.txn.mvars.is_assigned(id))
+            .cloned()
+            .collect();
+        if unassigned.is_empty() {
+            return Ok(false);
+        }
+        let defaults = self
+            .registry_cache
+            .read_defaults(&self.txn.env)
+            .map_err(registry_error)?;
         for priority in default_priorities(&defaults) {
-            for id in self.instance_goals.clone() {
+            for id in &unassigned {
                 self.tick()?;
-                if self.txn.mvars.is_assigned(&id) {
+                if self.txn.mvars.is_assigned(id) {
                     continue;
                 }
-                let Some(class) = self.goal_class(&id)? else {
+                let Some(class) = self.goal_class(id)? else {
                     continue;
                 };
-                if self.default_at_priority(&id, &class, priority, registry, &defaults, 0)? {
+                if self.default_at_priority(id, &class, priority, registry, &defaults, 0)? {
                     return Ok(true);
                 }
             }
@@ -1235,6 +1364,7 @@ impl Context {
         let result = trial.search_instance_mode(id.clone(), registry, Some(declaration));
         self.txn.budget.heartbeats_consumed = trial.txn.budget.heartbeats_consumed;
         if result? != SearchResult::Solved {
+            self.synth_instance_cache = trial.synth_instance_cache;
             return Ok(false);
         }
         trial.txn.lctx = saved;
@@ -1254,6 +1384,8 @@ impl Context {
         };
         if settled {
             *self = trial;
+        } else {
+            self.synth_instance_cache = trial.synth_instance_cache;
         }
         Ok(settled)
     }
@@ -1289,6 +1421,7 @@ impl Context {
                         trial.equations.extend(suspended);
                         *self = trial;
                     } else {
+                        self.synth_instance_cache = trial.synth_instance_cache;
                         blocked.push(goal);
                     }
                 }
@@ -1331,14 +1464,13 @@ impl Context {
 
     /// Build a speculative frame. Unknown ordinary inputs block this goal;
     /// unknown output and semi-output parameters do not.
-    fn instance_frame(
+    fn prepare_instance_frame(
         &mut self,
         goal: MVarId,
         registry: &InstanceRegistry,
-        ambient: &LocalContext,
         default: Option<&Name>,
         erase_known_outputs: bool,
-    ) -> Result<Option<Frame>, NatDefinitionElabError> {
+    ) -> Result<Option<PreparedFrameTarget>, NatDefinitionElabError> {
         let decl = self
             .txn
             .mvars
@@ -1392,6 +1524,27 @@ impl Context {
             };
             prepared
         };
+        Ok(Some(PreparedFrameTarget {
+            goal,
+            class,
+            binders,
+            prepared,
+        }))
+    }
+
+    fn finish_instance_frame(
+        &mut self,
+        ready: PreparedFrameTarget,
+        registry: &InstanceRegistry,
+        ambient: &LocalContext,
+        default: Option<&Name>,
+    ) -> Result<Frame, NatDefinitionElabError> {
+        let PreparedFrameTarget {
+            goal,
+            class,
+            binders,
+            prepared,
+        } = ready;
         let mut candidates = Vec::new();
         // Lean tries the newest local instance before global registrations.
         let locals = self.txn.lctx.clone();
@@ -1443,7 +1596,7 @@ impl Context {
         // can rule out its first answer and require an alternative universe;
         // only fully ground queries may discard their remaining choices.
         let resumable = prepared.expected.has_expr_mvar() || prepared.expected.has_level_mvar();
-        Ok(Some(Frame {
+        Ok(Frame {
             default_application: default.is_some(),
             resumable,
             replay_first: false,
@@ -1454,14 +1607,32 @@ impl Context {
             key: prepared.key,
             input_mvars: prepared.input_mvars,
             binders,
-            base: self.clone(),
+            base: Box::new(self.clone()),
             candidates,
             cursor: 0,
             chosen: None,
             children: Vec::new(),
             size: 0,
             parent_size: 0,
-        }))
+        })
+    }
+
+    fn instance_frame(
+        &mut self,
+        goal: MVarId,
+        registry: &InstanceRegistry,
+        ambient: &LocalContext,
+        default: Option<&Name>,
+        erase_known_outputs: bool,
+    ) -> Result<Option<Frame>, NatDefinitionElabError> {
+        let Some(ready) =
+            self.prepare_instance_frame(goal, registry, default, erase_known_outputs)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(self.finish_instance_frame(
+            ready, registry, ambient, default,
+        )?))
     }
 
     fn expand_instance(
@@ -1644,7 +1815,7 @@ impl Context {
             frame.chosen = None;
             frame.size = 0;
             let spent = self.txn.budget.heartbeats_consumed;
-            *self = frame.base.clone();
+            self.clone_from(&frame.base);
             self.txn.budget.heartbeats_consumed = spent;
             return Ok(());
         }
@@ -1862,6 +2033,21 @@ impl Context {
                         self.assign_instance_answer(&frames[0], value)?;
                         return Ok(SearchResult::Solved);
                     }
+                    // `SizeOf (List ?α)` from `[SizeOf α]` waits for `?α`. A lower-priority
+                    // instance would answer it wrongly: `instSizeOfDefault` fits every type.
+                    if let Some(unknowns) = (!caller_input_mvars.is_empty())
+                        .then(|| self.caller_inputs_preserved(&caller_input_mvars))
+                        .flatten()
+                    {
+                        let subgoals = expansion.subgoals.clone();
+                        for id in &subgoals {
+                            if !self.txn.mvars.is_assigned(id)
+                                && self.instance_goal_waits_for(id, &unknowns, registry)?
+                            {
+                                return Ok(SearchResult::Stuck);
+                            }
+                        }
+                    }
                     self.retry_instance_choice(&mut frames, &mut history)?;
                     continue;
                 }
@@ -2011,7 +2197,7 @@ impl Context {
                 return Err(failure(SourceInferenceError::ResourceLimit));
             }
             let spent = self.txn.budget.heartbeats_consumed;
-            *self = frame.base.clone();
+            self.clone_from(&frame.base);
             self.txn.budget.heartbeats_consumed = spent;
             match self.expand_instance(
                 &candidate,
@@ -2019,14 +2205,18 @@ impl Context {
                 frame.default_application,
                 registry,
             ) {
+                // The candidate fits only by fixing one of the caller's unknowns. The pin
+                // searches with `isDefEqStuckEx` (`synthInstanceConfig`, Lean/Meta/
+                // SynthInstance.lean) and the caller's holes read-only, so this comparison
+                // throws there: the whole search stops and is retried once the caller
+                // knows more. Trying the next candidate instead can also run forever, as
+                // `Decidable ?p` from `Decidable (¬ ?p)` does.
                 Ok(Some(_expansion))
                     if !frame.default_application
                         && !caller_input_mvars.is_empty()
                         && self.caller_inputs_preserved(&caller_input_mvars).is_none() =>
                 {
-                    let spent = self.txn.budget.heartbeats_consumed;
-                    *self = frame.base.clone();
-                    self.txn.budget.heartbeats_consumed = spent;
+                    return Ok(SearchResult::Stuck);
                 }
                 Ok(expansion) => frame.chosen = expansion,
                 Err(error) if nonmatch(&error) => {}

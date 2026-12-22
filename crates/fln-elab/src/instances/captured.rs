@@ -67,21 +67,31 @@ pub(super) fn validate_with_budget(
         return Ok(());
     };
     spend(remaining)?;
-    let class_info = env.find(class).ok_or(InstanceRegistryError::Malformed)?;
-    let mut class_type = &class_info.constant_val().type_;
-    let mut arity = 0u32;
-    loop {
-        spend(remaining)?;
-        match class_type.node() {
-            ExprNode::ForallE { body, .. } => {
-                arity = arity.checked_add(1).ok_or(InstanceRegistryError::Limit)?;
-                class_type = body;
+    let saved_remaining = *remaining;
+    let arity = match env.base_class_forall_sort_arity(class, remaining) {
+        Some(Ok(Some(arity))) => arity,
+        Some(Ok(None)) => return Err(InstanceRegistryError::Malformed),
+        Some(Err(())) => return Err(InstanceRegistryError::Limit),
+        None => {
+            *remaining = saved_remaining;
+            let class_info = env.find(class).ok_or(InstanceRegistryError::Malformed)?;
+            let mut class_type = &class_info.constant_val().type_;
+            let mut arity = 0u32;
+            loop {
+                spend(remaining)?;
+                match class_type.node() {
+                    ExprNode::ForallE { body, .. } => {
+                        arity = arity.checked_add(1).ok_or(InstanceRegistryError::Limit)?;
+                        class_type = body;
+                    }
+                    ExprNode::MData { expr, .. } => class_type = expr,
+                    ExprNode::Sort { .. } => break,
+                    _ => return Err(InstanceRegistryError::Malformed),
+                }
             }
-            ExprNode::MData { expr, .. } => class_type = expr,
-            ExprNode::Sort { .. } => break,
-            _ => return Err(InstanceRegistryError::Malformed),
+            arity
         }
-    }
+    };
     if !matches!(model.keys.first(), Some(discr_tree::Key::Const(name, count))
         if name == class && *count == arity)
     {
@@ -108,11 +118,24 @@ pub(super) fn validate_with_budget(
     if pending != 0 {
         return Err(InstanceRegistryError::Malformed);
     }
-    let info = env
-        .find(declaration)
-        .ok_or(InstanceRegistryError::Malformed)?;
-    let (binders, observed_class) =
-        metered_instance_telescope(env, &info.constant_val().type_, remaining)?;
+    let saved_decl_remaining = *remaining;
+    let (binders, observed_class) = match env.base_instance_type_head(declaration, remaining) {
+        Some(fln_env::base_layer::BaseInstanceTypeHead::HeadConst(binders, head_name))
+            if env.is_safe_abbrev_defn(&head_name) == Some(false) =>
+        {
+            (binders, head_name)
+        }
+        Some(fln_env::base_layer::BaseInstanceTypeHead::BudgetExhausted) => {
+            return Err(InstanceRegistryError::Limit);
+        }
+        _ => {
+            *remaining = saved_decl_remaining;
+            let info = env
+                .find(declaration)
+                .ok_or(InstanceRegistryError::Malformed)?;
+            metered_instance_telescope(env, &info.constant_val().type_, remaining)?
+        }
+    };
     let mut expected = BTreeSet::new();
     for (index, binder) in binders.iter().enumerate() {
         spend(remaining)?;

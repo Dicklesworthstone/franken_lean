@@ -211,12 +211,28 @@ fn telescope_aliases_are_normalized_and_later_opacity_is_unsupported() {
     let type_ = cache.declared_type(&env, &n("aliasElim")).unwrap().unwrap();
     assert!(matches!(type_.node(), ExprNode::ForallE { .. }));
     assert_eq!(type_, eliminator(false));
+    // Membership itself must be revalidated, even before a caller asks
+    // for the normalized type. The tag journal is unchanged in both cases.
+    let smart = axiom(&env, "Header._sunfold", Expr::sort(Level::one()));
+    assert_eq!(
+        read_arc(&smart, TagKind::ElabAsElim),
+        Err(EliminatorTagError::UnsupportedEliminator(n("aliasElim")))
+    );
+    assert!(
+        read_arc(&env, TagKind::ElabAsElim)
+            .unwrap()
+            .contains(&n("aliasElim"))
+    );
     let opaque = crate::reducibility::register(
         &env,
         &n("Header"),
         crate::reducibility::Reducibility::Irreducible,
     )
     .unwrap();
+    assert_eq!(
+        read_arc(&opaque, TagKind::ElabAsElim),
+        Err(EliminatorTagError::UnsupportedEliminator(n("aliasElim")))
+    );
     assert_eq!(
         cache.declared_type(&opaque, &n("aliasElim")),
         Err(EliminatorTagError::UnsupportedEliminator(n("aliasElim")))

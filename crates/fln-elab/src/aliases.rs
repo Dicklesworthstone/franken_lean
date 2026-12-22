@@ -10,7 +10,7 @@ use fln_env::environment::Environment;
 use fln_env::extensions::{
     CheckpointSemantics, ExtensionDescriptor, MergeSemantics, PayloadProvenance,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub mod export;
 
@@ -115,8 +115,56 @@ impl AliasTable {
     /// The table the journal records. A row naming a declaration the
     /// environment does not hold is refused, never kept as a dangling alias.
     pub fn read(env: &Environment) -> Result<Self, AliasError> {
+        Self::read_arc(env).map(|table| (*table).clone())
+    }
+
+    pub fn read_arc(env: &Environment) -> Result<std::sync::Arc<Self>, AliasError> {
+        struct CachedAliases {
+            base_env: Environment,
+            last_env: Environment,
+            hidden_names: BTreeSet<Name>,
+            table: std::sync::Arc<AliasTable>,
+        }
+        thread_local! {
+            static SHARED_ALIASES: std::cell::RefCell<Option<CachedAliases>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        let ext_name = extension_name();
+        let exts = [&ext_name];
+        if let Some(hit) = SHARED_ALIASES.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let entry = borrow.as_mut()?;
+            if entry.last_env.has_same_snapshot(env) {
+                return Some(std::sync::Arc::clone(&entry.table));
+            }
+            if (env.preserves_extensions_from(&entry.last_env, &exts)
+                && env.hidden_names_still_absent(&entry.last_env, &entry.hidden_names))
+                || (env.preserves_extensions_from(&entry.base_env, &exts)
+                    && env.hidden_names_still_absent(&entry.base_env, &entry.hidden_names))
+            {
+                entry.last_env = env.clone();
+                return Some(std::sync::Arc::clone(&entry.table));
+            }
+            None
+        }) {
+            return Ok(hit);
+        }
+        let (raw, hidden_names) = Self::read_with_hidden_names(env)?;
+        let table = std::sync::Arc::new(raw);
+        SHARED_ALIASES.with(|cell| {
+            *cell.borrow_mut() = Some(CachedAliases {
+                base_env: env.clone(),
+                last_env: env.clone(),
+                hidden_names,
+                table: std::sync::Arc::clone(&table),
+            });
+        });
+        Ok(table)
+    }
+
+    fn read_with_hidden_names(env: &Environment) -> Result<(Self, BTreeSet<Name>), AliasError> {
         let Some(extension) = env.extension(&extension_name()) else {
-            return Ok(Self::default());
+            return Ok((Self::default(), BTreeSet::new()));
         };
         if extension.descriptor != descriptor() {
             return Err(AliasError::Malformed);
@@ -125,6 +173,7 @@ impl AliasTable {
             return Err(AliasError::Limit);
         }
         let mut table = Self::default();
+        let mut hidden_names = BTreeSet::new();
         for (entry, validation) in env.metadata_validation_entries(&extension_name()) {
             if entry.payload.len() > MAX_ENTRY_BYTES {
                 return Err(AliasError::Limit);
@@ -143,6 +192,7 @@ impl AliasTable {
                 return Err(AliasError::UnknownDeclaration(declaration));
             }
             if !env.contains(&declaration) {
+                hidden_names.insert(declaration);
                 continue;
             }
             let targets = table.targets.entry(alias).or_default();
@@ -150,7 +200,7 @@ impl AliasTable {
                 targets.push(declaration);
             }
         }
-        Ok(table)
+        Ok((table, hidden_names))
     }
 
     /// The declarations `alias` names, in journal order; empty if none.
@@ -185,7 +235,7 @@ impl AliasCache {
         {
             return Ok(std::sync::Arc::clone(table));
         }
-        let table = std::sync::Arc::new(AliasTable::read(env)?);
+        let table = AliasTable::read_arc(env)?;
         *self.last.borrow_mut() = Some((env.clone(), std::sync::Arc::clone(&table)));
         Ok(table)
     }

@@ -191,6 +191,12 @@ pub const ROWS: &[Row] = &[
         Honored,
     ),
     row(
+        "backward.isDefEq.respectTransparency",
+        Bool(true),
+        "Lean/Meta/ExprDefEq.lean:47",
+        Honored,
+    ),
+    row(
         "backward.isDefEq.respectTransparency.types",
         Bool(true),
         "Lean/Meta/ExprDefEq.lean:57",
@@ -406,6 +412,13 @@ pub const ROWS: &[Row] = &[
         "Lean/Linter/Deprecated.lean:25",
         Honored,
     ),
+    // Read by the source executor's `@[deprecated]` warnings (`fln::linters`).
+    row(
+        "linter.deprecated.deprecatedTarget",
+        Bool(true),
+        "Lean/Linter/Deprecated.lean:30",
+        Honored,
+    ),
     row(
         "linter.defProp",
         Bool(true),
@@ -496,7 +509,7 @@ pub const ROWS: &[Row] = &[
         "linter.deprecated.syntax",
         Bool(true),
         "Lean/Elab/DeprecatedSyntax.lean:17",
-        Silent,
+        Honored,
     ),
     row(
         "linter.tactic.unusedName",
@@ -1334,6 +1347,10 @@ mod tests {
         // tactics/decision.rs); `source_native_decide` sets it false.
         // `linter.*`: the missing-docs, unused-variables, unused-simp-args, deprecated-syntax,
         // defProp and checkUnivs warnings (`fln`, `unused_variables.rs` and `linters.rs`);
+        // `linter.deprecated.deprecatedTarget`: `linters::deprecated_attribute_warnings` in
+        // `fln`, exercised by `deprecated_constants`.
+        // `linter.deprecated.syntax`: SourceGrammar::deprecated_uses in `fln`,
+        // exercised across module imports and scoped options in source_module_grammar.
         // `unused_variables_lint` and `source_unused_simp_args` set each one.
         // `warn.sorry`: the source executor's "declaration uses `sorry`" warning (`fln`,
         // `execute_source_command_stream`); `sorry_is_admitted_with_the_pins_warnings` sets it false.
@@ -1369,6 +1386,7 @@ mod tests {
                 "genSizeOfSpec",
                 "bootstrap.inductiveCheckResultingUniverse",
                 "backward.isDefEq.implicitBump",
+                "backward.isDefEq.respectTransparency",
                 "backward.isDefEq.respectTransparency.types",
                 "backward.isDefEq.respectTransparency.instanceSearchTypes",
                 "backward.match.rowMajor",
@@ -1399,9 +1417,11 @@ mod tests {
                 "linter.unusedSimpArgs",
                 "linter.missingDocs",
                 "linter.deprecated",
+                "linter.deprecated.deprecatedTarget",
                 "linter.defProp",
                 "linter.unusedVariables.funArgs",
                 "linter.unusedVariables.patternVars",
+                "linter.deprecated.syntax",
                 "linter.checkUnivs",
                 "warn.sorry",
                 "warn.classDefReducibility",

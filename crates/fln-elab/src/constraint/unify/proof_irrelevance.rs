@@ -671,7 +671,8 @@ impl Engine<'_> {
     /// Replace every unassigned expression metavariable occurring in `left` or
     /// `right` with a fresh hypothetical `FVar` of its closed declared type in
     /// `check_locals` strictly for K1 proof-irrelevance validation. Returns
-    /// `Ok(None)` if any metavariable lacks a closed type in `locals`.
+    /// `Ok(None)` if any metavariable lacks a closed type in `locals` or
+    /// a compound proof hides an opaque goal without a postponed owner.
     fn abstract_proof_mvars(
         &mut self,
         left: &Expr,
@@ -692,6 +693,19 @@ impl Engine<'_> {
             let Some(decl) = self.work.mvars.get_decl(&id).cloned() else {
                 return Ok(None);
             };
+            // A bare proof hole can itself be a rigid argument of a
+            // function. K1 checks conversion for every inhabitant of its
+            // declared type and the hole stays unassigned. Never use this
+            // to hide an unowned goal inside a compound proof.
+            if decl.kind == MetavarKind::SyntheticOpaque
+                && !self.pending.owns_postponed_proof(&id)
+                && !(self.first_order_trial
+                    && [left, right].iter().any(
+                        |term| matches!(term.node(), ExprNode::MVar { id: bare } if bare == &id),
+                    ))
+            {
+                return Ok(None);
+            }
             let mvar_ty = self.instantiate(&decl.type_)?;
             if mvar_ty.has_expr_mvar() || mvar_ty.has_loose_bvars() {
                 return Ok(None);

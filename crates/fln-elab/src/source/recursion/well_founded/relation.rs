@@ -23,7 +23,7 @@ pub(super) struct MeasureRelation {
 }
 
 impl Context {
-    fn well_founded_application(
+    pub(super) fn well_founded_application(
         &mut self,
         name: &[&str],
         arguments: impl IntoIterator<Item = Expr>,

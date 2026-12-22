@@ -10,6 +10,7 @@
 //! separate journal. They are compiler annotations, never eliminator tags.
 use crate::instances::{InstanceRegistryError, read_name, write_name};
 use fln_core::name::Name;
+#[cfg(test)]
 use fln_env::constants::ConstantInfo;
 use fln_env::environment::Environment;
 use fln_env::extensions::{
@@ -107,9 +108,9 @@ fn validate(env: &Environment, name: &Name) -> Result<(), AuxRecursorError> {
     if name.is_anonymous() {
         return Err(AuxRecursorError::Malformed);
     }
-    match env.find(name) {
-        Some(ConstantInfo::Defn(_)) => Ok(()),
-        Some(_) => Err(AuxRecursorError::NotDefinition(name.clone())),
+    match env.is_defn(name) {
+        Some(true) => Ok(()),
+        Some(false) => Err(AuxRecursorError::NotDefinition(name.clone())),
         None => Err(AuxRecursorError::UnknownDeclaration(name.clone())),
     }
 }
@@ -205,6 +206,38 @@ impl AuxRecursors {
         if extension.len() > MAX_ROWS {
             return Err(AuxRecursorError::Limit);
         }
+        struct CachedAux {
+            base_env: Environment,
+            last_env: Environment,
+            hidden_names: BTreeSet<Name>,
+            names: std::sync::Arc<AuxRecursors>,
+        }
+        thread_local! {
+            static LAST_AUX: std::cell::RefCell<[Option<(Name, CachedAux)>; 2]> =
+                const { std::cell::RefCell::new([None, None]) };
+        }
+        let slot = usize::from(magic == NO_CONFUSION_MAGIC);
+        let exts = [&descriptor.name];
+        if let Some(hit) = LAST_AUX.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let (_, entry) = borrow[slot]
+                .as_mut()
+                .filter(|(cached_name, _)| cached_name == &descriptor.name)?;
+            if entry.last_env.has_same_snapshot(env) {
+                return Some(std::sync::Arc::clone(&entry.names));
+            }
+            if (env.preserves_extensions_from(&entry.last_env, &exts)
+                && env.hidden_names_still_absent(&entry.last_env, &entry.hidden_names))
+                || (env.preserves_extensions_from(&entry.base_env, &exts)
+                    && env.hidden_names_still_absent(&entry.base_env, &entry.hidden_names))
+            {
+                entry.last_env = env.clone();
+                return Some(std::sync::Arc::clone(&entry.names));
+            }
+            None
+        }) {
+            return Ok((*hit).clone());
+        }
         let mut names = BTreeSet::new();
         for (entry, validation) in env.metadata_validation_entries(&descriptor.name) {
             if entry.payload.len() > MAX_ENTRY_BYTES {
@@ -239,8 +272,30 @@ impl AuxRecursors {
                 return Err(AuxRecursorError::Malformed);
             }
         }
-        names.retain(|name| env.contains(name));
-        Ok(Self { names })
+        let mut hidden_names = BTreeSet::new();
+        if env.has_imported_metadata_validation() {
+            names.retain(|name| {
+                if env.contains(name) {
+                    true
+                } else {
+                    hidden_names.insert(name.clone());
+                    false
+                }
+            });
+        }
+        let out = std::sync::Arc::new(Self { names });
+        LAST_AUX.with(|cell| {
+            cell.borrow_mut()[slot] = Some((
+                descriptor.name.clone(),
+                CachedAux {
+                    base_env: env.clone(),
+                    last_env: env.clone(),
+                    hidden_names,
+                    names: std::sync::Arc::clone(&out),
+                },
+            ));
+        });
+        Ok((*out).clone())
     }
 
     pub fn contains(&self, name: &Name) -> bool {

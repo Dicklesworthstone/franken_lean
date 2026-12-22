@@ -28,7 +28,12 @@ enum Task {
         level: Level,
         style: BinderInfo,
         lambda: bool,
-        saved: LocalContext,
+        checkpoint: usize,
+    },
+    LetBody {
+        id: FVarId,
+        value: Expr,
+        checkpoint: usize,
     },
 }
 
@@ -37,11 +42,11 @@ impl Context {
         &mut self,
         expression: &Expr,
     ) -> Result<Option<Expr>, NatDefinitionElabError> {
-        let saved = self.txn.lctx.clone();
+        let checkpoint = self.txn.lctx.len();
         let result = self.reconstruct_type(expression);
         // Even a resource stop or an unsupported node must not leak the
         // temporary binder context into the surrounding source elaboration.
-        self.txn.lctx = saved;
+        self.txn.lctx.truncate(checkpoint);
         result
     }
 
@@ -49,17 +54,58 @@ impl Context {
         &mut self,
         expression: &Expr,
     ) -> Result<Option<Expr>, NatDefinitionElabError> {
-        let mut tasks = vec![Task::Visit(expression.clone())];
+        let root = self.instantiate(expression)?;
+        let mut tasks = vec![Task::Visit(root)];
         let mut types = Vec::new();
         while let Some(task) = tasks.pop() {
             self.tick()?;
             match task {
                 Task::Visit(expression) => {
-                    let expression = self.instantiate(&expression)?;
+                    let expression = if expression.has_expr_mvar() || expression.has_level_mvar() {
+                        self.instantiate(&expression)?
+                    } else {
+                        expression
+                    };
                     match expression.node() {
                         ExprNode::MData { expr, .. } => tasks.push(Task::Visit(expr.clone())),
-                        ExprNode::LetE { value, body, .. } => {
-                            tasks.push(Task::Visit(self.substitute(body, value)?));
+                        ExprNode::LetE {
+                            decl_name,
+                            type_,
+                            value,
+                            body,
+                            ..
+                        } => {
+                            let checkpoint = self.txn.lctx.len();
+                            // Opening a let for type reconstruction is local to
+                            // this walk. Consuming a declaration name here would
+                            // rename later generated binders in exported terms.
+                            let mut index = checkpoint as u64;
+                            let id = loop {
+                                self.tick()?;
+                                let id = FVarId(Name::num(
+                                    Name::from_components(["_fln_infer_let"]),
+                                    index,
+                                ));
+                                if self.txn.lctx.find(&id).is_none() {
+                                    break id;
+                                }
+                                index = index
+                                    .checked_add(1)
+                                    .ok_or_else(|| failure(SourceInferenceError::ResourceLimit))?;
+                            };
+                            self.txn.lctx.add_let(
+                                id.clone(),
+                                decl_name.clone(),
+                                type_.clone(),
+                                value.clone(),
+                            );
+                            let opened = self.substitute(body, &Expr::fvar(id.clone()))?;
+                            tasks.push(Task::LetBody {
+                                id,
+                                value: value.clone(),
+                                checkpoint,
+                            });
+                            tasks.push(Task::Visit(opened));
                         }
                         ExprNode::App { f, a } => {
                             tasks.push(Task::Apply(a.clone()));
@@ -145,7 +191,7 @@ impl Context {
                     let ExprNode::Sort { level } = type_.node() else {
                         return Ok(None);
                     };
-                    let saved = self.txn.lctx.clone();
+                    let checkpoint = self.txn.lctx.len();
                     let id = FVarId(self.fresh_name()?);
                     self.txn
                         .lctx
@@ -158,7 +204,7 @@ impl Context {
                         level: level.clone(),
                         style,
                         lambda,
-                        saved,
+                        checkpoint,
                     });
                     tasks.push(Task::Visit(opened));
                 }
@@ -169,7 +215,7 @@ impl Context {
                     level,
                     style,
                     lambda,
-                    saved,
+                    checkpoint,
                 } => {
                     let body_type = types.pop().expect("body type precedes binder closing");
                     let type_ = if lambda {
@@ -191,7 +237,28 @@ impl Context {
                                 .map_err(|_| failure(SourceInferenceError::Scope))?,
                         )
                     };
-                    self.txn.lctx = saved;
+                    self.txn.lctx.truncate(checkpoint);
+                    types.push(type_);
+                }
+                Task::LetBody {
+                    id,
+                    value,
+                    checkpoint,
+                } => {
+                    self.txn.lctx.truncate(checkpoint);
+                    let body_type = types.pop().expect("let body type precedes closing");
+                    let type_ = if body_type.has_fvar() {
+                        let abstracted = body_type
+                            .abstract_fvar(&id, 0)
+                            .map_err(|_| failure(SourceInferenceError::Scope))?;
+                        if abstracted.has_loose_bvar(0) {
+                            self.substitute(&abstracted, &value)?
+                        } else {
+                            body_type
+                        }
+                    } else {
+                        body_type
+                    };
                     types.push(type_);
                 }
             }
@@ -616,6 +683,40 @@ mod projection_tests {
             assert_eq!(context.known_type(&expression).unwrap(), None);
         }
         assert!(context.txn.mvars.assignments().is_empty());
+    }
+
+    #[test]
+    fn let_inference_closes_dependent_projections_without_renaming_later_binders() {
+        let env = environment();
+        let mut context = Context::new(&env, budget());
+        let domain = packet(Level::zero(), c("Nat"));
+        // An ambient local can already occupy the first temporary slot.
+        let receiver = FVarId(Name::num(n("_fln_infer_let"), 1));
+        context.txn.lctx.add_param(
+            receiver.clone(),
+            n("p"),
+            domain.clone(),
+            BinderInfo::Default,
+        );
+        let ambient = context.txn.lctx.clone();
+        let next = context.next;
+        let value = Expr::fvar(receiver);
+        let nested = Expr::let_e(
+            n("x"),
+            domain.clone(),
+            value.clone(),
+            Expr::let_e(
+                n("x"),
+                domain,
+                Expr::bvar(0).unwrap(),
+                field(2, Expr::bvar(0).unwrap()),
+                false,
+            ),
+            false,
+        );
+        assert_eq!(context.known_type(&nested).unwrap(), Some(field(1, value)));
+        assert_eq!(context.txn.lctx, ambient);
+        assert_eq!(context.next, next);
     }
 
     #[test]

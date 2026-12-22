@@ -70,18 +70,55 @@ impl Context {
         {
             return Ok(false);
         }
+        let mut alpha_stripped = &alpha;
+        while let ExprNode::MData { expr, .. } = alpha_stripped.node() {
+            alpha_stripped = expr;
+        }
         let mut budget = UnificationBudget::new(self.kernel);
         budget.zeta_delta = zeta_delta;
         budget.max_assignments = 0;
-        let nat = Expr::const_(Name::from_components(["Nat"]), vec![]);
-        if !self.proof_types_match_with_budget(&alpha, &nat, budget)? {
+        let alpha_is_nat = match alpha_stripped.node() {
+            ExprNode::Const { name, levels }
+                if *name == Name::from_components(["Nat"]) && levels.is_empty() =>
+            {
+                true
+            }
+            ExprNode::Sort { .. } => return Ok(false),
+            _ => {
+                let mut alpha_head = alpha_stripped;
+                while let ExprNode::App { f, .. } | ExprNode::MData { expr: f, .. } =
+                    alpha_head.node()
+                {
+                    alpha_head = f;
+                }
+                if let ExprNode::Const { name, .. } = alpha_head.node()
+                    && *name != Name::from_components(["Nat"])
+                    && matches!(self.txn.env.find(name), Some(ConstantInfo::Induct(_)))
+                {
+                    return Ok(false);
+                }
+                let nat = Expr::const_(Name::from_components(["Nat"]), vec![]);
+                self.proof_types_match_with_budget(&alpha, &nat, budget)?
+            }
+        };
+        if !alpha_is_nat {
             return Ok(false);
         }
-        let lhs = self.automatic_offset_base(&left, zeta_delta)?;
-        let rhs = self.automatic_offset_base(&right, zeta_delta)?;
-        if !lhs.offset && !rhs.offset {
+        let (lhs_base, lhs_offset) = self.automatic_offset_strip(&left, zeta_delta)?;
+        let (rhs_base, rhs_offset) = self.automatic_offset_strip(&right, zeta_delta)?;
+        if !lhs_offset && !rhs_offset {
             return Ok(false);
         }
+        let lhs = OffsetBase {
+            numeric: self.automatic_literal_arithmetic(&lhs_base)?,
+            base: lhs_base,
+            offset: lhs_offset,
+        };
+        let rhs = OffsetBase {
+            numeric: self.automatic_literal_arithmetic(&rhs_base)?,
+            base: rhs_base,
+            offset: rhs_offset,
+        };
         // An offset against a term that is neither an offset nor a numeral is undecided at the
         // pin (`Lean/Meta/Offset.lean:136-139`), so reducible conversion alone decides it: `n + 0`
         // is not `n` there, `Nat.add` being only implicit-reducible.
@@ -100,11 +137,11 @@ impl Context {
         self.coercion_kernel_eq(left, right)
     }
 
-    fn automatic_offset_base(
+    fn automatic_offset_strip(
         &mut self,
         expression: &Expr,
         zeta_delta: bool,
-    ) -> Result<OffsetBase, NatDefinitionElabError> {
+    ) -> Result<(Expr, bool), NatDefinitionElabError> {
         let mut base = expression.clone();
         let mut offset = false;
         loop {
@@ -123,12 +160,7 @@ impl Context {
             }
             offset = true;
         }
-        let numeric = self.automatic_literal_arithmetic(&base)?;
-        Ok(OffsetBase {
-            base,
-            numeric,
-            offset,
-        })
+        Ok((base, offset))
     }
 
     /// Only a comparison's exposed head may delta-reduce. Stop BEFORE unfolding

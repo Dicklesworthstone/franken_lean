@@ -135,7 +135,10 @@ pub(super) fn variables(children: &[Syntax]) -> Result<Vec<(Vec<usize>, Name)>, 
             }
             continue;
         }
-        if let Some(name) = antiquotation_name(pattern) {
+        if let Some(name) = token_antiquotation(pattern)?
+            .map(|(_, name)| name.clone())
+            .or_else(|| antiquotation_name(pattern))
+        {
             if name == Name::from_components(["_"]) {
                 continue;
             }
@@ -245,6 +248,11 @@ pub(super) fn matches_with_budget(
             let suffix_start = items.len() - tail.fixed_suffix.len();
             pending.extend(tail.fixed_suffix.iter().zip(&items[suffix_start..]).rev());
             pending.extend(tail.prefix.iter().zip(items).rev());
+            continue;
+        }
+        if token_antiquotation(pattern)?.is_some() {
+            // Quotation.getHeadInfo binds the entire discriminant here.
+            // As for literal keyword atoms there is no shape or spelling test.
             continue;
         }
         if antiquotation_name(pattern).is_some() {

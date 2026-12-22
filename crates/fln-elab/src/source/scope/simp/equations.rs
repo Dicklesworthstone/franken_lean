@@ -831,18 +831,44 @@ fn validate_origin_equations(
             cursor = body;
         }
         let (eq_head, eq_args) = crate::source::operators::spine(cursor);
-        let [_, lhs, _] = eq_args.as_slice() else {
+        let [_, lhs, rhs] = eq_args.as_slice() else {
             return Ok(Vec::new());
         };
         if !matches!(eq_head.node(), ExprNode::Const { name, .. } if *name == eq_name) {
             return Ok(Vec::new());
         }
-        let (lhs_head, _) = crate::source::operators::spine(lhs);
+        let (lhs_head, lhs_args) = crate::source::operators::spine(lhs);
         if !matches!(
             lhs_head.node(),
             ExprNode::Const { name, levels } if name == origin && levels == &expected_levels
         ) {
             return Ok(Vec::new());
+        }
+        // An unsplit structural eq_1 can be exactly eq_def: f x = T.rec … x.
+        // Rewriting at a variable exposes the recursive calls in every minor
+        // premise. Let smart unfolding select a constructor before descending.
+        // Constructor patterns and conditional equations still use their proofs.
+        if names.len() == 1 && crate::source::scope::structurally_recursive(env, origin) {
+            let mut head = rhs;
+            let mut args = Vec::new();
+            while let ExprNode::App { f, a } = head.node() {
+                charge(&mut meter.remaining, 1).map_err(failure_set)?;
+                args.push(a);
+                head = f;
+            }
+            if let ExprNode::Const { name, .. } = head.node()
+                && let Some(ConstantInfo::Rec(rec)) = env.find(name)
+                && let Some(major) = args
+                    .into_iter()
+                    .rev()
+                    .nth(crate::source::reduce::recursor_major(rec)?)
+                && matches!(major.node(), ExprNode::BVar { .. })
+            {
+                charge(&mut meter.remaining, lhs_args.len()).map_err(failure_set)?;
+                if lhs_args.contains(major) {
+                    return Ok(Vec::new());
+                }
+            }
         }
     }
     Ok(names.to_vec())

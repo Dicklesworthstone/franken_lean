@@ -124,6 +124,12 @@ fn validate_parameters(
     parameters: &ClassParameters,
 ) -> Result<(), InstanceRegistryError> {
     validate_class(env, class)?;
+    if parameters.out_level_params.is_empty() {
+        let mut remaining = MAX_ENTRY_BYTES;
+        if let Some(Ok(Some(arity))) = env.base_class_forall_sort_arity(class, &mut remaining) {
+            return validate_indices(&parameters.out_params, arity as usize);
+        }
+    }
     let info = env
         .find(class)
         .ok_or_else(|| InstanceRegistryError::UnknownDeclaration(class.clone()))?;
@@ -138,14 +144,31 @@ fn validate_order(
     declaration: &Name,
     parameters: &InstanceParameters,
 ) -> Result<Name, InstanceRegistryError> {
-    let class = validate_instance(env, declaration)?;
-    let info = env
-        .find(declaration)
-        .ok_or_else(|| InstanceRegistryError::UnknownDeclaration(declaration.clone()))?;
-    // Synthesis positions index the Reference's reducing telescope
-    // (computeSynthOrder), so an abbreviation's binders count too.
-    let (binders, _) = instance_telescope(env, &info.constant_val().type_)
-        .ok_or_else(|| InstanceRegistryError::InvalidInstance(declaration.clone()))?;
+    let mut remaining = MAX_ENTRY_BYTES;
+    let (class, binders) = match env.base_instance_type_head(declaration, &mut remaining) {
+        Some(fln_env::base_layer::BaseInstanceTypeHead::UnsupportedDecl) => {
+            return Err(InstanceRegistryError::InvalidInstance(declaration.clone()));
+        }
+        Some(fln_env::base_layer::BaseInstanceTypeHead::BudgetExhausted) => {
+            return Err(InstanceRegistryError::Limit);
+        }
+        Some(fln_env::base_layer::BaseInstanceTypeHead::HeadConst(binders, head_name))
+            if env.is_safe_abbrev_defn(&head_name) == Some(false) =>
+        {
+            (head_name, binders)
+        }
+        _ => {
+            let class = validate_instance(env, declaration)?;
+            let info = env
+                .find(declaration)
+                .ok_or_else(|| InstanceRegistryError::UnknownDeclaration(declaration.clone()))?;
+            // Synthesis positions index the Reference's reducing telescope
+            // (computeSynthOrder), so an abbreviation's binders count too.
+            let (binders, _) = instance_telescope(env, &info.constant_val().type_)
+                .ok_or_else(|| InstanceRegistryError::InvalidInstance(declaration.clone()))?;
+            (class, binders)
+        }
+    };
     validate_indices(&parameters.synth_order, binders.len())?;
     let expected: Vec<_> = binders
         .iter()
@@ -318,7 +341,11 @@ pub(super) fn export_instances(
     Ok((result, bytes_read))
 }
 
-pub(super) fn read(env: &Environment) -> Result<Metadata, InstanceRegistryError> {
+pub(super) fn read_from(
+    env: &Environment,
+    mut result: Metadata,
+    start: usize,
+) -> Result<Metadata, InstanceRegistryError> {
     let Some(extension) = env.extension(&name()) else {
         return Ok(Metadata::default());
     };
@@ -328,15 +355,14 @@ pub(super) fn read(env: &Environment) -> Result<Metadata, InstanceRegistryError>
     if extension.len() > MAX_ROWS {
         return Err(InstanceRegistryError::Limit);
     }
-    let mut result = Metadata::default();
-    for (entry, validation) in env.metadata_validation_entries(&name()) {
+    for (entry, validation) in env.metadata_validation_entries(&name()).skip(start) {
         result.apply(validation, &entry.payload)?;
     }
     Ok(result)
 }
 
 impl Metadata {
-    /// Validate one journal row and fold it in, as [`read`] does for each row in
+    /// Validate one journal row and fold it in, as [`read_from`] does for each row in
     /// journal order. A later row for a name replaces the earlier one.
     fn apply(&mut self, env: &Environment, payload: &[u8]) -> Result<(), InstanceRegistryError> {
         if payload.len() > MAX_ENTRY_BYTES {
@@ -493,6 +519,7 @@ pub struct ImportActivation {
     registry: Option<(InstanceRegistry, super::Positions)>,
     defaults: Option<usize>,
     structures: Option<crate::records::imported::Activation>,
+    grind_patterns: crate::grind_patterns::Activation,
 }
 
 /// The ordinary registry as [`InstanceRegistry::read`] would find it in `env`,
@@ -520,6 +547,7 @@ impl ImportActivation {
             registry: None,
             defaults: None,
             structures: None,
+            grind_patterns: crate::grind_patterns::Activation::default(),
         }
     }
 
@@ -700,6 +728,15 @@ impl ImportActivation {
         Ok(self)
     }
 
+    /// Diagnostic metadata only. This cannot register or activate a parser.
+    pub fn register_syntax_deprecations(
+        mut self,
+        entries: &[crate::deprecations::SyntaxDeprecation],
+    ) -> Result<Self, crate::deprecations::DeprecationError> {
+        self.env = crate::deprecations::register_syntax(&self.env, entries)?;
+        Ok(self)
+    }
+
     /// Record a checked owning module's noncomputable tag. This changes no
     /// instance candidate or cached typeclass metadata.
     pub fn register_noncomputable(
@@ -824,7 +861,7 @@ impl ImportActivation {
         mut self,
         rows: &[crate::grind_patterns::GrindPattern],
     ) -> Result<Self, crate::grind_patterns::GrindPatternError> {
-        self.env = crate::grind_patterns::register(&self.env, rows)?;
+        self.env = self.grind_patterns.register(&self.env, rows)?;
         Ok(self)
     }
 
@@ -926,6 +963,12 @@ impl ImportActivation {
         implementation: &Name,
     ) -> Result<Self, crate::implemented_by::ImplementedByError> {
         self.env = crate::implemented_by::register(&self.env, declaration, implementation)?;
+        Ok(self)
+    }
+
+    /// Retain a validated imported `@[csimp]` theorem (`Lean.Compiler.CSimp.ext`).
+    pub fn register_imported_csimp(mut self, proof: &Name) -> Result<Self, crate::csimp::Error> {
+        self.env = crate::csimp::register_imported(&self.env, proof)?;
         Ok(self)
     }
 

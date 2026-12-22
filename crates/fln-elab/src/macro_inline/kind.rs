@@ -64,6 +64,21 @@ impl Kind {
     /// expansion additionally requires a single exposed definition. Source
     /// elaboration checks recursion even for a subsequently overridden tag.
     pub(super) fn check(self, env: &Environment, name: &Name) -> Result<(), MacroInlineError> {
+        if self == Self::MacroInline {
+            if let Some(ok) = env.is_non_mutual_defn(name) {
+                return if ok {
+                    Ok(())
+                } else {
+                    Err(MacroInlineError::NotADefinition(name.clone()))
+                };
+            }
+        } else if let Some(ok) = env.is_defn_or_opaque(name) {
+            return if ok {
+                Ok(())
+            } else {
+                Err(MacroInlineError::NotADefinition(name.clone()))
+            };
+        }
         match env.find(name) {
             None => Err(MacroInlineError::UnknownDeclaration(name.clone())),
             Some(ConstantInfo::Defn(d)) if self != Self::MacroInline || d.all.len() == 1 => Ok(()),

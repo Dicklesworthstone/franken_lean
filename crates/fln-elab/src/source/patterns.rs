@@ -68,6 +68,9 @@ struct Row<'a> {
     type_checks: Vec<(Name, &'a Syntax)>,
     named_pattern_columns: HashSet<Name>,
     named_equalities: Vec<(Name, Name, &'a Syntax)>,
+    /// The columns that are no pattern variable of this row: those its constructors and
+    /// literals matched, and the fields another row's split introduced below its variables.
+    matched: Vec<Name>,
     body: &'a Syntax,
     witness: Name,
 }
@@ -144,6 +147,28 @@ fn bind(name: Name, value: Syntax, body: Syntax) -> Syntax {
         parser_kind(&["Term", "let"]),
         vec![
             atom("let"),
+            Syntax::node(parser_kind(&["Term", "letConfig"]), vec![null(vec![])]),
+            Syntax::node(parser_kind(&["Term", "letDecl"]), vec![declaration]),
+            atom(";"),
+            body,
+        ],
+    )
+}
+fn bind_have(name: Name, type_spec: Syntax, value: Syntax, body: Syntax) -> Syntax {
+    let declaration = Syntax::node(
+        parser_kind(&["Term", "letIdDecl"]),
+        vec![
+            Syntax::node(parser_kind(&["Term", "letId"]), vec![identifier(name)]),
+            null(vec![]),
+            type_spec,
+            atom(":="),
+            value,
+        ],
+    );
+    Syntax::node(
+        parser_kind(&["Term", "have"]),
+        vec![
+            atom("have"),
             Syntax::node(parser_kind(&["Term", "letConfig"]), vec![null(vec![])]),
             Syntax::node(parser_kind(&["Term", "letDecl"]), vec![declaration]),
             atom(";"),
@@ -401,18 +426,26 @@ fn let_pattern(syntax: &Syntax) -> bool {
                             && matches!(&parts[1], Syntax::Node { args, .. } if args.is_empty()))))
 }
 
-/// `let p := v; b` with a pattern is `match v with | p => b`, and `let p : T := v; b` is
-/// `match (v : T) with | p => b` (`elabLetDeclCore`'s `letPatDecl` case, `Lean/Elab/Binders.lean`).
 /// A `let`, `let rec` or `where` declaration by equations, `go : T | p => e …` (`letEqnsDecl`).
 fn let_equations(syntax: &Syntax) -> bool {
     matches!(syntax, Syntax::Node { kind, args, .. }
         if kind == &parser_kind(&["Term", "letEqnsDecl"]) && args.len() == 4)
 }
 
-fn expand_let_pattern(mut syntax: Syntax, pattern: bool) -> Syntax {
+/// Hidden discriminant name, type annotation and value for the enclosing `have`.
+type HavePatternBinding = (Name, Syntax, Syntax);
+
+/// `let p := v; b` with a pattern is `match v with | p => b`, and `let p : T := v; b` is
+/// `match (v : T) with | p => b` (`elabLetDeclCore`'s `letPatDecl` case, `Lean/Elab/Binders.lean`).
+fn expand_let_pattern(
+    context: &mut Context,
+    mut syntax: Syntax,
+    pattern: bool,
+) -> Result<(Syntax, Option<HavePatternBinding>), NatDefinitionElabError> {
     if pattern || !let_pattern(&syntax) {
-        return syntax;
+        return Ok((syntax, None));
     }
+    let is_have = syntax.kind() == Some(&parser_kind(&["Term", "have"]));
     let Syntax::Node { args, .. } = &mut syntax else {
         unreachable!("checked let");
     };
@@ -428,23 +461,34 @@ fn expand_let_pattern(mut syntax: Syntax, pattern: bool) -> Syntax {
     };
     let case = std::mem::replace(&mut parts[0], null(vec![]));
     let value = std::mem::replace(&mut parts[4], null(vec![]));
-    let annotation = match &mut parts[2] {
-        Syntax::Node { args: spec, .. } => match spec.as_mut_slice() {
-            [Syntax::Node { args: typed, .. }] if typed.len() == 2 => {
-                Some(std::mem::replace(&mut typed[1], null(vec![])))
-            }
+    let (discr, have_wrapper) = if is_have && !matches!(&value, Syntax::Ident { .. }) {
+        let type_spec = std::mem::replace(&mut parts[2], null(vec![]));
+        let disc_name = context.matrix_name()?;
+        context.hidden_generated_locals.insert(disc_name.clone());
+        (
+            identifier(disc_name.clone()),
+            Some((disc_name, type_spec, value)),
+        )
+    } else {
+        let annotation = match &mut parts[2] {
+            Syntax::Node { args: spec, .. } => match spec.as_mut_slice() {
+                [Syntax::Node { args: typed, .. }] if typed.len() == 2 => {
+                    Some(std::mem::replace(&mut typed[1], null(vec![])))
+                }
+                _ => None,
+            },
             _ => None,
-        },
-        _ => None,
+        };
+        let discr = match annotation {
+            Some(type_) => Syntax::node(
+                parser_kind(&["Term", "typeAscription"]),
+                vec![atom("("), value, atom(":"), null(vec![type_]), atom(")")],
+            ),
+            None => value,
+        };
+        (discr, None)
     };
-    let value = match annotation {
-        Some(type_) => Syntax::node(
-            parser_kind(&["Term", "typeAscription"]),
-            vec![atom("("), value, atom(":"), null(vec![type_]), atom(")")],
-        ),
-        None => value,
-    };
-    Syntax::node(
+    let match_node = Syntax::node(
         parser_kind(&["Term", "match"]),
         vec![
             atom("match"),
@@ -452,7 +496,7 @@ fn expand_let_pattern(mut syntax: Syntax, pattern: bool) -> Syntax {
             null(vec![]),
             null(vec![Syntax::node(
                 parser_kind(&["Term", "matchDiscr"]),
-                vec![null(vec![]), value],
+                vec![null(vec![]), discr],
             )]),
             atom("with"),
             Syntax::node(
@@ -463,7 +507,8 @@ fn expand_let_pattern(mut syntax: Syntax, pattern: bool) -> Syntax {
                 )])],
             ),
         ],
-    )
+    );
+    Ok((match_node, have_wrapper))
 }
 
 /// `‹T›` is `(by assumption : T)` (`macro "‹" type:term "›" : term`, `Init/Tactics.lean`).
@@ -572,6 +617,33 @@ fn expand_sequence(mut syntax: Syntax, pattern: bool) -> Syntax {
         info: *info,
         kind: parser_kind(&["Term", "app"]),
         args: vec![root(&function), null(vec![left, thunk])],
+    }
+}
+
+fn expand_bitvec_literal(mut syntax: Syntax) -> Syntax {
+    let rewrite = matches!(
+        &syntax,
+        Syntax::Node { kind, args, .. }
+            if kind == &Name::from_components(["BitVec", "term__#__"])
+                && args.len() == 3
+                && args[0].kind() == Some(&Name::from_components(["num"]))
+                && matches!(&args[1], Syntax::Atom { val, .. } if val == "#")
+    );
+    if !rewrite {
+        return syntax;
+    }
+    let Syntax::Node { info, args, .. } = &mut syntax else {
+        unreachable!("checked BitVec literal");
+    };
+    let numeral = std::mem::replace(&mut args[0], null(vec![]));
+    let width = std::mem::replace(&mut args[2], null(vec![]));
+    Syntax::Node {
+        info: *info,
+        kind: parser_kind(&["Term", "app"]),
+        args: vec![
+            identifier(Name::from_components(["_root_", "BitVec", "ofNat"])),
+            null(vec![width, numeral]),
+        ],
     }
 }
 
@@ -1527,16 +1599,27 @@ impl Context {
         }
         let mut arena = vec![Pattern::Bind(None)];
         let mut rows = Vec::new();
+        let column_families = if allow_speculative {
+            self.pattern_column_families_for_elab(&discriminants, alts)?
+        } else {
+            self.pattern_column_families(&discriminants)?
+        };
         let finite_types =
             self.finite_pattern_columns(&discriminants, &expanded_patterns, allow_speculative)?;
         let mut finite_patterns = false;
+        let mut nested_int_patterns = false;
         // Keep normalized patterns alive alongside their original typing
         // witnesses. Normalization never replaces the source-side obligation.
         let mut finite_rows = Vec::with_capacity(expanded_patterns.len());
         for expanded in &expanded_patterns {
             let (finite, expanded_fin) = self.expand_finite_pattern_row(expanded, &finite_types)?;
             finite_patterns |= expanded_fin;
-            finite_rows.push(finite);
+            let nested = self.expand_nested_int_literal_row(
+                finite.as_ref().unwrap_or(expanded),
+                &column_families,
+            )?;
+            nested_int_patterns |= nested.is_some();
+            finite_rows.push(nested.or(finite));
         }
         if original.is_some_and(|original| {
             self.equation_pattern_source == Some(std::ptr::from_ref(original).addr())
@@ -1544,8 +1627,8 @@ impl Context {
         {
             // When `Int` literal patterns (without `Fin` columns) were expanded
             // to `Int.ofNat`/`Int.negSucc`, expose those constructor patterns to
-            // matcher/equation capture so definitions like `Int.fdiv` record
-            // their matchers and equation theorems cleanly.
+            // matcher/equation capture so definitions like `Int.fdiv` and
+            // `Poly.isUnsatDiseq` record their matchers and equation theorems cleanly.
             let patterns = expanded_patterns
                 .iter()
                 .zip(&finite_rows)
@@ -1560,11 +1643,6 @@ impl Context {
                 .collect::<Result<Vec<_>, _>>()?;
             self.equation_patterns = Some(std::sync::Arc::new(patterns));
         }
-        let column_families = if allow_speculative {
-            self.pattern_column_families_for_elab(&discriminants, alts)?
-        } else {
-            self.pattern_column_families(&discriminants)?
-        };
         let mut definition_rows = Vec::with_capacity(expanded_patterns.len());
         for (expanded, finite) in expanded_patterns.iter().zip(&finite_rows) {
             definition_rows.push(self.expand_definition_pattern_row(
@@ -1572,7 +1650,8 @@ impl Context {
                 &column_families,
             )?);
         }
-        let definition_patterns = definition_rows.iter().any(Option::is_some);
+        let definition_patterns =
+            nested_int_patterns || definition_rows.iter().any(Option::is_some);
         for (((alt, expanded), finite), definition) in alts
             .iter()
             .zip(&expanded_patterns)
@@ -1631,6 +1710,7 @@ impl Context {
                 type_checks: Vec::new(),
                 named_pattern_columns: HashSet::new(),
                 named_equalities: Vec::new(),
+                matched: Vec::new(),
                 witness,
             });
         }
@@ -1902,6 +1982,7 @@ impl Context {
                     }
                     if matrix.subjects.is_empty() {
                         let row = matrix.rows.remove(0);
+                        self.remember_matched_columns(&row.witness, &row.matched, row.body);
                         let mut body = self.copy_pattern_syntax(row.body)?;
                         body = Syntax::node(
                             parser_kind(&["Term", "matrixBranch"]),
@@ -2102,6 +2183,7 @@ impl Context {
                                         columns[*column] = *field;
                                     }
                                     copy.patterns.splice(..0, columns);
+                                    copy.matched.push(subject.clone());
                                 }
                                 Pattern::Constructor(_) => continue,
                                 Pattern::Literal(_)
@@ -2115,6 +2197,7 @@ impl Context {
                                     }
                                     copy.patterns
                                         .splice(..0, std::iter::repeat_n(0, fields.len()));
+                                    copy.matched.extend(fields.iter().cloned());
                                 }
                             }
                             if copy.named_pattern_columns.contains(&subject) {
@@ -2291,9 +2374,25 @@ impl Context {
                                         .map(|syntax| self.copy_pattern_syntax(syntax))
                                         .transpose()?;
                                     if let Some(mut type_) = annotation.take() {
-                                        // Earlier pattern columns are private until the row's
-                                        // body. An annotation still sees their written aliases.
-                                        for (name, subject) in row.bindings.iter().rev() {
+                                        // Pattern columns are private until the row's body. An
+                                        // annotation still sees their written aliases, including
+                                        // those of the columns a row-major split leaves pending.
+                                        let waiting = row.patterns[1..]
+                                            .iter()
+                                            .zip(&matrix.subjects)
+                                            .filter_map(|(pattern, subject)| {
+                                                match &arena[*pattern] {
+                                                    Pattern::Bind(Some(name)) => {
+                                                        Some((name, subject))
+                                                    }
+                                                    _ => None,
+                                                }
+                                            });
+                                        let bound = row
+                                            .bindings
+                                            .iter()
+                                            .map(|(name, subject)| (name, subject));
+                                        for (name, subject) in bound.chain(waiting) {
                                             self.tick()?;
                                             type_ = Syntax::node(
                                                 parser_kind(&["Term", "matrixAlias"]),
@@ -2576,6 +2675,7 @@ impl Context {
                 || record_terms::is_field_notation(node)
                 || self.fun_patterns(node)?
                 || node.kind() == Some(&Name::from_components(["term‹_›"]))
+                || node.kind() == Some(&Name::from_components(["BitVec", "term__#__"]))
                 || node.kind() == Some(&Name::from_components(["termIfLet"]))
                 || let_pattern(node)
                 || node.kind() == Some(&Name::from_components(["Lean", "term_Matches_|"]))
@@ -2584,9 +2684,9 @@ impl Context {
                 || do_notation::is_term_block(node)
                 || pipeline_parts(node).is_some()
                 || sequence_parts(node).is_some();
-            if let Syntax::Node { args, .. } = node {
-                if node.kind() == Some(&parser_kind(&["Term", "letrec"])) {
-                    let binding = self.let_parts(args, false, true)?;
+            if let Syntax::Node { kind, args, .. } = node {
+                if kind == &parser_kind(&["Term", "letrec"]) {
+                    let binding = self.let_parts(kind, args)?;
                     let root = self.recursive_lambda_body(binding.value)?;
                     local_roots.insert(std::ptr::from_ref(root));
                 }
@@ -2684,8 +2784,9 @@ impl Context {
                     let node = self.expand_fun_patterns(node, original, pattern)?;
                     let node = expand_field_equations(node, pattern);
                     let node = expand_assumption(node, pattern);
+                    let node = expand_bitvec_literal(node);
                     let node = expand_if_let(node, pattern);
-                    let node = expand_let_pattern(node, pattern);
+                    let (node, have_pat_wrapper) = expand_let_pattern(self, node, pattern)?;
                     let node = expand_matches(node, pattern);
                     let node = expand_pipeline(node, pattern);
                     let node = expand_sequence(node, pattern);
@@ -2731,14 +2832,21 @@ impl Context {
                     };
                     // Coverage belongs to this match's actual elaboration, not
                     // to an unchosen tactic alternative elsewhere in the term.
-                    built.push(if required.is_empty() {
+                    let node = if required.is_empty() {
                         node
                     } else {
                         Syntax::node(
                             parser_kind(&["Term", "matrixScope"]),
                             vec![null(required.into_iter().map(identifier).collect()), node],
                         )
-                    });
+                    };
+                    let node = match have_pat_wrapper {
+                        Some((disc_name, type_spec, value)) => {
+                            bind_have(disc_name, type_spec, value, node)
+                        }
+                        None => node,
+                    };
+                    built.push(node);
                 }
                 _ => unreachable!(),
             }

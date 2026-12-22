@@ -386,6 +386,64 @@ impl Context {
         }
     }
 
+    /// `subst_vars` (`Lean.Meta.substVars`): substitute the first local, in context order,
+    /// that `subst` accepts, and start over until none is left. A variable is met before the
+    /// equation that solves it, so `h : a = b` eliminates `a` here where `subst h` eliminates
+    /// `b`. With nothing to substitute the goal is returned unchanged.
+    pub(super) fn substitute_variables(
+        &mut self,
+        proof: &mut ProofState<'_>,
+        mut goal: ProofGoal,
+    ) -> Result<(), NatDefinitionElabError> {
+        'rescan: loop {
+            self.txn.lctx = goal.lctx.clone();
+            for local in goal.lctx.decls() {
+                self.tick()?;
+                // `substVar` refuses a let-declaration.
+                if self.is_matrix_hypothesis(local) || local.is_let() {
+                    continue;
+                }
+                let saved = self.clone();
+                let start = proof.work.len();
+                let attempt = (|| {
+                    let type_ = self.whnf(&local.type_)?;
+                    if equality_target(&type_).is_some() || heterogeneous_target(&type_).is_some() {
+                        self.substitute_equality_local(proof, goal.clone(), local)
+                    } else {
+                        self.substitute_homogeneous_proof_goal(
+                            proof,
+                            goal.clone(),
+                            local,
+                            None,
+                            false,
+                            false,
+                        )
+                    }
+                })();
+                match attempt {
+                    Ok(_) => {
+                        let Some(Work::Goal(child)) = proof.work.pop() else {
+                            return Err(failure(SourceInferenceError::Scope));
+                        };
+                        goal = child;
+                        continue 'rescan;
+                    }
+                    Err(problem) if backtrack::recoverable(&problem) => {
+                        proof.work.truncate(start);
+                        let spent = self.txn.budget.heartbeats_consumed;
+                        let aux_names = self.aux_names.take();
+                        *self = saved;
+                        self.txn.budget.heartbeats_consumed = spent;
+                        self.aux_names = aux_names;
+                    }
+                    Err(problem) => return Err(problem),
+                }
+            }
+            proof.work.push(Work::Goal(goal));
+            return Ok(());
+        }
+    }
+
     /// The Nat case of unifyEq?'s acyclicity check. For a positive number
     /// of successors k, prove (n = succ^k n) → target by induction on n.
     /// Zero contradicts a successor, and injection supplies the IH argument.

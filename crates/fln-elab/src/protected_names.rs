@@ -152,8 +152,56 @@ impl ProtectedNames {
     /// The set the journal records. A name the environment does not hold, or one
     /// tagged twice, is refused, never kept or dropped quietly.
     pub fn read(env: &Environment) -> Result<Self, ProtectedError> {
+        Self::read_arc(env).map(|arc| (*arc).clone())
+    }
+
+    pub(crate) fn read_arc(env: &Environment) -> Result<std::sync::Arc<Self>, ProtectedError> {
+        struct SharedProtectedEntry {
+            base_env: Environment,
+            last_env: Environment,
+            hidden_names: BTreeSet<Name>,
+            names: std::sync::Arc<ProtectedNames>,
+        }
+        thread_local! {
+            static SHARED_PROTECTED: std::cell::RefCell<Option<SharedProtectedEntry>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        let ext_name = extension_name();
+        let exts = [&ext_name];
+        if let Some(hit) = SHARED_PROTECTED.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let cached = borrow.as_mut()?;
+            if cached.last_env.has_same_snapshot(env) {
+                return Some(std::sync::Arc::clone(&cached.names));
+            }
+            let ok = (env.preserves_extensions_from(&cached.last_env, &exts)
+                && env.hidden_names_still_absent(&cached.last_env, &cached.hidden_names))
+                || (env.preserves_extensions_from(&cached.base_env, &exts)
+                    && env.hidden_names_still_absent(&cached.base_env, &cached.hidden_names));
+            if !ok {
+                return None;
+            }
+            cached.last_env = env.clone();
+            Some(std::sync::Arc::clone(&cached.names))
+        }) {
+            return Ok(hit);
+        }
+        let (raw, hidden_names) = Self::read_with_hidden_names(env)?;
+        let names = std::sync::Arc::new(raw);
+        SHARED_PROTECTED.with(|cell| {
+            *cell.borrow_mut() = Some(SharedProtectedEntry {
+                base_env: env.clone(),
+                last_env: env.clone(),
+                hidden_names,
+                names: std::sync::Arc::clone(&names),
+            });
+        });
+        Ok(names)
+    }
+
+    fn read_with_hidden_names(env: &Environment) -> Result<(Self, BTreeSet<Name>), ProtectedError> {
         let Some(extension) = env.extension(&extension_name()) else {
-            return Ok(Self::default());
+            return Ok((Self::default(), BTreeSet::new()));
         };
         if extension.descriptor != descriptor() {
             return Err(ProtectedError::Malformed);
@@ -196,8 +244,17 @@ impl ProtectedNames {
                 return Err(ProtectedError::Malformed);
             }
         }
-        names.retain(|name| env.contains(name));
-        Ok(Self { names })
+        let mut hidden = BTreeSet::new();
+        if env.has_imported_metadata_validation() {
+            names.retain(|name| {
+                let ok = env.contains(name);
+                if !ok {
+                    hidden.insert(name.clone());
+                }
+                ok
+            });
+        }
+        Ok((Self { names }, hidden))
     }
 
     /// Whether `name` is a protected declaration.
@@ -237,7 +294,7 @@ impl ProtectedCache {
         {
             return Ok(std::sync::Arc::clone(names));
         }
-        let names = std::sync::Arc::new(ProtectedNames::read(env)?);
+        let names = ProtectedNames::read_arc(env)?;
         *self.last.borrow_mut() = Some((env.clone(), std::sync::Arc::clone(&names)));
         Ok(names)
     }

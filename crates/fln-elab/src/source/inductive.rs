@@ -613,14 +613,20 @@ fn check_resulting_universe(scope: &SourceScope, level: &Level) -> bool {
         })
 }
 
+#[derive(Default)]
+struct HeaderSetup {
+    allow_auxiliary_declarations: bool,
+    aux_names: Option<tactics::AuxNames>,
+    references: Option<inspect::ReferenceCollector>,
+}
+
 fn header<'a>(
     syntax: &'a Syntax,
     env: &Environment,
     kernel: Budget,
     budget: RecordBudget,
     scope: &SourceScope,
-    allow_auxiliary_declarations: bool,
-    aux_names: Option<tactics::AuxNames>,
+    setup: HeaderSetup,
 ) -> Result<Header<'a>, NatDefinitionElabError> {
     let root = expect_node(
         syntax,
@@ -703,10 +709,14 @@ fn header<'a>(
     }
     let short_name = name.clone();
     let name = context.enter_declaration(name)?;
-    context.allow_auxiliary_declarations = allow_auxiliary_declarations;
+    context.allow_auxiliary_declarations = setup.allow_auxiliary_declarations;
+    context.references = setup.references;
     context.diagnostic_declaration = Some(name.clone());
-    context.aux_names =
-        Some(aux_names.unwrap_or_else(|| tactics::AuxNames::new(name.clone(), false)));
+    context.aux_names = Some(
+        setup
+            .aux_names
+            .unwrap_or_else(|| tactics::AuxNames::new(name.clone(), false)),
+    );
     if env.contains(&name) {
         return Err(invalid());
     }
@@ -828,6 +838,74 @@ pub(super) fn elaborate_inductive_with_effects_scoped(
     elaborate_inductive_core(syntax, env, kernel, budget, scope, true)
 }
 
+/// Reuse the actual header, binder scopes and provisional family. All source
+/// terms have been elaborated when the constructors return. Closing terms and
+/// inferring the final universe cannot contribute further identifier sites.
+pub(super) fn collect_references(
+    syntax: &Syntax,
+    env: &Environment,
+    kernel: Budget,
+    scope: &SourceScope,
+    collector: inspect::ReferenceCollector,
+) -> Result<inspect::ReferenceCollector, NatDefinitionElabError> {
+    let budget = RecordBudget::default();
+    let mut header = header(
+        syntax,
+        env,
+        kernel,
+        budget,
+        scope,
+        HeaderSetup {
+            allow_auxiliary_declarations: true,
+            references: Some(collector),
+            ..Default::default()
+        },
+    )?;
+    open_constructors(&mut header, budget)?;
+    Ok(header
+        .context
+        .references
+        .expect("collecting inductive references"))
+}
+
+fn open_constructors(
+    header: &mut Header<'_>,
+    budget: RecordBudget,
+) -> Result<(Level, FVarId, LocalContext, Bodies), NatDefinitionElabError> {
+    // A constructor can fix the universe through a field or a result
+    // ascription. Giving the family Type here would erase that constraint
+    // when the term elaborator discharges the ascription.
+    let provisional = match &header.explicit {
+        Some(level) => level.clone(),
+        None => header.context.level()?,
+    };
+    let family_type = mutual::family_type(header, &provisional, budget)?;
+    let context = &mut header.context;
+    if header.is_protected {
+        context.protected_declarations.push(header.name.clone());
+    }
+    let self_id = FVarId(context.fresh_name()?);
+    context.txn.lctx.add_param(
+        self_id.clone(),
+        header.name.clone(),
+        family_type,
+        BinderInfo::Default,
+    );
+    if let Some(collector) = &mut context.references {
+        collector.family = Some((self_id.clone(), header.name.clone()));
+    }
+    let base = context.txn.lctx.clone();
+    let constructors = bodies(
+        context,
+        &header.parameters,
+        &header.indices,
+        &self_id,
+        header.ctors,
+        budget,
+    )?;
+    Ok((provisional, self_id, base, constructors))
+}
+
 fn elaborate_inductive_core(
     syntax: &Syntax,
     env: &Environment,
@@ -842,43 +920,25 @@ fn elaborate_inductive_core(
         kernel,
         budget,
         scope,
-        allow_auxiliary_declarations,
-        None,
+        HeaderSetup {
+            allow_auxiliary_declarations,
+            ..Default::default()
+        },
     )?;
-    // A constructor can fix the universe through a field or a result
-    // ascription. Giving the family Type here would erase that constraint
-    // when the term elaborator discharges the ascription.
-    let provisional = match &header.explicit {
-        Some(level) => level.clone(),
-        None => header.context.level()?,
-    };
-    let family_type = mutual::family_type(&header, &provisional, budget)?;
+    let (provisional, self_id, base, constructors) = open_constructors(&mut header, budget)?;
     let Header {
         mut context,
         name,
-        is_protected,
         mut parameters,
         mut indices,
-        ctors,
         ..
     } = header;
-    if is_protected {
-        context.protected_declarations.push(name.clone());
-    }
-    let self_id = FVarId(context.fresh_name()?);
-    context.txn.lctx.add_param(
-        self_id.clone(),
-        name.clone(),
-        family_type,
-        BinderInfo::Default,
-    );
-    let base = context.txn.lctx.clone();
     let Bodies {
         mut constructors,
         mut field_universes,
         annotations,
         mut inferred,
-    } = bodies(&mut context, &parameters, &indices, &self_id, ctors, budget)?;
+    } = constructors;
     // An auto-bound implicit or a written `Type _` (including in a referenced `variable`
     // binder such as `variable {R : Type _}`) leaves a universe hole in the family's
     // header. Once the constructors have constrained it, it becomes a level parameter

@@ -261,7 +261,7 @@ fn header_whnf(
                                 || spend(remaining),
                             )?
                             .is_some_and(|projection| {
-                                crate::instances::InstanceRegistry::read(env)
+                                crate::instances::InstanceRegistry::read_arc(env)
                                     .is_ok_and(|registry| registry.is_class(&projection.structure))
                             });
                         let reducible = if unfold_instances {

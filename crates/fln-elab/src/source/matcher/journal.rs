@@ -287,6 +287,93 @@ pub fn read(environment: &Environment) -> Result<Vec<Row>, NatDefinitionElabErro
     Ok(rows)
 }
 
+/// Local source-defined matcher rows in journal order, skipping imported
+/// `MAGIC_BATCH` rows (which carry `imported_key()` and never participate in
+/// local matcher or `_sparseCasesOn_` sharing). Every imported batch entry is
+/// still validated once per unique payload allocation (`Arc::as_ptr`) so malformed
+/// journals fail identically to [`read`].
+pub fn read_local(environment: &Environment) -> Result<Vec<Row>, NatDefinitionElabError> {
+    let descriptor = descriptor();
+    let Some(state) = environment.extension(&descriptor.name) else {
+        return Ok(Vec::new());
+    };
+    if state.descriptor != descriptor || state.len() > MAX_ROWS {
+        return Err(malformed());
+    }
+    thread_local! {
+        static VALIDATED_BATCHES: RefCell<HashMap<(usize, usize), usize>> =
+            RefCell::new(HashMap::new());
+    }
+    let mut rows = Vec::new();
+    let mut total_rows = 0usize;
+    for entry in state.entries() {
+        if let Some((mut bytes, compile)) = entry
+            .payload
+            .strip_prefix(MAGIC)
+            .map(|bytes| (bytes, true))
+            .or_else(|| {
+                entry
+                    .payload
+                    .strip_prefix(MAGIC_UNCOMPILED)
+                    .map(|bytes| (bytes, false))
+            })
+        {
+            let matcher = read_name(&mut bytes)?;
+            let expr = read_expr(&mut bytes)?;
+            if !bytes.is_empty() {
+                return Err(malformed());
+            }
+            if total_rows >= MAX_ROWS {
+                return Err(failure(SourceInferenceError::ResourceLimit));
+            }
+            total_rows += 1;
+            rows.push(Row::from_expr(matcher, &expr, compile).ok_or_else(malformed)?);
+        } else if let Some(mut bytes) = entry.payload.strip_prefix(MAGIC_BATCH) {
+            let key = (entry.payload.as_ptr() as usize, entry.payload.len());
+            let cached_count = VALIDATED_BATCHES.with(|cell| cell.borrow().get(&key).copied());
+            let count = if let Some(count) = cached_count {
+                if total_rows.saturating_add(count) > MAX_ROWS {
+                    return Err(failure(SourceInferenceError::ResourceLimit));
+                }
+                count
+            } else {
+                let count = read_usize(&mut bytes)?;
+                if total_rows.saturating_add(count) > MAX_ROWS {
+                    return Err(failure(SourceInferenceError::ResourceLimit));
+                }
+                for _ in 0..count {
+                    let _matcher = read_name(&mut bytes)?;
+                    let _num_params = read_usize(&mut bytes)?;
+                    let _num_discrs = read_usize(&mut bytes)?;
+                    let alt_count = read_usize(&mut bytes)?;
+                    if alt_count > MAX_ROWS {
+                        return Err(malformed());
+                    }
+                    for _ in 0..alt_count {
+                        let _fields = read_usize(&mut bytes)?;
+                    }
+                    let _u_elim_pos = read_usize(&mut bytes)?;
+                }
+                if !bytes.is_empty() {
+                    return Err(malformed());
+                }
+                VALIDATED_BATCHES.with(|cell| {
+                    let mut map = cell.borrow_mut();
+                    if map.len() > 2048 {
+                        map.clear();
+                    }
+                    map.insert(key, count);
+                });
+                count
+            };
+            total_rows += count;
+        } else {
+            return Err(malformed());
+        }
+    }
+    Ok(rows)
+}
+
 type IndexCache = Option<([u8; 32], Arc<HashMap<Name, Row>>)>;
 
 thread_local! {

@@ -391,6 +391,224 @@ mod tests {
     use super::*;
 
     #[test]
+    fn command_reuse_preserves_trivia_and_charges_each_consumer() {
+        let file = FileGrammar::new(false, &[], None).unwrap();
+        let grammar = file.grammar();
+        let source = "-- λ\r\ndef α : Nat := 42 -- tail\r\n";
+        let (command, spent) = with_step_budget(MAX_ALIAS_STEPS, || {
+            let parsed = with_grammar(&grammar, || crate::parse_source_command(source.as_bytes()));
+            (parsed.unwrap(), MAX_ALIAS_STEPS - remaining_steps())
+        });
+        assert!(spent > 0);
+        let last = || grammar.recent_commands.borrow().last().unwrap().clone();
+        let first = last();
+        let definition = with_step_budget(MAX_ALIAS_STEPS, || {
+            let parsed = with_grammar(&file.grammar(), || {
+                crate::parse_definition(source.as_bytes())
+            });
+            assert_eq!(remaining_steps(), MAX_ALIAS_STEPS - spent);
+            parsed.unwrap()
+        });
+        assert!(Rc::ptr_eq(&first, &last()), "second consumer missed");
+        assert_eq!(command.syntax(), definition.syntax());
+        assert_eq!(command.epilogue(), definition.epilogue());
+        assert_eq!(definition.reconstruct_original(), source.as_bytes());
+        assert_eq!(definition.source_view().removed_count(), 2);
+        let exhausted = with_step_budget(spent - 1, || {
+            with_grammar(&grammar, || crate::parse_source_command(source.as_bytes()))
+        });
+        assert!(matches!(
+            exhausted,
+            Err(DefinitionParseError::GeneratedParser {
+                error: ParserFailure::Resource(ParserResourceLimit::Steps),
+                ..
+            })
+        ));
+        assert!(Rc::ptr_eq(&first, &last()));
+
+        // Equal normalized text still has a different original-byte mapping.
+        let lf = source.replace("\r\n", "\n");
+        let next = with_grammar(&grammar, || crate::parse_definition(lf.as_bytes())).unwrap();
+        assert!(!Rc::ptr_eq(&first, &last()));
+        assert_eq!(next.reconstruct_original(), lf.as_bytes());
+        assert_eq!(next.source_view().removed_count(), 0);
+        let changed = lf.replace("42", "43");
+        let next = with_grammar(&grammar, || crate::parse_definition(changed.as_bytes())).unwrap();
+        assert_ne!(next.syntax(), command.syntax());
+        assert_eq!(next.reconstruct_normalized().unwrap(), changed.as_bytes());
+    }
+
+    #[test]
+    fn command_reuse_is_local_to_the_active_grammar_and_excludes_file_resolution() {
+        let mut file = FileGrammar::new(false, &[], None)
+            .unwrap()
+            .own_syntax_only();
+        let original = file.grammar();
+        let source = b"declareOnce!";
+        let declaration = crate::parse_source_command(
+            br#"syntax (name := declareOnce) "declareOnce!" : command"#,
+        )
+        .unwrap();
+        file.declare(declaration.syntax()).unwrap();
+        let active = file.grammar();
+        with_grammar(&active, || {
+            let parsed = crate::parse_source_command(source).unwrap();
+            assert!(!active.recent_commands.borrow().is_empty());
+            assert!(with_grammar(&original, || crate::parse_source_command(source)).is_err());
+            assert!(original.recent_commands.borrow().is_empty());
+            assert_eq!(crate::parse_source_command(source).unwrap(), parsed);
+        });
+        let snapshot = file.clone();
+        assert!(snapshot.grammar().recent_commands.borrow().is_empty());
+        let abbreviation =
+            crate::parse_source_command(br#"syntax pieces := "[" withoutPosition(term,*,?) "]""#)
+                .unwrap();
+        file.declare(abbreviation.syntax()).unwrap();
+        let quoted = b"def quoted := `(pieces| [1, 2])";
+        file.parse_source_command(quoted).unwrap();
+        assert!(with_grammar(&file.grammar(), || crate::parse_source_command(quoted)).is_err());
+    }
+
+    fn fresh_file() -> FileGrammar {
+        FileGrammar::new(false, &[], None)
+            .unwrap()
+            .own_syntax_only()
+    }
+
+    #[test]
+    fn command_history_replays_only_inside_the_build_and_charges_full_work() {
+        let source = "-- λ\r\ndef α : Nat := 42 -- tail\r\n";
+        let parse = |grammar: &Rc<ActiveGrammar>| {
+            with_step_budget(MAX_ALIAS_STEPS, || {
+                let parsed =
+                    with_grammar(grammar, || crate::parse_source_command(source.as_bytes()));
+                (parsed.unwrap(), MAX_ALIAS_STEPS - remaining_steps())
+            })
+        };
+        let (first, expected) = with_command_history(|| {
+            let grammar = fresh_file().grammar();
+            let expected = parse(&grammar);
+            assert!(expected.1 > 0);
+            let first = grammar.recent_commands.borrow().last().unwrap().clone();
+            with_grammar(&grammar, || crate::parse_source_command(b"def next := 1")).unwrap();
+            let weak = Rc::downgrade(&grammar);
+            drop(grammar);
+            assert!(weak.upgrade().is_none());
+
+            let nested = with_command_history(|| {
+                let grammar = fresh_file().grammar();
+                assert_eq!(parse(&grammar), expected);
+                assert!(grammar.generated.borrow().is_some());
+                Err::<(), _>("stop nested build")
+            });
+            assert_eq!(nested, Err("stop nested build"));
+            let grammar = fresh_file().grammar();
+            assert_eq!(parse(&grammar), expected);
+            assert!(grammar.generated.borrow().is_none());
+            assert!(Rc::ptr_eq(
+                &first,
+                grammar.recent_commands.borrow().last().unwrap()
+            ));
+            let exhausted = with_step_budget(expected.1 - 1, || {
+                with_grammar(&fresh_file().grammar(), || {
+                    crate::parse_source_command(source.as_bytes())
+                })
+            });
+            assert!(matches!(
+                exhausted,
+                Err(DefinitionParseError::GeneratedParser {
+                    error: ParserFailure::Resource(ParserResourceLimit::Steps),
+                    ..
+                })
+            ));
+            let lf = source.replace("\r\n", "\n");
+            let grammar = fresh_file().grammar();
+            let parsed = with_grammar(&grammar, || crate::parse_definition(lf.as_bytes())).unwrap();
+            assert_eq!(parsed.reconstruct_original(), lf.as_bytes());
+            assert!(grammar.generated.borrow().is_some());
+            // A live file supplies lexical resolution even on the same bytes.
+            let file = fresh_file();
+            file.parse_source_command(source.as_bytes()).unwrap();
+            assert!(file.grammar().generated.borrow().is_some());
+            assert!(file.grammar().recent_commands.borrow().is_empty());
+            (first, expected)
+        });
+        assert_eq!(Rc::strong_count(&first), 1);
+        let grammar = fresh_file().grammar();
+        assert_eq!(parse(&grammar), expected);
+        assert!(grammar.generated.borrow().is_some());
+    }
+
+    #[test]
+    fn command_history_checks_tokens_categories_declaration_order_and_docs() {
+        let parse = |grammar: &Rc<ActiveGrammar>| {
+            with_grammar(grammar, || crate::parse_source_command(b"def x := 1")).unwrap()
+        };
+        with_command_history(|| {
+            let original = fresh_file().grammar();
+            let expected = parse(&original);
+            let mut changed = fresh_file().grammar();
+            let grammar = Rc::get_mut(&mut changed).unwrap();
+            let matches = |grammar: &ActiveGrammar| {
+                COMMAND_HISTORY.with_borrow(|slot| {
+                    slot.as_ref()
+                        .unwrap()
+                        .grammar
+                        .as_ref()
+                        .unwrap()
+                        .matches(grammar)
+                })
+            };
+            assert!(matches(grammar));
+            grammar.docs.verso = true;
+            assert!(!matches(grammar));
+            grammar.docs.verso = false;
+            grammar.command_decls.as_mut().unwrap().swap(0, 1);
+            assert!(!matches(grammar));
+            grammar.command_decls.as_mut().unwrap().swap(0, 1);
+            let quotations = grammar.command_quot_categories.take();
+            assert!(!matches(grammar));
+            grammar.command_quot_categories = quotations;
+            let behaviors = std::mem::take(&mut grammar.command_category_behaviors);
+            assert!(!matches(grammar));
+            grammar.command_category_behaviors = behaviors;
+            assert!(matches(grammar));
+            grammar.table.insert("freshKeyword");
+            assert_eq!(parse(&changed), expected);
+            assert!(
+                changed.generated.borrow().is_some(),
+                "different token table"
+            );
+            assert!(!Rc::ptr_eq(
+                original.recent_commands.borrow().last().unwrap(),
+                changed.recent_commands.borrow().last().unwrap(),
+            ));
+        });
+    }
+
+    #[test]
+    fn command_history_limits_retention_without_rejecting_later_commands() {
+        let parse = |grammar: &Rc<ActiveGrammar>, index| {
+            let source = format!("def x{index} := 1");
+            let padded = format!("{source:<16384}");
+            with_grammar(grammar, || crate::parse_definition(padded.as_bytes())).unwrap()
+        };
+        with_command_history(|| {
+            let grammar = fresh_file().grammar();
+            let first = parse(&grammar, 0);
+            for index in 1..4 {
+                parse(&grammar, index);
+            }
+            let fifth = parse(&grammar, 4);
+            let next = fresh_file().grammar();
+            assert_eq!(parse(&next, 0), first);
+            assert!(next.generated.borrow().is_none());
+            assert_eq!(parse(&next, 4), fifth);
+            assert!(next.generated.borrow().is_some());
+        });
+    }
+
+    #[test]
     fn exhausted_alias_budget_cannot_succeed_through_optional() {
         let mut file = FileGrammar::new(false, &[], None)
             .unwrap()

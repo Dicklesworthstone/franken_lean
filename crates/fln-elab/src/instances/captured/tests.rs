@@ -215,6 +215,17 @@ fn captured_scoped_and_local_overrides_keep_native_identity_and_original_path() 
 }
 
 fn unsupported_fixture() -> Environment {
+    let env = axiom(&Environment::new(), "Box", ty());
+    let env = axiom(&env, "boxVal", c("Box"));
+    let env = axiom(&env, "Higher", pi("F", ty(), ty(), BinderInfo::Default));
+    let env = register_class(&env, &n("Higher")).unwrap();
+    let env = definition(&env, "Identity", ty(), Expr::proj(n("Box"), 0, c("boxVal")));
+    let env = reducibility::register(&env, &n("Identity"), Reducibility::Reducible).unwrap();
+    axiom(&env, "higher", Expr::app(c("Higher"), c("Identity")))
+}
+
+#[test]
+fn unapplied_lambda_argument_captures_as_key_other() {
     let function = pi("A", ty(), ty(), BinderInfo::Default);
     let env = axiom(
         &Environment::new(),
@@ -229,7 +240,19 @@ fn unsupported_fixture() -> Environment {
         Expr::lam(n("A"), ty(), Expr::bvar(0).unwrap(), BinderInfo::Default),
     );
     let env = reducibility::register(&env, &n("Identity"), Reducibility::Reducible).unwrap();
-    axiom(&env, "higher", Expr::app(c("Higher"), c("Identity")))
+    let env = axiom(&env, "higher", Expr::app(c("Higher"), c("Identity")));
+    let env = register_instance(&env, &n("higher"), 1000).unwrap();
+    let registry = InstanceRegistry::read(&env).unwrap();
+    assert_eq!(
+        registry.captured_instance_index(&n("higher")),
+        Some(Some(&export::DerivedIndex {
+            keys: vec![
+                discr_tree::Key::Const(n("Higher"), 1),
+                discr_tree::Key::Other
+            ],
+            synth_order: Vec::new(),
+        }))
+    );
 }
 
 #[test]

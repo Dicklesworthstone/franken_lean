@@ -34,8 +34,10 @@
 //!   that the definition was not reducible when that instance was registered.
 //! - Any other definition may or may not be reducible, so both outcomes are
 //!   queried: its folded key, and the keys of its delta-beta unfolding.
+//! - An unapplied lambda is its eta reduction when it is an eta expansion, and
+//!   otherwise the pin's `other`, as in `reduce`.
 //! - A recursor, matcher, smart-unfolded definition, `Quot.lift` or `Quot.ind`,
-//!   a projection, unapplied lambda, let-bound or unknown free variable,
+//!   a projection, let-bound or unknown free variable,
 //!   and every metavariable is a star, which matches any path.
 //! - Both `let` and `have` zeta-reduce. The resulting head still obeys the
 //!   reducibility rules above: substituting a class dictionary does not make
@@ -660,6 +662,13 @@ impl Query<'_> {
                 ExprNode::ForallE { binder_type, .. } if args.is_empty() => {
                     out.push((Key::Arrow, vec![binder_type.clone()]));
                 }
+                // `reduce` eta-reduces (`fun x1 x2 => x1 ≤ x2` is keyed as `LE.le`, for
+                // `Std.Total`); any other unapplied lambda is `other`.
+                ExprNode::Lam { .. } if args.is_empty() => match eta_expanded_strict(&head) {
+                    Some(_) if unfolds >= MAX_UNFOLDS => return star(),
+                    Some(function) => pending.push((function, unfolds + 1)),
+                    None => out.push((Key::Other, Vec::new())),
+                },
                 ExprNode::Sort { .. } if args.is_empty() => out.push((Key::Other, Vec::new())),
                 ExprNode::LetE { value, body, .. } => {
                     if unfolds >= MAX_UNFOLDS {
@@ -709,6 +718,31 @@ fn spine(e: &Expr) -> (Expr, Vec<Expr>) {
         };
         head = next;
     }
+}
+
+/// `Expr.etaExpandedStrict?` (`src/Lean/Expr.lean:1675-1693`): `fun x₁ … xₙ => f x₁ … xₙ` as
+/// `f`, when `f` mentions none of the bound variables.
+pub(crate) fn eta_expanded_strict(e: &Expr) -> Option<Expr> {
+    let mut body = e;
+    let mut binders = 0u32;
+    while let ExprNode::Lam { body: next, .. } = body.node() {
+        body = next;
+        binders += 1;
+    }
+    if binders == 0 {
+        return None;
+    }
+    let mut function = body;
+    for index in 0..binders {
+        let ExprNode::App { f, a } = function.node() else {
+            return None;
+        };
+        if !matches!(a.node(), ExprNode::BVar { idx } if *idx == index) {
+            return None;
+        }
+        function = f;
+    }
+    (!function.has_loose_bvars()).then(|| function.clone())
 }
 
 /// A matcher's name ends in `match_<n>` (`mkMatcherAuxDefinition`).

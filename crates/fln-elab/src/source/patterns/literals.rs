@@ -45,7 +45,7 @@ fn is_neg_int_literal_pattern(mut syntax: &Syntax) -> Result<bool, NatDefinition
     Ok(false)
 }
 
-fn is_int_literal_pattern(mut syntax: &Syntax) -> Result<bool, NatDefinitionElabError> {
+pub(super) fn is_int_literal_pattern(mut syntax: &Syntax) -> Result<bool, NatDefinitionElabError> {
     while let Some(inner) = parenthesized_inner(syntax)? {
         syntax = inner;
     }
@@ -159,7 +159,7 @@ impl Context {
     /// Verify that `Int`, `Int.ofNat`, and `Int.negSucc` are the canonical
     /// admitted constructors (`Nat → Int`) before expanding integer literal
     /// patterns (`Match.expandIntValuePattern`).
-    fn check_int_pattern_constructors(&mut self) -> Result<(), NatDefinitionElabError> {
+    pub(super) fn check_int_pattern_constructors(&mut self) -> Result<(), NatDefinitionElabError> {
         let int_name = Name::from_components(["Int"]);
         let nat = Expr::const_(Name::from_components(["Nat"]), Vec::new());
         let int = Expr::const_(int_name.clone(), Vec::new());
@@ -795,11 +795,239 @@ impl Context {
                 match unresolved.get(col_idx).copied().flatten() {
                     Some(true) if is_int_literal_pattern(pattern)? => return Ok(true),
                     Some(false) if is_neg_int_literal_pattern(pattern)? => return Ok(true),
+                    Some(_) if self.has_nested_non_nat_int_literal_candidate(pattern)? => {
+                        return Ok(true);
+                    }
                     _ => {}
                 }
             }
         }
         Ok(false)
+    }
+
+    pub(super) fn expand_int_literal_pattern(
+        &mut self,
+        syntax: &Syntax,
+        expected: &Expr,
+    ) -> Result<Syntax, NatDefinitionElabError> {
+        let value = self.int_literal_value(syntax, expected)?;
+        let int_zero = matches!(&value, IntPatternValue::OfNat(n) if n.limbs_le().is_empty());
+        let (ctor, nat) = match value {
+            IntPatternValue::OfNat(n) => (["_root_", "Int", "ofNat"], n),
+            IntPatternValue::NegSucc(n) => (["_root_", "Int", "negSucc"], n),
+        };
+        let nat_syntax = if int_zero {
+            Syntax::node(parser_kind(&["Term", "flnIntLitZero"]), Vec::new())
+        } else {
+            self.finite_literal_syntax(&nat)?
+        };
+        Ok(Syntax::node(
+            parser_kind(&["Term", "app"]),
+            vec![
+                identifier(Name::from_components(ctor)),
+                null(vec![nat_syntax]),
+            ],
+        ))
+    }
+
+    fn has_nested_non_nat_int_literal_candidate(
+        &mut self,
+        pattern: &Syntax,
+    ) -> Result<bool, NatDefinitionElabError> {
+        if !self.txn.env.contains(&Name::from_components(["Int"])) {
+            return Ok(false);
+        }
+        let mut pending = vec![(pattern, false)];
+        while let Some((node, inside_ctor)) = pending.pop() {
+            self.tick()?;
+            if inside_ctor && is_int_literal_pattern(node)? {
+                return Ok(true);
+            }
+            if let Syntax::Node { kind, args, .. } = node {
+                if kind == &parser_kind(&["Term", "app"])
+                    && let [head, rest] = args.as_slice()
+                    && let Ok(items) = expect_null_args(rest, "args")
+                {
+                    let is_nat_ctor = matches!(
+                        head,
+                        Syntax::Ident { val, .. }
+                            if *val == Name::from_components(["Nat", "succ"])
+                                || *val == Name::from_components(["_root_", "Nat", "succ"])
+                                || *val == Name::from_components(["Int", "ofNat"])
+                                || *val == Name::from_components(["_root_", "Int", "ofNat"])
+                                || *val == Name::from_components(["Int", "negSucc"])
+                                || *val == Name::from_components(["_root_", "Int", "negSucc"])
+                    );
+                    if !is_nat_ctor {
+                        for item in items {
+                            pending.push((item, true));
+                        }
+                    }
+                } else {
+                    for (i, arg) in args.iter().enumerate() {
+                        if definitions::child_is_pattern(kind, i) {
+                            pending.push((arg, inside_ctor));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Expand nested `Int` literal patterns inside constructor fields (e.g.
+    /// `| .num 0 => true` where `Poly.num (k : Int) : Poly`) before matcher and
+    /// equation-theorem pattern capture so `Poly.isUnsatDiseq` exposes
+    /// `.num (Int.ofNat flnIntLitZero)` just like top-level `Int` literal columns.
+    pub(super) fn expand_nested_int_literal_row(
+        &mut self,
+        row: &Syntax,
+        column_families: &[Option<Name>],
+    ) -> Result<Option<Syntax>, NatDefinitionElabError> {
+        let int_name = Name::from_components(["Int"]);
+        if column_families.is_empty() || !self.txn.env.contains(&int_name) {
+            return Ok(None);
+        }
+        if !self.has_nested_non_nat_int_literal_candidate(row)? {
+            return Ok(None);
+        }
+        enum Task {
+            Visit(Syntax, bool, Option<Name>, Option<Expr>),
+            Build(SourceInfo, Name, usize),
+        }
+        let mut copied = self.copy_pattern_syntax(row)?;
+        let mut pending = Vec::new();
+        let Some((outer_info, outer_args)) = (match &mut copied {
+            Syntax::Node { info, kind, args }
+                if *kind == Name::from_components(["null"])
+                    && args.len() == 1
+                    && matches!(
+                        args.first(),
+                        Some(Syntax::Node { kind, .. })
+                            if *kind == Name::from_components(["null"])
+                    ) =>
+            {
+                Some((*info, args))
+            }
+            _ => None,
+        }) else {
+            return Ok(None);
+        };
+        let outer_kind = Name::from_components(["null"]);
+        let mut inner = outer_args.pop().expect("len 1");
+        if let Syntax::Node {
+            info: inner_info,
+            kind: inner_kind,
+            args: inner_args,
+        } = &mut inner
+        {
+            pending.push(Task::Build(outer_info, outer_kind, 0));
+            pending.push(Task::Build(*inner_info, inner_kind.clone(), 0));
+            let mut col_idx = 0usize;
+            let mut children = Vec::with_capacity(inner_args.len());
+            for arg in std::mem::take(inner_args) {
+                if matches!(&arg, Syntax::Atom { val, .. } if val == ",") {
+                    children.push(Task::Visit(arg, false, None, None));
+                } else {
+                    let fam = column_families.get(col_idx).and_then(Clone::clone);
+                    col_idx += 1;
+                    children.push(Task::Visit(arg, true, fam, None));
+                }
+            }
+            pending.extend(children.into_iter().rev());
+        } else {
+            return Ok(None);
+        }
+        let mut values = Vec::new();
+        let mut changed = false;
+        let mut checked_ctors = false;
+        let int_nat_cast_kind = parser_kind(&["Term", "flnIntNatCast"]);
+        let int_neg_nat_cast_kind = parser_kind(&["Term", "flnIntNegNatCast"]);
+        while let Some(task) = pending.pop() {
+            self.tick()?;
+            match task {
+                Task::Visit(syntax, false, _, _) => values.push(syntax),
+                Task::Visit(mut syntax, true, family, expected_ty) => {
+                    if family.as_ref() == Some(&int_name) && is_int_literal_pattern(&syntax)? {
+                        if !checked_ctors {
+                            self.check_int_pattern_constructors()?;
+                            checked_ctors = true;
+                        }
+                        let ty = expected_ty
+                            .unwrap_or_else(|| Expr::const_(int_name.clone(), Vec::new()));
+                        let expanded = self.expand_int_literal_pattern(&syntax, &ty)?;
+                        changed = true;
+                        values.push(expanded);
+                        continue;
+                    }
+                    let (head, arguments, explicit) = definitions::application_parts(&syntax)?;
+                    let child_specs = if !arguments.is_empty()
+                        && !explicit
+                        && !arguments
+                            .iter()
+                            .any(|arg| arg.kind() == Some(&parser_kind(&["Term", "namedArgument"])))
+                    {
+                        self.pattern_ctor_field_specs(head, family.as_ref())?
+                    } else {
+                        Vec::new()
+                    };
+                    if let Syntax::Node { info, kind, args } = &mut syntax {
+                        let (info, kind, args) = (*info, kind.clone(), std::mem::take(args));
+                        if kind == parser_kind(&["Term", "app"])
+                            && args.len() == 2
+                            && !child_specs.is_empty()
+                            && let [head_node, args_node] = args.as_slice()
+                            && let Syntax::Node {
+                                info: ainfo,
+                                kind: akind,
+                                args: aargs,
+                            } = args_node
+                            && akind == &Name::from_components(["null"])
+                        {
+                            let head_owned = head_node.clone();
+                            let ainfo = *ainfo;
+                            let akind = akind.clone();
+                            let aargs = aargs.clone();
+                            pending.push(Task::Build(info, kind, values.len()));
+                            pending.push(Task::Build(ainfo, akind, values.len() + 1));
+                            let mut arg_tasks = Vec::with_capacity(aargs.len());
+                            for (i, arg) in aargs.into_iter().enumerate() {
+                                let (fam, ty) = child_specs.get(i).cloned().unwrap_or((None, None));
+                                arg_tasks.push(Task::Visit(arg, true, fam, ty));
+                            }
+                            pending.extend(arg_tasks.into_iter().rev());
+                            pending.push(Task::Visit(head_owned, false, None, None));
+                            continue;
+                        }
+                        let propagate = kind == parser_kind(&["Term", "paren"])
+                            || kind == parser_kind(&["Term", "typeAscription"])
+                            || kind == parser_kind(&["Term", "namedPattern"]);
+                        pending.push(Task::Build(info, kind.clone(), values.len()));
+                        pending.extend(args.into_iter().enumerate().rev().map(|(i, arg)| {
+                            let visit = definitions::child_is_pattern(&kind, i);
+                            let (fam, ty) = if visit
+                                && (kind == int_nat_cast_kind || kind == int_neg_nat_cast_kind)
+                            {
+                                (Some(Name::from_components(["Nat"])), None)
+                            } else if visit && propagate {
+                                (family.clone(), expected_ty.clone())
+                            } else {
+                                (None, None)
+                            };
+                            Task::Visit(arg, visit, fam, ty)
+                        }));
+                    } else {
+                        values.push(syntax);
+                    }
+                }
+                Task::Build(info, kind, start) => {
+                    let args = values.split_off(start);
+                    values.push(Syntax::Node { info, kind, args });
+                }
+            }
+        }
+        let value = values.pop().ok_or_else(invalid)?;
+        Ok(changed.then_some(value))
     }
 
     /// The pin's `expandFinValuePattern` expands the canonical value returned
@@ -854,25 +1082,7 @@ impl Context {
                     expanded_fin = true;
                 }
                 Some(LiteralColumnType::Int(type_)) if is_int_literal_pattern(syntax)? => {
-                    let value = self.int_literal_value(syntax, type_)?;
-                    let int_zero =
-                        matches!(&value, IntPatternValue::OfNat(n) if n.limbs_le().is_empty());
-                    let (ctor, nat) = match value {
-                        IntPatternValue::OfNat(n) => (["_root_", "Int", "ofNat"], n),
-                        IntPatternValue::NegSucc(n) => (["_root_", "Int", "negSucc"], n),
-                    };
-                    let nat_syntax = if int_zero {
-                        Syntax::node(parser_kind(&["Term", "flnIntLitZero"]), Vec::new())
-                    } else {
-                        self.finite_literal_syntax(&nat)?
-                    };
-                    expanded.push(Syntax::node(
-                        parser_kind(&["Term", "app"]),
-                        vec![
-                            identifier(Name::from_components(ctor)),
-                            null(vec![nat_syntax]),
-                        ],
-                    ));
+                    expanded.push(self.expand_int_literal_pattern(syntax, type_)?);
                     changed = true;
                 }
                 _ => {
@@ -1215,6 +1425,7 @@ impl Context {
             match &arena[accepted.patterns.remove(0)] {
                 Pattern::Literal(other) => {
                     if self.same_pattern_literal(&value, &other.value)? {
+                        accepted.matched.push(subject.clone());
                         hit.push(accepted);
                     } else {
                         miss.push(row.clone());

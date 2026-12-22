@@ -466,21 +466,30 @@ impl BuiltinParserTable {
             gen_parsers + prim_parsers,
         )?;
 
-        // Verify closure totality for every Lean.Parser.* symbol referenced in any AST.
-        let allowed_non_parsers: BTreeSet<Name> = KNOWN_NON_PARSER_LP_CONSTS
+        // Membership alone can use quick_cmp: it checks the full name on a
+        // hash tie. Keep the original owner and AST order for the first error.
+        let allowed_non_parsers: Vec<Name> = KNOWN_NON_PARSER_LP_CONSTS
             .iter()
             .map(|s| parse_dotted_name(s))
             .collect();
+        let mut classified: Vec<&Name> = primitives
+            .keys()
+            .chain(generatables.keys())
+            .chain(&allowed_non_parsers)
+            .collect();
+        classified.sort_unstable_by(|a, b| a.quick_cmp(b));
         for entry in generatables.values() {
             let mut refs = Vec::new();
             collect_ast_const_refs(&entry.ast, &mut refs);
             for target in refs {
-                let rendered = target.to_display_string();
-                if rendered.starts_with("Lean.Parser.")
-                    && !primitives.contains_key(&target)
-                    && !generatables.contains_key(&target)
-                    && !allowed_non_parsers.contains(&target)
+                if classified
+                    .binary_search_by(|name| name.quick_cmp(&target))
+                    .is_ok()
                 {
+                    continue;
+                }
+                let rendered = target.to_display_string();
+                if rendered.starts_with("Lean.Parser.") {
                     return Err(BuiltinTableError::UnresolvedParserRef {
                         owner: entry.name.to_display_string(),
                         target: rendered,
@@ -1236,6 +1245,46 @@ mod tests {
         ] {
             assert!(tokens.contains(kw), "missing expected builtin token {kw:?}");
         }
+    }
+
+    #[test]
+    fn closure_checks_structural_names_in_owner_order_after_counts() {
+        // Z precedes A in the input, but A is checked first. The numeric
+        // components 007 and 7 are structurally equal despite their spelling.
+        let table = r#"{"kind":"header","schema":"fln.builtin-parser-table/1","lean_version":"test","githash":"","closure_size":3,"total_parsers":1,"generatable_parsers":0,"primitive_parsers":1,"generatable_helpers":2,"primitive_total":1,"direct_prim":1,"fn_helper_prim":0,"non_defn_prim":0}
+{"kind":"generatable","name":"Lean.Parser.Z","role":"helper","params":[],"registrations":[],"is_trailing":false,"ast":{"const":"Lean.Parser.A"}}
+{"kind":"generatable","name":"Lean.Parser.A","role":"helper","params":[],"registrations":[],"is_trailing":false,"ast":{"op":"call","fn":"Lean.Parser.Z","args":[{"const":"Lean.Parser.007"},{"const":"Lean.Parser.maxPrec"},{"const":"Other.external"}]}}
+{"kind":"primitive","name":"Lean.Parser.7","role":"parser_def","is_trailing":false,"registrations":[],"type_arity":0,"used_lean_parser":[]}"#;
+        BuiltinParserTable::parse(table)
+            .expect("forward, primitive, exempt and external references");
+
+        let target = format!("Lean.Parser.{}", fln_core::lean_hash::string_hash("A"));
+        assert_eq!(
+            parse_dotted_name(&target).hash(),
+            parse_dotted_name("Lean.Parser.A").hash()
+        );
+        // A call's arguments are visited last to first. The other two
+        // missing constants must not displace this one, even on a hash tie.
+        let missing = table
+            .replace("Other.external", &target)
+            .replace("Lean.Parser.007", "Lean.Parser.EarlierArg")
+            .replace(r#""const":"Lean.Parser.A""#, r#""const":"Lean.Parser.InZ""#);
+        assert_eq!(
+            BuiltinParserTable::parse(&missing),
+            Err(BuiltinTableError::UnresolvedParserRef {
+                owner: "Lean.Parser.A".to_owned(),
+                target,
+            })
+        );
+        let wrong_count = missing.replace(r#""primitive_total":1"#, r#""primitive_total":0"#);
+        assert_eq!(
+            BuiltinParserTable::parse(&wrong_count),
+            Err(BuiltinTableError::CountMismatch {
+                field: "primitive_total",
+                declared: 0,
+                found: 1,
+            })
+        );
     }
 
     #[test]

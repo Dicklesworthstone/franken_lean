@@ -197,6 +197,50 @@ fn fun_ind_name(fn_name: &Name, cases: bool, unfolding: bool) -> Name {
     Name::str(fn_name.clone(), suffix)
 }
 
+/// If `name` is a reserved functional induction or functional cases theorem name
+/// (`f.induct`, `f.induct_unfolding`, `f.fun_cases`, `f.fun_cases_unfolding`),
+/// return `(f, cases, unfolding)`.
+pub(crate) fn fun_ind_target(env: &Environment, name: &Name) -> Option<(Name, bool, bool)> {
+    let LeafView::Str(suffix) = name.leaf_view() else {
+        return None;
+    };
+    let (cases, unfolding) = match suffix {
+        "induct" => (false, false),
+        "induct_unfolding" => (false, true),
+        "fun_cases" => (true, false),
+        "fun_cases_unfolding" => (true, true),
+        _ => return None,
+    };
+    let parent = name.parent();
+    if crate::source::scope::is_reserved_name(env, name) {
+        return Some((parent, cases, unfolding));
+    }
+    // Imported `.olean` structurally/well-founded recursive definitions omit
+    // FrankenLean's `_fln_structural_obligation_*` marker and `_unsafe_rec`
+    // companion, so also recognize safe definitions headed by `I.brecOn` or
+    // `WellFounded.{Nat.}fix`.
+    if !cases
+        && let Some(ConstantInfo::Defn(def)) = env.find(&parent)
+        && def.safety == DefinitionSafety::Safe
+    {
+        let mut body = &def.value;
+        while let ExprNode::Lam { body: inner, .. } = body.node() {
+            body = inner;
+        }
+        let (head, _) = spine(body);
+        if let ExprNode::Const {
+            name: head_name, ..
+        } = head.node()
+            && (is_brec_on(env, head_name).is_some()
+                || *head_name == Name::from_components(["WellFounded", "fix"])
+                || *head_name == Name::from_components(["WellFounded", "Nat", "fix"]))
+        {
+            return Some((parent, cases, unfolding));
+        }
+    }
+    None
+}
+
 fn is_brec_on(env: &Environment, name: &Name) -> Option<Name> {
     let LeafView::Str("brecOn") = name.leaf_view() else {
         return None;
@@ -552,6 +596,35 @@ impl Context {
             }
         }
         Ok(found)
+    }
+
+    /// Realize a reserved `f.induct` / `f.induct_unfolding` / `f.fun_cases` /
+    /// `f.fun_cases_unfolding` theorem on demand and expose it as a checked
+    /// auxiliary theorem in `self.txn.env` (`Lean/Meta/Tactic/FunInd.lean`).
+    pub(in crate::source) fn realize_fun_ind_theorem(
+        &mut self,
+        name: &Name,
+    ) -> Result<bool, NatDefinitionElabError> {
+        if self.txn.env.contains(name) {
+            return Ok(true);
+        }
+        let Some((parent, cases, unfolding)) = fun_ind_target(&self.txn.env, name) else {
+            return Ok(false);
+        };
+        let synth = self.get_or_derive_fun_ind(&parent, cases, unfolding)?;
+        if !self.txn.env.contains(&synth.name) {
+            let thm_name = synth.name.clone();
+            self.expose_auxiliary_declaration(Declaration::Thm(fln_env::constants::TheoremVal {
+                base: fln_env::constants::ConstantVal {
+                    name: thm_name.clone(),
+                    level_params: synth.level_params,
+                    type_: synth.type_,
+                },
+                value: synth.value,
+                all: vec![thm_name],
+            }))?;
+        }
+        Ok(self.txn.env.contains(name))
     }
 
     fn get_or_derive_fun_ind(
@@ -3037,8 +3110,8 @@ impl Context {
             .known_type(&cases_prefix)?
             .ok_or_else(|| error(TacticError::UnsupportedEliminator))?;
 
-        let mut new_minors = Vec::with_capacity(nr);
-        for ctor_idx in 0..nr {
+        let mut minor_tys = Vec::with_capacity(nr);
+        for _ in 0..nr {
             let step = if matches!(cases_ty.node(), ExprNode::ForallE { .. }) {
                 cases_ty
             } else {
@@ -3052,6 +3125,18 @@ impl Context {
             else {
                 return Ok(None);
             };
+            if next_cases_ty.has_loose_bvar(0) {
+                return Ok(None);
+            }
+            minor_tys.push(minor_ty.clone());
+            cases_ty = self.substitute(next_cases_ty, &constant("Unit.unit", Vec::new()))?;
+        }
+
+        let visit_order =
+            self.fun_ind_cases_on_visit_order(&bctx.fn_name, &ind_name, np, ni, nr)?;
+        let mut new_minors: Vec<Option<Expr>> = vec![None; nr];
+        for ctor_idx in visit_order {
+            let minor_ty = &minor_tys[ctor_idx];
             let Some(ConstantInfo::Ctor(ctor_val)) =
                 self.txn.env.find(&ind_val.ctors[ctor_idx]).cloned()
             else {
@@ -3238,15 +3323,181 @@ impl Context {
             bctx.to_clear.truncate(saved_to_clear_len);
             self.txn.lctx.truncate(cp);
             let closed_minor = branch_res?;
-            cases_ty = self.substitute(next_cases_ty, &closed_minor)?;
-            new_minors.push(closed_minor);
+            new_minors[ctor_idx] = Some(closed_minor);
         }
 
+        let new_minors: Vec<Expr> = new_minors
+            .into_iter()
+            .map(|minor| minor.expect("every constructor branch visited"))
+            .collect();
         let mut proof = app_n(cases_prefix, new_minors);
         for ex in motive_extra_args {
             proof = Expr::app(proof, ex);
         }
         Ok(Some(proof))
+    }
+
+    /// When a structurally recursive function's `<f>._f` splits directly via
+    /// `I.casesOn` (constructor order) while its declared matcher `<f>.match_1`
+    /// (referenced by `<f>._sunfold` or named `<f>.match_1`) orders the arms in
+    /// source match order (e.g. `Expr.toPoly'.go` matching `.mulL`/`.mulR` before
+    /// `.neg`), recover the permutation of `0..nr` matching the source arm order
+    /// so `case1..caseN` in `<f>.induct` match Lean 4's declared-matcher order.
+    fn fun_ind_cases_on_visit_order(
+        &self,
+        fn_name: &Name,
+        ind_name: &Name,
+        np: usize,
+        ni: usize,
+        nr: usize,
+    ) -> Result<Vec<usize>, NatDefinitionElabError> {
+        let mut candidates = Vec::new();
+        let sunfold_name = Name::str(fn_name.clone(), "_sunfold");
+        if let Some(ConstantInfo::Defn(sunfold)) = self.txn.env.find(&sunfold_name) {
+            let mut stack = vec![&sunfold.value];
+            let mut visited = HashSet::new();
+            while let Some(expr) = stack.pop() {
+                if !visited.insert(expr.allocation_identity()) {
+                    continue;
+                }
+                match expr.node() {
+                    ExprNode::Const { name, .. } => {
+                        if crate::source::matcher::journal::matcher_shaped(name)
+                            && !candidates.contains(name)
+                        {
+                            candidates.push(name.clone());
+                        }
+                    }
+                    ExprNode::App { f, a } => {
+                        stack.push(a);
+                        stack.push(f);
+                    }
+                    ExprNode::Lam {
+                        binder_type, body, ..
+                    }
+                    | ExprNode::ForallE {
+                        binder_type, body, ..
+                    } => {
+                        stack.push(body);
+                        stack.push(binder_type);
+                    }
+                    ExprNode::LetE {
+                        type_, value, body, ..
+                    } => {
+                        stack.push(body);
+                        stack.push(value);
+                        stack.push(type_);
+                    }
+                    ExprNode::MData { expr: inner, .. } | ExprNode::Proj { expr: inner, .. } => {
+                        stack.push(inner);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let direct_match = Name::str(fn_name.clone(), "match_1");
+        if !candidates.contains(&direct_match) {
+            candidates.push(direct_match);
+        }
+
+        let cases_on_name = Name::str(ind_name.clone(), "casesOn");
+        let minor_offset = np + 1 + ni + 1;
+        for matcher_name in candidates {
+            let Some(row) = crate::source::matcher::journal::find(&self.txn.env, &matcher_name)?
+            else {
+                continue;
+            };
+            let Some(ConstantInfo::Defn(mdef)) = self.txn.env.find(&matcher_name) else {
+                continue;
+            };
+            let num_alts = row.alt_fields.len();
+            if num_alts == 0 {
+                continue;
+            }
+            let outer_lams = row.num_params + 1 + row.num_discrs + num_alts;
+            let mut cursor = &mdef.value;
+            let mut peeled = 0usize;
+            while peeled < outer_lams {
+                cursor = strip_mdata(cursor);
+                let ExprNode::Lam { body, .. } = cursor.node() else {
+                    break;
+                };
+                cursor = body;
+                peeled += 1;
+            }
+            if peeled != outer_lams {
+                continue;
+            }
+            let (head, cases_args) = spine(strip_mdata(cursor));
+            if !matches!(head.node(), ExprNode::Const { name, .. } if *name == cases_on_name)
+                || cases_args.len() < minor_offset + nr
+            {
+                continue;
+            }
+            let mut alt_of_ctor: Vec<Option<usize>> = vec![None; nr];
+            let mut any_found = false;
+            for ctor_idx in 0..nr {
+                let minor = &cases_args[minor_offset + ctor_idx];
+                let mut best: Option<usize> = None;
+                let mut stack: Vec<(&Expr, u32)> = vec![(minor, 0)];
+                let mut visited = HashSet::new();
+                while let Some((expr, depth)) = stack.pop() {
+                    if !visited.insert((expr.allocation_identity(), depth)) {
+                        continue;
+                    }
+                    match expr.node() {
+                        ExprNode::BVar { idx } => {
+                            if *idx >= depth {
+                                let dist = (*idx - depth) as usize;
+                                if dist < num_alts {
+                                    let alt_idx = num_alts - 1 - dist;
+                                    best = Some(best.map_or(alt_idx, |cur| cur.min(alt_idx)));
+                                }
+                            }
+                        }
+                        ExprNode::App { f, a } => {
+                            stack.push((a, depth));
+                            stack.push((f, depth));
+                        }
+                        ExprNode::Lam {
+                            binder_type, body, ..
+                        }
+                        | ExprNode::ForallE {
+                            binder_type, body, ..
+                        } => {
+                            stack.push((binder_type, depth));
+                            if let Some(next_depth) = depth.checked_add(1) {
+                                stack.push((body, next_depth));
+                            }
+                        }
+                        ExprNode::LetE {
+                            type_, value, body, ..
+                        } => {
+                            stack.push((type_, depth));
+                            stack.push((value, depth));
+                            if let Some(next_depth) = depth.checked_add(1) {
+                                stack.push((body, next_depth));
+                            }
+                        }
+                        ExprNode::MData { expr: inner, .. }
+                        | ExprNode::Proj { expr: inner, .. } => {
+                            stack.push((inner, depth));
+                        }
+                        _ => {}
+                    }
+                }
+                if best.is_some() {
+                    any_found = true;
+                }
+                alt_of_ctor[ctor_idx] = best;
+            }
+            if any_found {
+                let mut order: Vec<usize> = (0..nr).collect();
+                order.sort_by_key(|&c| (alt_of_ctor[c].unwrap_or(usize::MAX), c));
+                return Ok(order);
+            }
+        }
+        Ok((0..nr).collect())
     }
 
     fn build_fun_ind_leaf(

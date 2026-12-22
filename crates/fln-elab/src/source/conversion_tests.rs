@@ -40,6 +40,47 @@ fn identity(value: Expr) -> Expr {
 }
 
 #[test]
+fn proof_conversion_can_borrow_only_the_exact_postponed_tactic_goal() {
+    let mut context = context();
+    let mut local = |label: &str, ty: Expr| {
+        let id = FVarId(Name::from_components([label]));
+        context
+            .txn
+            .lctx
+            .add_param(id.clone(), id.0.clone(), ty, BinderInfo::Default);
+        Expr::fvar(id)
+    };
+    let p = local("P", Expr::sort(Level::zero()));
+    let h = local("h", p.clone());
+    let f = local(
+        "f",
+        Expr::forall_e(Name::anonymous(), p.clone(), p.clone(), BinderInfo::Default),
+    );
+    context.postponed_tactic_base_lctx = Some(context.txn.lctx.len());
+    // Compare the same equation with the goal queued and after its owner
+    // leaves. A second tactic for the same proposition remains throughout.
+    context
+        .defer_postponed_tactic(&Syntax::Missing, p.clone())
+        .unwrap();
+    let proof = context.defer_postponed_tactic(&Syntax::Missing, p).unwrap();
+    let equation = (Expr::app(f, proof.value), h);
+    let budget = UnificationBudget::new(context.kernel);
+    for pair in [equation.clone(), (equation.1, equation.0)] {
+        let mut trial = context.clone();
+        let pairs = std::slice::from_ref(&pair);
+        let report = trial.unify_pending(pairs, budget).unwrap().unwrap();
+        assert!(report.kernel_checks > 0);
+        assert!(trial.proof_types_match_default(&pair.0, &pair.1).unwrap());
+        assert_eq!(trial.postponed_tactics.len(), 2);
+        assert!(trial.txn.mvars.assignments().is_empty());
+        trial.postponed_tactics.pop().unwrap();
+        assert!(trial.unify_pending(pairs, budget).unwrap().is_err());
+        assert!(!trial.proof_types_match_default(&pair.0, &pair.1).unwrap());
+        assert!(trial.txn.mvars.assignments().is_empty());
+    }
+}
+
+#[test]
 fn reducible_self_occurrences_are_conversion_not_recursive_assignments() {
     let mut context = context();
     let hole = unknown(&mut context);

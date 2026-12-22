@@ -778,7 +778,12 @@ pub(in crate::source) fn parts(syntax: &Syntax) -> Option<(usize, &Syntax)> {
 impl Context {
     pub(in crate::source) fn begin_equation_macro_pass(&mut self, syntax: &Syntax) {
         if self.equation_pattern_source
-            == Some(std::ptr::from_ref(super::capture::under_lambdas(syntax)).addr())
+            == Some(
+                std::ptr::from_ref(
+                    super::capture::peel_leading_lets(super::capture::under_lambdas(syntax)).1,
+                )
+                .addr(),
+            )
             && let Some(rows) = &mut self.equation_macros
             && rows.active.is_none()
         {

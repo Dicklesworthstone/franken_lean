@@ -1131,6 +1131,9 @@ impl Context {
         trial.equations.clear();
         let result = (|| {
             // `mkAppM` infers the universe instance from the arguments.
+            let Some(actual) = trial.known_type(max)? else {
+                return Ok(None);
+            };
             let mut target = trial.constant(&class)?;
             for _ in 0..3 {
                 let signature = trial.whnf(&target.type_)?;
@@ -1138,9 +1141,6 @@ impl Context {
                     binder_type, body, ..
                 } = signature.node()
                 else {
-                    return Ok(None);
-                };
-                let Some(actual) = trial.known_type(max)? else {
                     return Ok(None);
                 };
                 if !trial.coercion_eq(&actual, binder_type)? {
@@ -1153,6 +1153,8 @@ impl Context {
             trial.coercion_instance(target)
         })();
         self.txn.budget.heartbeats_consumed = trial.txn.budget.heartbeats_consumed;
+        self.txn.adopt_checked_locals(&trial.txn);
+        self.synth_instance_cache = trial.synth_instance_cache;
         match result {
             Ok(found) => Ok(found.is_some()),
             Err(error) if probe_says_no(&error) => Ok(false),
@@ -1175,15 +1177,23 @@ impl Context {
             return Ok(false);
         };
         let class = name.parent();
-        let defaults = crate::instances::defaults::read(&self.txn.env).map_err(registry_error)?;
-        let defaults: Vec<_> = defaults
-            .into_iter()
-            .filter(|row| row.class == class)
-            .collect();
-        if defaults.len() <= 1 {
+        let defaults = self
+            .registry_cache
+            .read_defaults(&self.txn.env)
+            .map_err(registry_error)?;
+        let mut class_defaults = 0usize;
+        for row in defaults.iter() {
+            if row.class == class {
+                class_defaults += 1;
+            }
+        }
+        if class_defaults <= 1 {
             return Ok(false);
         }
-        for row in defaults {
+        for row in defaults.iter() {
+            if row.class != class {
+                continue;
+            }
             self.tick()?;
             let Some(info) = self.txn.env.find(&row.candidate.declaration) else {
                 continue;

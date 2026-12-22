@@ -183,7 +183,7 @@ impl Context {
         else {
             return Ok(false);
         };
-        let registry = crate::instances::InstanceRegistry::read(&self.txn.env)
+        let registry = crate::instances::InstanceRegistry::read_arc(&self.txn.env)
             .map_err(crate::source::instances::registry_error)?;
         Ok(registry.is_class(&ctor.induct))
     }

@@ -44,6 +44,17 @@ struct Facts {
     pending: VecDeque<(Expr, Expr, FactOrigin)>,
     disjunctions: VecDeque<(Expr, Expr, Expr, FactOrigin)>,
     processed: HashMap<Expr, Expr>,
+    /// Direct proofs of `Nat.le a b` (`a ≤ b`) already in context.
+    nat_le_proofs: HashMap<(Expr, Expr), Expr>,
+    /// Direct proofs of `Nat.lt a b` (`a < b`) already in context.
+    nat_lt_proofs: HashMap<(Expr, Expr), Expr>,
+    /// Direct proofs of `0 < a` (definitionally `1 ≤ a`) already in context.
+    nat_pos_proofs: HashMap<Expr, Expr>,
+    /// Strongest direct small-constant lower bound `k ≤ a` (`1 ≤ k ≤ 16`) in context.
+    nat_const_lb_proofs: HashMap<Expr, (u32, Expr)>,
+    /// Known non-underflowing `Nat.sub` proofs (`standard_sub("Nat", a, b)` -> `b ≤ a`)
+    /// rewritten directly inside `Normalization::reify` via `Int.ofNat_sub`.
+    known_nat_sub_le: HashMap<Expr, Expr>,
     subtractions: HashSet<Expr>,
     /// `Fin.val n i` atoms whose bound `i < n` is already a fact.
     fins: HashSet<Expr>,
@@ -58,6 +69,12 @@ struct Facts {
     /// True once at least one linear row originating from the negated goal or a
     /// context hypothesis (not purely an auto-emitted tautology) is in `linear`.
     has_nontautological_linear: bool,
+    /// True once at least one linear row originating from the negated goal is in `linear`.
+    has_goal_linear: bool,
+    /// True at root and on the non-underflow branch of `ofNat_sub_dichotomy`
+    /// split ahead of a pending goal disjunction (`A < B ∨ B < A`), avoiding
+    /// wasted `Sat` solves before any goal linear fact enters `linear`.
+    defer_pre_goal_check: bool,
     /// When true, skip emitting `max a 0` bounds/dichotomies for `Int.toNat a`
     /// atoms while still emitting paired `Int.toNat_sub_toNat_neg` linear
     /// identities (used for a lightweight fast-path pass before full fallback).
@@ -72,6 +89,11 @@ impl Facts {
             pending,
             disjunctions: VecDeque::new(),
             processed: HashMap::new(),
+            nat_le_proofs: HashMap::new(),
+            nat_lt_proofs: HashMap::new(),
+            nat_pos_proofs: HashMap::new(),
+            nat_const_lb_proofs: HashMap::new(),
+            known_nat_sub_le: HashMap::new(),
             subtractions: HashSet::new(),
             fins: HashSet::new(),
             conditionals: HashSet::new(),
@@ -80,6 +102,8 @@ impl Facts {
             linear: Vec::new(),
             checked_linear_len: 0,
             has_nontautological_linear: false,
+            has_goal_linear: false,
+            defer_pre_goal_check: true,
             to_nat_lightweight,
         }
     }
@@ -789,15 +813,17 @@ fn disjunction_priority(left: &Expr, right: &Expr, from_goal: bool, pol: &Linear
             if pol.in_eq.contains(&c.left) {
                 return 2;
             }
-            let cast_l = apply(constant("Int.ofNat"), [sub_l]);
-            let cast_r = apply(constant("Int.ofNat"), [sub_r]);
-            if pol.in_eq.contains(&cast_l) || pol.in_eq.contains(&cast_r) {
-                return 3;
-            }
             if pol.pos.contains(&c.left) || pol.neg.contains(&c.left) {
+                let cast_l = apply(constant("Int.ofNat"), [sub_l]);
+                let cast_r = apply(constant("Int.ofNat"), [sub_r]);
+                if pol.in_eq.contains(&cast_l) || pol.in_eq.contains(&cast_r) {
+                    return 3;
+                }
                 return 4;
             }
-            return 5;
+            // `↑(sub_l - sub_r)` does not appear as an active linear atom
+            // (e.g. only nested inside an opaque product): defer splitting.
+            return 8;
         }
         if !c.natural
             && let Some(inner) = unary(&c.left, "Int.ofNat")
@@ -961,12 +987,73 @@ fn direct_refutation_lambda(prop: &Expr, processed: &HashMap<Expr, Expr>) -> Opt
     None
 }
 
+fn collect_nat_sub_cast_atoms(expr: &Expr, out: &mut HashSet<Expr>) {
+    let mut stack = vec![expr.clone()];
+    let mut visited = HashSet::new();
+    while let Some(cur) = stack.pop() {
+        let cur = strip_mdata_and_ascription(&cur).clone();
+        if !visited.insert(cur.clone()) {
+            continue;
+        }
+        if let Some((left, right)) = normalize::nat_subtraction(&cur) {
+            if let Some((inner_left, inner_right)) = normalize::nat_subtraction(&left) {
+                let combined = normalize::standard_add("Nat", inner_right, right.clone());
+                stack.push(normalize::standard_sub("Nat", inner_left, combined));
+                continue;
+            }
+            let key = normalize::standard_sub("Nat", left.clone(), right.clone());
+            out.insert(apply(constant("Int.ofNat"), [key]));
+            stack.push(left);
+            stack.push(right);
+            continue;
+        }
+        if let ExprNode::App { f, a } = cur.node() {
+            stack.push(f.clone());
+            stack.push(a.clone());
+        }
+    }
+}
+
 fn select_disjunction(facts: &mut Facts) -> (Expr, Expr, Expr, FactOrigin) {
     if facts.disjunctions.len() <= 1 {
         return facts
             .disjunctions
             .pop_front()
             .expect("checked non-empty disjunctions");
+    }
+    // If a goal-origin disjunction is a negated equality `A < B ∨ B < A` whose
+    // operands contain an unsplit `Nat.sub`, split that active `ofNat_sub_dichotomy`
+    // first so any impossible underflow branch (`a < b`) is refuted once instead of
+    // twice with two wasted `Sat` solver runs.
+    let mut goal_sub_atoms = HashSet::new();
+    for (left, right, _, origin) in &facts.disjunctions {
+        if origin.is_goal()
+            && let (Some(cl), Some(cr)) = (comparison(left), comparison(right))
+            && matches!(cl.relation, Relation::Lt)
+            && matches!(cr.relation, Relation::Lt)
+            && cl.natural
+            && cr.natural
+            && cl.left.is_alpha_equiv(&cr.right)
+            && cl.right.is_alpha_equiv(&cr.left)
+        {
+            collect_nat_sub_cast_atoms(&cl.left, &mut goal_sub_atoms);
+            collect_nat_sub_cast_atoms(&cl.right, &mut goal_sub_atoms);
+        }
+    }
+    if !goal_sub_atoms.is_empty() {
+        for (index, (left, _, _, _)) in facts.disjunctions.iter().enumerate() {
+            if let Some((_, eq_part)) = binary(left, "And")
+                && let Some(c) = comparison(&eq_part)
+                && matches!(c.relation, Relation::Eq)
+                && !c.natural
+                && goal_sub_atoms.contains(&c.left)
+            {
+                return facts
+                    .disjunctions
+                    .remove(index)
+                    .expect("goal-sub dichotomy index in bounds");
+            }
+        }
     }
     let pol = linear_polarity(&facts.linear);
     let mut best_index = 0;
@@ -1041,6 +1128,44 @@ fn nat_defeq_offset(expr: &Expr) -> (Expr, u32) {
         break;
     }
     (current, offset)
+}
+
+/// Evaluate a small closed `Nat` expression definitionally (`0 <= v <= 16`),
+/// covering numerals, `Nat.zero`/`Nat.succ`, and right-associated `+ k` chains
+/// such as `Nat.add 1 1` produced by `ofNat_sub_sub`.
+fn nat_defeq_small_const(expr: &Expr) -> Option<u32> {
+    let (base, off) = nat_defeq_offset(expr);
+    let b = u32::try_from(small_numeral(&base)?).ok()?;
+    b.checked_add(off).filter(|&v| v <= 16)
+}
+
+fn nat_node_eq(a: &Expr, b: &Expr) -> bool {
+    a.is_alpha_equiv(b)
+        || nat_defeq_small_const(a).is_some_and(|va| nat_defeq_small_const(b) == Some(va))
+}
+
+fn nat_lit_expr(n: u32) -> Expr {
+    Expr::lit(Literal::Nat(fln_core::expr::NatLit::from_u64(u64::from(n))))
+}
+
+fn insert_const_lb(map: &mut HashMap<Expr, (u32, Expr)>, key: Expr, bound: u32, proof: Expr) {
+    if bound == 0 {
+        return;
+    }
+    match map.get(&key) {
+        Some(&(existing, _)) if existing >= bound => {}
+        _ => {
+            map.insert(key, (bound, proof));
+        }
+    }
+}
+
+#[derive(Default)]
+struct NatOrderMaps {
+    le: HashMap<(Expr, Expr), Expr>,
+    lt: HashMap<(Expr, Expr), Expr>,
+    pos: HashMap<Expr, Expr>,
+    const_lb: HashMap<Expr, (u32, Expr)>,
 }
 
 fn nat_succ_chain(mut base: Expr, count: u32) -> Expr {
@@ -1198,27 +1323,137 @@ fn collect_fvars_and_consts(expr: &Expr, fvars: &mut HashSet<FVarId>, consts: &m
 
 /// Heuristic relevance filter for the fast-path subset attempt in `omega_proof_goal`.
 /// Keeps hypotheses whose free variables are contained in `goal_fvars` and that do not
-/// introduce `Iff` or non-linear helper operations (`natAbs`, `sign`, `div`/`mod`) absent
-/// from the goal. On `ArithmeticNoContradiction`, `omega_proof_goal` falls back to all facts.
-fn omega_hyp_is_goal_focused(
+/// Whether `expr` contains a nonlinear `Nat`/`Int` multiplication (`a * b` where
+/// both `a` and `b` contain free variables, e.g. `(len' - 1) * w`).
+fn expr_has_nonlinear_mul(expr: &Expr) -> bool {
+    let mut stack = vec![expr];
+    let mut seen = HashSet::new();
+    while let Some(cur) = stack.pop() {
+        if !seen.insert(cur.allocation_identity()) {
+            continue;
+        }
+        if let Some((Binary::Mul, lhs, rhs)) = normalize::binary_expression(cur, "Nat")
+            .or_else(|| normalize::binary_expression(cur, "Int"))
+            && lhs.has_fvar()
+            && rhs.has_fvar()
+        {
+            return true;
+        }
+        match cur.node() {
+            ExprNode::App { f, a } => stack.extend([f, a]),
+            ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => stack.push(expr),
+            ExprNode::LetE {
+                type_, value, body, ..
+            } => stack.extend([type_, value, body]),
+            ExprNode::Lam {
+                binder_type, body, ..
+            }
+            | ExprNode::ForallE {
+                binder_type, body, ..
+            } => stack.extend([binder_type, body]),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether every `div`/`mod` occurrence inside `expr` has a small ground divisor `<= 16`
+/// (e.g. `(len' + 1) / 2`, `len' % 2`).
+fn expr_only_small_const_divmod(expr: &Expr) -> bool {
+    let mut stack = vec![expr];
+    let mut seen = HashSet::new();
+    while let Some(cur) = stack.pop() {
+        if !seen.insert(cur.allocation_identity()) {
+            continue;
+        }
+        if matches!(cur.node(), ExprNode::App { .. }) {
+            let mut head = cur;
+            let mut args_rev = Vec::new();
+            loop {
+                match head.node() {
+                    ExprNode::MData { expr, .. } => head = expr,
+                    ExprNode::App { f, a } => {
+                        args_rev.push(a);
+                        head = f;
+                    }
+                    _ => break,
+                }
+            }
+            if let ExprNode::Const { name, .. } = head.node() {
+                let expected_arity = match name.to_display_string().as_str() {
+                    "HDiv.hDiv" | "HMod.hMod" => Some(6),
+                    "Div.div" | "Mod.mod" => Some(4),
+                    "Nat.div" | "Nat.mod" | "Int.ediv" | "Int.emod" | "Int.tdiv" | "Int.tmod"
+                    | "Int.fdiv" | "Int.fmod" => Some(2),
+                    _ => None,
+                };
+                if let Some(arity) = expected_arity {
+                    if args_rev.len() != arity {
+                        return false;
+                    }
+                    // `args_rev[0]` is the rightmost argument (the divisor).
+                    let small_rhs = small_numeral(strip_mdata_and_ascription(args_rev[0]))
+                        .is_some_and(|d| (1..=16).contains(&d));
+                    if !small_rhs {
+                        return false;
+                    }
+                    // Inspect the remaining arguments (including the dividend)
+                    // without pushing partial applications `f` of
+                    // `HDiv.hDiv`/`HMod.hMod`, whose last argument is the
+                    // dividend or instance rather than the divisor.
+                    stack.extend_from_slice(&args_rev[1..]);
+                    continue;
+                }
+            }
+        }
+        match cur.node() {
+            ExprNode::App { f, a } => stack.extend([f, a]),
+            ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => stack.push(expr),
+            ExprNode::LetE {
+                type_, value, body, ..
+            } => stack.extend([type_, value, body]),
+            ExprNode::Lam {
+                binder_type, body, ..
+            }
+            | ExprNode::ForallE {
+                binder_type, body, ..
+            } => stack.extend([binder_type, body]),
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Whether `hyp_ty` is eligible for focused arithmetic solving: does not introduce
+/// `Iff`, nonlinear multiplication, or non-linear helper operations (`natAbs`, `sign`,
+/// symbolic `div`/`mod`) absent from the goal. Small-constant `div`/`mod` (e.g. `/ 2`, `% 2`)
+/// is permitted so `hlen : len + 1 = (len' + 1) / 2` and `hmod : len' % 2 = 0` stay in scope
+/// while nonlinear product equalities (`hcast : w + (len' - 1) * w = len' * w`) are excluded.
+fn omega_hyp_is_clean_for_focus(
     hyp_ty: &Expr,
-    goal_fvars: &HashSet<FVarId>,
     goal_consts: &HashSet<Name>,
+    goal_has_nonlinear_mul: bool,
 ) -> bool {
     let stripped = strip_mdata_and_ascription(hyp_ty);
     let iff_name = Name::from_components(["Iff"]);
     if binary(stripped, "Iff").is_some() && !goal_consts.contains(&iff_name) {
         return false;
     }
+    if !goal_has_nonlinear_mul && expr_has_nonlinear_mul(stripped) {
+        return false;
+    }
     let mut hyp_fvars = HashSet::new();
     let mut hyp_consts = HashSet::new();
     collect_fvars_and_consts(stripped, &mut hyp_fvars, &mut hyp_consts);
-    if hyp_fvars.is_empty() || !hyp_fvars.is_subset(goal_fvars) {
+    if hyp_fvars.is_empty() {
         return false;
     }
     for helper in [
         Name::from_components(["Int", "natAbs"]),
         Name::from_components(["Int", "sign"]),
+        Name::from_components(["BitVec", "toNat"]),
+        Name::from_components(["HPow", "hPow"]),
+        Name::from_components(["Nat", "pow"]),
     ] {
         if hyp_consts.contains(&helper) && !goal_consts.contains(&helper) {
             return false;
@@ -1235,7 +1470,24 @@ fn omega_hyp_is_goal_focused(
         Name::from_components(["Int", "fdiv"]),
     ];
     let goal_has_div_mod = div_mod_helpers.iter().any(|h| goal_consts.contains(h));
-    goal_has_div_mod || !div_mod_helpers.iter().any(|h| hyp_consts.contains(h))
+    if !goal_has_div_mod {
+        for shift_helper in [
+            Name::from_components(["HShiftRight", "hShiftRight"]),
+            Name::from_components(["HShiftLeft", "hShiftLeft"]),
+            Name::from_components(["Nat", "shiftRight"]),
+            Name::from_components(["Nat", "shiftLeft"]),
+        ] {
+            if hyp_consts.contains(&shift_helper) && !goal_consts.contains(&shift_helper) {
+                return false;
+            }
+        }
+        if div_mod_helpers.iter().any(|h| hyp_consts.contains(h))
+            && !expr_only_small_const_divmod(stripped)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 impl Context {
@@ -2060,7 +2312,48 @@ impl Context {
         self.reduce_source_head(&value, UnificationTransparency::Abbreviations, true)
     }
 
+    /// Fast check whether `value` is an application spine of a declared
+    /// constant whose own signature returns `Sort 0` (`Prop`) at this exact
+    /// arity, avoiding `known_type` walks on common `Eq`/`LE.le`/`LT.lt`/etc.
+    pub(super) fn expr_has_constant_prop_head(&self, value: &Expr) -> bool {
+        let mut head = value;
+        let mut argc = 0usize;
+        loop {
+            match head.node() {
+                ExprNode::MData { expr, .. } => head = expr,
+                ExprNode::App { f, .. } => {
+                    argc += 1;
+                    head = f;
+                }
+                _ => break,
+            }
+        }
+        let ExprNode::Const { name, .. } = head.node() else {
+            return false;
+        };
+        let Some(info) = self.txn.env.find(name) else {
+            return false;
+        };
+        let mut ty = &info.constant_val().type_;
+        for _ in 0..argc {
+            while let ExprNode::MData { expr, .. } = ty.node() {
+                ty = expr;
+            }
+            let ExprNode::ForallE { body, .. } = ty.node() else {
+                return false;
+            };
+            ty = body;
+        }
+        while let ExprNode::MData { expr, .. } = ty.node() {
+            ty = expr;
+        }
+        matches!(ty.node(), ExprNode::Sort { level } if level.is_always_zero())
+    }
+
     fn omega_is_proposition(&mut self, value: &Expr) -> Result<bool, NatDefinitionElabError> {
+        if self.expr_has_constant_prop_head(value) {
+            return Ok(true);
+        }
         let Some(type_) = self.known_type(value)? else {
             return Ok(false);
         };
@@ -2108,8 +2401,12 @@ impl Context {
         // Context-free elementary `Nat`/`Int` proofs are kernel-checked and
         // proof-irrelevant, avoiding O(|lctx|) default-transparency unification
         // sweeps inside `matching_assumption` on trivial numeric subgoals.
+        // Past `assumption`, the pin's `omega` cites the `Init.Omega` lemmas, so it fails in a
+        // file that imports too little to have them.
+        let lemmas = self.require_declared_tactic(&["Lean", "Omega", "Int", "ofNat_lt_of_lt"]);
         let initial_target = self.instantiate(&goal.target)?;
-        if !initial_target.has_expr_mvar()
+        if lemmas.is_ok()
+            && !initial_target.has_expr_mvar()
             && !initial_target.has_level_mvar()
             && self.omega_is_proposition(&initial_target)?
         {
@@ -2122,10 +2419,15 @@ impl Context {
                 return self.close_proof_goal(goal, proof);
             }
         }
-        // The pin tries assumption once before falseOrByContra introduces binders.
-        if let Some(proof) = self.matching_assumption(&goal)? {
+        // The pin tries `Meta.withReducibleAndInstances (evalAssumption tk)`
+        // once before `falseOrByContra` (`Lean/Elab/Tactic/Omega/Frontend.lean:707`),
+        // avoiding semireducible unfolding of unrelated hypotheses (e.g. `shiftConcat`).
+        if let Some(proof) =
+            self.matching_assumption_with_transparency(&goal, UnificationTransparency::Instances)?
+        {
             return self.close_proof_goal(goal, proof);
         }
+        lemmas?;
         let initial_lctx_len = self.txn.lctx.decls().len();
         loop {
             self.tick()?;
@@ -2194,8 +2496,62 @@ impl Context {
             {
                 continue;
             }
-            if !self.omega_is_proposition(&local.type_)? {
+            // Dependent universal quantifiers (`∀ i, ...`) are ignored by `omega_refute`;
+            // skip them before calling `omega_is_proposition` (`known_type` + `whnf`).
+            if matches!(raw_ty.node(), ExprNode::ForallE { body, .. } if body.has_loose_bvars()) {
                 continue;
+            }
+            // Fast-accept obvious arithmetic / propositional heads without `known_type`.
+            let known_prop = comparison(raw_ty).is_some()
+                || negated(raw_ty).is_some()
+                || binary(raw_ty, "And").is_some()
+                || binary(raw_ty, "Or").is_some()
+                || binary(raw_ty, "Iff").is_some()
+                || dvd_expression(raw_ty).is_some()
+                || is_constant(raw_ty, "False")
+                || is_constant(raw_ty, "True");
+            if !known_prop {
+                // Fast-skip obvious data inductives (`BitVec`, `Fin`, `List`, `Array`, ...)
+                // whose resulting sort is strictly above `Prop`.
+                let mut head = raw_ty;
+                while let ExprNode::App { f, .. } = head.node() {
+                    head = strip_mdata_and_ascription(f);
+                }
+                if let ExprNode::Const { name, .. } = head.node() {
+                    if *name == Name::from_components(["Eq"])
+                        && let Some((_, eq_args)) = application(raw_ty)
+                        && eq_args.len() == 3
+                    {
+                        let mut alpha_head = strip_mdata_and_ascription(&eq_args[0]);
+                        while let ExprNode::App { f, .. } = alpha_head.node() {
+                            alpha_head = strip_mdata_and_ascription(f);
+                        }
+                        if let ExprNode::Const {
+                            name: alpha_name, ..
+                        } = alpha_head.node()
+                            && matches!(
+                                self.txn.env.find(alpha_name),
+                                Some(ConstantInfo::Induct(_))
+                            )
+                            && *alpha_name != Name::from_components(["Nat"])
+                            && *alpha_name != Name::from_components(["Int"])
+                        {
+                            continue;
+                        }
+                    } else if let Some(ConstantInfo::Induct(ind)) = self.txn.env.find(name) {
+                        let mut ty = &ind.base.type_;
+                        while let ExprNode::ForallE { body, .. } = ty.node() {
+                            ty = body;
+                        }
+                        if matches!(ty.node(), ExprNode::Sort { level } if !level.is_always_zero())
+                        {
+                            continue;
+                        }
+                    }
+                }
+                if !self.omega_is_proposition(&local.type_)? {
+                    continue;
+                }
             }
             if idx >= initial_lctx_len {
                 introduced_locals.push((local.type_.clone(), Expr::fvar(local.id.clone())));
@@ -2214,27 +2570,91 @@ impl Context {
         // (falling back to the full pass when bounds or case splits are needed).
         let mut goal_fvars = HashSet::new();
         let mut goal_consts = HashSet::new();
+        let mut goal_has_nonlinear_mul = false;
         let need_goal_analysis = !is_constant(&goal.target, "False")
             || (!pending.is_empty() && !introduced_locals.is_empty());
         if need_goal_analysis {
             collect_fvars_and_consts(&goal.target, &mut goal_fvars, &mut goal_consts);
+            goal_has_nonlinear_mul |= expr_has_nonlinear_mul(&goal.target);
             for (ty, _) in &introduced_locals {
                 collect_fvars_and_consts(ty, &mut goal_fvars, &mut goal_consts);
+                goal_has_nonlinear_mul |= expr_has_nonlinear_mul(ty);
             }
         }
-        let focused_pending = if !pending.is_empty() && !goal_fvars.is_empty() {
+        let (direct_pending, focused_pending) = if !pending.is_empty() && !goal_fvars.is_empty() {
+            // Compute the connected component of `goal_fvars` over clean arithmetic
+            // hypotheses so relational definitions like `hlen : len + 1 = (len' + 1) / 2`
+            // are retained even when the goal only mentions `len'`, while nonlinear
+            // product equalities (`hcast : w + (len' - 1) * w = len' * w`) and
+            // unrelated variables remain excluded.
+            let mut clean_flags = Vec::with_capacity(pending.len());
+            let mut hyp_fvar_sets = Vec::with_capacity(pending.len());
+            for (ty, _) in &pending {
+                let is_clean =
+                    omega_hyp_is_clean_for_focus(ty, &goal_consts, goal_has_nonlinear_mul);
+                let mut fvs = HashSet::new();
+                if is_clean {
+                    let mut dummy_consts = HashSet::new();
+                    collect_fvars_and_consts(
+                        strip_mdata_and_ascription(ty),
+                        &mut fvs,
+                        &mut dummy_consts,
+                    );
+                }
+                clean_flags.push(is_clean);
+                hyp_fvar_sets.push(fvs);
+            }
+            let mut relevant_fvars = goal_fvars.clone();
+            loop {
+                let before = relevant_fvars.len();
+                for (is_clean, fvs) in clean_flags.iter().zip(hyp_fvar_sets.iter()) {
+                    if *is_clean && fvs.iter().any(|fv| relevant_fvars.contains(fv)) {
+                        relevant_fvars.extend(fvs.iter().cloned());
+                    }
+                }
+                if relevant_fvars.len() == before {
+                    break;
+                }
+            }
+            let mut direct = VecDeque::new();
             let mut focused = VecDeque::new();
-            for (ty, proof) in &pending {
+            let mut excluded_has_omega_fact = false;
+            for ((ty, proof), (is_clean, fvs)) in pending
+                .iter()
+                .zip(clean_flags.iter().zip(hyp_fvar_sets.iter()))
+            {
                 let is_introduced = introduced_locals
                     .iter()
                     .any(|(_, intro_proof)| intro_proof == proof);
-                if is_introduced || omega_hyp_is_goal_focused(ty, &goal_fvars, &goal_consts) {
+                if is_introduced || (*is_clean && !fvs.is_empty() && fvs.is_subset(&goal_fvars)) {
+                    direct.push_back((ty.clone(), proof.clone()));
+                }
+                if is_introduced || (*is_clean && !fvs.is_empty() && fvs.is_subset(&relevant_fvars))
+                {
                     focused.push_back((ty.clone(), proof.clone()));
+                } else if !excluded_has_omega_fact {
+                    let norm = self.omega_proposition(ty)?;
+                    if comparison(&norm).is_some()
+                        || negated(&norm).is_some()
+                        || binary(&norm, "And").is_some()
+                        || binary(&norm, "Or").is_some()
+                        || binary(&norm, "Iff").is_some()
+                        || dvd_expression(&norm).is_some()
+                        || implication(&norm).is_some()
+                    {
+                        excluded_has_omega_fact = true;
+                    }
                 }
             }
-            (focused.len() < pending.len()).then_some(focused)
+            let focused_opt =
+                (focused.len() < pending.len() && excluded_has_omega_fact).then_some(focused);
+            let focused_len = focused_opt.as_ref().map_or(pending.len(), VecDeque::len);
+            let direct_opt =
+                (goal_fvars.len() >= 2 && !direct.is_empty() && direct.len() < focused_len)
+                    .then_some(direct);
+            (direct_opt, focused_opt)
         } else {
-            None
+            (None, None)
         };
         if !is_constant(&goal.target, "False")
             && goal_consts.contains(&Name::from_components(["Int", "toNat"]))
@@ -2280,8 +2700,21 @@ impl Context {
                     Err(err) => return Err(err),
                 }
             }
+            if let Some(direct) = direct_pending {
+                match self.omega_proof_from_facts_with_fuel(&goal.target, direct, 16) {
+                    Ok(value) => return self.close_proof_goal(goal, value),
+                    Err(NatDefinitionElabError::Inference(
+                        SourceInferenceError::Tactic(
+                            TacticError::ArithmeticNoContradiction
+                            | TacticError::ArithmeticUnsupported,
+                        )
+                        | SourceInferenceError::ArithmeticInconclusive(_),
+                    )) => {}
+                    Err(err) => return Err(err),
+                }
+            }
             if let Some(focused) = focused_pending {
-                match self.omega_proof_from_facts_with_fuel(&goal.target, focused, 64) {
+                match self.omega_proof_from_facts_with_fuel(&goal.target, focused, 16) {
                     Ok(value) => return self.close_proof_goal(goal, value),
                     Err(NatDefinitionElabError::Inference(
                         SourceInferenceError::Tactic(
@@ -2303,16 +2736,1138 @@ impl Context {
     /// `h : a < b ⊢ a < b + k`, `h : a ≤ b ⊢ a ≤ b + k`, `h : a < b ⊢ a ≤ b + k`,
     /// `h : a < b + 1 ⊢ a ≤ b`) before falling back to `Decidable.byContradiction`
     /// and `Lean.Omega.IntList` certificate replay.
+    fn collect_nat_order_maps<'a>(
+        &self,
+        items: impl Iterator<Item = (&'a Expr, &'a Expr)>,
+    ) -> NatOrderMaps {
+        let mut maps = NatOrderMaps::default();
+        let has_lt_of_sub_ne = self
+            .txn
+            .env
+            .contains(&Name::from_components(["Nat", "lt_of_sub_ne_zero"]));
+        let has_lt_of_sub_pos = self
+            .txn
+            .env
+            .contains(&Name::from_components(["Nat", "lt_of_sub_pos"]));
+        let has_ne_symm = self
+            .txn
+            .env
+            .contains(&Name::from_components(["Ne", "symm"]));
+        let has_eq_symm = self
+            .txn
+            .env
+            .contains(&Name::from_components(["Eq", "symm"]));
+        let has_le_of_eq = self
+            .txn
+            .env
+            .contains(&Name::from_components(["Nat", "le_of_eq"]));
+        let has_lt_of_succ_le = self
+            .txn
+            .env
+            .contains(&Name::from_components(["Nat", "lt_of_succ_le"]));
+        let has_zero_lt_succ = self
+            .txn
+            .env
+            .contains(&Name::from_components(["Nat", "zero_lt_succ"]))
+            && self
+                .txn
+                .env
+                .contains(&Name::from_components(["Nat", "lt_of_lt_of_le"]));
+        let has_zero_lt_of_lt = self
+            .txn
+            .env
+            .contains(&Name::from_components(["Nat", "zero_lt_of_lt"]));
+        let has_le_of_sub_eq_zero = self
+            .txn
+            .env
+            .contains(&Name::from_components(["Nat", "le_of_sub_eq_zero"]));
+        let has_pos_of_ne_zero = self
+            .txn
+            .env
+            .contains(&Name::from_components(["Nat", "pos_of_ne_zero"]));
+        let has_le_of_succ_le_succ = self
+            .txn
+            .env
+            .contains(&Name::from_components(["Nat", "le_of_succ_le_succ"]));
+        let record_lt = |maps: &mut NatOrderMaps, cl: Expr, cr: Expr, lt_proof: Expr| {
+            if let Some(k) = nat_defeq_small_const(&cl) {
+                if let Some(k1) = k.checked_add(1).filter(|&v| v <= 16) {
+                    insert_const_lb(&mut maps.const_lb, cr.clone(), k1, lt_proof.clone());
+                }
+                if k == 0 {
+                    maps.pos
+                        .entry(cr.clone())
+                        .or_insert_with(|| lt_proof.clone());
+                } else if has_zero_lt_of_lt {
+                    maps.pos.entry(cr.clone()).or_insert_with(|| {
+                        apply(
+                            constant("Nat.zero_lt_of_lt"),
+                            [cl.clone(), cr.clone(), lt_proof.clone()],
+                        )
+                    });
+                }
+            }
+            if has_le_of_succ_le_succ {
+                if let (b_base, 1) = nat_defeq_offset(&cr) {
+                    maps.le
+                        .entry((cl.clone(), b_base.clone()))
+                        .or_insert_with(|| {
+                            apply(
+                                constant("Nat.le_of_succ_le_succ"),
+                                [cl.clone(), b_base, lt_proof.clone()],
+                            )
+                        });
+                } else if let Some(k) = nat_defeq_small_const(&cr)
+                    && k >= 1
+                {
+                    let pred = nat_lit_expr(k - 1);
+                    maps.le
+                        .entry((cl.clone(), pred.clone()))
+                        .or_insert_with(|| {
+                            apply(
+                                constant("Nat.le_of_succ_le_succ"),
+                                [cl.clone(), pred, lt_proof.clone()],
+                            )
+                        });
+                }
+            }
+            maps.lt.entry((cl, cr)).or_insert(lt_proof);
+        };
+        let mut mod_zeros: Vec<(Expr, Expr, u32, Expr)> = Vec::new();
+        for (prop, proof) in items {
+            if proof.has_loose_bvars() || prop.has_expr_mvar() || prop.has_level_mvar() {
+                continue;
+            }
+            let stripped = strip_mdata_and_ascription(prop);
+            if let Some(c) = comparison(stripped)
+                && c.natural
+            {
+                let cl = strip_mdata_and_ascription(&c.left).clone();
+                let cr = strip_mdata_and_ascription(&c.right).clone();
+                match c.relation {
+                    Relation::Le => {
+                        maps.le
+                            .entry((cl.clone(), cr.clone()))
+                            .or_insert_with(|| proof.clone());
+                        if let Some(k) = nat_defeq_small_const(&cl)
+                            && k >= 1
+                        {
+                            insert_const_lb(&mut maps.const_lb, cr.clone(), k, proof.clone());
+                            if k == 1 {
+                                maps.pos.entry(cr).or_insert_with(|| proof.clone());
+                            } else if has_zero_lt_succ {
+                                maps.pos.entry(cr.clone()).or_insert_with(|| {
+                                    apply(
+                                        constant("Nat.lt_of_lt_of_le"),
+                                        [
+                                            standard_zero(true),
+                                            cl.clone(),
+                                            cr,
+                                            apply(
+                                                constant("Nat.zero_lt_succ"),
+                                                [nat_lit_expr(k - 1)],
+                                            ),
+                                            proof.clone(),
+                                        ],
+                                    )
+                                });
+                            }
+                        }
+                    }
+                    Relation::Lt => {
+                        if small_numeral(&cl) == Some(0)
+                            && has_lt_of_sub_pos
+                            && let Some((a, b)) = normalize::nat_subtraction(&cr)
+                        {
+                            let a = strip_mdata_and_ascription(&a).clone();
+                            let b = strip_mdata_and_ascription(&b).clone();
+                            let lt_proof = apply(
+                                constant("Nat.lt_of_sub_pos"),
+                                [a.clone(), b.clone(), proof.clone()],
+                            );
+                            record_lt(&mut maps, b, a, lt_proof);
+                        }
+                        record_lt(&mut maps, cl, cr, proof.clone());
+                    }
+                    Relation::Ne => {
+                        if small_numeral(&cr) == Some(0) {
+                            if has_lt_of_sub_ne
+                                && let Some((a, b)) = normalize::nat_subtraction(&cl)
+                            {
+                                let a = strip_mdata_and_ascription(&a).clone();
+                                let b = strip_mdata_and_ascription(&b).clone();
+                                let lt_proof = apply(
+                                    constant("Nat.lt_of_sub_ne_zero"),
+                                    [a.clone(), b.clone(), proof.clone()],
+                                );
+                                record_lt(&mut maps, b, a, lt_proof);
+                            } else if has_pos_of_ne_zero {
+                                let h_pos = apply(
+                                    constant("Nat.pos_of_ne_zero"),
+                                    [cl.clone(), proof.clone()],
+                                );
+                                maps.pos.entry(cl.clone()).or_insert_with(|| h_pos.clone());
+                                insert_const_lb(&mut maps.const_lb, cl, 1, h_pos);
+                            }
+                        } else if has_ne_symm && small_numeral(&cl) == Some(0) {
+                            let symm = apply(
+                                Expr::const_(
+                                    Name::from_components(["Ne", "symm"]),
+                                    vec![Level::one()],
+                                ),
+                                [constant("Nat"), cl, cr.clone(), proof.clone()],
+                            );
+                            if has_lt_of_sub_ne
+                                && let Some((a, b)) = normalize::nat_subtraction(&cr)
+                            {
+                                let a = strip_mdata_and_ascription(&a).clone();
+                                let b = strip_mdata_and_ascription(&b).clone();
+                                let lt_proof = apply(
+                                    constant("Nat.lt_of_sub_ne_zero"),
+                                    [a.clone(), b.clone(), symm],
+                                );
+                                record_lt(&mut maps, b, a, lt_proof);
+                            } else if has_pos_of_ne_zero {
+                                let h_pos =
+                                    apply(constant("Nat.pos_of_ne_zero"), [cr.clone(), symm]);
+                                maps.pos.entry(cr.clone()).or_insert_with(|| h_pos.clone());
+                                insert_const_lb(&mut maps.const_lb, cr, 1, h_pos);
+                            }
+                        }
+                    }
+                    Relation::Eq => {
+                        if has_le_of_sub_eq_zero {
+                            if small_numeral(&cr) == Some(0)
+                                && let Some((a, b)) = normalize::nat_subtraction(&cl)
+                            {
+                                let a = strip_mdata_and_ascription(&a).clone();
+                                let b = strip_mdata_and_ascription(&b).clone();
+                                maps.le.entry((a.clone(), b.clone())).or_insert_with(|| {
+                                    apply(constant("Nat.le_of_sub_eq_zero"), [a, b, proof.clone()])
+                                });
+                            } else if has_eq_symm
+                                && small_numeral(&cl) == Some(0)
+                                && let Some((a, b)) = normalize::nat_subtraction(&cr)
+                            {
+                                let a = strip_mdata_and_ascription(&a).clone();
+                                let b = strip_mdata_and_ascription(&b).clone();
+                                let symm = apply(
+                                    Expr::const_(
+                                        Name::from_components(["Eq", "symm"]),
+                                        vec![Level::one()],
+                                    ),
+                                    [constant("Nat"), cl.clone(), cr.clone(), proof.clone()],
+                                );
+                                maps.le.entry((a.clone(), b.clone())).or_insert_with(|| {
+                                    apply(constant("Nat.le_of_sub_eq_zero"), [a, b, symm])
+                                });
+                            }
+                        }
+                        if has_le_of_eq {
+                            let eq_succ = if let (a_base, 1) = nat_defeq_offset(&cl) {
+                                Some((a_base, cl.clone(), cr.clone(), proof.clone()))
+                            } else if has_eq_symm && let (a_base, 1) = nat_defeq_offset(&cr) {
+                                let symm = apply(
+                                    Expr::const_(
+                                        Name::from_components(["Eq", "symm"]),
+                                        vec![Level::one()],
+                                    ),
+                                    [constant("Nat"), cl.clone(), cr.clone(), proof.clone()],
+                                );
+                                Some((a_base, cr.clone(), cl.clone(), symm))
+                            } else {
+                                None
+                            };
+                            if let Some((a_base, a_plus_1, b, h_ab)) = eq_succ {
+                                let h_le = apply(
+                                    constant("Nat.le_of_eq"),
+                                    [a_plus_1.clone(), b.clone(), h_ab],
+                                );
+                                if has_lt_of_succ_le {
+                                    let lt_proof = apply(
+                                        constant("Nat.lt_of_succ_le"),
+                                        [a_base.clone(), b.clone(), h_le.clone()],
+                                    );
+                                    record_lt(&mut maps, a_base.clone(), b.clone(), lt_proof);
+                                }
+                                if has_zero_lt_succ {
+                                    let h_pos = apply(
+                                        constant("Nat.lt_of_lt_of_le"),
+                                        [
+                                            standard_zero(true),
+                                            a_plus_1,
+                                            b.clone(),
+                                            apply(constant("Nat.zero_lt_succ"), [a_base]),
+                                            h_le,
+                                        ],
+                                    );
+                                    maps.pos.entry(b.clone()).or_insert_with(|| h_pos.clone());
+                                    insert_const_lb(&mut maps.const_lb, b, 1, h_pos);
+                                }
+                            }
+                        }
+                        if small_numeral(&cr) == Some(0)
+                            && let Some((n, m)) = normalize::nat_modulo(&cl)
+                            && let Some(d) = nat_defeq_small_const(&m)
+                            && d >= 2
+                        {
+                            mod_zeros.push((
+                                strip_mdata_and_ascription(&n).clone(),
+                                m,
+                                d,
+                                proof.clone(),
+                            ));
+                        } else if has_eq_symm
+                            && small_numeral(&cl) == Some(0)
+                            && let Some((n, m)) = normalize::nat_modulo(&cr)
+                            && let Some(d) = nat_defeq_small_const(&m)
+                            && d >= 2
+                        {
+                            let symm = apply(
+                                Expr::const_(
+                                    Name::from_components(["Eq", "symm"]),
+                                    vec![Level::one()],
+                                ),
+                                [constant("Nat"), cl, cr, proof.clone()],
+                            );
+                            mod_zeros.push((strip_mdata_and_ascription(&n).clone(), m, d, symm));
+                        }
+                    }
+                }
+            } else if let Some(inner) = negated(stripped)
+                && let Some(c) = comparison(strip_mdata_and_ascription(&inner))
+                && c.natural
+                && matches!(c.relation, Relation::Eq)
+            {
+                let cl = strip_mdata_and_ascription(&c.left).clone();
+                let cr = strip_mdata_and_ascription(&c.right).clone();
+                if small_numeral(&cr) == Some(0) {
+                    if has_lt_of_sub_ne && let Some((a, b)) = normalize::nat_subtraction(&cl) {
+                        let a = strip_mdata_and_ascription(&a).clone();
+                        let b = strip_mdata_and_ascription(&b).clone();
+                        let lt_proof = apply(
+                            constant("Nat.lt_of_sub_ne_zero"),
+                            [a.clone(), b.clone(), proof.clone()],
+                        );
+                        record_lt(&mut maps, b, a, lt_proof);
+                    } else if has_pos_of_ne_zero {
+                        let h_pos =
+                            apply(constant("Nat.pos_of_ne_zero"), [cl.clone(), proof.clone()]);
+                        maps.pos.entry(cl.clone()).or_insert_with(|| h_pos.clone());
+                        insert_const_lb(&mut maps.const_lb, cl, 1, h_pos);
+                    }
+                } else if has_ne_symm && small_numeral(&cl) == Some(0) {
+                    let symm = apply(
+                        Expr::const_(Name::from_components(["Ne", "symm"]), vec![Level::one()]),
+                        [constant("Nat"), cl, cr.clone(), proof.clone()],
+                    );
+                    if has_lt_of_sub_ne && let Some((a, b)) = normalize::nat_subtraction(&cr) {
+                        let a = strip_mdata_and_ascription(&a).clone();
+                        let b = strip_mdata_and_ascription(&b).clone();
+                        let lt_proof = apply(
+                            constant("Nat.lt_of_sub_ne_zero"),
+                            [a.clone(), b.clone(), symm],
+                        );
+                        record_lt(&mut maps, b, a, lt_proof);
+                    } else if has_pos_of_ne_zero {
+                        let h_pos = apply(constant("Nat.pos_of_ne_zero"), [cr.clone(), symm]);
+                        maps.pos.entry(cr.clone()).or_insert_with(|| h_pos.clone());
+                        insert_const_lb(&mut maps.const_lb, cr, 1, h_pos);
+                    }
+                }
+            }
+        }
+        // Pass 2: from `0 < num / den` with small constant `den = d >= 2`,
+        // `Nat.div_pos_iff` yields `d ≤ num`, and peeling `Nat.succ` offsets
+        // on `num = base + m` (`m < d`) yields `(d - m) ≤ base` (and `0 < base`).
+        if self
+            .txn
+            .env
+            .contains(&Name::from_components(["Nat", "div_pos_iff"]))
+            && self.txn.env.contains(&Name::from_components(["Iff", "mp"]))
+            && self
+                .txn
+                .env
+                .contains(&Name::from_components(["And", "right"]))
+        {
+            let has_le_of_succ_le_succ = self
+                .txn
+                .env
+                .contains(&Name::from_components(["Nat", "le_of_succ_le_succ"]));
+            let pos_snapshot: Vec<(Expr, Expr)> = maps
+                .pos
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let zero = standard_zero(true);
+            for (expr, h_pos) in pos_snapshot {
+                let Some((num, den)) = normalize::nat_division(&expr) else {
+                    continue;
+                };
+                let Some(d) = nat_defeq_small_const(&den) else {
+                    continue;
+                };
+                if d < 2 {
+                    continue;
+                }
+                let num_clean = strip_mdata_and_ascription(&num).clone();
+                let lt_0_div = apply(
+                    constant("Nat.lt"),
+                    [
+                        zero.clone(),
+                        apply(constant("Nat.div"), [num.clone(), den.clone()]),
+                    ],
+                );
+                let lt_0_den = apply(constant("Nat.lt"), [zero.clone(), den.clone()]);
+                let le_den_num = apply(constant("Nat.le"), [den.clone(), num.clone()]);
+                let div_iff = apply(constant("Nat.div_pos_iff"), [num.clone(), den.clone()]);
+                let conj = apply(
+                    constant("Iff.mp"),
+                    [
+                        lt_0_div,
+                        and(lt_0_den.clone(), le_den_num.clone()),
+                        div_iff,
+                        h_pos,
+                    ],
+                );
+                let h_d_le_num = apply(constant("And.right"), [lt_0_den, le_den_num, conj]);
+                insert_const_lb(&mut maps.const_lb, num_clean.clone(), d, h_d_le_num.clone());
+                let (num_base, num_off) = nat_defeq_offset(&num_clean);
+                if num_off == 0 {
+                    if has_zero_lt_succ {
+                        maps.pos.entry(num_clean.clone()).or_insert_with(|| {
+                            apply(
+                                constant("Nat.lt_of_lt_of_le"),
+                                [
+                                    zero.clone(),
+                                    den.clone(),
+                                    num_clean,
+                                    apply(constant("Nat.zero_lt_succ"), [nat_lit_expr(d - 1)]),
+                                    h_d_le_num,
+                                ],
+                            )
+                        });
+                    }
+                } else if num_off < d && has_le_of_succ_le_succ {
+                    let mut h_cur = h_d_le_num;
+                    for step in 0..num_off {
+                        let lhs_step = nat_lit_expr(d - 1 - step);
+                        let rhs_step = nat_succ_chain(num_base.clone(), num_off - 1 - step);
+                        h_cur = apply(
+                            constant("Nat.le_of_succ_le_succ"),
+                            [lhs_step, rhs_step, h_cur],
+                        );
+                    }
+                    let rem = d - num_off;
+                    insert_const_lb(&mut maps.const_lb, num_base.clone(), rem, h_cur.clone());
+                    if rem == 1 {
+                        maps.pos.entry(num_base).or_insert(h_cur);
+                    } else if has_zero_lt_succ {
+                        maps.pos.entry(num_base.clone()).or_insert_with(|| {
+                            apply(
+                                constant("Nat.lt_of_lt_of_le"),
+                                [
+                                    zero.clone(),
+                                    nat_lit_expr(rem),
+                                    num_base,
+                                    apply(constant("Nat.zero_lt_succ"), [nat_lit_expr(rem - 1)]),
+                                    h_cur,
+                                ],
+                            )
+                        });
+                    }
+                }
+            }
+        }
+        // Pass 3: from `0 < n` and `n % d = 0` (`d >= 2`),
+        // `Nat.le_of_dvd h_pos (Nat.dvd_of_mod_eq_zero h_mod)` yields `d ≤ n`.
+        if !mod_zeros.is_empty()
+            && self
+                .txn
+                .env
+                .contains(&Name::from_components(["Nat", "le_of_dvd"]))
+            && self
+                .txn
+                .env
+                .contains(&Name::from_components(["Nat", "dvd_of_mod_eq_zero"]))
+        {
+            for (n, m, d, h_mod) in mod_zeros {
+                if let Some(h_pos) = maps.pos.get(&n).cloned() {
+                    let h_dvd = apply(
+                        constant("Nat.dvd_of_mod_eq_zero"),
+                        [m.clone(), n.clone(), h_mod],
+                    );
+                    let h_d_le_n = apply(constant("Nat.le_of_dvd"), [m, n.clone(), h_pos, h_dvd]);
+                    insert_const_lb(&mut maps.const_lb, n, d, h_d_le_n);
+                }
+            }
+        }
+        maps
+    }
+
+    fn nat_const_lb_weaken(
+        &self,
+        target: u32,
+        known: u32,
+        large: &Expr,
+        h_known: Expr,
+    ) -> Option<Expr> {
+        if target == 0 || known < target {
+            return None;
+        }
+        if known == target {
+            return Some(h_known);
+        }
+        if !self
+            .txn
+            .env
+            .contains(&Name::from_components(["Nat", "le_trans"]))
+            || !self
+                .txn
+                .env
+                .contains(&Name::from_components(["Nat", "zero_le"]))
+            || !self
+                .txn
+                .env
+                .contains(&Name::from_components(["Nat", "succ_le_succ"]))
+        {
+            return None;
+        }
+        let zero = standard_zero(true);
+        let diff = nat_lit_expr(known - target);
+        let target_le_known = nat_succ_le_succ_chain(
+            &zero,
+            &diff,
+            target,
+            apply(constant("Nat.zero_le"), [diff.clone()]),
+        );
+        Some(apply(
+            constant("Nat.le_trans"),
+            [
+                nat_lit_expr(target),
+                nat_lit_expr(known),
+                large.clone(),
+                target_le_known,
+                h_known,
+            ],
+        ))
+    }
+
+    fn try_direct_nat_false_cycle(
+        &mut self,
+        pending: &VecDeque<(Expr, Expr)>,
+    ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        let maps = self.collect_nat_order_maps(pending.iter().map(|(ty, p)| (ty, p)));
+        let has_le_of_eq = self
+            .txn
+            .env
+            .contains(&Name::from_components(["Nat", "le_of_eq"]));
+        let has_eq_symm = self
+            .txn
+            .env
+            .contains(&Name::from_components(["Eq", "symm"]));
+        let has_le_of_sub_eq_zero = self
+            .txn
+            .env
+            .contains(&Name::from_components(["Nat", "le_of_sub_eq_zero"]));
+        let mut edges: Vec<(Expr, Expr, bool, Expr)> = Vec::new();
+        for (hyp_ty, hyp_proof) in pending {
+            self.tick()?;
+            let hyp_ty = self.instantiate(hyp_ty)?;
+            let Some(cmp) = comparison(strip_mdata_and_ascription(&hyp_ty)) else {
+                continue;
+            };
+            if !cmp.natural {
+                continue;
+            }
+            match cmp.relation {
+                Relation::Le | Relation::Lt => {
+                    edges.push((
+                        cmp.left,
+                        cmp.right,
+                        matches!(cmp.relation, Relation::Lt),
+                        hyp_proof.clone(),
+                    ));
+                }
+                Relation::Eq => {
+                    if small_numeral(&cmp.right) == Some(0) {
+                        if has_le_of_sub_eq_zero
+                            && let Some((a, b)) = normalize::nat_subtraction(&cmp.left)
+                        {
+                            edges.push((
+                                a.clone(),
+                                b.clone(),
+                                false,
+                                apply(constant("Nat.le_of_sub_eq_zero"), [a, b, hyp_proof.clone()]),
+                            ));
+                        } else if has_le_of_eq {
+                            edges.push((
+                                cmp.left.clone(),
+                                cmp.right.clone(),
+                                false,
+                                apply(
+                                    constant("Nat.le_of_eq"),
+                                    [cmp.left, cmp.right, hyp_proof.clone()],
+                                ),
+                            ));
+                        }
+                    } else if has_eq_symm && small_numeral(&cmp.left) == Some(0) {
+                        let symm = apply(
+                            Expr::const_(Name::from_components(["Eq", "symm"]), vec![Level::one()]),
+                            [
+                                constant("Nat"),
+                                cmp.left.clone(),
+                                cmp.right.clone(),
+                                hyp_proof.clone(),
+                            ],
+                        );
+                        if has_le_of_sub_eq_zero
+                            && let Some((a, b)) = normalize::nat_subtraction(&cmp.right)
+                        {
+                            edges.push((
+                                a.clone(),
+                                b.clone(),
+                                false,
+                                apply(constant("Nat.le_of_sub_eq_zero"), [a, b, symm]),
+                            ));
+                        } else if has_le_of_eq {
+                            edges.push((
+                                cmp.right.clone(),
+                                cmp.left.clone(),
+                                false,
+                                apply(constant("Nat.le_of_eq"), [cmp.right, cmp.left, symm]),
+                            ));
+                        }
+                    }
+                }
+                Relation::Ne => {}
+            }
+        }
+        let zero = standard_zero(true);
+        for ((a, b), h_lt) in &maps.lt {
+            if !edges
+                .iter()
+                .any(|(ea, eb, strict, _)| *strict && nat_node_eq(ea, a) && nat_node_eq(eb, b))
+            {
+                edges.push((a.clone(), b.clone(), true, h_lt.clone()));
+            }
+        }
+        for (expr, h_pos) in &maps.pos {
+            if !edges.iter().any(|(ea, eb, strict, _)| {
+                *strict && nat_node_eq(ea, &zero) && nat_node_eq(eb, expr)
+            }) {
+                edges.push((zero.clone(), expr.clone(), true, h_pos.clone()));
+            }
+        }
+        for (expr, (k, h_k)) in &maps.const_lb {
+            if *k >= 2 {
+                let pred = nat_lit_expr(*k - 1);
+                if !edges.iter().any(|(ea, eb, strict, _)| {
+                    *strict && nat_node_eq(ea, &pred) && nat_node_eq(eb, expr)
+                }) {
+                    edges.push((pred, expr.clone(), true, h_k.clone()));
+                }
+            }
+        }
+        if edges.is_empty() || edges.len() > 64 {
+            return Ok(None);
+        }
+        let has_irrefl = self
+            .txn
+            .env
+            .contains(&Name::from_components(["Nat", "lt_irrefl"]));
+        let has_not_lt = self
+            .txn
+            .env
+            .contains(&Name::from_components(["Nat", "not_lt_of_le"]));
+        let has_asymm = self
+            .txn
+            .env
+            .contains(&Name::from_components(["Nat", "lt_asymm"]));
+        let has_le_trans = self
+            .txn
+            .env
+            .contains(&Name::from_components(["Nat", "le_trans"]));
+        let has_lt_of_le_lt = self
+            .txn
+            .env
+            .contains(&Name::from_components(["Nat", "lt_of_le_of_lt"]));
+        let has_lt_of_lt_le = self
+            .txn
+            .env
+            .contains(&Name::from_components(["Nat", "lt_of_lt_of_le"]));
+        let has_lt_trans = self
+            .txn
+            .env
+            .contains(&Name::from_components(["Nat", "lt_trans"]));
+        // 1-edge cycle: `a < a`.
+        if has_irrefl {
+            for (a, b, strict, p) in &edges {
+                if *strict && nat_node_eq(a, b) {
+                    return Ok(Some(apply(
+                        constant("Nat.lt_irrefl"),
+                        [a.clone(), p.clone()],
+                    )));
+                }
+            }
+        }
+        // 2-edge cycle: `a < b` paired with `b ≤ a` or `b < a`.
+        for (i, (a, b, s1, p1)) in edges.iter().enumerate() {
+            if !*s1 {
+                continue;
+            }
+            for (j, (c, d, s2, p2)) in edges.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                if nat_node_eq(b, c) && nat_node_eq(d, a) {
+                    if !*s2 && has_not_lt {
+                        return Ok(Some(apply(
+                            constant("Nat.not_lt_of_le"),
+                            [b.clone(), a.clone(), p2.clone(), p1.clone()],
+                        )));
+                    }
+                    if *s2 && has_asymm {
+                        return Ok(Some(apply(
+                            constant("Nat.lt_asymm"),
+                            [a.clone(), b.clone(), p1.clone(), p2.clone()],
+                        )));
+                    }
+                }
+            }
+        }
+        // 3-edge cycle: `a < b`, `b ≤/< c`, `c ≤/< a` (covers transitive order chains
+        // over opaque nonlinear terms like `2 ^ n ≤ x * y < 2 ^ m ≤ 2 ^ n`).
+        for (i, (a, b, s1, p1)) in edges.iter().enumerate() {
+            if !*s1 {
+                continue;
+            }
+            for (j, (b2, c, s2, p2)) in edges.iter().enumerate() {
+                if i == j || !nat_node_eq(b, b2) {
+                    continue;
+                }
+                for (k, (c2, a2, s3, p3)) in edges.iter().enumerate() {
+                    if k == i || k == j || !nat_node_eq(c, c2) || !nat_node_eq(a2, a) {
+                        continue;
+                    }
+                    let ac_lt = if *s2 && has_lt_trans {
+                        Some(apply(
+                            constant("Nat.lt_trans"),
+                            [a.clone(), b.clone(), c.clone(), p1.clone(), p2.clone()],
+                        ))
+                    } else if !*s2 && has_lt_of_lt_le {
+                        Some(apply(
+                            constant("Nat.lt_of_lt_of_le"),
+                            [a.clone(), b.clone(), c.clone(), p1.clone(), p2.clone()],
+                        ))
+                    } else {
+                        None
+                    };
+                    if let Some(p_ac) = ac_lt {
+                        if !*s3 && has_not_lt {
+                            return Ok(Some(apply(
+                                constant("Nat.not_lt_of_le"),
+                                [c.clone(), a.clone(), p3.clone(), p_ac],
+                            )));
+                        }
+                        if *s3 && has_asymm {
+                            return Ok(Some(apply(
+                                constant("Nat.lt_asymm"),
+                                [a.clone(), c.clone(), p_ac, p3.clone()],
+                            )));
+                        }
+                    } else if !*s2 && !*s3 && has_le_trans && has_not_lt {
+                        let p_ba = apply(
+                            constant("Nat.le_trans"),
+                            [b.clone(), c.clone(), a.clone(), p2.clone(), p3.clone()],
+                        );
+                        return Ok(Some(apply(
+                            constant("Nat.not_lt_of_le"),
+                            [b.clone(), a.clone(), p_ba, p1.clone()],
+                        )));
+                    } else if !*s2 && *s3 && has_lt_of_le_lt && has_asymm {
+                        let p_ba = apply(
+                            constant("Nat.lt_of_le_of_lt"),
+                            [b.clone(), c.clone(), a.clone(), p2.clone(), p3.clone()],
+                        );
+                        return Ok(Some(apply(
+                            constant("Nat.lt_asymm"),
+                            [a.clone(), b.clone(), p1.clone(), p_ba],
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
     fn try_direct_nat_omega_proof(
         &mut self,
         target: &Expr,
         pending: &VecDeque<(Expr, Expr)>,
     ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        if is_constant(target, "False") {
+            return self.try_direct_nat_false_cycle(pending);
+        }
         let Some(goal_cmp) = comparison(target) else {
             return Ok(None);
         };
-        if !goal_cmp.natural || !matches!(goal_cmp.relation, Relation::Le | Relation::Lt) {
+        if !goal_cmp.natural {
             return Ok(None);
+        }
+        // Direct `h : a + 1 = b` (or `b = a + 1`) ⊢ `a = b - 1`.
+        if matches!(goal_cmp.relation, Relation::Eq)
+            && let Some((sub_l, sub_r)) = normalize::nat_subtraction(&goal_cmp.right)
+            && small_numeral(&sub_r) == Some(1)
+            && self
+                .txn
+                .env
+                .contains(&Name::from_components(["Nat", "add_sub_cancel"]))
+            && self
+                .txn
+                .env
+                .contains(&Name::from_components(["Eq", "trans"]))
+            && self
+                .txn
+                .env
+                .contains(&Name::from_components(["Eq", "symm"]))
+            && self.txn.env.contains(&Name::from_components(["congrArg"]))
+            && let Ok(bvar0) = Expr::bvar(0)
+        {
+            let one = Expr::lit(Literal::Nat(fln_core::expr::NatLit::from_u64(1)));
+            for (hyp_ty, hyp_proof) in pending {
+                self.tick()?;
+                let hyp_ty = self.instantiate(hyp_ty)?;
+                let Some(hyp_cmp) = comparison(strip_mdata_and_ascription(&hyp_ty)) else {
+                    continue;
+                };
+                if !hyp_cmp.natural || !matches!(hyp_cmp.relation, Relation::Eq) {
+                    continue;
+                }
+                let matched_ab = if hyp_cmp.right.is_alpha_equiv(&sub_l)
+                    && let (a_base, 1) = nat_defeq_offset(&hyp_cmp.left)
+                    && a_base.is_alpha_equiv(&goal_cmp.left)
+                {
+                    Some((hyp_cmp.left.clone(), hyp_proof.clone()))
+                } else if hyp_cmp.left.is_alpha_equiv(&sub_l)
+                    && let (a_base, 1) = nat_defeq_offset(&hyp_cmp.right)
+                    && a_base.is_alpha_equiv(&goal_cmp.left)
+                {
+                    Some((
+                        hyp_cmp.right.clone(),
+                        apply(
+                            Expr::const_(Name::from_components(["Eq", "symm"]), vec![Level::one()]),
+                            [
+                                constant("Nat"),
+                                hyp_cmp.left.clone(),
+                                hyp_cmp.right.clone(),
+                                hyp_proof.clone(),
+                            ],
+                        ),
+                    ))
+                } else {
+                    None
+                };
+                if let Some((a_plus_1, h_ab)) = matched_ab {
+                    let a = goal_cmp.left.clone();
+                    let sub_fn = Expr::lam(
+                        Name::anonymous(),
+                        constant("Nat"),
+                        apply(constant("Nat.sub"), [bvar0, one.clone()]),
+                        BinderInfo::Default,
+                    );
+                    let a_plus_1_sub_1 =
+                        apply(constant("Nat.sub"), [a_plus_1.clone(), one.clone()]);
+                    let cancel = apply(constant("Nat.add_sub_cancel"), [a.clone(), one]);
+                    let step1 = apply(
+                        Expr::const_(Name::from_components(["Eq", "symm"]), vec![Level::one()]),
+                        [constant("Nat"), a_plus_1_sub_1.clone(), a.clone(), cancel],
+                    );
+                    let step2 = apply(
+                        Expr::const_(
+                            Name::from_components(["congrArg"]),
+                            vec![Level::one(), Level::one()],
+                        ),
+                        [
+                            constant("Nat"),
+                            constant("Nat"),
+                            a_plus_1,
+                            sub_l.clone(),
+                            sub_fn,
+                            h_ab,
+                        ],
+                    );
+                    return Ok(Some(apply(
+                        Expr::const_(Name::from_components(["Eq", "trans"]), vec![Level::one()]),
+                        [
+                            constant("Nat"),
+                            a,
+                            a_plus_1_sub_1,
+                            goal_cmp.right.clone(),
+                            step1,
+                            step2,
+                        ],
+                    )));
+                }
+            }
+        }
+        // Direct `Nat.le_antisymm` (`a = b` from `a ≤ b` and `b ≤ a`, including
+        // derived bounds from `a - b = 0`, `¬ (a + 1 - b = 0)`, `a < b + 1`, `a ≠ 0`).
+        if matches!(goal_cmp.relation, Relation::Eq)
+            && !pending.is_empty()
+            && self
+                .txn
+                .env
+                .contains(&Name::from_components(["Nat", "le_antisymm"]))
+        {
+            let maps = self.collect_nat_order_maps(pending.iter().map(|(ty, p)| (ty, p)));
+            let find_le = |lhs: &Expr, rhs: &Expr| -> Option<Expr> {
+                let lhs_c = strip_mdata_and_ascription(lhs);
+                let rhs_c = strip_mdata_and_ascription(rhs);
+                for ((a, b), p) in &maps.le {
+                    if nat_node_eq(a, lhs_c) && nat_node_eq(b, rhs_c) {
+                        return Some(p.clone());
+                    }
+                }
+                if let Some(m) = nat_defeq_small_const(lhs_c) {
+                    if m == 0
+                        && self
+                            .txn
+                            .env
+                            .contains(&Name::from_components(["Nat", "zero_le"]))
+                    {
+                        return Some(apply(constant("Nat.zero_le"), [rhs_c.clone()]));
+                    }
+                    if m >= 1
+                        && let Some(&(known, ref h_known)) = maps.const_lb.get(rhs_c)
+                    {
+                        return self.nat_const_lb_weaken(m, known, rhs_c, h_known.clone());
+                    }
+                }
+                None
+            };
+            if let (Some(h_lr), Some(h_rl)) = (
+                find_le(&goal_cmp.left, &goal_cmp.right),
+                find_le(&goal_cmp.right, &goal_cmp.left),
+            ) {
+                return Ok(Some(apply(
+                    constant("Nat.le_antisymm"),
+                    [goal_cmp.left, goal_cmp.right, h_lr, h_rl],
+                )));
+            }
+        }
+        if !matches!(goal_cmp.relation, Relation::Le | Relation::Lt) {
+            return Ok(None);
+        }
+        // `h : a ≤ b ⊢ a ≤ (b + 1) - 1` via `Nat.le_trans h (Nat.le_of_eq (Nat.add_sub_cancel b 1).symm)`.
+        if matches!(goal_cmp.relation, Relation::Le)
+            && !pending.is_empty()
+            && let Some((sub_l, sub_r)) = normalize::nat_subtraction(&goal_cmp.right)
+            && small_numeral(&sub_r) == Some(1)
+            && let (b_base, 1) = nat_defeq_offset(&sub_l)
+            && self
+                .txn
+                .env
+                .contains(&Name::from_components(["Nat", "le_trans"]))
+            && self
+                .txn
+                .env
+                .contains(&Name::from_components(["Nat", "le_of_eq"]))
+            && self
+                .txn
+                .env
+                .contains(&Name::from_components(["Nat", "add_sub_cancel"]))
+            && self
+                .txn
+                .env
+                .contains(&Name::from_components(["Eq", "symm"]))
+        {
+            let a_clean = strip_mdata_and_ascription(&goal_cmp.left);
+            for (hyp_ty, hyp_proof) in pending {
+                self.tick()?;
+                let hyp_ty = self.instantiate(hyp_ty)?;
+                let Some(hyp_cmp) = comparison(strip_mdata_and_ascription(&hyp_ty)) else {
+                    continue;
+                };
+                if hyp_cmp.natural
+                    && matches!(hyp_cmp.relation, Relation::Le)
+                    && hyp_cmp.left.is_alpha_equiv(a_clean)
+                    && hyp_cmp.right.is_alpha_equiv(&b_base)
+                {
+                    let cancel = apply(
+                        constant("Nat.add_sub_cancel"),
+                        [b_base.clone(), nat_lit_expr(1)],
+                    );
+                    let symm = apply(
+                        Expr::const_(Name::from_components(["Eq", "symm"]), vec![Level::one()]),
+                        [
+                            constant("Nat"),
+                            goal_cmp.right.clone(),
+                            b_base.clone(),
+                            cancel,
+                        ],
+                    );
+                    let b_le_sub = apply(
+                        constant("Nat.le_of_eq"),
+                        [b_base.clone(), goal_cmp.right.clone(), symm],
+                    );
+                    return Ok(Some(apply(
+                        constant("Nat.le_trans"),
+                        [
+                            goal_cmp.left,
+                            b_base,
+                            goal_cmp.right,
+                            hyp_proof.clone(),
+                            b_le_sub,
+                        ],
+                    )));
+                }
+            }
+        }
+        // `a - b ≤ a` -> `Nat.sub_le a b`.
+        if matches!(goal_cmp.relation, Relation::Le)
+            && let Some((sub_l, sub_r)) = normalize::nat_subtraction(&goal_cmp.left)
+            && sub_l.is_alpha_equiv(&goal_cmp.right)
+            && self
+                .txn
+                .env
+                .contains(&Name::from_components(["Nat", "sub_le"]))
+        {
+            return Ok(Some(apply(constant("Nat.sub_le"), [sub_l, sub_r])));
+        }
+        // `h : a ≤ b ⊢ 0 + a ≤ b` via `Nat.le_trans (Nat.le_of_eq (Nat.zero_add a)) h`.
+        if matches!(goal_cmp.relation, Relation::Le)
+            && let Some((Binary::Add, add_l, add_r)) =
+                normalize::binary_expression(&goal_cmp.left, "Nat")
+            && small_numeral(&add_l) == Some(0)
+            && self
+                .txn
+                .env
+                .contains(&Name::from_components(["Nat", "le_trans"]))
+            && self
+                .txn
+                .env
+                .contains(&Name::from_components(["Nat", "le_of_eq"]))
+            && self
+                .txn
+                .env
+                .contains(&Name::from_components(["Nat", "zero_add"]))
+        {
+            for (hyp_ty, hyp_proof) in pending {
+                self.tick()?;
+                let hyp_ty = self.instantiate(hyp_ty)?;
+                let Some(hyp_cmp) = comparison(strip_mdata_and_ascription(&hyp_ty)) else {
+                    continue;
+                };
+                if hyp_cmp.natural
+                    && matches!(hyp_cmp.relation, Relation::Le)
+                    && hyp_cmp.left.is_alpha_equiv(&add_r)
+                    && hyp_cmp.right.is_alpha_equiv(&goal_cmp.right)
+                {
+                    let z_le = apply(
+                        constant("Nat.le_of_eq"),
+                        [
+                            goal_cmp.left.clone(),
+                            add_r.clone(),
+                            apply(constant("Nat.zero_add"), [add_r.clone()]),
+                        ],
+                    );
+                    return Ok(Some(apply(
+                        constant("Nat.le_trans"),
+                        [
+                            goal_cmp.left.clone(),
+                            add_r,
+                            goal_cmp.right.clone(),
+                            z_le,
+                            hyp_proof.clone(),
+                        ],
+                    )));
+                }
+            }
+        }
+        // `h : a + 1 = b` (or `b = a + 1`) ⊢ `a < b` or `0 < b`.
+        if matches!(goal_cmp.relation, Relation::Lt)
+            && self
+                .txn
+                .env
+                .contains(&Name::from_components(["Nat", "le_of_eq"]))
+        {
+            let has_lt_of_succ_le = self
+                .txn
+                .env
+                .contains(&Name::from_components(["Nat", "lt_of_succ_le"]));
+            let has_lt_of_lt_le = self
+                .txn
+                .env
+                .contains(&Name::from_components(["Nat", "lt_of_lt_of_le"]))
+                && self
+                    .txn
+                    .env
+                    .contains(&Name::from_components(["Nat", "zero_lt_succ"]));
+            let has_symm = self
+                .txn
+                .env
+                .contains(&Name::from_components(["Eq", "symm"]));
+            let goal_is_pos = small_numeral(&goal_cmp.left) == Some(0);
+            for (hyp_ty, hyp_proof) in pending {
+                self.tick()?;
+                let hyp_ty = self.instantiate(hyp_ty)?;
+                let Some(hyp_cmp) = comparison(strip_mdata_and_ascription(&hyp_ty)) else {
+                    continue;
+                };
+                if !hyp_cmp.natural || !matches!(hyp_cmp.relation, Relation::Eq) {
+                    continue;
+                }
+                let matched = if hyp_cmp.right.is_alpha_equiv(&goal_cmp.right)
+                    && let (a_base, 1) = nat_defeq_offset(&hyp_cmp.left)
+                {
+                    Some((a_base, hyp_cmp.left.clone(), hyp_proof.clone()))
+                } else if has_symm
+                    && hyp_cmp.left.is_alpha_equiv(&goal_cmp.right)
+                    && let (a_base, 1) = nat_defeq_offset(&hyp_cmp.right)
+                {
+                    Some((
+                        a_base,
+                        hyp_cmp.right.clone(),
+                        apply(
+                            Expr::const_(Name::from_components(["Eq", "symm"]), vec![Level::one()]),
+                            [
+                                constant("Nat"),
+                                hyp_cmp.left.clone(),
+                                hyp_cmp.right.clone(),
+                                hyp_proof.clone(),
+                            ],
+                        ),
+                    ))
+                } else {
+                    None
+                };
+                if let Some((a_base, a_plus_1, h_ab)) = matched {
+                    let h_le = apply(
+                        constant("Nat.le_of_eq"),
+                        [a_plus_1.clone(), goal_cmp.right.clone(), h_ab],
+                    );
+                    if has_lt_of_succ_le && a_base.is_alpha_equiv(&goal_cmp.left) {
+                        return Ok(Some(apply(
+                            constant("Nat.lt_of_succ_le"),
+                            [a_base, goal_cmp.right.clone(), h_le],
+                        )));
+                    }
+                    if goal_is_pos && has_lt_of_lt_le {
+                        let z_lt = apply(constant("Nat.zero_lt_succ"), [a_base]);
+                        return Ok(Some(apply(
+                            constant("Nat.lt_of_lt_of_le"),
+                            [
+                                standard_zero(true),
+                                a_plus_1,
+                                goal_cmp.right.clone(),
+                                z_lt,
+                                h_le,
+                            ],
+                        )));
+                    }
+                }
+            }
         }
         if !matches!(
             self.txn
@@ -2345,11 +3900,11 @@ impl Context {
         {
             return Ok(Some(apply(constant("Nat.zero_le"), [goal_cmp.right])));
         }
-        // `m0 + lhs_k ≤ rhs_base + rhs_k` (`m0 + lhs_k ≤ rhs_k`) via `Nat.succ_le_succ^(m0+lhs_k) (Nat.zero_le _)`.
+        // `m0 + lhs_k ≤ rhs_base + rhs_k` (`m0 + lhs_k ≤ rhs_k`, or closed `m_total ≤ n0 + rhs_k`)
+        // via `Nat.succ_le_succ^(m0+lhs_k) (Nat.zero_le _)`.
         if let Some(m0) = small_numeral(&lhs_base)
             && let Ok(m0) = u32::try_from(m0)
             && let Some(m_total) = m0.checked_add(lhs_k)
-            && m_total <= rhs_k
             && self
                 .txn
                 .env
@@ -2360,11 +3915,27 @@ impl Context {
                 .contains(&Name::from_components(["Nat", "succ_le_succ"]))
         {
             let zero = Expr::lit(Literal::Nat(fln_core::expr::NatLit::from_u64(0)));
-            let rhs_rem = nat_succ_chain(rhs_base, rhs_k - m_total);
-            let base_proof = apply(constant("Nat.zero_le"), [rhs_rem.clone()]);
-            return Ok(Some(nat_succ_le_succ_chain(
-                &zero, &rhs_rem, m_total, base_proof,
-            )));
+            if m_total <= rhs_k {
+                let rhs_rem = nat_succ_chain(rhs_base, rhs_k - m_total);
+                let base_proof = apply(constant("Nat.zero_le"), [rhs_rem.clone()]);
+                return Ok(Some(nat_succ_le_succ_chain(
+                    &zero, &rhs_rem, m_total, base_proof,
+                )));
+            }
+            if let Some(n0) = small_numeral(&rhs_base)
+                && let Ok(n0) = u32::try_from(n0)
+                && let Some(n_total) = n0.checked_add(rhs_k)
+                && m_total <= n_total
+                && m_total <= 16
+            {
+                let rhs_rem = Expr::lit(Literal::Nat(fln_core::expr::NatLit::from_u64(u64::from(
+                    n_total - m_total,
+                ))));
+                let base_proof = apply(constant("Nat.zero_le"), [rhs_rem.clone()]);
+                return Ok(Some(nat_succ_le_succ_chain(
+                    &zero, &rhs_rem, m_total, base_proof,
+                )));
+            }
         }
         // `base + lhs_k ≤ base + rhs_k` (`lhs_k ≤ rhs_k`) -> `Nat.le.step^(rhs_k - lhs_k) (Nat.le.refl _)`.
         if lhs_base.is_alpha_equiv(&rhs_base) && lhs_k <= rhs_k {
@@ -2373,6 +3944,141 @@ impl Context {
             return Ok(Some(nat_le_step_chain(
                 &lhs_expr, &rhs_base, lhs_k, rhs_k, base_proof,
             )));
+        }
+        // `Fin.val bound index < bound + k` (or `≤ bound + k`) directly via `Fin.isLt`.
+        if !lhs_base.has_loose_bvars()
+            && let ExprNode::App { f, a: index } = lhs_base.node()
+            && let ExprNode::App { f: head, a: bound } = f.node()
+            && is_constant(head, "Fin.val")
+            && bound.is_alpha_equiv(&rhs_base)
+            && self
+                .txn
+                .env
+                .contains(&Name::from_components(["Fin", "isLt"]))
+        {
+            if lhs_k == 1 {
+                let lhs_expr = nat_succ_chain(lhs_base.clone(), 1);
+                let base_proof = apply(constant("Fin.isLt"), [bound.clone(), index.clone()]);
+                return Ok(Some(nat_le_step_chain(
+                    &lhs_expr, &rhs_base, 0, rhs_k, base_proof,
+                )));
+            }
+            if lhs_k == 0
+                && self
+                    .txn
+                    .env
+                    .contains(&Name::from_components(["Nat", "le_of_succ_le"]))
+            {
+                let base_proof = apply(constant("Fin.isLt"), [bound.clone(), index.clone()]);
+                let lifted = apply(
+                    constant("Nat.le_of_succ_le"),
+                    [lhs_base.clone(), bound.clone(), base_proof],
+                );
+                return Ok(Some(nat_le_step_chain(
+                    &lhs_base, &rhs_base, 0, rhs_k, lifted,
+                )));
+            }
+        }
+        // Direct `h : a ≤ b ⊢ a ≤ b + c` or `a ≤ c + b` via `Nat.le_trans` + `Nat.le_add_right`/`left`.
+        if matches!(goal_cmp.relation, Relation::Le)
+            && self
+                .txn
+                .env
+                .contains(&Name::from_components(["Nat", "le_trans"]))
+            && let Some((Binary::Add, add_l, add_r)) =
+                normalize::binary_expression(&goal_cmp.right, "Nat")
+        {
+            let has_add_right = self
+                .txn
+                .env
+                .contains(&Name::from_components(["Nat", "le_add_right"]));
+            let has_add_left = self
+                .txn
+                .env
+                .contains(&Name::from_components(["Nat", "le_add_left"]));
+            for (hyp_ty, hyp_proof) in pending {
+                self.tick()?;
+                let hyp_ty = self.instantiate(hyp_ty)?;
+                let Some(hyp_cmp) = comparison(&hyp_ty) else {
+                    continue;
+                };
+                if !hyp_cmp.natural
+                    || !matches!(hyp_cmp.relation, Relation::Le)
+                    || !hyp_cmp.left.is_alpha_equiv(&goal_cmp.left)
+                {
+                    continue;
+                }
+                if has_add_right && hyp_cmp.right.is_alpha_equiv(&add_l) {
+                    let step = apply(constant("Nat.le_add_right"), [add_l.clone(), add_r.clone()]);
+                    return Ok(Some(apply(
+                        constant("Nat.le_trans"),
+                        [
+                            goal_cmp.left.clone(),
+                            add_l,
+                            goal_cmp.right.clone(),
+                            hyp_proof.clone(),
+                            step,
+                        ],
+                    )));
+                }
+                if has_add_left && hyp_cmp.right.is_alpha_equiv(&add_r) {
+                    let step = apply(constant("Nat.le_add_left"), [add_r.clone(), add_l.clone()]);
+                    return Ok(Some(apply(
+                        constant("Nat.le_trans"),
+                        [
+                            goal_cmp.left.clone(),
+                            add_r,
+                            goal_cmp.right.clone(),
+                            hyp_proof.clone(),
+                            step,
+                        ],
+                    )));
+                }
+            }
+        }
+        // Direct derived small-constant lower bounds (`0 < x`, `k ≤ x`, `0 < a - b`)
+        // from `a + 1 = b`, `0 < num / d`, and `n % d = 0`.
+        if !pending.is_empty() {
+            let maps = self.collect_nat_order_maps(pending.iter().map(|(ty, p)| (ty, p)));
+            let rhs_clean = strip_mdata_and_ascription(&goal_cmp.right);
+            if matches!(goal_cmp.relation, Relation::Lt) && small_numeral(&goal_cmp.left) == Some(0)
+            {
+                if let Some(h_pos) = maps.pos.get(rhs_clean) {
+                    return Ok(Some(h_pos.clone()));
+                }
+                if self
+                    .txn
+                    .env
+                    .contains(&Name::from_components(["Nat", "sub_pos_of_lt"]))
+                    && let Some((sub_l, sub_r)) = normalize::nat_subtraction(rhs_clean)
+                    && let Some(m) = nat_defeq_small_const(&sub_r)
+                    && let Some(needed) = m.checked_add(1)
+                    && let Some(&(known, ref h_known)) =
+                        maps.const_lb.get(strip_mdata_and_ascription(&sub_l))
+                    && let Some(h_m_lt) =
+                        self.nat_const_lb_weaken(needed, known, &sub_l, h_known.clone())
+                {
+                    return Ok(Some(apply(
+                        constant("Nat.sub_pos_of_lt"),
+                        [sub_r, sub_l, h_m_lt],
+                    )));
+                }
+            }
+            if let Some(lhs_const) = nat_defeq_small_const(&goal_cmp.left) {
+                let needed = if matches!(goal_cmp.relation, Relation::Lt) {
+                    lhs_const.checked_add(1)
+                } else {
+                    Some(lhs_const)
+                };
+                if let Some(needed) = needed
+                    && needed >= 1
+                    && let Some(&(known, ref h_known)) = maps.const_lb.get(rhs_clean)
+                    && let Some(proof) =
+                        self.nat_const_lb_weaken(needed, known, &goal_cmp.right, h_known.clone())
+                {
+                    return Ok(Some(proof));
+                }
+            }
         }
         // Single matching `Nat` order hypothesis in context.
         for (hyp_ty, hyp_proof) in pending {
@@ -2392,15 +4098,29 @@ impl Context {
             if !h_lhs_base.is_alpha_equiv(&lhs_base) || !h_rhs_base.is_alpha_equiv(&rhs_base) {
                 continue;
             }
-            if h_lhs_k == lhs_k && h_rhs_k <= rhs_k {
-                let lhs_expr = nat_succ_chain(lhs_base, lhs_k);
-                return Ok(Some(nat_le_step_chain(
-                    &lhs_expr,
-                    &rhs_base,
-                    h_rhs_k,
-                    rhs_k,
-                    hyp_proof.clone(),
-                )));
+            if h_lhs_k <= lhs_k {
+                let shift = lhs_k - h_lhs_k;
+                if let Some(shifted_rhs_k) = h_rhs_k.checked_add(shift)
+                    && shifted_rhs_k <= rhs_k
+                    && (shift == 0
+                        || self
+                            .txn
+                            .env
+                            .contains(&Name::from_components(["Nat", "succ_le_succ"])))
+                {
+                    let h_lhs_expr = nat_succ_chain(lhs_base.clone(), h_lhs_k);
+                    let h_rhs_expr = nat_succ_chain(rhs_base.clone(), h_rhs_k);
+                    let shifted =
+                        nat_succ_le_succ_chain(&h_lhs_expr, &h_rhs_expr, shift, hyp_proof.clone());
+                    let lhs_expr = nat_succ_chain(lhs_base, lhs_k);
+                    return Ok(Some(nat_le_step_chain(
+                        &lhs_expr,
+                        &rhs_base,
+                        shifted_rhs_k,
+                        rhs_k,
+                        shifted,
+                    )));
+                }
             }
             if h_lhs_k == lhs_k + 1
                 && h_rhs_k == rhs_k + 1
@@ -2485,14 +4205,27 @@ impl Context {
             .into_iter()
             .map(|(prop, proof)| (prop, proof, FactOrigin::Hypothesis))
             .collect();
+        let prefill_nat_order = |ctx: &Self, facts: &mut Facts| {
+            let maps = ctx
+                .collect_nat_order_maps(facts.pending.iter().map(|(prop, proof, _)| (prop, proof)));
+            for (k, v) in maps.le {
+                facts.nat_le_proofs.entry(k).or_insert(v);
+            }
+            for (k, v) in maps.lt {
+                facts.nat_lt_proofs.entry(k).or_insert(v);
+            }
+            for (k, v) in maps.pos {
+                facts.nat_pos_proofs.entry(k).or_insert(v);
+            }
+            for (k, (bound, proof)) in maps.const_lb {
+                insert_const_lb(&mut facts.nat_const_lb_proofs, k, bound, proof);
+            }
+        };
         let mut decidable_cache = HashMap::new();
         let value = if is_constant(target, "False") {
-            self.omega_refute(
-                Facts::new_with_mode(tagged, to_nat_lightweight),
-                &mut fuel,
-                &mut decidable_cache,
-                0,
-            )?
+            let mut facts = Facts::new_with_mode(tagged, to_nat_lightweight);
+            prefill_nat_order(self, &mut facts);
+            self.omega_refute(facts, &mut fuel, &mut decidable_cache, 0)?
         } else {
             let (dictionary, classical) =
                 self.omega_decidable_cached(target, &mut decidable_cache, true)?;
@@ -2509,12 +4242,9 @@ impl Context {
             // coordinates in `Normalization` (shrinking used `LinearCombo`
             // vectors when unrelated hypotheses are also in context).
             tagged.push_front((negative.clone(), Expr::fvar(id.clone()), FactOrigin::Goal));
-            let result = self.omega_refute(
-                Facts::new_with_mode(tagged, to_nat_lightweight),
-                &mut fuel,
-                &mut decidable_cache,
-                0,
-            );
+            let mut facts = Facts::new_with_mode(tagged, to_nat_lightweight);
+            prefill_nat_order(self, &mut facts);
+            let result = self.omega_refute(facts, &mut fuel, &mut decidable_cache, 0);
             self.txn.lctx = saved;
             let body = result?
                 .abstract_fvar(&id, 0)
@@ -2535,21 +4265,275 @@ impl Context {
         Ok(value)
     }
 
+    fn trivial_nat_le_proof(&self, small: &Expr, large: &Expr, facts: &Facts) -> Option<Expr> {
+        let small_clean = strip_mdata_and_ascription(small);
+        let large_clean = strip_mdata_and_ascription(large);
+        if let Some(h_le) = facts
+            .nat_le_proofs
+            .get(&(small_clean.clone(), large_clean.clone()))
+        {
+            return Some(h_le.clone());
+        }
+        if let Some(m) = nat_defeq_small_const(small_clean)
+            && m >= 1
+        {
+            if m == 1
+                && let Some(h_pos) = facts.nat_pos_proofs.get(large_clean)
+            {
+                return Some(h_pos.clone());
+            }
+            if let Some(&(known, ref h_known)) = facts.nat_const_lb_proofs.get(large_clean)
+                && let Some(proof) =
+                    self.nat_const_lb_weaken(m, known, large_clean, h_known.clone())
+            {
+                return Some(proof);
+            }
+            if m == 1
+                && self
+                    .txn
+                    .env
+                    .contains(&Name::from_components(["Nat", "sub_pos_of_lt"]))
+                && let Some((sub_l, sub_r)) = normalize::nat_subtraction(large_clean)
+                && let Some(sub_m) = nat_defeq_small_const(&sub_r)
+                && let Some(needed) = sub_m.checked_add(1)
+                && let Some(&(known, ref h_known)) = facts
+                    .nat_const_lb_proofs
+                    .get(strip_mdata_and_ascription(&sub_l))
+                && let Some(h_sub_lt) =
+                    self.nat_const_lb_weaken(needed, known, &sub_l, h_known.clone())
+            {
+                return Some(apply(
+                    constant("Nat.sub_pos_of_lt"),
+                    [sub_r, sub_l, h_sub_lt],
+                ));
+            }
+        }
+        if let Some((sub_l, sub_r)) = normalize::nat_subtraction(small_clean)
+            && self
+                .txn
+                .env
+                .contains(&Name::from_components(["Nat", "sub_le"]))
+        {
+            let sub_l_clean = strip_mdata_and_ascription(&sub_l);
+            if sub_l_clean == large_clean {
+                return Some(apply(constant("Nat.sub_le"), [sub_l, sub_r]));
+            }
+            if self
+                .txn
+                .env
+                .contains(&Name::from_components(["Nat", "le_trans"]))
+                && let Some(h_le) = self.trivial_nat_le_proof(sub_l_clean, large_clean, facts)
+            {
+                return Some(apply(
+                    constant("Nat.le_trans"),
+                    [
+                        small_clean.clone(),
+                        sub_l.clone(),
+                        large_clean.clone(),
+                        apply(constant("Nat.sub_le"), [sub_l, sub_r]),
+                        h_le,
+                    ],
+                ));
+            }
+        }
+        if self
+            .txn
+            .env
+            .contains(&Name::from_components(["Nat", "le_of_lt"]))
+            && let Some(h_lt) = facts
+                .nat_lt_proofs
+                .get(&(small_clean.clone(), large_clean.clone()))
+        {
+            return Some(apply(
+                constant("Nat.le_of_lt"),
+                [small_clean.clone(), large_clean.clone(), h_lt.clone()],
+            ));
+        }
+        if let Some((Binary::Add, add_l, add_r)) = normalize::binary_expression(large, "Nat") {
+            if strip_mdata_and_ascription(&add_l) == strip_mdata_and_ascription(small)
+                && self
+                    .txn
+                    .env
+                    .contains(&Name::from_components(["Nat", "le_add_right"]))
+            {
+                return Some(apply(constant("Nat.le_add_right"), [small.clone(), add_r]));
+            }
+            if small_numeral(&add_r) == Some(1)
+                && self
+                    .txn
+                    .env
+                    .contains(&Name::from_components(["Nat", "le", "step"]))
+            {
+                if let Some(h_le) = facts.nat_le_proofs.get(&(small.clone(), add_l.clone())) {
+                    return Some(apply(
+                        constant("Nat.le.step"),
+                        [small.clone(), add_l, h_le.clone()],
+                    ));
+                }
+                if self
+                    .txn
+                    .env
+                    .contains(&Name::from_components(["Nat", "le_of_lt"]))
+                    && let Some(h_lt) = facts.nat_lt_proofs.get(&(small.clone(), add_l.clone()))
+                {
+                    let base = apply(
+                        constant("Nat.le_of_lt"),
+                        [small.clone(), add_l.clone(), h_lt.clone()],
+                    );
+                    return Some(apply(constant("Nat.le.step"), [small.clone(), add_l, base]));
+                }
+            }
+        }
+        let (r_base, r_off) = if let Some(k) = small_numeral(small)
+            && let Ok(k32) = u32::try_from(k)
+            && k32 <= 8
+        {
+            (standard_zero(true), k32)
+        } else {
+            nat_defeq_offset(small)
+        };
+        let (l_base, l_off) = if let Some(k) = small_numeral(large)
+            && let Ok(k32) = u32::try_from(k)
+            && k32 <= 8
+        {
+            (standard_zero(true), k32)
+        } else {
+            nat_defeq_offset(large)
+        };
+        if l_off < r_off {
+            return None;
+        }
+        let (mut proof, start_lhs) = if small_numeral(&r_base) == Some(0) {
+            if !self
+                .txn
+                .env
+                .contains(&Name::from_components(["Nat", "zero_le"]))
+            {
+                return None;
+            }
+            (
+                apply(constant("Nat.zero_le"), [l_base.clone()]),
+                standard_zero(true),
+            )
+        } else if l_base == r_base {
+            if !self
+                .txn
+                .env
+                .contains(&Name::from_components(["Nat", "le", "refl"]))
+            {
+                return None;
+            }
+            (
+                apply(constant("Nat.le.refl"), [l_base.clone()]),
+                l_base.clone(),
+            )
+        } else {
+            return None;
+        };
+        let extra_steps = l_off - r_off;
+        if extra_steps > 0
+            && !self
+                .txn
+                .env
+                .contains(&Name::from_components(["Nat", "le", "step"]))
+        {
+            return None;
+        }
+        if r_off > 0
+            && !self
+                .txn
+                .env
+                .contains(&Name::from_components(["Nat", "succ_le_succ"]))
+        {
+            return None;
+        }
+        let mut cur_rhs = l_base;
+        for _ in 0..extra_steps {
+            proof = apply(
+                constant("Nat.le.step"),
+                [start_lhs.clone(), cur_rhs.clone(), proof],
+            );
+            cur_rhs = apply(constant("Nat.succ"), [cur_rhs]);
+        }
+        let mut cur_lhs = start_lhs;
+        for _ in 0..r_off {
+            proof = apply(
+                constant("Nat.succ_le_succ"),
+                [cur_lhs.clone(), cur_rhs.clone(), proof],
+            );
+            cur_lhs = apply(constant("Nat.succ"), [cur_lhs]);
+            cur_rhs = apply(constant("Nat.succ"), [cur_rhs]);
+        }
+        Some(proof)
+    }
+
+    fn omega_expr_has_non_let_fvar(&self, root: &Expr) -> bool {
+        if !root.has_fvar() {
+            return false;
+        }
+        let mut stack = vec![root.clone()];
+        let mut seen = HashSet::new();
+        while let Some(cur) = stack.pop() {
+            if !cur.has_fvar() || !seen.insert(cur.clone()) {
+                continue;
+            }
+            match cur.node() {
+                ExprNode::FVar { id } => {
+                    if let Some(val) = self.txn.lctx.find(id).and_then(|local| local.value.clone())
+                    {
+                        stack.push(val);
+                    } else {
+                        return true;
+                    }
+                }
+                ExprNode::App { f, a } => {
+                    stack.push(f.clone());
+                    stack.push(a.clone());
+                }
+                ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => {
+                    stack.push(expr.clone());
+                }
+                ExprNode::LetE {
+                    type_, value, body, ..
+                } => {
+                    stack.push(type_.clone());
+                    stack.push(value.clone());
+                    stack.push(body.clone());
+                }
+                ExprNode::Lam {
+                    binder_type, body, ..
+                }
+                | ExprNode::ForallE {
+                    binder_type, body, ..
+                } => {
+                    stack.push(binder_type.clone());
+                    stack.push(body.clone());
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
     fn omega_scan_subtractions(
         &mut self,
         proposition: &Expr,
         facts: &mut Facts,
     ) -> Result<(), NatDefinitionElabError> {
-        let mut pending = vec![proposition.clone()];
-        let mut visited = HashSet::new();
+        let mut pending = vec![(proposition.clone(), true)];
+        let mut visited: HashMap<Expr, bool> = HashMap::new();
         let mut deferred_subtractions = Vec::new();
         let mut deferred_to_nat_neg_bases = Vec::new();
-        while let Some(value) = pending.pop() {
+        while let Some((value, linear)) = pending.pop() {
             self.tick()?;
-            if !visited.insert(value.clone()) {
+            if let Some(&prev_linear) = visited.get(&value)
+                && (prev_linear || !linear)
+            {
                 continue;
             }
-            if !value.has_loose_bvars()
+            visited.insert(value.clone(), linear);
+            if linear
+                && !value.has_loose_bvars()
                 && let Some((left, right)) = normalize::nat_subtraction(&value)
             {
                 if let Some((inner_left, inner_right)) = normalize::nat_subtraction(&left)
@@ -2560,40 +4544,65 @@ impl Context {
                         "ofNat_sub_sub",
                     ]))
                 {
+                    // `Normalization::reify` unconditionally rewrites `↑((a - b) - c)` via
+                    // `Lean.Omega.Int.ofNat_sub_sub` into `↑(a - (b + c))`, so neither
+                    // `(a - b) - c` nor this inner `a - b` becomes a normalization atom.
+                    // Continuing here avoids 2×–16× spurious dichotomy splits while still
+                    // visiting `inner_left`, `inner_right`, and `right` through the combined term.
                     let combined = normalize::standard_add("Nat", inner_right, right.clone());
-                    pending.push(normalize::standard_sub("Nat", inner_left, combined));
+                    pending.push((normalize::standard_sub("Nat", inner_left, combined), true));
+                    continue;
                 }
                 let key = normalize::standard_sub("Nat", left.clone(), right.clone());
                 if facts.subtractions.insert(key.clone()) {
                     let cast = |x| apply(constant("Int.ofNat"), [x]);
-                    let linear =
+                    let linear_expr =
                         normalize::standard_sub("Int", cast(left.clone()), cast(right.clone()));
                     let eq = |x, y| replay::equation(constant("Int"), x, y);
-                    let proposition = or(
-                        and(
-                            apply(constant("Nat.le"), [right.clone(), left.clone()]),
-                            eq(cast(key.clone()), linear),
-                        ),
-                        and(
-                            apply(constant("Nat.lt"), [left.clone(), right.clone()]),
-                            eq(cast(key), integer(&BigInt::zero())),
-                        ),
-                    );
-                    deferred_subtractions.push((
-                        proposition,
-                        apply(
-                            constant("Lean.Omega.Int.ofNat_sub_dichotomy"),
-                            [left, right],
-                        ),
-                    ));
+                    if self
+                        .txn
+                        .env
+                        .contains(&Name::from_components(["Int", "ofNat_sub"]))
+                        && let Some(h_le) = self.trivial_nat_le_proof(&right, &left, facts)
+                        && !h_le.has_loose_bvars()
+                        && !h_le.has_expr_mvar()
+                        && !h_le.has_level_mvar()
+                    {
+                        // Non-underflowing subtractions rewrite directly inside
+                        // `Normalization::reify` via `Int.ofNat_sub` without
+                        // introducing a subtraction atom or dichotomy branch.
+                        facts.known_nat_sub_le.insert(key, h_le);
+                    } else {
+                        let proposition = or(
+                            and(
+                                apply(constant("Nat.le"), [right.clone(), left.clone()]),
+                                eq(cast(key.clone()), linear_expr),
+                            ),
+                            and(
+                                apply(constant("Nat.lt"), [left.clone(), right.clone()]),
+                                eq(cast(key), integer(&BigInt::zero())),
+                            ),
+                        );
+                        deferred_subtractions.push((
+                            proposition,
+                            apply(
+                                constant("Lean.Omega.Int.ofNat_sub_dichotomy"),
+                                [left.clone(), right.clone()],
+                            ),
+                        ));
+                    }
                 }
+                pending.push((left, true));
+                pending.push((right, true));
+                continue;
             }
             // `min`/`max`/`ite` over `Nat` or `Int` reduces definitionally to
             // `@ite α c d t e`, so `Decidable.falseTrueCases` proves both the
             // non-branching `min`/`max` bounds (`min x y ≤ x`, `min x y ≤ y`,
             // `x ≤ max x y`, `y ≤ max x y`, matching `OmegaM.lean:226-229`) and
             // the branch dichotomy `(c ∧ v = t) ∨ (¬c ∧ v = e)` without extra lemmas.
-            if !value.has_loose_bvars()
+            if linear
+                && !value.has_loose_bvars()
                 && self
                     .txn
                     .env
@@ -2824,7 +4833,8 @@ impl Context {
             // The pin's `analyzeAtom` (`OmegaM.lean:175-177`) + `Int.natAbs_dichotomy`
             // (`Init/Omega/Int.lean:133`): emit non-branching `a ≤ ↑a.natAbs` and
             // `-a ≤ ↑a.natAbs` bounds plus the deferred sign dichotomy.
-            if !value.has_loose_bvars()
+            if linear
+                && !value.has_loose_bvars()
                 && let Some(a) = unary(&value, "Int.natAbs")
                 && int_defeq_of_nat(&a, 0).is_none()
                 && facts.nat_abs.insert(a.clone())
@@ -2881,7 +4891,8 @@ impl Context {
             // The pin's `Frontend.lean:289`: `normalize.rs` rewrites `(a.toNat : Int)`
             // directly to `max a 0` via `Int.toNat_eq_max`; scan `max a 0` here so
             // `omega_conditional_parts` emits its non-branching bounds and dichotomy.
-            if !value.has_loose_bvars()
+            if linear
+                && !value.has_loose_bvars()
                 && let Some(a) = unary(&value, "Int.toNat")
                 && self
                     .txn
@@ -2903,7 +4914,7 @@ impl Context {
                             integer(&BigInt::zero()),
                         ],
                     );
-                    pending.push(max_a_0);
+                    pending.push((max_a_0, true));
                 }
                 // When both `base.toNat` and `(-base).toNat` appear in the same goal
                 // (e.g. `toRat_mul` with 6 `.toNat` terms), add the non-branching
@@ -2936,32 +4947,148 @@ impl Context {
                 }
             }
             // The pin's `analyzeAtom` (vendored `Lean/Elab/Tactic/Omega/OmegaM.lean:178-179`): a
-            // `Fin.val n i` atom brings its bound `↑i < n`, `Fin.isLt n i`.
+            // `Fin.val n i` atom brings its bound `↑i < n`, `Fin.isLt n i`. Do not descend
+            // into the opaque `Fin` argument `i`, only into `bound`.
             if !value.has_loose_bvars()
                 && let ExprNode::App { f, a: index } = value.node()
                 && let ExprNode::App { f: head, a: bound } = f.node()
                 && is_constant(head, "Fin.val")
-                && facts.fins.insert(value.clone())
             {
-                facts.push(
-                    apply(constant("Nat.lt"), [value.clone(), bound.clone()]),
-                    apply(constant("Fin.isLt"), [bound.clone(), index.clone()]),
-                )?;
+                if facts.fins.insert(value.clone()) {
+                    facts.push(
+                        apply(constant("Nat.lt"), [value.clone(), bound.clone()]),
+                        apply(constant("Fin.isLt"), [bound.clone(), index.clone()]),
+                    )?;
+                }
+                pending.push((bound.clone(), false));
+                continue;
+            }
+            // The pin's `analyzeAtom` (vendored `Lean/Elab/Tactic/Omega/OmegaM.lean:180-181`): a
+            // `BitVec.toNat w x` atom brings its bound `x.toNat < 2 ^ w`, `BitVec.isLt w x`.
+            // Do not descend into the opaque `BitVec` payload `x`, only into `width`.
+            if !value.has_loose_bvars()
+                && let ExprNode::App { f, a: bv } = value.node()
+                && let ExprNode::App { f: head, a: width } = f.node()
+                && is_constant(head, "BitVec.toNat")
+            {
+                if facts.fins.insert(value.clone())
+                    && let Some(info) = self
+                        .txn
+                        .env
+                        .find(&Name::from_components(["BitVec", "isLt"]))
+                        .cloned()
+                    && matches!(info, ConstantInfo::Thm(_) | ConstantInfo::Axiom(_))
+                    && info.constant_val().level_params.is_empty()
+                    && let ExprNode::ForallE { body: b1, .. } = info.constant_val().type_.node()
+                {
+                    let bound_prop = self.substitute(b1, width)?;
+                    if let ExprNode::ForallE { body: b2, .. } = bound_prop.node() {
+                        let proposition = self.substitute(b2, bv)?;
+                        facts.push(
+                            proposition,
+                            apply(constant("BitVec.isLt"), [width.clone(), bv.clone()]),
+                        )?;
+                    }
+                }
+                pending.push((width.clone(), false));
+                continue;
+            }
+            // `Bool.toNat b` is an opaque integer atom in `Normalization::reify`;
+            // do not descend into `b` (e.g. `n.getLsbD (qr.wn - 1)`) and emit
+            // spurious `Nat.sub` dichotomies for subtractions inside Boolean indices.
+            if !value.has_loose_bvars()
+                && let ExprNode::App { f: head, .. } = value.node()
+                && is_constant(head, "Bool.toNat")
+            {
+                continue;
+            }
+            if linear {
+                if !value.has_loose_bvars()
+                    && let Some(cond_info) = omega_conditional_parts(&value)
+                {
+                    pending.push((cond_info.then_val, true));
+                    pending.push((cond_info.else_val, true));
+                    pending.push((cond_info.cond, false));
+                    continue;
+                }
+                if let Some(arg) = unary(&value, "Int.natAbs")
+                    .or_else(|| unary(&value, "Int.toNat"))
+                    .or_else(|| unary(&value, "Int.negSucc"))
+                    .or_else(|| normalize::cast_argument(&value))
+                    .or_else(|| normalize::neg_expression(&value))
+                    .or_else(|| unary(&value, "Nat.succ"))
+                {
+                    pending.push((arg, true));
+                    continue;
+                }
+                if let Some((op, lhs, rhs)) = normalize::binary_expression(&value, "Nat")
+                    .or_else(|| normalize::binary_expression(&value, "Int"))
+                {
+                    let child_linear = match op {
+                        Binary::Add | Binary::Sub => true,
+                        Binary::Mul => {
+                            !self.omega_expr_has_non_let_fvar(&lhs)
+                                || !self.omega_expr_has_non_let_fvar(&rhs)
+                        }
+                    };
+                    pending.push((lhs, child_linear));
+                    pending.push((rhs, child_linear));
+                    continue;
+                }
+                if let Some((head, args)) = application(&value) {
+                    let divmod_or_shift = matches!(
+                        head.to_display_string().as_str(),
+                        "HDiv.hDiv"
+                            | "Div.div"
+                            | "HMod.hMod"
+                            | "Mod.mod"
+                            | "Nat.div"
+                            | "Nat.mod"
+                            | "Int.ediv"
+                            | "Int.emod"
+                            | "Int.tdiv"
+                            | "Int.tmod"
+                            | "Int.fdiv"
+                            | "Int.fmod"
+                            | "HShiftRight.hShiftRight"
+                            | "Nat.shiftRight"
+                            | "Int.shiftRight"
+                            | "HShiftLeft.hShiftLeft"
+                            | "Nat.shiftLeft"
+                            | "Int.shiftLeft"
+                    );
+                    if divmod_or_shift && args.len() >= 2 {
+                        let lhs = args[args.len() - 2].clone();
+                        let rhs = args[args.len() - 1].clone();
+                        let child_linear = !self.omega_expr_has_non_let_fvar(&rhs);
+                        pending.push((lhs, child_linear));
+                        pending.push((rhs, child_linear));
+                        continue;
+                    }
+                }
             }
             match value.node() {
                 ExprNode::App { f, a } => {
-                    pending.push(f.clone());
-                    pending.push(a.clone());
+                    pending.push((f.clone(), false));
+                    pending.push((a.clone(), false));
                 }
-                ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => {
-                    pending.push(expr.clone())
-                }
+                ExprNode::MData { expr, .. } => pending.push((expr.clone(), linear)),
+                ExprNode::Proj { expr, .. } => pending.push((expr.clone(), false)),
                 ExprNode::LetE {
-                    type_, value, body, ..
+                    decl_name,
+                    type_,
+                    value,
+                    body,
+                    ..
                 } => {
-                    pending.push(type_.clone());
-                    pending.push(value.clone());
-                    pending.push(body.clone());
+                    if decl_name.is_anonymous() && matches!(body.node(), ExprNode::BVar { idx: 0 })
+                    {
+                        pending.push((value.clone(), linear));
+                    } else {
+                        pending.push((type_.clone(), false));
+                        pending.push((value.clone(), false));
+                        pending.push((body.clone(), false));
+                    }
                 }
                 ExprNode::Lam {
                     binder_type, body, ..
@@ -2969,14 +5096,14 @@ impl Context {
                 | ExprNode::ForallE {
                     binder_type, body, ..
                 } => {
-                    pending.push(binder_type.clone());
-                    pending.push(body.clone());
+                    pending.push((binder_type.clone(), false));
+                    pending.push((body.clone(), false));
                 }
                 ExprNode::FVar { id } => {
                     if let Some(value) =
                         self.txn.lctx.find(id).and_then(|local| local.value.clone())
                     {
-                        pending.push(value);
+                        pending.push((value, linear));
                     }
                 }
                 _ => {}
@@ -3056,6 +5183,9 @@ impl Context {
         if origin.is_nontautological() {
             facts.has_nontautological_linear = true;
         }
+        if origin.is_goal() {
+            facts.has_goal_linear = true;
+        }
         Ok(())
     }
 
@@ -3067,7 +5197,70 @@ impl Context {
         facts: &mut Facts,
     ) -> Result<(), NatDefinitionElabError> {
         match c.relation {
-            Relation::Le | Relation::Lt => self.omega_linear_fact(c, proof, origin, facts),
+            Relation::Le => {
+                if c.natural && !proof.has_loose_bvars() {
+                    let cl = strip_mdata_and_ascription(&c.left).clone();
+                    let cr = strip_mdata_and_ascription(&c.right).clone();
+                    let sub_key = normalize::standard_sub("Nat", cr.clone(), cl.clone());
+                    if facts.subtractions.contains(&sub_key)
+                        && !proof.has_expr_mvar()
+                        && !proof.has_level_mvar()
+                    {
+                        facts
+                            .known_nat_sub_le
+                            .entry(sub_key)
+                            .or_insert_with(|| proof.clone());
+                    }
+                    facts
+                        .nat_le_proofs
+                        .entry((cl.clone(), cr.clone()))
+                        .or_insert_with(|| proof.clone());
+                    if let Some(k) = nat_defeq_small_const(&cl)
+                        && k >= 1
+                    {
+                        insert_const_lb(
+                            &mut facts.nat_const_lb_proofs,
+                            cr.clone(),
+                            k,
+                            proof.clone(),
+                        );
+                        if k == 1 {
+                            facts
+                                .nat_pos_proofs
+                                .entry(cr)
+                                .or_insert_with(|| proof.clone());
+                        }
+                    }
+                }
+                self.omega_linear_fact(c, proof, origin, facts)
+            }
+            Relation::Lt => {
+                if c.natural && !proof.has_loose_bvars() {
+                    let cl = strip_mdata_and_ascription(&c.left).clone();
+                    let cr = strip_mdata_and_ascription(&c.right).clone();
+                    facts
+                        .nat_lt_proofs
+                        .entry((cl.clone(), cr.clone()))
+                        .or_insert_with(|| proof.clone());
+                    if let Some(k) = nat_defeq_small_const(&cl) {
+                        if let Some(k1) = k.checked_add(1).filter(|&v| v <= 16) {
+                            insert_const_lb(
+                                &mut facts.nat_const_lb_proofs,
+                                cr.clone(),
+                                k1,
+                                proof.clone(),
+                            );
+                        }
+                        if k == 0 {
+                            facts
+                                .nat_pos_proofs
+                                .entry(cr)
+                                .or_insert_with(|| proof.clone());
+                        }
+                    }
+                }
+                self.omega_linear_fact(c, proof, origin, facts)
+            }
             Relation::Eq => {
                 let symmetric = apply(
                     Expr::const_(Name::from_components(["Eq", "symm"]), vec![Level::one()]),
@@ -3253,6 +5446,134 @@ impl Context {
         Ok(Expr::lam(id.0, proposition, body, BinderInfo::Default))
     }
 
+    /// Rewrite `Nat` subtraction comparisons against `0` (`a - b = 0` → `a ≤ b`,
+    /// `a - b ≠ 0` / `0 < a - b` → `b < a`) directly into non-branching `Nat`
+    /// inequalities before `omega_scan_subtractions` emits a `Nat.sub` dichotomy.
+    fn try_simplify_nat_sub_zero_comparison(
+        &self,
+        c: &Comparison,
+        proof: &Expr,
+    ) -> Option<(Comparison, Expr)> {
+        if !c.natural {
+            return None;
+        }
+        match c.relation {
+            Relation::Eq
+                if self
+                    .txn
+                    .env
+                    .contains(&Name::from_components(["Nat", "le_of_sub_eq_zero"])) =>
+            {
+                if small_numeral(&c.right) == Some(0)
+                    && let Some((a, b)) = normalize::nat_subtraction(&c.left)
+                {
+                    return Some((
+                        Comparison {
+                            relation: Relation::Le,
+                            natural: true,
+                            left: a.clone(),
+                            right: b.clone(),
+                        },
+                        apply(constant("Nat.le_of_sub_eq_zero"), [a, b, proof.clone()]),
+                    ));
+                }
+                if small_numeral(&c.left) == Some(0)
+                    && self
+                        .txn
+                        .env
+                        .contains(&Name::from_components(["Eq", "symm"]))
+                    && let Some((a, b)) = normalize::nat_subtraction(&c.right)
+                {
+                    let symm = apply(
+                        Expr::const_(Name::from_components(["Eq", "symm"]), vec![Level::one()]),
+                        [
+                            constant("Nat"),
+                            c.left.clone(),
+                            c.right.clone(),
+                            proof.clone(),
+                        ],
+                    );
+                    return Some((
+                        Comparison {
+                            relation: Relation::Le,
+                            natural: true,
+                            left: a.clone(),
+                            right: b.clone(),
+                        },
+                        apply(constant("Nat.le_of_sub_eq_zero"), [a, b, symm]),
+                    ));
+                }
+                None
+            }
+            Relation::Ne
+                if self
+                    .txn
+                    .env
+                    .contains(&Name::from_components(["Nat", "lt_of_sub_ne_zero"])) =>
+            {
+                if small_numeral(&c.right) == Some(0)
+                    && let Some((a, b)) = normalize::nat_subtraction(&c.left)
+                {
+                    return Some((
+                        Comparison {
+                            relation: Relation::Lt,
+                            natural: true,
+                            left: b.clone(),
+                            right: a.clone(),
+                        },
+                        apply(constant("Nat.lt_of_sub_ne_zero"), [a, b, proof.clone()]),
+                    ));
+                }
+                if small_numeral(&c.left) == Some(0)
+                    && self
+                        .txn
+                        .env
+                        .contains(&Name::from_components(["Ne", "symm"]))
+                    && let Some((a, b)) = normalize::nat_subtraction(&c.right)
+                {
+                    let symm = apply(
+                        Expr::const_(Name::from_components(["Ne", "symm"]), vec![Level::one()]),
+                        [
+                            constant("Nat"),
+                            c.left.clone(),
+                            c.right.clone(),
+                            proof.clone(),
+                        ],
+                    );
+                    return Some((
+                        Comparison {
+                            relation: Relation::Lt,
+                            natural: true,
+                            left: b.clone(),
+                            right: a.clone(),
+                        },
+                        apply(constant("Nat.lt_of_sub_ne_zero"), [a, b, symm]),
+                    ));
+                }
+                None
+            }
+            Relation::Lt
+                if small_numeral(&c.left) == Some(0)
+                    && self
+                        .txn
+                        .env
+                        .contains(&Name::from_components(["Nat", "lt_of_sub_pos"]))
+                    && let Some((a, b)) = normalize::nat_subtraction(&c.right) =>
+            {
+                Some((
+                    Comparison {
+                        relation: Relation::Lt,
+                        natural: true,
+                        left: b.clone(),
+                        right: a.clone(),
+                    },
+                    apply(constant("Nat.lt_of_sub_pos"), [a, b, proof.clone()]),
+                ))
+            }
+            _ => None,
+        }
+    }
+
     fn omega_refute(
         &mut self,
         mut facts: Facts,
@@ -3287,8 +5608,17 @@ impl Context {
                 continue;
             }
             facts.processed.insert(proposition.clone(), proof.clone());
-            self.omega_scan_subtractions(&proposition, &mut facts)?;
             if let Some(c) = comparison(&proposition) {
+                if let Some((simpler, simpler_proof)) =
+                    self.try_simplify_nat_sub_zero_comparison(&c, &proof)
+                {
+                    self.omega_scan_subtractions(&simpler.left, &mut facts)?;
+                    self.omega_scan_subtractions(&simpler.right, &mut facts)?;
+                    self.omega_linear_fact(simpler, simpler_proof, origin, &mut facts)?;
+                    continue;
+                }
+                self.omega_scan_subtractions(&c.left, &mut facts)?;
+                self.omega_scan_subtractions(&c.right, &mut facts)?;
                 self.omega_comparison_fact(c, proof, origin, &mut facts)?;
                 continue;
             }
@@ -3345,6 +5675,22 @@ impl Context {
             if let Some(inner) = negated(&proposition) {
                 let inner = self.omega_proposition(&inner)?;
                 if let Some(c) = comparison(&inner) {
+                    if matches!(c.relation, Relation::Eq) {
+                        let as_ne = Comparison {
+                            relation: Relation::Ne,
+                            ..c.clone()
+                        };
+                        if let Some((simpler, simpler_proof)) =
+                            self.try_simplify_nat_sub_zero_comparison(&as_ne, &proof)
+                        {
+                            self.omega_scan_subtractions(&simpler.left, &mut facts)?;
+                            self.omega_scan_subtractions(&simpler.right, &mut facts)?;
+                            self.omega_linear_fact(simpler, simpler_proof, origin, &mut facts)?;
+                            continue;
+                        }
+                    }
+                    self.omega_scan_subtractions(&c.left, &mut facts)?;
+                    self.omega_scan_subtractions(&c.right, &mut facts)?;
                     self.omega_negative_comparison(
                         c,
                         proof,
@@ -3613,7 +5959,7 @@ impl Context {
             }
         }
         if facts.disjunctions.is_empty() {
-            return self.omega_contradiction(facts.linear);
+            return self.omega_contradiction(facts.linear, &facts.known_nat_sub_le);
         }
         // Close immediately in O(1) if any queued disjunction has both branches
         // directly contradicted by `facts.processed`.
@@ -3633,14 +5979,67 @@ impl Context {
                 ));
             }
         }
+        // Unit-propagate `ofNat_sub_dichotomy` disjunctions whose `a < b` underflow
+        // branch is already directly refuted by a known `Nat` ordering fact (`b ≤ a`,
+        // `b < a`, or `0 < a` when `b = 1`) before calling `omega_contradiction`,
+        // avoiding redundant incomplete `Sat` solves on unsolvable `try bv_omega` goals.
+        for index in 0..facts.disjunctions.len() {
+            let (left, right, _, _) = &facts.disjunctions[index];
+            if let Some(rr) = self.refute_nat_sub_underflow_branch(right, &facts) {
+                let (left, right, proof, origin) = facts
+                    .disjunctions
+                    .remove(index)
+                    .expect("sub dichotomy index in bounds");
+                let first = self.omega_branch(
+                    facts,
+                    left.clone(),
+                    origin,
+                    fuel,
+                    decidable_cache,
+                    branch_depth,
+                )?;
+                return Ok(apply(
+                    constant("Or.elim"),
+                    [left, right, constant("False"), proof, first, rr],
+                ));
+            }
+            if let Some(rl) = self.refute_nat_sub_underflow_branch(left, &facts) {
+                let (left, right, proof, origin) = facts
+                    .disjunctions
+                    .remove(index)
+                    .expect("sub dichotomy index in bounds");
+                let second = self.omega_branch(
+                    facts,
+                    right.clone(),
+                    origin,
+                    fuel,
+                    decidable_cache,
+                    branch_depth,
+                )?;
+                return Ok(apply(
+                    constant("Or.elim"),
+                    [left, right, constant("False"), proof, rl, second],
+                ));
+            }
+        }
         // Check linear arithmetic before unit-propagating irrelevant disjunctions
         // (such as an unused `Iff` hypothesis), so already-unsat goals close
         // without pulling unrelated atoms into the solver. Skip when `linear`
-        // contains only auto-emitted tautologies (provably satisfiable before
-        // splitting the negated goal equality `A < B ∨ B < A`).
-        if facts.has_nontautological_linear && facts.linear.len() > facts.checked_linear_len {
+        // contains only auto-emitted tautologies, or when no goal-derived linear
+        // fact has entered `linear` yet while a goal-origin disjunction (such as
+        // a negated equality `A < B ∨ B < A`) is still queued.
+        let waiting_for_goal_disjunction = facts.defer_pre_goal_check
+            && !facts.has_goal_linear
+            && facts
+                .disjunctions
+                .iter()
+                .any(|(_, _, _, origin)| origin.is_goal());
+        if facts.has_nontautological_linear
+            && !waiting_for_goal_disjunction
+            && facts.linear.len() > facts.checked_linear_len
+        {
             facts.checked_linear_len = facts.linear.len();
-            match self.omega_contradiction(facts.linear.clone()) {
+            match self.omega_contradiction(facts.linear.clone(), &facts.known_nat_sub_le) {
                 Ok(proof) => return Ok(proof),
                 Err(NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
                     TacticError::ArithmeticNoContradiction,
@@ -3695,16 +6094,39 @@ impl Context {
             }
         }
         let (left, right, proof, origin) = select_disjunction(&mut facts);
+        // When splitting `ofNat_sub_dichotomy` before a pending goal equality
+        // disjunction (`A < B ∨ B < A`), keep `defer_pre_goal_check = true` on
+        // the non-underflow branch (`b ≤ a ∧ ↑(a - b) = ↑a - ↑b`) so we skip a
+        // wasted `Sat` solve before the goal disjunction enters `linear`, while
+        // clearing it on the underflow branch (`a < b`) so impossible underflows
+        // close immediately from hypotheses.
+        let keep_defer_on_left = facts.defer_pre_goal_check
+            && !facts.has_goal_linear
+            && facts.disjunctions.iter().any(|(_, _, _, o)| o.is_goal())
+            && binary(&left, "And").is_some_and(|(_, eq_part)| {
+                comparison(&eq_part).is_some_and(|c| {
+                    matches!(c.relation, Relation::Eq)
+                        && !c.natural
+                        && application(&c.left).is_some_and(|(head, args)| {
+                            head == Name::from_components(["Int", "ofNat"])
+                                && args.len() == 1
+                                && facts.subtractions.contains(&args[0])
+                        })
+                })
+            });
         // Both branches inherit the processed original and all generated
         // dichotomies, so this disjunction cannot regenerate itself.
+        let mut left_facts = facts.clone();
+        left_facts.defer_pre_goal_check = keep_defer_on_left;
         let first = self.omega_branch(
-            facts.clone(),
+            left_facts,
             left.clone(),
             origin,
             fuel,
             decidable_cache,
             branch_depth,
         )?;
+        facts.defer_pre_goal_check = false;
         let second = self.omega_branch(
             facts,
             right.clone(),
@@ -3717,6 +6139,81 @@ impl Context {
             constant("Or.elim"),
             [left, right, constant("False"), proof, first, second],
         ))
+    }
+
+    /// Build a closed lambda `fun h : (a < b ∧ _) => False` refuting the
+    /// underflow branch of `Lean.Omega.Int.ofNat_sub_dichotomy` when `b ≤ a`,
+    /// `b < a`, or (`b = 1` and `0 < a`) is already in `facts`.
+    fn refute_nat_sub_underflow_branch(&self, prop: &Expr, facts: &Facts) -> Option<Expr> {
+        let (conj_l, conj_r) = binary(prop, "And")?;
+        let cmp = comparison(&conj_l)?;
+        if !cmp.natural || !matches!(cmp.relation, Relation::Lt) {
+            return None;
+        }
+        let bvar0 = Expr::bvar(0).ok()?;
+        let left_proj = apply(constant("And.left"), [conj_l.clone(), conj_r, bvar0]);
+        let a = cmp.left;
+        let b = cmp.right;
+        if self
+            .txn
+            .env
+            .contains(&Name::from_components(["Nat", "not_lt_of_le"]))
+        {
+            if let Some(h_le) = facts.nat_le_proofs.get(&(b.clone(), a.clone())) {
+                return Some(Expr::lam(
+                    Name::anonymous(),
+                    prop.clone(),
+                    apply(
+                        constant("Nat.not_lt_of_le"),
+                        [b, a, h_le.clone(), left_proj],
+                    ),
+                    BinderInfo::Default,
+                ));
+            }
+            if let Some(m) = nat_defeq_small_const(&b)
+                && m >= 1
+            {
+                if m == 1
+                    && let Some(h_pos) = facts.nat_pos_proofs.get(&a)
+                {
+                    return Some(Expr::lam(
+                        Name::anonymous(),
+                        prop.clone(),
+                        apply(
+                            constant("Nat.not_lt_of_le"),
+                            [b, a, h_pos.clone(), left_proj],
+                        ),
+                        BinderInfo::Default,
+                    ));
+                }
+                if let Some(&(known, ref h_known)) = facts
+                    .nat_const_lb_proofs
+                    .get(strip_mdata_and_ascription(&a))
+                    && let Some(h_le) = self.nat_const_lb_weaken(m, known, &a, h_known.clone())
+                {
+                    return Some(Expr::lam(
+                        Name::anonymous(),
+                        prop.clone(),
+                        apply(constant("Nat.not_lt_of_le"), [b, a, h_le, left_proj]),
+                        BinderInfo::Default,
+                    ));
+                }
+            }
+        }
+        if self
+            .txn
+            .env
+            .contains(&Name::from_components(["Nat", "lt_asymm"]))
+            && let Some(h_lt) = facts.nat_lt_proofs.get(&(b.clone(), a.clone()))
+        {
+            return Some(Expr::lam(
+                Name::anonymous(),
+                prop.clone(),
+                apply(constant("Nat.lt_asymm"), [b, a, h_lt.clone(), left_proj]),
+                BinderInfo::Default,
+            ));
+        }
+        None
     }
 }
 

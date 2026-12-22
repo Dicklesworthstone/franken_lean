@@ -58,7 +58,7 @@
 use crate::literal::{self, LiteralError, LiteralKind};
 use crate::source::{BytePos, ByteSpan, SourceText};
 use fln_core::name::Name;
-use std::{collections::BTreeMap, fmt, mem};
+use std::{collections::BTreeMap, fmt, mem, sync::Arc};
 
 /// A token string in the table — upstream `Lean.Parser.Token = String`.
 pub type Token = String;
@@ -69,8 +69,16 @@ pub type Token = String;
 /// bytes; a char-keyed trie would agree on every token anyone writes but would be a
 /// different function, and the difference would only show up on input that splits a scalar.
 /// Matching the pin's alphabet is cheaper than arguing that the difference is unreachable.
-#[derive(Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct TokenTable {
+    // Grammar snapshots share the entire trie until a registration changes one copy.
+    trie: Arc<TokenTrie>,
+}
+
+/// Own the iterative clone and drop at the root so detaching a snapshot and releasing
+/// the last owner both stay stack safe, even for a single very long token.
+#[derive(Default)]
+struct TokenTrie {
     root: TrieNode,
 }
 
@@ -110,20 +118,31 @@ impl<'a> Iterator for TrieNodes<'a> {
     }
 }
 
-impl Clone for TokenTable {
-    fn clone(&self) -> TokenTable {
-        let mut cloned = TokenTable::new();
+impl TokenTrie {
+    fn insert_nonempty(&mut self, token: &str) {
+        debug_assert!(!token.is_empty());
+        let mut node = &mut self.root;
+        for byte in token.as_bytes() {
+            node = node.children.entry(*byte).or_default();
+        }
+        node.value = Some(token.to_string());
+    }
+}
+
+impl Clone for TokenTrie {
+    fn clone(&self) -> Self {
+        let mut cloned = Self::default();
         for node in TrieNodes::new(&self.root) {
             if let Some(token) = node.value.as_deref() {
-                cloned.insert(token);
+                cloned.insert_nonempty(token);
             }
         }
         cloned
     }
 }
 
-impl PartialEq for TokenTable {
-    fn eq(&self, other: &TokenTable) -> bool {
+impl PartialEq for TokenTrie {
+    fn eq(&self, other: &Self) -> bool {
         let mut pending = vec![(&self.root, &other.root)];
         while let Some((left, right)) = pending.pop() {
             if left.value != right.value || left.children.len() != right.children.len() {
@@ -142,21 +161,18 @@ impl PartialEq for TokenTable {
     }
 }
 
-impl Eq for TokenTable {}
+impl Eq for TokenTrie {}
 
 impl fmt::Debug for TokenTable {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let tokens: Vec<&str> = TrieNodes::new(&self.root)
-            .filter_map(|node| node.value.as_deref())
-            .collect();
         formatter
             .debug_struct("TokenTable")
-            .field("tokens", &tokens)
+            .field("tokens", &self.tokens())
             .finish()
     }
 }
 
-impl Drop for TokenTable {
+impl Drop for TokenTrie {
     fn drop(&mut self) {
         // The compiler-generated drop glue would recurse through one `TrieNode` per byte.
         // Drain every child edge before its node is dropped, leaving only shallow, childless
@@ -181,24 +197,24 @@ impl TokenTable {
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        let mut table = TokenTable::new();
+        let mut trie = TokenTrie::default();
         for token in tokens {
-            table.insert(token.as_ref());
+            let token = token.as_ref();
+            if !token.is_empty() {
+                trie.insert_nonempty(token);
+            }
         }
-        table
+        TokenTable {
+            trie: Arc::new(trie),
+        }
     }
 
     /// Insert one token. The empty string is ignored: a zero-length token would match
     /// everywhere and make `isToken`'s length comparison meaningless.
     pub fn insert(&mut self, token: &str) {
-        if token.is_empty() {
-            return;
+        if !token.is_empty() {
+            Arc::make_mut(&mut self.trie).insert_nonempty(token);
         }
-        let mut node = &mut self.root;
-        for byte in token.as_bytes() {
-            node = node.children.entry(*byte).or_default();
-        }
-        node.value = Some(token.to_string());
     }
 
     /// The longest token in the table that is a prefix of `text` starting at `from`.
@@ -207,7 +223,7 @@ impl TokenTable {
     /// seen. Longest match, not first match — `<=>` must win over `<=` over `<`.
     pub fn match_prefix(&self, text: &SourceText, from: BytePos) -> Option<&str> {
         let bytes = text.as_bytes();
-        let mut node = &self.root;
+        let mut node = &self.trie.root;
         let mut best: Option<&str> = node.value.as_deref();
         let mut at = from.0;
         while at < bytes.len() {
@@ -234,7 +250,7 @@ impl TokenTable {
     /// walked-but-not-emitted region can silently change a decision it never revisits.
     /// [`crate::run`] consumes it for exactly that.
     pub fn max_token_len(&self) -> usize {
-        TrieNodes::new(&self.root)
+        TrieNodes::new(&self.trie.root)
             .filter_map(|node| node.value.as_deref())
             .map(str::len)
             .max()
@@ -244,13 +260,13 @@ impl TokenTable {
     /// Every token in the table, in byte order. This is what lets a caller prove a table holds
     /// exactly the tokens it was derived from and nothing added by hand.
     pub fn tokens(&self) -> Vec<&str> {
-        TrieNodes::new(&self.root)
+        TrieNodes::new(&self.trie.root)
             .filter_map(|node| node.value.as_deref())
             .collect()
     }
 
     pub fn contains(&self, token: &str) -> bool {
-        let mut node = &self.root;
+        let mut node = &self.trie.root;
         for byte in token.as_bytes() {
             match node.children.get(byte) {
                 Some(next) => node = next,

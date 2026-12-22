@@ -195,6 +195,22 @@ impl Context {
         self.term(syntax, None)
     }
 
+    fn located_rule_with_holes(
+        &mut self,
+        rule: RuleTerm<'_>,
+    ) -> Result<(Typed, refine::RefinementFrame), NatDefinitionElabError> {
+        let depth = self.begin_refinement();
+        let term = match self.located_rule(rule) {
+            Ok(term) => term,
+            Err(problem) => {
+                let _ = self.pop_refinement_frame(depth);
+                return Err(problem);
+            }
+        };
+        let frame = self.pop_refinement_frame(depth)?;
+        Ok((term, frame))
+    }
+
     /// Keep explicitly selected evidence and its local dependency telescope
     /// unchanged during wildcard traversal. Otherwise `rw [h] at *` can turn
     /// h : x = y into h : y = y before reaching a hypothesis that needs it.
@@ -265,6 +281,7 @@ impl Context {
         {
             return Err(error(TacticError::ExpectedEquality));
         }
+        let mut cached_orig_sort: Option<Expr> = None;
         let (marker, witness, template, matched, used_witness) = match pre_abstracted {
             Some((id, template)) => (
                 LocalDecl {
@@ -290,9 +307,12 @@ impl Context {
                     )?;
                     (marker, None, template, matched, false)
                 } else {
-                    let orig_sort = self
-                        .known_type(&original)?
-                        .ok_or_else(|| failure(SourceInferenceError::ExpectedType))?;
+                    let orig_sort = if self.dsimp_type_is_syntactic_prop(&original) {
+                        Expr::sort(Level::zero())
+                    } else {
+                        self.known_type(&original)?
+                            .ok_or_else(|| failure(SourceInferenceError::ExpectedType))?
+                    };
                     let witness = self.equality_local(equality::equation(
                         u.clone(),
                         alpha.clone(),
@@ -313,6 +333,7 @@ impl Context {
                         &orig_sort,
                         cast_ctx,
                     )?;
+                    cached_orig_sort = Some(orig_sort);
                     (marker, Some(witness), template, matched, used_witness)
                 }
             }
@@ -353,13 +374,21 @@ impl Context {
         } else {
             self.specialize_locals(&template, &[(marker.id.clone(), end.clone())])?
         };
-        let sort = self
-            .known_type(&original)?
-            .ok_or_else(|| failure(SourceInferenceError::ExpectedType))?;
-        let v = self.sort_level(&Typed {
-            value: original,
-            type_: sort,
-        })?;
+        let sort = match cached_orig_sort {
+            Some(sort) => sort,
+            None if self.dsimp_type_is_syntactic_prop(&original) => Expr::sort(Level::zero()),
+            None => self
+                .known_type(&original)?
+                .ok_or_else(|| failure(SourceInferenceError::ExpectedType))?,
+        };
+        let v = if let ExprNode::Sort { level } = sort.node() {
+            level.clone()
+        } else {
+            self.sort_level(&Typed {
+                value: original,
+                type_: sort,
+            })?
+        };
         let motive = self.close_equality_binder(&witness, template, true)?;
         let motive = self.close_equality_binder(&marker, motive, true)?;
         if !kabstract && self.simp_single_pass {
@@ -394,21 +423,49 @@ impl Context {
         replacement: Typed,
         at_end: bool,
     ) -> Result<(ProofGoal, ProofGoal, Expr), NatDefinitionElabError> {
-        let target = self.instantiate(&parent.target)?;
-        let mut needed =
-            target.has_expr_mvar() || self.elimination_reads(&target)?.contains(&local.id);
-        for other in parent.lctx.decls() {
-            self.tick()?;
-            if other.id == local.id {
-                continue;
-            }
-            let other_type = self.instantiate(&other.type_)?;
-            needed |= other_type.has_expr_mvar()
-                || self.elimination_reads(&other_type)?.contains(&local.id);
-            if let Some(value) = &other.value {
-                let value = self.instantiate(value)?;
-                needed |=
-                    value.has_expr_mvar() || self.elimination_reads(&value)?.contains(&local.id);
+        let target = if parent.target.has_expr_mvar() || parent.target.has_level_mvar() {
+            self.instantiate(&parent.target)?
+        } else {
+            parent.target.clone()
+        };
+        let mut needed = target.has_expr_mvar()
+            || (target.has_fvar() && self.expr_contains_fvar(&target, &local.id)?);
+        if !needed {
+            for other in parent.lctx.decls() {
+                self.tick()?;
+                if other.id == local.id {
+                    continue;
+                }
+                if other.index <= local.index
+                    && !other.type_.has_expr_mvar()
+                    && other.value.as_ref().is_none_or(|v| !v.has_expr_mvar())
+                {
+                    continue;
+                }
+                let other_type = if other.type_.has_expr_mvar() || other.type_.has_level_mvar() {
+                    self.instantiate(&other.type_)?
+                } else {
+                    other.type_.clone()
+                };
+                if other_type.has_expr_mvar()
+                    || (other_type.has_fvar() && self.expr_contains_fvar(&other_type, &local.id)?)
+                {
+                    needed = true;
+                    break;
+                }
+                if let Some(value) = &other.value {
+                    let value = if value.has_expr_mvar() || value.has_level_mvar() {
+                        self.instantiate(value)?
+                    } else {
+                        value.clone()
+                    };
+                    if value.has_expr_mvar()
+                        || (value.has_fvar() && self.expr_contains_fvar(&value, &local.id)?)
+                    {
+                        needed = true;
+                        break;
+                    }
+                }
             }
         }
         let id = FVarId(self.fresh_name()?);
@@ -420,17 +477,35 @@ impl Context {
             binder_info: local.binder_info,
             index: 0,
         };
-        let replacement_type = self.instantiate(&replacement.type_)?;
-        let dependencies = self.elimination_reads(&replacement_type)?;
-        needed |= replacement_type.has_expr_mvar() || dependencies.contains(&local.id);
-        let insert_after = parent
-            .lctx
-            .decls()
-            .iter()
-            .filter(|other| at_end || other.id == local.id || dependencies.contains(&other.id))
-            .map(|other| other.index)
-            .max()
-            .ok_or_else(|| error(TacticError::RewriteLocation))?;
+        let replacement_type =
+            if replacement.type_.has_expr_mvar() || replacement.type_.has_level_mvar() {
+                self.instantiate(&replacement.type_)?
+            } else {
+                replacement.type_.clone()
+            };
+        let insert_after = if at_end {
+            needed |= replacement_type.has_expr_mvar()
+                || (replacement_type.has_fvar()
+                    && self.expr_contains_fvar(&replacement_type, &local.id)?);
+            parent
+                .lctx
+                .decls()
+                .iter()
+                .map(|other| other.index)
+                .max()
+                .ok_or_else(|| error(TacticError::RewriteLocation))?
+        } else {
+            let dependencies = self.elimination_reads(&replacement_type)?;
+            needed |= replacement_type.has_expr_mvar() || dependencies.contains(&local.id);
+            parent
+                .lctx
+                .decls()
+                .iter()
+                .filter(|other| other.id == local.id || dependencies.contains(&other.id))
+                .map(|other| other.index)
+                .max()
+                .ok_or_else(|| error(TacticError::RewriteLocation))?
+        };
         let mut context = LocalContext::new();
         let hidden = self.fresh_name()?;
         for other in parent.lctx.decls() {
@@ -452,7 +527,8 @@ impl Context {
             }
         }
         self.txn.lctx = context.clone();
-        let (child, next) = self.proof_goal(target)?;
+        let (child, mut next) = self.proof_goal(target)?;
+        next.no_implicit_lambda = parent.no_implicit_lambda;
         if let Some(tag) = self.goal_tags.get(&parent.id).cloned() {
             self.goal_tags.insert(next.id.clone(), tag);
         }
@@ -700,7 +776,7 @@ impl Context {
                 .find_by_user_name(name)
                 .cloned()
                 .ok_or_else(|| error(TacticError::RewriteLocation))?;
-            let term = self.located_rule(rule)?;
+            let (term, frame) = self.located_rule_with_holes(rule)?;
             self.flush(false)?;
             let target = self.instantiate(&local.type_)?;
             let RewriteMatch {
@@ -713,6 +789,7 @@ impl Context {
                 .instantiate_rewrite_rule_occs(term, &target, reverse, false, &[], occs)?
                 .ok_or_else(|| error(TacticError::RewriteNoMatch))?;
             self.settle_rewrite_postponed_tactics(&mut premises)?;
+            self.collect_rewrite_refinement_holes(&goal, frame, &mut premises)?;
             let replacement = self.rewrite_hypothesis_value_with_template(
                 &local,
                 term,
@@ -732,7 +809,7 @@ impl Context {
         if locations.target {
             self.tick()?;
             self.txn.lctx = goal.lctx.clone();
-            let term = self.located_rule(rule)?;
+            let (term, frame) = self.located_rule_with_holes(rule)?;
             self.flush(false)?;
             let target = self.instantiate(&goal.target)?;
             let RewriteMatch {
@@ -745,6 +822,7 @@ impl Context {
                 .instantiate_rewrite_rule_occs(term, &target, reverse, false, &[], occs)?
                 .ok_or_else(|| error(TacticError::RewriteNoMatch))?;
             self.settle_rewrite_postponed_tactics(&mut premises)?;
+            self.collect_rewrite_refinement_holes(&goal, frame, &mut premises)?;
             let (next, value) = self.rewrite_transport_with_template(
                 &goal,
                 term,
@@ -803,7 +881,7 @@ impl Context {
             // metavariables behind. Every actual location elaborates afresh.
             let mut trial = self.rewrite_trial();
             let inspected = (|| {
-                let term = trial.located_rule(rule)?;
+                let (term, _frame) = trial.located_rule_with_holes(rule)?;
                 trial.flush(false)?;
                 trial.wildcard_rule_dependencies(&term)
             })();
@@ -817,7 +895,7 @@ impl Context {
                 self.txn.lctx = goal.lctx.clone();
                 let mut trial = self.rewrite_trial();
                 let result: Result<_, NatDefinitionElabError> = (|| {
-                    let term = trial.located_rule(rule)?;
+                    let (term, frame) = trial.located_rule_with_holes(rule)?;
                     trial.flush(false)?;
                     let target = trial.instantiate(&goal.target)?;
                     let Some(RewriteMatch {
@@ -838,6 +916,7 @@ impl Context {
                         return Ok(None);
                     };
                     trial.settle_rewrite_postponed_tactics(&mut premises)?;
+                    trial.collect_rewrite_refinement_holes(&goal, frame, &mut premises)?;
                     let (next, value) = trial.rewrite_transport_with_template(
                         &goal,
                         term,
@@ -889,7 +968,7 @@ impl Context {
                 };
                 let mut trial = self.rewrite_trial();
                 let result: Result<_, NatDefinitionElabError> = (|| {
-                    let term = trial.located_rule(rule)?;
+                    let (term, frame) = trial.located_rule_with_holes(rule)?;
                     trial.flush(false)?;
                     let target = trial.instantiate(&local.type_)?;
                     let Some(RewriteMatch {
@@ -910,6 +989,7 @@ impl Context {
                         return Ok(None);
                     };
                     trial.settle_rewrite_postponed_tactics(&mut premises)?;
+                    trial.collect_rewrite_refinement_holes(&goal, frame, &mut premises)?;
                     let replacement = trial.rewrite_hypothesis_value_with_template(
                         &local,
                         term,

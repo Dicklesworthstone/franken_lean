@@ -117,6 +117,10 @@ pub struct MetavarStore {
     /// Operational index of declarations whose `kind == MetavarKind::SyntheticOpaque`,
     /// kept in exact sync with `decls` on declaration, kind changes, and trial rollback.
     synthetic_opaque: HashSet<MVarId>,
+    /// Index from non-generated user-facing metavariable names (`user_name != id.0`)
+    /// to their most recently declared `MVarId`, mirroring Lean 4's `MetavarContext.userNames`
+    /// (`Lean/MetavarContext.lean:860`) for `elabSyntheticHole` (`?name`).
+    user_names: HashMap<Name, MVarId>,
     assignments: HashMap<MVarId, MetavarAssignment>,
     /// In a temporary metavariable scope, only declarations created inside it
     /// are assignable. Checkpoints carry this permission set with their store.
@@ -139,6 +143,7 @@ enum MVarUndo {
     Declared {
         id: MVarId,
         prev_decl: Option<MetavarDecl>,
+        prev_user_name: Option<(Name, Option<MVarId>)>,
         added_to_scope: bool,
         added_readers: Vec<MVarId>,
         removed_readers: Vec<MVarId>,
@@ -387,10 +392,21 @@ impl MetavarStore {
                 MVarUndo::Declared {
                     id,
                     prev_decl,
+                    prev_user_name,
                     added_to_scope,
                     added_readers,
                     removed_readers,
                 } => {
+                    if let Some((uname, prev_id)) = prev_user_name {
+                        match prev_id {
+                            Some(old) => {
+                                self.user_names.insert(uname, old);
+                            }
+                            None => {
+                                self.user_names.remove(&uname);
+                            }
+                        }
+                    }
                     match prev_decl {
                         Some(decl) => {
                             if decl.kind == MetavarKind::SyntheticOpaque {
@@ -543,6 +559,10 @@ impl MetavarStore {
         self.assignments.get(id).map(|a| &a.expr)
     }
 
+    pub fn find_user_name(&self, user_name: &Name) -> Option<MVarId> {
+        self.user_names.get(user_name).cloned()
+    }
+
     /// Declare a metavariable and index its type and local context, including
     /// local let-values hidden by metadata. Replacement drops obsolete reads.
     #[allow(clippy::too_many_arguments)]
@@ -603,6 +623,12 @@ impl MetavarStore {
                 added_readers.push(read);
             }
         }
+        let prev_user_name = if !user_name.is_anonymous() && user_name != id.0 {
+            let prev = self.user_names.insert(user_name.clone(), id.clone());
+            Some((user_name.clone(), prev))
+        } else {
+            None
+        };
         let prev_decl = self.decls.insert(
             id.clone(),
             MetavarDecl {
@@ -627,6 +653,7 @@ impl MetavarStore {
             self.undo.entries.push(MVarUndo::Declared {
                 id: id.clone(),
                 prev_decl,
+                prev_user_name,
                 added_to_scope,
                 added_readers,
                 removed_readers,

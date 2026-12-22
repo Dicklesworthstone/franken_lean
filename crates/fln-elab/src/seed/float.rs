@@ -201,17 +201,28 @@ pub fn float_seed_declarations() -> Vec<Declaration> {
 /// A declaration with the same name and a different type or value is not this
 /// contract and must remain an ordinary source declaration.
 pub fn float_intrinsic_seed_declaration(name: &Name) -> Option<Declaration> {
-    for scalar in ["Float", "Float32"] {
-        for alias in [false, true] {
-            let candidate = conversion_definition(scalar, alias);
-            if matches!(&candidate, Declaration::Defn(value) if &value.base.name == name) {
-                return Some(candidate);
+    static CACHE: std::sync::OnceLock<std::collections::HashMap<Name, Declaration>> =
+        std::sync::OnceLock::new();
+    let map = CACHE.get_or_init(|| {
+        let mut entries = std::collections::HashMap::new();
+        for scalar in ["Float", "Float32"] {
+            for alias in [false, true] {
+                let candidate = conversion_definition(scalar, alias);
+                if let Declaration::Defn(ref value) = candidate {
+                    entries.entry(value.base.name.clone()).or_insert(candidate);
+                }
             }
         }
-    }
-    float_seed_declarations().into_iter().find(
-        |declaration| matches!(declaration, Declaration::Axiom(value) if &value.base.name == name),
-    )
+        for declaration in float_seed_declarations() {
+            if let Declaration::Axiom(ref value) = declaration {
+                entries
+                    .entry(value.base.name.clone())
+                    .or_insert(declaration);
+            }
+        }
+        entries
+    });
+    map.get(name).cloned()
 }
 
 /// The dependent branch of Init.Coe. A relation returns Prop even when its

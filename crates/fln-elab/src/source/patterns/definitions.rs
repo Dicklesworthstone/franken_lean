@@ -7,6 +7,9 @@ use super::*;
 use fln_env::constants::DefinitionVal;
 use std::collections::BTreeSet;
 
+/// The inductive family and, when closed, the exact field type.
+type PatternFieldSpec = (Option<Name>, Option<Expr>);
+
 pub(in crate::source) fn unsupported(reason: &'static str) -> NatDefinitionElabError {
     failure(SourceInferenceError::Match(
         matching::MatchError::UnsupportedDefinitionPattern(reason),
@@ -21,7 +24,7 @@ pub(in crate::source) fn hole(syntax: &Syntax) -> bool {
 
 /// Syntax labels, type annotations and application heads are not pattern
 /// variables. Only their value positions are traversed or rewritten.
-fn child_is_pattern(kind: &Name, index: usize) -> bool {
+pub(super) fn child_is_pattern(kind: &Name, index: usize) -> bool {
     if kind == &parser_kind(&["Term", "app"]) {
         index == 1
     } else if kind == &parser_kind(&["Term", "namedArgument"])
@@ -192,6 +195,47 @@ fn column_has_candidate_coercion_pattern(alts: &[Syntax], column: usize) -> bool
     false
 }
 
+fn column_has_nested_int_literal_pattern(alts: &[Syntax], column: usize) -> bool {
+    let mut pending = Vec::new();
+    for alt in alts {
+        if alt.kind() == Some(&parser_kind(&["Term", "matchAlt"]))
+            && let Syntax::Node { args, .. } = alt
+            && let Some(row_group) = args.get(1)
+            && let Ok([group]) = expect_null_args(row_group, "one pattern row")
+            && let Ok(cols) = sequence(group)
+            && let Some(col) = cols.get(column)
+        {
+            pending.push((*col, false));
+        }
+    }
+    while let Some((node, inside_ctor)) = pending.pop() {
+        if inside_ctor
+            && (node.kind() == Some(&Name::from_components(["num"]))
+                || node.kind() == Some(&Name::from_components(["term-_"])))
+        {
+            return true;
+        }
+        if let Syntax::Node { kind, args, .. } = node {
+            if kind == &parser_kind(&["Term", "app"])
+                && let [_, rest] = args.as_slice()
+            {
+                if let Ok(items) = expect_null_args(rest, "args") {
+                    for item in items {
+                        pending.push((item, true));
+                    }
+                }
+            } else {
+                for (i, arg) in args.iter().enumerate() {
+                    if child_is_pattern(kind, i) {
+                        pending.push((arg, inside_ctor));
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 impl Context {
     pub(in crate::source) fn pattern_definition(
         &mut self,
@@ -308,6 +352,7 @@ impl Context {
             BTreeSet::new()
         };
         let try_coercions = allow_speculative && self.has_coercion_class("CoeT")?;
+        let has_int = allow_speculative && self.txn.env.contains(&Name::from_components(["Int"]));
         for (col_idx, discriminant) in discriminants.iter().enumerate() {
             self.tick()?;
             let parts = expect_node(
@@ -389,6 +434,7 @@ impl Context {
                 && alts.is_some_and(|alts| {
                     (!tags.is_empty() && column_has_candidate_dot_tag(alts, col_idx, &tags))
                         || (try_coercions && column_has_candidate_coercion_pattern(alts, col_idx))
+                        || (has_int && column_has_nested_int_literal_pattern(alts, col_idx))
                 })
                 && let Some(type_) = self.pattern_column_trial(|trial| {
                     let typed = trial.term(&parts[1], None)?;
@@ -563,13 +609,12 @@ impl Context {
     }
 
     /// For a constructor pattern head (`C` or `.c`), return the inductive family
-    /// name of each explicit field in order so nested dotted `@[match_pattern]`
-    /// abbreviations (e.g. `some (.isFalse h)`) resolve their expected family.
-    fn pattern_ctor_field_families(
+    /// name and (when closed) exact expected type of each explicit field in order.
+    pub(super) fn pattern_ctor_field_specs(
         &mut self,
         head: &Syntax,
         family: Option<&Name>,
-    ) -> Result<Vec<Option<Name>>, NatDefinitionElabError> {
+    ) -> Result<Vec<PatternFieldSpec>, NatDefinitionElabError> {
         let ctor_name = match head {
             Syntax::Ident { val, .. } => self
                 .resolve_source_name(val)?
@@ -612,12 +657,29 @@ impl Context {
             let next = body.clone();
             self.tick()?;
             if index >= ctor.num_params as usize && binder_info == BinderInfo::Default {
-                fields.push(self.inductive_family_of_type(&binder_type)?);
+                let fam = self.inductive_family_of_type(&binder_type)?;
+                let closed_ty = (!binder_type.has_loose_bvars()).then_some(binder_type);
+                fields.push((fam, closed_ty));
             }
             index += 1;
             ty = next;
         }
         Ok(fields)
+    }
+
+    /// For a constructor pattern head (`C` or `.c`), return the inductive family
+    /// name of each explicit field in order so nested dotted `@[match_pattern]`
+    /// abbreviations (e.g. `some (.isFalse h)`) resolve their expected family.
+    fn pattern_ctor_field_families(
+        &mut self,
+        head: &Syntax,
+        family: Option<&Name>,
+    ) -> Result<Vec<Option<Name>>, NatDefinitionElabError> {
+        Ok(self
+            .pattern_ctor_field_specs(head, family)?
+            .into_iter()
+            .map(|(fam, _)| fam)
+            .collect())
     }
 
     /// The constant a pattern's head identifier names, for the `@[match_pattern]` check. A
@@ -796,6 +858,16 @@ impl Context {
                         )?;
                         changed = true;
                         pending.push(Task::Visit(expanded, true, family));
+                        continue;
+                    }
+                    if family.as_ref() == Some(&Name::from_components(["Int"]))
+                        && literals::is_int_literal_pattern(&syntax)?
+                    {
+                        self.check_int_pattern_constructors()?;
+                        let int_ty = Expr::const_(Name::from_components(["Int"]), Vec::new());
+                        let expanded = self.expand_int_literal_pattern(&syntax, &int_ty)?;
+                        changed = true;
+                        values.push(expanded);
                         continue;
                     }
                     if try_coercions

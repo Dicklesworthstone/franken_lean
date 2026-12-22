@@ -234,18 +234,119 @@ pub fn register_module(
             return Err(DeprecationError::Limit);
         }
     }
-    let env = match env.extension(&journal_name()) {
-        Some(state) if state.descriptor != descriptor() => {
+    append(env, descriptor(), payload)
+}
+
+fn append(
+    env: &Environment,
+    descriptor: ExtensionDescriptor,
+    payload: Vec<u8>,
+) -> Result<Environment, DeprecationError> {
+    let name = descriptor.name.clone();
+    let env = match env.extension(&name) {
+        Some(state) if state.descriptor != descriptor => {
             return Err(DeprecationError::Malformed);
         }
         Some(state) if state.len() >= MAX_ROWS => return Err(DeprecationError::Limit),
         Some(_) => env.clone(),
         None => env
-            .register_extension(descriptor())
+            .register_extension(descriptor)
             .map_err(|_| DeprecationError::Malformed)?,
     };
-    env.push_extension_entry(&journal_name(), payload)
+    env.push_extension_entry(&name, payload)
         .map_err(|_| DeprecationError::Malformed)
+}
+
+/// Syntax kinds are parser registrations, not necessarily constants. A later
+/// module may update a kind's message. Keep every update for re-export of the
+/// local suffix and build the linter's last-write-wins index at file entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyntaxDeprecation {
+    pub kind: Name,
+    pub text: Option<String>,
+    pub since: Option<String>,
+}
+
+pub fn syntax_descriptor() -> ExtensionDescriptor {
+    ExtensionDescriptor {
+        name: Name::from_components(["FrankenLean", "deprecatedSyntax", "v1"]),
+        ..descriptor()
+    }
+}
+
+const SYNTAX_MAGIC: &[u8] = b"FLNDEPRSTX\x01";
+
+pub fn register_syntax(
+    env: &Environment,
+    entries: &[SyntaxDeprecation],
+) -> Result<Environment, DeprecationError> {
+    if entries.is_empty() {
+        return Ok(env.clone());
+    }
+    if entries.len() > MAX_ENTRIES {
+        return Err(DeprecationError::Limit);
+    }
+    let mut payload = SYNTAX_MAGIC.to_vec();
+    for entry in entries {
+        if entry.kind.is_anonymous() {
+            return Err(DeprecationError::Malformed);
+        }
+        write_name(&entry.kind, &mut payload).map_err(codec)?;
+        for field in [&entry.text, &entry.since] {
+            payload.push(u8::from(field.is_some()));
+            if let Some(text) = field {
+                write_text(text, &mut payload)?;
+            }
+        }
+        if payload.len() > MAX_ENTRY_BYTES {
+            return Err(DeprecationError::Limit);
+        }
+    }
+    append(env, syntax_descriptor(), payload)
+}
+
+pub fn read_syntax(env: &Environment) -> Result<Vec<SyntaxDeprecation>, DeprecationError> {
+    let descriptor = syntax_descriptor();
+    let Some(state) = env.extension(&descriptor.name) else {
+        return Ok(Vec::new());
+    };
+    if state.descriptor != descriptor {
+        return Err(DeprecationError::Malformed);
+    }
+    if state.len() > MAX_ROWS {
+        return Err(DeprecationError::Limit);
+    }
+    let mut entries = Vec::new();
+    for row in state.entries() {
+        if row.payload.len() > MAX_ENTRY_BYTES {
+            return Err(DeprecationError::Limit);
+        }
+        let mut bytes = row
+            .payload
+            .strip_prefix(SYNTAX_MAGIC)
+            .filter(|bytes| !bytes.is_empty())
+            .ok_or(DeprecationError::Malformed)?;
+        while !bytes.is_empty() {
+            if entries.len() >= MAX_ENTRIES {
+                return Err(DeprecationError::Limit);
+            }
+            let kind = read_name(&mut bytes).map_err(codec)?;
+            if kind.is_anonymous() {
+                return Err(DeprecationError::Malformed);
+            }
+            let mut optional = || match take(&mut bytes, 1)?[0] {
+                0 => Ok(None),
+                1 => read_text(&mut bytes).map(Some),
+                _ => Err(DeprecationError::Malformed),
+            };
+            entries.push(SyntaxDeprecation {
+                kind,
+                text: optional()?,
+                since: optional()?,
+            });
+        }
+    }
+    Ok(entries)
 }
 
 /// Every deprecation the journal records, by declaration.
@@ -258,8 +359,58 @@ impl Deprecations {
     /// Validate and read every recorded deprecation. A declaration the environment does not
     /// hold, or one recorded twice, is refused, never kept or dropped quietly.
     pub fn read(env: &Environment) -> Result<Self, DeprecationError> {
+        Self::read_arc(env).map(|entries| (*entries).clone())
+    }
+
+    pub fn read_arc(env: &Environment) -> Result<Arc<Self>, DeprecationError> {
+        struct CachedDeprecations {
+            base_env: Environment,
+            last_env: Environment,
+            hidden_names: BTreeSet<Name>,
+            entries: Arc<Deprecations>,
+        }
+        thread_local! {
+            static SHARED_DEPRECATIONS: RefCell<Option<CachedDeprecations>> =
+                const { RefCell::new(None) };
+        }
+        let ext_name = journal_name();
+        let exts = [&ext_name];
+        if let Some(hit) = SHARED_DEPRECATIONS.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let entry = borrow.as_mut()?;
+            if entry.last_env.has_same_snapshot(env) {
+                return Some(Arc::clone(&entry.entries));
+            }
+            if (env.preserves_extensions_from(&entry.last_env, &exts)
+                && env.hidden_names_still_absent(&entry.last_env, &entry.hidden_names))
+                || (env.preserves_extensions_from(&entry.base_env, &exts)
+                    && env.hidden_names_still_absent(&entry.base_env, &entry.hidden_names))
+            {
+                entry.last_env = env.clone();
+                return Some(Arc::clone(&entry.entries));
+            }
+            None
+        }) {
+            return Ok(hit);
+        }
+        let (raw, hidden_names) = Self::read_with_hidden_names(env)?;
+        let entries = Arc::new(raw);
+        SHARED_DEPRECATIONS.with(|cell| {
+            *cell.borrow_mut() = Some(CachedDeprecations {
+                base_env: env.clone(),
+                last_env: env.clone(),
+                hidden_names,
+                entries: Arc::clone(&entries),
+            });
+        });
+        Ok(entries)
+    }
+
+    fn read_with_hidden_names(
+        env: &Environment,
+    ) -> Result<(Self, BTreeSet<Name>), DeprecationError> {
         let Some(extension) = env.extension(&journal_name()) else {
-            return Ok(Self::default());
+            return Ok((Self::default(), BTreeSet::new()));
         };
         if extension.descriptor != descriptor() {
             return Err(DeprecationError::Malformed);
@@ -302,8 +453,18 @@ impl Deprecations {
                 return Err(DeprecationError::Malformed);
             }
         }
-        entries.retain(|name, _| env.contains(name));
-        Ok(Self { entries })
+        let mut hidden_names = BTreeSet::new();
+        if env.has_imported_metadata_validation() {
+            entries.retain(|name, _| {
+                if env.contains(name) {
+                    true
+                } else {
+                    hidden_names.insert(name.clone());
+                    false
+                }
+            });
+        }
+        Ok((Self { entries }, hidden_names))
     }
 
     /// `deprecatedAttr.getParam? env declaration`.
@@ -343,19 +504,30 @@ impl DeprecationCache {
         {
             return Ok(Arc::clone(entries));
         }
-        let entries = Arc::new(Deprecations::read(env)?);
+        let entries = Deprecations::read_arc(env)?;
         *self.last.borrow_mut() = Some((key, Arc::clone(&entries)));
         Ok(entries)
     }
 }
 
-/// One resolution of a deprecated constant where the pin's `Linter.checkDeprecated` runs, at
+/// Builtin elaborators can issue the same linter's warnings without resolving
+/// a constant. These are independent of the deprecated syntax registration.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DeprecatedSubject {
+    Constant(Name),
+    LetFun,
+}
+
+/// One use reported by the elaborator's `linter.deprecated` check, at
 /// the syntax it reports: byte offsets relative to the source the elaborator read, or `None`
 /// for syntax with no position, which a front door must not place by guessing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeprecatedUse {
-    pub constant: Name,
+    pub subject: DeprecatedSubject,
     pub span: Option<(usize, usize)>,
+    /// How the replacement is written at `span` in place of the constant, where that is an edit
+    /// the pin offers (`mkDeprecationHint?`).
+    pub replacement: Option<Name>,
 }
 
 thread_local! {
@@ -398,12 +570,12 @@ impl UseSink {
                 .unwrap_or_default()
         });
         let mut merged: Vec<DeprecatedUse> = Vec::new();
-        let mut reported: BTreeMap<(Option<(usize, usize)>, Name), usize> = BTreeMap::new();
+        let mut reported = BTreeMap::new();
         for uses in publications.published {
-            let mut counted: BTreeMap<(Option<(usize, usize)>, Name), usize> = BTreeMap::new();
+            let mut counted = BTreeMap::new();
             for used in uses {
-                let key = (used.span, used.constant.clone());
-                let count = counted.entry(key.clone()).or_default();
+                let key = (used.span, used.subject.clone());
+                let count = counted.entry(key.clone()).or_insert(0usize);
                 *count += 1;
                 let already = reported.entry(key).or_default();
                 if *count > *already {
@@ -561,8 +733,9 @@ mod tests {
     #[test]
     fn a_sink_collects_only_while_installed_and_restores_the_one_it_replaced() {
         let used = |name: &str| DeprecatedUse {
-            constant: n(name),
+            subject: DeprecatedSubject::Constant(n(name)),
             span: Some((1, 2)),
+            replacement: None,
         };
         assert!(publish(&[used("ignored")]));
         let outer = UseSink::install();

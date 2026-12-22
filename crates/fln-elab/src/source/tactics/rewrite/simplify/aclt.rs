@@ -25,6 +25,7 @@
 //! resource limit (FL-INV-07), never an answer.
 
 use super::*;
+use crate::instances::discr_tree::eta_expanded_strict;
 
 /// The most reducible-definition unfoldings and eta reductions one `reduce` performs.
 const MAX_REDUCTIONS: usize = 1 << 10;
@@ -44,16 +45,21 @@ enum Step {
 
 /// One pending function body: its comparisons in order, and the one running.
 struct Frame {
+    key: Option<(Expr, Expr)>,
     steps: Vec<Step>,
     at: usize,
 }
 
-/// What one comparison reads repeatedly: the reducibility table, the class registry, and each
-/// function's instance-implicit parameters (the pin caches `getFunInfo` the same way).
+/// What one comparison reads repeatedly: the reducibility table, the class registry, each
+/// function's instance-implicit parameters (the pin caches `getFunInfo` the same way),
+/// per-call head reductions, and memoized `lt` verdicts so LPO comparisons on shared
+/// arithmetic/recursor trees stay polynomial instead of exponential.
 struct AcState {
     table: Arc<crate::reducibility::ReducibilityTable>,
     registry: Arc<crate::instances::InstanceRegistry>,
     instances: HashMap<(Expr, usize), Vec<bool>>,
+    reduced: HashMap<Expr, Expr>,
+    lt_cache: HashMap<(Expr, Expr), bool>,
 }
 
 /// The result of entering `lt`: decided at once, or a body to run.
@@ -91,31 +97,6 @@ fn app_spine(e: &Expr) -> (Expr, Vec<Expr>) {
     }
     args.reverse();
     (head.clone(), args)
-}
-
-/// `Expr.etaExpandedStrict?` (`src/Lean/Expr.lean:1675-1693`): `fun x₁ … xₙ => f x₁ … xₙ` as
-/// `f`, when `f` mentions none of the bound variables.
-fn eta_expanded_strict(e: &Expr) -> Option<Expr> {
-    let mut body = e;
-    let mut binders = 0u32;
-    while let ExprNode::Lam { body: next, .. } = body.node() {
-        body = next;
-        binders += 1;
-    }
-    if binders == 0 {
-        return None;
-    }
-    let mut function = body;
-    for index in 0..binders {
-        let ExprNode::App { f, a } = function.node() else {
-            return None;
-        };
-        if !matches!(a.node(), ExprNode::BVar { idx } if *idx == index) {
-            return None;
-        }
-        function = f;
-    }
-    (!function.has_loose_bvars()).then(|| function.clone())
 }
 
 /// `Expr.betaRev` of `function` at `args` (in application order): as many leading lambdas as
@@ -284,19 +265,22 @@ impl Context {
         {
             return Ok(true);
         }
+        self.simp_rules_have_perm_rule(rules)
+    }
+
+    /// Whether `rules` actually contains a permutation rule (ignoring
+    /// `SetBoundary`, which node-first dispatch already enforces via group
+    /// ordering at each node).
+    pub(super) fn simp_rules_have_perm_rule(
+        &mut self,
+        rules: &[SimpRule<'_>],
+    ) -> Result<bool, NatDefinitionElabError> {
         let environment = simp_key_environment(&self.txn.env);
         {
             let cache = Arc::clone(&self.simp_key_cache.0);
             let mut memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
-            if memo
-                .environment
-                .as_ref()
-                .is_none_or(|cached| !cached.has_same_snapshot(&environment))
-            {
-                *memo = SimpKeyMemo {
-                    environment: Some(environment),
-                    ..SimpKeyMemo::default()
-                };
+            if !memo.matches(&environment) {
+                memo.reset_for(environment);
             }
             for rule in rules {
                 let Some(entry) = simp_rule_entry(rule) else {
@@ -665,8 +649,12 @@ impl Context {
         };
         // The verdict the top frame's running step is waiting for.
         let mut returned: Option<bool> = None;
+        let mut driver_steps: u64 = 0;
         loop {
-            self.tick()?;
+            driver_steps += 1;
+            if driver_steps & 63 == 0 {
+                self.tick()?;
+            }
             let frame = stack
                 .last_mut()
                 .ok_or_else(|| failure(SourceInferenceError::Scope))?;
@@ -699,7 +687,11 @@ impl Context {
                 }
             };
             if let Some(verdict) = finished {
-                stack.pop();
+                if let Some(popped) = stack.pop()
+                    && let Some(key) = popped.key
+                {
+                    state.lt_cache.insert(key, verdict);
+                }
                 if stack.is_empty() {
                     return Ok(verdict);
                 }
@@ -719,6 +711,8 @@ impl Context {
             table,
             registry: self.instance_registry()?,
             instances: HashMap::new(),
+            reduced: HashMap::new(),
+            lt_cache: HashMap::new(),
         })
     }
 
@@ -730,23 +724,33 @@ impl Context {
         b: &Expr,
         state: &mut AcState,
     ) -> Result<Entered, NatDefinitionElabError> {
-        let (mut a, mut b) = (a.clone(), b.clone());
+        let (mut a, mut b) = (a, b);
         loop {
-            self.tick()?;
-            if self.rewrite_same(&a, &b)? {
+            if a.allocation_identity() == b.allocation_identity() {
                 return Ok(Entered::Value(false));
             }
             if let ExprNode::MData { expr, .. } = a.node() {
-                a = expr.clone();
+                self.tick()?;
+                a = expr;
             } else if let ExprNode::MData { expr, .. } = b.node() {
-                b = expr.clone();
+                self.tick()?;
+                b = expr;
             } else {
                 break;
             }
         }
-        let a = self.ac_reduce(&a, state)?;
-        let b = self.ac_reduce(&b, state)?;
-        self.ac_lpo(a, b, state).map(Entered::Frame)
+        if a == b {
+            return Ok(Entered::Value(false));
+        }
+        let cache_key = (a.clone(), b.clone());
+        if let Some(&verdict) = state.lt_cache.get(&cache_key) {
+            return Ok(Entered::Value(verdict));
+        }
+        let ra = self.ac_reduce_cached(a, state)?;
+        let rb = self.ac_reduce_cached(b, state)?;
+        let mut frame = self.ac_lpo(ra, rb, state)?;
+        frame.key = Some(cache_key);
+        Ok(Entered::Frame(frame))
     }
 
     /// `lpo` (`ACLt.lean:168-184`) as its sequence of comparisons.
@@ -756,6 +760,7 @@ impl Context {
         b: Expr,
         state: &mut AcState,
     ) -> Result<Frame, NatDefinitionElabError> {
+        self.tick()?;
         let mut steps = Vec::new();
         // Case 1, `someChildGe b a`: some child of `b` is not below `a`.
         for child in self.ac_children(&b, state)? {
@@ -764,7 +769,11 @@ impl Context {
         let (weight_a, weight_b) = (ctor_weight(&a), ctor_weight(&b));
         if weight_a > weight_b {
             steps.push(Step::Return(false));
-            return Ok(Frame { steps, at: 0 });
+            return Ok(Frame {
+                key: None,
+                steps,
+                at: 0,
+            });
         }
         // Cases 2 and 3 both need every child of `a` below `b`.
         for child in self.ac_children(&a, state)? {
@@ -775,7 +784,11 @@ impl Context {
         } else {
             self.ac_lex_same_ctor(&a, &b, state, &mut steps)?;
         }
-        Ok(Frame { steps, at: 0 })
+        Ok(Frame {
+            key: None,
+            steps,
+            at: 0,
+        })
     }
 
     /// The children `allChildrenLt` compares (`ACLt.lean:146-161`): a projection's structure,
@@ -967,11 +980,70 @@ impl Context {
         if let Some(found) = state.instances.get(&key) {
             return Ok(found.clone());
         }
+        let registry = Arc::clone(&state.registry);
+        // Fast path for a constant head whose declared type already exposes
+        // `args.len()` leading `ForallE` binders: inspect binder kinds and
+        // classes directly without instantiating universe parameters or running
+        // `known_type`/`instantiate`.
+        if let ExprNode::Const { name, .. } = function.node()
+            && let Some(info) = self.txn.env.find(name)
+        {
+            let mut cursor = &info.constant_val().type_;
+            let mut fast_flags = Vec::with_capacity(args.len());
+            let mut direct_ok = true;
+            while fast_flags.len() < args.len() {
+                let ExprNode::ForallE {
+                    binder_type,
+                    body,
+                    binder_info,
+                    ..
+                } = cursor.node()
+                else {
+                    direct_ok = false;
+                    break;
+                };
+                if *binder_info == BinderInfo::Default {
+                    fast_flags.push(false);
+                } else {
+                    let mut dom = binder_type;
+                    while let ExprNode::ForallE { body: next, .. }
+                    | ExprNode::MData { expr: next, .. } = dom.node()
+                    {
+                        dom = next;
+                    }
+                    let mut dom_head = dom;
+                    while let ExprNode::App { f, .. } = dom_head.node() {
+                        dom_head = f;
+                    }
+                    match dom_head.node() {
+                        ExprNode::Sort { .. } => fast_flags.push(false),
+                        ExprNode::Const { name: cname, .. } if registry.is_class(cname) => {
+                            fast_flags.push(true);
+                        }
+                        ExprNode::Const { name: cname, .. }
+                            if !matches!(self.txn.env.find(cname), Some(ConstantInfo::Defn(_))) =>
+                        {
+                            fast_flags.push(false);
+                        }
+                        ExprNode::BVar { .. } => fast_flags.push(false),
+                        _ => {
+                            direct_ok = false;
+                            break;
+                        }
+                    }
+                }
+                cursor = body;
+            }
+            if direct_ok {
+                self.tick()?;
+                state.instances.insert(key, fast_flags.clone());
+                return Ok(fast_flags);
+            }
+        }
         let Some(mut type_) = self.known_type(function)? else {
             return Ok(Vec::new());
         };
         type_ = self.instantiate(&type_)?;
-        let registry = Arc::clone(&state.registry);
         let mut flags = Vec::new();
         // Whether a reduction ran on the type instantiated at this application's arguments
         // (the pin's telescope opens fresh locals instead): such a result is not reused.
@@ -1010,7 +1082,7 @@ impl Context {
 
     /// `isClass?` (`src/Lean/Meta/InferType.lean`): under its binders, the type is an
     /// application of a class, possibly through reducible definitions.
-    fn ac_is_class(
+    pub(super) fn ac_is_class(
         &mut self,
         type_: &Expr,
         registry: &crate::instances::InstanceRegistry,
@@ -1038,6 +1110,40 @@ impl Context {
         Ok(matches!(head.node(), ExprNode::Const { name, .. } if registry.is_class(name)))
     }
 
+    fn ac_reduce_cached(
+        &mut self,
+        e: &Expr,
+        state: &mut AcState,
+    ) -> Result<Expr, NatDefinitionElabError> {
+        if e.has_loose_bvars() {
+            return Ok(e.clone());
+        }
+        match e.node() {
+            ExprNode::BVar { .. }
+            | ExprNode::Sort { .. }
+            | ExprNode::Lit { .. }
+            | ExprNode::Const { .. }
+            | ExprNode::ForallE { .. } => return Ok(e.clone()),
+            ExprNode::FVar { id }
+                if self
+                    .txn
+                    .lctx
+                    .find(id)
+                    .is_none_or(|local| local.value.is_none()) =>
+            {
+                return Ok(e.clone());
+            }
+            ExprNode::MVar { id } if !self.txn.mvars.is_assigned(id) => return Ok(e.clone()),
+            _ => {}
+        }
+        if let Some(cached) = state.reduced.get(e) {
+            return Ok(cached.clone());
+        }
+        let reduced = self.ac_reduce(e, state)?;
+        state.reduced.insert(e.clone(), reduced.clone());
+        Ok(reduced)
+    }
+
     /// `ACLt.main.reduce` in `.reduceSimpleOnly` mode (`ACLt.lean:51-61`): `DiscrTree.reduce`
     /// (`src/Lean/Meta/DiscrTree/Main.lean:204-210`) at reducible transparency without iota or
     /// projection reduction. A term with loose bound variables is left as it is.
@@ -1047,13 +1153,14 @@ impl Context {
         }
         let mut e = e.clone();
         for _ in 0..MAX_REDUCTIONS {
-            self.tick()?;
             e = self.ac_whnf_core(&e)?;
             if let Some(next) = self.ac_unfold_reducible(&e, state)? {
+                self.tick()?;
                 e = next;
                 continue;
             }
             if let Some(next) = eta_expanded_strict(&e) {
+                self.tick()?;
                 e = next;
                 continue;
             }
@@ -1068,7 +1175,6 @@ impl Context {
     fn ac_whnf_core(&mut self, e: &Expr) -> Result<Expr, NatDefinitionElabError> {
         let mut e = e.clone();
         for _ in 0..MAX_REDUCTIONS {
-            self.tick()?;
             let (head, args) = app_spine(&e);
             let next = match head.node() {
                 ExprNode::MData { expr, .. } => Some(expr.clone()),
@@ -1083,6 +1189,7 @@ impl Context {
                     Some(self.instantiate(&head)?)
                 }
                 ExprNode::Lam { .. } if !args.is_empty() => {
+                    self.tick()?;
                     let reduced =
                         beta(&head, &args).ok_or_else(|| failure(SourceInferenceError::Scope))?;
                     e = reduced;
@@ -1093,6 +1200,7 @@ impl Context {
             let Some(head) = next else {
                 return Ok(e);
             };
+            self.tick()?;
             e = args.into_iter().fold(head, Expr::app);
         }
         Err(failure(SourceInferenceError::ResourceLimit))
@@ -1110,9 +1218,12 @@ impl Context {
         e: &Expr,
         state: &AcState,
     ) -> Result<Option<Expr>, NatDefinitionElabError> {
-        let (head, args) = app_spine(e);
-        if args.is_empty() {
+        let mut head = e;
+        if !matches!(head.node(), ExprNode::App { .. }) {
             return Ok(None);
+        }
+        while let ExprNode::App { f, .. } = head.node() {
+            head = f;
         }
         let ExprNode::Const { name, levels } = head.node() else {
             return Ok(None);
@@ -1122,9 +1233,13 @@ impl Context {
         {
             return Ok(None);
         }
-        let Some(ConstantInfo::Defn(definition)) = self.txn.env.find(name).cloned() else {
+        let Some(ConstantInfo::Defn(definition)) = self.txn.env.find(name) else {
             return Ok(None);
         };
+        let status = state.table.get(name);
+        if matches!(status, Some(s) if s != crate::reducibility::Reducibility::Reducible) {
+            return Ok(None);
+        }
         let mut body = &definition.value;
         while let ExprNode::Lam { body: next, .. } = body.node() {
             body = next;
@@ -1133,7 +1248,7 @@ impl Context {
             body.node(),
             ExprNode::Proj { struct_name, .. } if state.registry.is_class(struct_name)
         );
-        let reducible = match state.table.get(name) {
+        let reducible = match status {
             Some(status) => status == crate::reducibility::Reducibility::Reducible,
             None => definition.hints == ReducibilityHints::Abbrev && !is_class_proj,
         };
@@ -1143,8 +1258,10 @@ impl Context {
         if definition.base.level_params.len() != levels.len() {
             return Ok(None);
         }
-        let value =
-            self.instantiate_params(&definition.value, &definition.base.level_params, levels)?;
+        let def_value = definition.value.clone();
+        let def_params = definition.base.level_params.clone();
+        let (_, args) = app_spine(e);
+        let value = self.instantiate_params(&def_value, &def_params, levels)?;
         Ok(beta(&value, &args))
     }
 

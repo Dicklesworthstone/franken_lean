@@ -111,13 +111,8 @@ impl Context {
             });
         }
         let mut context = Self::scoped(worlds.public, kernel, &scope)?;
-        context.generated_name_environment = Some(worlds.private.clone());
-        context.private_decl_world = Some((worlds.private.clone(), worlds.private_scope.clone()));
-        if !scope.expose_definitions {
-            context.private_proof_body =
-                Some((worlds.private.clone(), worlds.private_scope.clone()));
-            context.private_definition_body = true;
-        }
+        context.retain_private_worlds(worlds, !scope.expose_definitions);
+        context.private_definition_body = !scope.expose_definitions;
         Ok(context)
     }
 

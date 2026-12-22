@@ -288,6 +288,47 @@ impl Normalization {
             return Ok(None);
         };
         let Some(divisor) = self.ground_nat(context, &right)? else {
+            if matches!(operation, Division::Remainder)
+                && let Some((base, _exp)) = nat_pow_expression(&right)
+                && let Some(base_nat) = self.ground_nat(context, &base)?
+                && !base_nat.is_zero()
+                && context
+                    .txn
+                    .env
+                    .contains(&Name::from_components(["Int", "natCast_emod"]))
+                && self.has_positive_pow_remainder_lemmas(context, true)
+            {
+                self.divmod_charge(context, 64)?;
+                let next = standard_division(
+                    Division::Remainder,
+                    apply(constant("Int.ofNat"), [left.clone()]),
+                    apply(constant("Int.ofNat"), [right.clone()]),
+                );
+                let evidence = apply(constant("Int.natCast_emod"), [left, right]);
+                return Ok(Some((next, evidence)));
+            }
+            // Mirror Lean's `Frontend.lean:270,272`: push `Nat.cast` inside
+            // symbolic `Nat` division/modulo via `Int.natCast_ediv` /
+            // `Int.natCast_emod` so hypotheses about `a / b : Nat` and
+            // `(a : Int) / (b : Int)` share the exact same atom.
+            let lemma = match operation {
+                Division::Quotient => "Int.natCast_ediv",
+                Division::Remainder => "Int.natCast_emod",
+            };
+            if context
+                .txn
+                .env
+                .contains(&Name::from_components(lemma.split('.')))
+            {
+                self.divmod_charge(context, 64)?;
+                let next = standard_division(
+                    operation,
+                    standard_nat_cast_int(context, left.clone()),
+                    standard_nat_cast_int(context, right.clone()),
+                );
+                let evidence = apply(constant(lemma), [left, right]);
+                return Ok(Some((next, evidence)));
+            }
             return Ok(None);
         };
         self.divmod_charge(context, 64)?;
@@ -449,6 +490,35 @@ impl Normalization {
         if *expression != canonical {
             return Ok(Some((canonical, None)));
         }
+        // Zero exponent (`0` or `Nat.zero`): `Int.pow b 0 = 1` is definitional.
+        if nat_literal(&exp, self.limits)?.is_some_and(|value| value.is_zero()) {
+            return Ok(Some((integer(&BigInt::from_u64(1)), None)));
+        }
+        // Small ground exponent (`<= 64`, e.g. `2 ^ (0 + 1)` from `BitVec.isLt`
+        // after `rcases w`): `Int.pow` reduces definitionally to the exact
+        // integer literal within bounded kernel steps.
+        if let Some(exp_nat) = self.ground_nat(context, &exp)?
+            && matches!(exp_nat.limbs_le(), [] | [0..=64])
+        {
+            let base_mag = base_int.magnitude();
+            let exp_u64 = exp_nat.limbs_le().first().copied().unwrap_or(0);
+            let est_bits = base_mag
+                .bit_length()
+                .saturating_mul(exp_u64)
+                .saturating_add(1);
+            let max_bits = (self.limits.max_coefficient_limbs as u64).saturating_mul(64);
+            if est_bits <= max_bits {
+                let mag = self.ground_power(context, base_mag, &exp_nat)?;
+                let odd = exp_u64 & 1 == 1;
+                let signed = BigInt::from_sign_magnitude(
+                    base_int.is_negative() && odd && !mag.is_zero(),
+                    mag,
+                );
+                if check_integer(&signed, self.limits).is_ok() {
+                    return Ok(Some((integer(&signed), None)));
+                }
+            }
+        }
         let Some(pred) = succ_expression(&exp, self.limits)? else {
             return Ok(None);
         };
@@ -507,6 +577,15 @@ impl Normalization {
             return Ok(None);
         };
         let Some(divisor) = self.integer_divisor(context, &right)? else {
+            if matches!(operation, Division::Remainder) {
+                if let Some(expansion) =
+                    self.positive_pow_remainder_expansion(context, expression, &left, &right)?
+                {
+                    return Ok(Some(expansion));
+                }
+                return self
+                    .nat_cast_remainder_nonneg_expansion(context, expression, &left, &right);
+            }
             return Ok(None);
         };
         self.divmod_charge(context, 32)?;
@@ -612,6 +691,200 @@ impl Normalization {
         ));
         Ok(())
     }
+
+    fn has_positive_pow_remainder_lemmas(&self, context: &Context, nat_pow: bool) -> bool {
+        let pow_lemma = if nat_pow {
+            &["Nat", "pow_pos"][..]
+        } else {
+            &["Lean", "Omega", "Int", "pos_pow_of_pos"][..]
+        };
+        let env = &context.txn.env;
+        env.contains(&Name::from_components(pow_lemma.iter().copied()))
+            && env.contains(&Name::from_components([
+                "Lean",
+                "Omega",
+                "Int",
+                "ofNat_pos_of_pos",
+            ]))
+            && env.contains(&Name::from_components(["Int", "emod_nonneg"]))
+            && env.contains(&Name::from_components(["Int", "emod_lt_of_pos"]))
+            && env.contains(&Name::from_components(["Int", "ne_of_gt"]))
+            && env.contains(&Name::from_components(["Int", "sub_nonneg_of_le"]))
+            && env.contains(&Name::from_components(["Int", "add_one_le_of_lt"]))
+    }
+
+    fn positive_pow_remainder_expansion(
+        &mut self,
+        context: &mut Context,
+        expression: &Expr,
+        left: &Expr,
+        right: &Expr,
+    ) -> Result<Option<Expansion>, NatDefinitionElabError> {
+        if let Some((base, exp)) = int_pow_expression(right)
+            && let Some(base_nat) = self.integer_divisor(context, &base)?
+            && !base_nat.is_zero()
+            && self.has_positive_pow_remainder_lemmas(context, false)
+        {
+            self.divmod_charge(context, 32)?;
+            let b_int = integer(&BigInt::from_sign_magnitude(false, base_nat.clone()));
+            let k_expr = standard_int_pow(b_int.clone(), exp.clone());
+            let canonical = standard_division(Division::Remainder, left.clone(), k_expr.clone());
+            if *expression != canonical {
+                return Ok(Some(Expansion::Rewrite(canonical, None)));
+            }
+            let b_nat = natural(&base_nat);
+            let predecessor = natural(&base_nat.sub(&BigNat::from_u64(1)));
+            let base_pos = apply(
+                constant("Lean.Omega.Int.ofNat_pos_of_pos"),
+                [b_nat, apply(constant("Nat.succ_pos"), [predecessor])],
+            );
+            let pow_pos = apply(
+                constant("Lean.Omega.Int.pos_pow_of_pos"),
+                [b_int, exp, base_pos],
+            );
+            self.record_positive_remainder(context, expression, left, &k_expr, pow_pos)?;
+            return Ok(Some(Expansion::Quotient));
+        }
+        if let Some(k_nat) = cast_argument(right)
+            && let Some((base, exp)) = nat_pow_expression(&k_nat)
+            && let Some(base_nat) = self.ground_nat(context, &base)?
+            && !base_nat.is_zero()
+            && self.has_positive_pow_remainder_lemmas(context, true)
+        {
+            self.divmod_charge(context, 32)?;
+            let b_nat = natural(&base_nat);
+            let k_nat_canon = standard_nat_pow(b_nat.clone(), exp.clone());
+            let k_expr = apply(constant("Int.ofNat"), [k_nat_canon.clone()]);
+            let canonical = standard_division(Division::Remainder, left.clone(), k_expr.clone());
+            if *expression != canonical {
+                return Ok(Some(Expansion::Rewrite(canonical, None)));
+            }
+            let predecessor = natural(&base_nat.sub(&BigNat::from_u64(1)));
+            let nat_pow_pos = apply(
+                constant("Nat.pow_pos"),
+                [b_nat, exp, apply(constant("Nat.succ_pos"), [predecessor])],
+            );
+            let cast_pos = apply(
+                constant("Lean.Omega.Int.ofNat_pos_of_pos"),
+                [k_nat_canon, nat_pow_pos],
+            );
+            self.record_positive_remainder(context, expression, left, &k_expr, cast_pos)?;
+            return Ok(Some(Expansion::Quotient));
+        }
+        Ok(None)
+    }
+
+    /// Mirror Lean 4's `OmegaM.lean:219-224`: when `Nat.cast` was pushed inside
+    /// symbolic `%` (`Int.natCast_emod`), record `0 ≤ (x : Int) % (y : Int)` on
+    /// the resulting remainder atom using `Int.natCast_nonneg (Nat.mod x y)`.
+    fn nat_cast_remainder_nonneg_expansion(
+        &mut self,
+        context: &mut Context,
+        remainder: &Expr,
+        left: &Expr,
+        right: &Expr,
+    ) -> Result<Option<Expansion>, NatDefinitionElabError> {
+        let Some(x_nat) = cast_argument(left) else {
+            return Ok(None);
+        };
+        let Some(k_nat) = cast_argument(right) else {
+            return Ok(None);
+        };
+        if !context
+            .txn
+            .env
+            .contains(&Name::from_components(["Int", "natCast_nonneg"]))
+            || !context
+                .txn
+                .env
+                .contains(&Name::from_components(["Nat", "mod"]))
+        {
+            return Ok(None);
+        }
+        if !self.divmod.quotients.contains(remainder) {
+            let rows = self.pending_facts.len().saturating_add(1);
+            if rows > self.limits.max_rows {
+                return Err(resource(OmegaResource::Rows, self.limits.max_rows, rows));
+            }
+            self.divmod
+                .quotients
+                .try_reserve(1)
+                .map_err(|_| resource(OmegaResource::Allocation, 0, 1))?;
+            self.pending_facts
+                .try_reserve(1)
+                .map_err(|_| resource(OmegaResource::Allocation, 0, 1))?;
+            self.divmod_charge(context, 96)?;
+            self.divmod.quotients.insert(remainder.clone());
+            let nat_mod = apply(constant("Nat.mod"), [x_nat, k_nat]);
+            self.pending_facts.push((
+                remainder.clone(),
+                apply(constant("Int.natCast_nonneg"), [nat_mod]),
+            ));
+        }
+        Ok(Some(Expansion::Quotient))
+    }
+
+    fn record_positive_remainder(
+        &mut self,
+        context: &mut Context,
+        remainder: &Expr,
+        dividend: &Expr,
+        divisor: &Expr,
+        divisor_pos: Expr,
+    ) -> Result<(), NatDefinitionElabError> {
+        if self.divmod.quotients.contains(remainder) {
+            return Ok(());
+        }
+        let rows = self.pending_facts.len().saturating_add(2);
+        if rows > self.limits.max_rows {
+            return Err(resource(OmegaResource::Rows, self.limits.max_rows, rows));
+        }
+        self.divmod
+            .quotients
+            .try_reserve(1)
+            .map_err(|_| resource(OmegaResource::Allocation, 0, 1))?;
+        self.pending_facts
+            .try_reserve(2)
+            .map_err(|_| resource(OmegaResource::Allocation, 0, 2))?;
+        self.divmod_charge(context, 192)?;
+        // Mark before recording facts: those facts contain this remainder and
+        // reification must not enqueue them again.
+        self.divmod.quotients.insert(remainder.clone());
+        let zero = integer(&BigInt::zero());
+        let one = integer(&BigInt::from_u64(1));
+        let nonzero = apply(
+            constant("Int.ne_of_gt"),
+            [divisor.clone(), zero.clone(), divisor_pos.clone()],
+        );
+        let lower = apply(
+            constant("Int.emod_nonneg"),
+            [dividend.clone(), divisor.clone(), nonzero],
+        );
+        self.pending_facts.push((
+            standard_sub("Int", remainder.clone(), zero.clone()),
+            apply(
+                constant("Int.sub_nonneg_of_le"),
+                [remainder.clone(), zero, lower],
+            ),
+        ));
+        let upper_lt = apply(
+            constant("Int.emod_lt_of_pos"),
+            [dividend.clone(), divisor.clone(), divisor_pos],
+        );
+        let successor = apply(constant("Int.add"), [remainder.clone(), one]);
+        let upper_le = apply(
+            constant("Int.add_one_le_of_lt"),
+            [remainder.clone(), divisor.clone(), upper_lt],
+        );
+        self.pending_facts.push((
+            standard_sub("Int", divisor.clone(), successor.clone()),
+            apply(
+                constant("Int.sub_nonneg_of_le"),
+                [divisor.clone(), successor, upper_le],
+            ),
+        ));
+        Ok(())
+    }
 }
 
 // Goal preprocessing can substitute a top-level let before reification.
@@ -684,6 +957,32 @@ fn division_expression(expression: &Expr, domain: &str) -> Option<(Division, Exp
         if let Some((left, right)) = canonical_binary(expression, domain, field, lift, instance) {
             return Some((operation, left, right));
         }
+    }
+    None
+}
+
+pub(in crate::source::tactics::omega) fn nat_division(expression: &Expr) -> Option<(Expr, Expr)> {
+    if let Some((Division::Quotient, left, right)) = division_expression(expression, "Nat") {
+        return Some((left, right));
+    }
+    if let Some((head, args)) = named_application(expression)
+        && head == Name::from_components(["Nat", "div"])
+        && args.len() == 2
+    {
+        return Some((args[0].clone(), args[1].clone()));
+    }
+    None
+}
+
+pub(in crate::source::tactics::omega) fn nat_modulo(expression: &Expr) -> Option<(Expr, Expr)> {
+    if let Some((Division::Remainder, left, right)) = division_expression(expression, "Nat") {
+        return Some((left, right));
+    }
+    if let Some((head, args)) = named_application(expression)
+        && head == Name::from_components(["Nat", "mod"])
+        && args.len() == 2
+    {
+        return Some((args[0].clone(), args[1].clone()));
     }
     None
 }
@@ -818,6 +1117,19 @@ fn standard_int_pow(base: Expr, exp: Expr) -> Expr {
         ),
         [int.clone(), nat, int, dictionary, base, exp],
     )
+}
+
+fn standard_nat_cast_int(context: &Context, value: Expr) -> Expr {
+    let nat_cast = Name::from_components(["Nat", "cast"]);
+    let inst = Name::from_components(["instNatCastInt"]);
+    if context.txn.env.contains(&nat_cast) && context.txn.env.contains(&inst) {
+        apply(
+            Expr::const_(nat_cast, vec![Level::zero()]),
+            [constant("Int"), constant("instNatCastInt"), value],
+        )
+    } else {
+        apply(constant("Int.ofNat"), [value])
+    }
 }
 
 fn standard_division(operation: Division, left: Expr, right: Expr) -> Expr {

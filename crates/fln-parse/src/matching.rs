@@ -219,7 +219,7 @@ fn local_equation_start(
         for at in cursor + 1..tokens.len() {
             // A local in the result type owns its own :=, just as in type_end.
             if depth == 0
-                && ["let", "have", "letI", "haveI"]
+                && ["let", "have", "letI", "haveI", "let_fun", "let_λ"]
                     .iter()
                     .any(|word| term_locals::word(tokens, at, word))
             {
@@ -609,7 +609,7 @@ fn plan(
                     .pattern_assignment = Some(at);
             }
             // `have k : T := v` annotates like `let`: its `:` does not end the branch.
-            "let" | "have" | "letI" | "haveI" | "suffices" => {
+            "let" | "have" | "letI" | "haveI" | "let_fun" | "let_λ" | "suffices" => {
                 lets.push((
                     depth,
                     active.len(),

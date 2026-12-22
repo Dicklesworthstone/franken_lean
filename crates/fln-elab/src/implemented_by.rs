@@ -199,6 +199,19 @@ pub struct ImplementedByTable {
     resolved: HashMap<Name, Name>,
 }
 
+struct CachedImplementedBy {
+    base_env: Environment,
+    last_env: Environment,
+    hidden_names: std::collections::BTreeSet<Name>,
+    charges: Vec<usize>,
+    table: std::sync::Arc<ImplementedByTable>,
+}
+
+thread_local! {
+    static IMPLEMENTED_BY_CACHE: std::cell::RefCell<Option<CachedImplementedBy>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 impl ImplementedByTable {
     pub fn read(env: &Environment) -> Result<Self, ImplementedByError> {
         match Self::read_metered(env, |_| Ok::<_, Infallible>(())) {
@@ -212,18 +225,64 @@ impl ImplementedByTable {
     /// Failure returns no table, so it cannot silently mean "use logical code".
     pub fn read_metered<E>(
         env: &Environment,
-        mut charge: impl FnMut(usize) -> Result<(), E>,
+        charge: impl FnMut(usize) -> Result<(), E>,
     ) -> Result<Self, ImplementedByReadError<E>> {
+        Self::read_metered_arc(env, charge).map(|arc| (*arc).clone())
+    }
+
+    pub fn read_metered_arc<E>(
+        env: &Environment,
+        mut charge: impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<std::sync::Arc<Self>, ImplementedByReadError<E>> {
+        let ext_name = journal_name();
+        let exts = [&ext_name];
+        if let Some((charges, table)) = IMPLEMENTED_BY_CACHE
+            .try_with(|cell| {
+                let mut borrow = cell.borrow_mut();
+                let cached = borrow.as_mut()?;
+                if cached.last_env.has_same_snapshot(env) {
+                    return Some((cached.charges.clone(), std::sync::Arc::clone(&cached.table)));
+                }
+                let matches_anchor = |anchor: &Environment| {
+                    env.preserves_extensions_from(anchor, &exts)
+                        && env.hidden_names_still_absent(anchor, &cached.hidden_names)
+                };
+                if !matches_anchor(&cached.last_env) && !matches_anchor(&cached.base_env) {
+                    return None;
+                }
+                cached.last_env = env.clone();
+                Some((cached.charges.clone(), std::sync::Arc::clone(&cached.table)))
+            })
+            .ok()
+            .flatten()
+        {
+            for amt in charges {
+                charge(amt).map_err(ImplementedByReadError::Budget)?;
+            }
+            return Ok(table);
+        }
         let mut remaining = MAX_WORK;
+        let mut recorded_charges = Vec::new();
         let mut spend = |amount| {
             remaining = remaining
                 .checked_sub(amount)
                 .ok_or(ImplementedByError::Limit)?;
+            recorded_charges.push(amount);
             charge(amount).map_err(ImplementedByReadError::Budget)
         };
         spend(1)?;
-        let Some(extension) = env.extension(&journal_name()) else {
-            return Ok(Self::default());
+        let Some(extension) = env.extension(&ext_name) else {
+            let empty = std::sync::Arc::new(Self::default());
+            let _ = IMPLEMENTED_BY_CACHE.try_with(|cell| {
+                *cell.borrow_mut() = Some(CachedImplementedBy {
+                    base_env: env.clone(),
+                    last_env: env.clone(),
+                    hidden_names: std::collections::BTreeSet::new(),
+                    charges: recorded_charges,
+                    table: std::sync::Arc::clone(&empty),
+                });
+            });
+            return Ok(empty);
         };
         if !supports(&extension.descriptor) {
             return Err(ImplementedByError::Malformed.into());
@@ -233,7 +292,7 @@ impl ImplementedByTable {
         }
         spend(extension.len())?;
         let mut table = Self::default();
-        for (entry, validation) in env.metadata_validation_entries(&journal_name()) {
+        for (entry, validation) in env.metadata_validation_entries(&ext_name) {
             if entry.payload.len() > MAX_ENTRY_BYTES {
                 return Err(ImplementedByError::Limit.into());
             }
@@ -247,8 +306,31 @@ impl ImplementedByTable {
             table.entries.insert(declaration, implementation);
         }
         table.resolve_chains(&mut spend)?;
-        table.entries.retain(|name, _| env.contains(name));
-        table.resolved.retain(|name, _| env.contains(name));
+        let mut hidden_names = std::collections::BTreeSet::new();
+        table.entries.retain(|name, _| {
+            let visible = env.contains(name);
+            if !visible {
+                hidden_names.insert(name.clone());
+            }
+            visible
+        });
+        table.resolved.retain(|name, _| {
+            let visible = env.contains(name);
+            if !visible {
+                hidden_names.insert(name.clone());
+            }
+            visible
+        });
+        let table = std::sync::Arc::new(table);
+        let _ = IMPLEMENTED_BY_CACHE.try_with(|cell| {
+            *cell.borrow_mut() = Some(CachedImplementedBy {
+                base_env: env.clone(),
+                last_env: env.clone(),
+                hidden_names,
+                charges: recorded_charges,
+                table: std::sync::Arc::clone(&table),
+            });
+        });
         Ok(table)
     }
 

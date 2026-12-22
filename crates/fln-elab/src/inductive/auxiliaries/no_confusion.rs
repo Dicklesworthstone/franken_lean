@@ -239,9 +239,23 @@ where
                     .zip(ls2)
                     .all(|(x, y)| x.normalize() == y.normalize())
         }
-        (ExprNode::App { f: af, a: aa }, ExprNode::App { f: bf, a: ba }) => {
-            is_def_eq_types_inner(build, locals, af, bf, lookup_const)?
-                && is_def_eq_types_inner(build, locals, aa, ba, lookup_const)?
+        (ExprNode::App { .. }, ExprNode::App { .. }) => {
+            // Head against head, then the arguments (`isDefEqApp`). A partial application is
+            // not compared on its own: each one would infer types for proof irrelevance again.
+            let (mut head_a, mut head_b) = (&a, &b);
+            let mut arguments = Vec::new();
+            while let (ExprNode::App { f: af, a: aa }, ExprNode::App { f: bf, a: ba }) =
+                (head_a.node(), head_b.node())
+            {
+                build.work.tick()?;
+                arguments.push((aa, ba));
+                (head_a, head_b) = (af, bf);
+            }
+            let mut equal = is_def_eq_types_inner(build, locals, head_a, head_b, lookup_const)?;
+            for (aa, ba) in arguments.into_iter().rev() {
+                equal = equal && is_def_eq_types_inner(build, locals, aa, ba, lookup_const)?;
+            }
+            equal
         }
         (
             ExprNode::ForallE {
@@ -302,6 +316,13 @@ where
     };
     if structural {
         return Ok(true);
+    }
+    // A sort, a `∀` or a literal is never a proof (`isProofQuick`).
+    if matches!(
+        a.node(),
+        ExprNode::Sort { .. } | ExprNode::ForallE { .. } | ExprNode::Lit { .. }
+    ) {
+        return Ok(false);
     }
     is_proof_irrel_eq(build, locals, &a, &b, lookup_const)
 }

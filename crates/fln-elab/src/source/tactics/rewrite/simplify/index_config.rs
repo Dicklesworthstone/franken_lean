@@ -37,6 +37,59 @@ impl Context {
         }
     }
 
+    /// The pin prepares a proof other than a global constant under the invocation's own
+    /// configuration (`mkSimpTheoremFromExpr` with `ctx.indexConfig`). Without beta or zeta a
+    /// statement that starts with that redex keeps it: `preprocess` finds no equation in it, so the
+    /// rule is `redex = True`, indexed by the key `.other`. Return the retained redex, or `None`
+    /// when `statement`'s head reduces as usual.
+    pub(in crate::source::tactics::rewrite) fn simp_retained_redex(
+        &mut self,
+        statement: &Expr,
+    ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        let Some(config) = self
+            .simp_reductions
+            .filter(|config| !(config.beta && config.zeta && config.zeta_have))
+        else {
+            return Ok(None);
+        };
+        let previous = self.simp_active_reductions.replace(config);
+        let reduced =
+            self.reduce_source_head(statement, UnificationTransparency::Abbreviations, false);
+        self.simp_active_reductions = previous;
+        let reduced = reduced?;
+        let (head, args) = simp_key_spine(&reduced);
+        let retained = match head.node() {
+            ExprNode::Lam { .. } => !args.is_empty(),
+            ExprNode::LetE { .. } => true,
+            _ => false,
+        };
+        Ok(retained.then_some(reduced))
+    }
+
+    /// Whether the invocation's index keys `target` by `.other`, the only key at which a rule
+    /// from [`Self::simp_retained_redex`] is found. A metavariable matches every key.
+    pub(in crate::source::tactics::rewrite) fn simp_keyed_other(
+        &mut self,
+        target: &Expr,
+    ) -> Result<bool, NatDefinitionElabError> {
+        let mut config = self.simp_reductions.unwrap_or_default();
+        config.proj = false;
+        let table = crate::reducibility::table(&self.txn.env).map_err(|error| {
+            failure(SourceInferenceError::Unification(Box::new(
+                UnificationError::Reducibility(error),
+            )))
+        })?;
+        let target = self.simp_index_head(target, config, true, &table)?;
+        let (head, _) = simp_key_spine(&target);
+        Ok(matches!(
+            head.node(),
+            ExprNode::Lam { .. }
+                | ExprNode::LetE { .. }
+                | ExprNode::Sort { .. }
+                | ExprNode::MVar { .. }
+        ))
+    }
+
     /// Only inspect positions the global tree indexes. Metavariables, offsets,
     /// ignored arguments and `no_index` remain wildcards. Unknown key shapes
     /// remain candidates for the ordinary checked matcher.

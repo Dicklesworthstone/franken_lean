@@ -18,6 +18,7 @@ pub(in crate::source) struct Build {
     below_id: FVarId,
     below_type: Expr,
     saved: LocalContext,
+    tactic_start: usize,
     recursor: Typed,
     functional_type: Expr,
     neutral: Typed,
@@ -512,6 +513,7 @@ impl Context {
             below_id,
             below_type: below_type.clone(),
             saved,
+            tactic_start: self.postponed_tactics.len(),
             recursor,
             functional_type: functional_type.clone(),
             neutral,
@@ -543,13 +545,13 @@ impl Context {
             below_id,
             below_type,
             saved,
+            tactic_start,
             recursor,
             functional_type,
             neutral,
             num_nested,
         } = build;
-        self.resolve_instances_with_defaults()?;
-        self.flush(true)?;
+        self.finish_recursive_body_constraints(tactic_start)?;
         let mut value = self.instantiate(&term.value)?;
         value = self.lower_deferred_matrix_calls(&value)?;
         if self.elimination_reads(&value)?.contains(&recursion.marker) {
@@ -1037,12 +1039,18 @@ impl Context {
             .course_name
             .as_ref()
             .expect("course dictionary name");
-        let below = self
+        let below_candidates: Vec<LocalDecl> = self
             .txn
             .lctx
-            .find_by_user_name(name)
+            .decls()
+            .iter()
+            .rev()
+            .filter(|decl| &decl.user_name == name)
             .cloned()
-            .ok_or_else(|| error(RecursionError::NotDecreasing))?;
+            .collect();
+        if below_candidates.is_empty() {
+            return Err(error(RecursionError::NotDecreasing));
+        }
         let parameters = recursion.family.as_ref().expect("course family").1;
         // A history entry is identified by every index AND its smaller major.
         // Equal result types never license selecting another child's entry.
@@ -1057,14 +1065,28 @@ impl Context {
             );
         }
         requested.push(argument);
-        let mut result = self.select_course_entry(
-            &below,
-            &Name::str(recursion.family.as_ref().unwrap().0.clone(), "below"),
-            0,
-            parameters,
-            recursion.indices.len(),
-            &requested,
-        )?;
+        let below_name = Name::str(recursion.family.as_ref().unwrap().0.clone(), "below");
+        let mut selected_entry = None;
+        for below in &below_candidates {
+            match self.select_course_entry(
+                below,
+                &below_name,
+                0,
+                parameters,
+                recursion.indices.len(),
+                &requested,
+            ) {
+                Ok(entry) => {
+                    selected_entry = Some(entry);
+                    break;
+                }
+                Err(NatDefinitionElabError::Inference(SourceInferenceError::Recursion(
+                    RecursionError::NotDecreasing,
+                ))) => continue,
+                Err(problem) => return Err(problem),
+            }
+        }
+        let mut result = selected_entry.ok_or_else(|| error(RecursionError::NotDecreasing))?;
         for position in &recursion.varying {
             if let Some(argument) = arguments.get(*position) {
                 self.tick()?;

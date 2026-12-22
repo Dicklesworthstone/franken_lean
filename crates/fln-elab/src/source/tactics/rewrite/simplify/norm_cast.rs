@@ -102,58 +102,72 @@ fn nat_to_expr(n: &NatLit) -> Expr {
     )
 }
 
-type NormCastRuleSets = (
-    Vec<SimpRule<'static>>,
-    Vec<SimpRule<'static>>,
-    Vec<SimpRule<'static>>,
-);
+struct NormCastBundle {
+    up_rules: Vec<SimpRule<'static>>,
+    up_index: PostRuleIndex,
+    down_rules: Vec<SimpRule<'static>>,
+    down_index: PostRuleIndex,
+    squash_rules: Vec<SimpRule<'static>>,
+    squash_index: PostRuleIndex,
+    coes: BTreeMap<Name, CoeFnInfo>,
+}
 
 impl Context {
-    fn load_norm_cast_rules(&self) -> Result<NormCastRuleSets, NatDefinitionElabError> {
+    fn load_norm_cast_rules(&mut self) -> Result<NormCastBundle, NatDefinitionElabError> {
         let up_set = Name::from_components([scope::simp::norm_cast::NORM_CAST_UP_SET]);
         let down_set = Name::from_components([scope::simp::norm_cast::NORM_CAST_DOWN_SET]);
         let squash_set = Name::from_components([scope::simp::norm_cast::NORM_CAST_SQUASH_SET]);
-        let up_entries = scope::simp::named::read(&self.txn.env, &self.source_scope, &up_set)
-            .map_err(|e| failure(SourceInferenceError::SimpSet(e)))?;
-        let down_entries = scope::simp::named::read(&self.txn.env, &self.source_scope, &down_set)
-            .map_err(|e| failure(SourceInferenceError::SimpSet(e)))?;
-        let squash_entries =
-            scope::simp::named::read(&self.txn.env, &self.source_scope, &squash_set)
-                .map_err(|e| failure(SourceInferenceError::SimpSet(e)))?;
+        let (up_entries, _) = self.cached_named_simp_set(&up_set)?;
+        let (down_entries, _) = self.cached_named_simp_set(&down_set)?;
+        let (squash_entries, _) = self.cached_named_simp_set(&squash_set)?;
 
         let mut up_rules: Vec<SimpRule<'static>> = up_entries
-            .into_iter()
-            .map(|entry| SimpRule::Global(entry.rule))
+            .iter()
+            .map(|entry| SimpRule::Global(entry.rule.clone()))
             .collect();
         up_rules.push(SimpRule::LocalAssumption);
 
         let down_rules: Vec<SimpRule<'static>> = down_entries
-            .into_iter()
-            .map(|entry| SimpRule::Global(entry.rule))
+            .iter()
+            .map(|entry| SimpRule::Global(entry.rule.clone()))
             .collect();
 
         let mut squash_rules: Vec<SimpRule<'static>> = squash_entries
-            .into_iter()
-            .map(|entry| SimpRule::Global(entry.rule))
+            .iter()
+            .map(|entry| SimpRule::Global(entry.rule.clone()))
             .collect();
         let mut ctor_simproc = NatSimprocs::default();
         ctor_simproc.insert(NatSimproc::CtorEq);
         squash_rules.push(SimpRule::Simprocs(ctor_simproc));
-        Ok((up_rules, down_rules, squash_rules))
+
+        let up_index = self.build_post_rule_index(&up_rules)?;
+        let down_index = self.build_post_rule_index(&down_rules)?;
+        let squash_index = self.build_post_rule_index(&squash_rules)?;
+        let coes: BTreeMap<Name, CoeFnInfo> = coercions::read(&self.txn.env)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        Ok(NormCastBundle {
+            up_rules,
+            up_index,
+            down_rules,
+            down_index,
+            squash_rules,
+            squash_index,
+            coes,
+        })
     }
 
     fn norm_cast_derive_default(
         &mut self,
         expr: &Expr,
     ) -> Result<(Expr, Option<Expr>), NatDefinitionElabError> {
-        let (up_rules, down_rules, squash_rules) = self.load_norm_cast_rules()?;
+        let bundle = self.load_norm_cast_rules()?;
         let simp_cfg = SimpConfig {
             fail_if_unchanged: false,
             ..Default::default()
         };
-        self.with_simp_config(simp_cfg, |ctx| {
-            ctx.norm_cast_derive(expr, &up_rules, &down_rules, &squash_rules)
-        })
+        self.with_simp_config(simp_cfg, |ctx| ctx.norm_cast_derive(expr, &bundle))
     }
 
     /// Entrypoint for `Lean.modCast`: `mod_cast e` (`Init/Notation.lean:621`,
@@ -267,7 +281,7 @@ impl Context {
         self.require_declared_tactic(&["Lean", "Parser", "Tactic", "tacticRw_mod_cast___"])?;
         let occs = self.rewrite_config(config)?;
         let rules = self.rewrite_rule_sequence_with_occs(sequence, occs)?;
-        let (up_rules, down_rules, squash_rules) = self.load_norm_cast_rules()?;
+        let bundle = self.load_norm_cast_rules()?;
         let simp_cfg = SimpConfig {
             fail_if_unchanged: false,
             ..Default::default()
@@ -279,19 +293,11 @@ impl Context {
             self.tick()?;
             // Mirror `(norm_cast at *; rw $cfg [$rule] $[$loc]?)`.
             goal = self.with_simp_config(simp_cfg, |ctx| {
-                let mut g =
-                    ctx.norm_cast_target(proof, goal, &up_rules, &down_rules, &squash_rules)?;
+                let mut g = ctx.norm_cast_target(proof, goal, &bundle)?;
                 let hyp_ids = ctx.norm_cast_nondep_prop_hyps(&g)?;
                 for hyp_id in hyp_ids {
                     ctx.tick()?;
-                    g = ctx.norm_cast_hypothesis(
-                        proof,
-                        g,
-                        &hyp_id,
-                        &up_rules,
-                        &down_rules,
-                        &squash_rules,
-                    )?;
+                    g = ctx.norm_cast_hypothesis(proof, g, &hyp_id, &bundle)?;
                 }
                 Ok(g)
             })?;
@@ -340,40 +346,25 @@ impl Context {
         let mut simp_cfg = self.simp_config(config, false)?;
         simp_cfg.fail_if_unchanged = false;
         let locations = self.rewrite_locations(location)?;
-        let (up_rules, down_rules, squash_rules) = self.load_norm_cast_rules()?;
+        let bundle = self.load_norm_cast_rules()?;
 
         let goal = self.with_simp_config(simp_cfg, |ctx| {
             let mut goal = initial;
             match locations {
                 None => {
-                    goal =
-                        ctx.norm_cast_target(proof, goal, &up_rules, &down_rules, &squash_rules)?;
+                    goal = ctx.norm_cast_target(proof, goal, &bundle)?;
                 }
                 Some(locs) if locs.all => {
-                    goal =
-                        ctx.norm_cast_target(proof, goal, &up_rules, &down_rules, &squash_rules)?;
+                    goal = ctx.norm_cast_target(proof, goal, &bundle)?;
                     let hyp_ids = ctx.norm_cast_nondep_prop_hyps(&goal)?;
                     for hyp_id in hyp_ids {
                         ctx.tick()?;
-                        goal = ctx.norm_cast_hypothesis(
-                            proof,
-                            goal,
-                            &hyp_id,
-                            &up_rules,
-                            &down_rules,
-                            &squash_rules,
-                        )?;
+                        goal = ctx.norm_cast_hypothesis(proof, goal, &hyp_id, &bundle)?;
                     }
                 }
                 Some(locs) => {
                     if locs.target {
-                        goal = ctx.norm_cast_target(
-                            proof,
-                            goal,
-                            &up_rules,
-                            &down_rules,
-                            &squash_rules,
-                        )?;
+                        goal = ctx.norm_cast_target(proof, goal, &bundle)?;
                     }
                     for name in &locs.hypotheses {
                         ctx.tick()?;
@@ -383,14 +374,7 @@ impl Context {
                             .ok_or_else(|| error(TacticError::RewriteLocation))?
                             .id
                             .clone();
-                        goal = ctx.norm_cast_hypothesis(
-                            proof,
-                            goal,
-                            &hyp_id,
-                            &up_rules,
-                            &down_rules,
-                            &squash_rules,
-                        )?;
+                        goal = ctx.norm_cast_hypothesis(proof, goal, &hyp_id, &bundle)?;
                     }
                 }
             }
@@ -450,14 +434,11 @@ impl Context {
         &mut self,
         proof: &mut ProofState<'_>,
         goal: ProofGoal,
-        up_rules: &[SimpRule<'_>],
-        down_rules: &[SimpRule<'_>],
-        squash_rules: &[SimpRule<'_>],
+        bundle: &NormCastBundle,
     ) -> Result<ProofGoal, NatDefinitionElabError> {
         self.txn.lctx = goal.lctx.clone();
         let original = self.instantiate(&goal.target)?;
-        let (next_target, eq_proof) =
-            self.norm_cast_derive(&original, up_rules, down_rules, squash_rules)?;
+        let (next_target, eq_proof) = self.norm_cast_derive(&original, bundle)?;
         if eq_proof.is_none() && self.rewrite_same(&original, &next_target)? {
             return Ok(goal);
         }
@@ -475,9 +456,7 @@ impl Context {
         proof: &mut ProofState<'_>,
         goal: ProofGoal,
         hyp_id: &FVarId,
-        up_rules: &[SimpRule<'_>],
-        down_rules: &[SimpRule<'_>],
-        squash_rules: &[SimpRule<'_>],
+        bundle: &NormCastBundle,
     ) -> Result<ProofGoal, NatDefinitionElabError> {
         self.txn.lctx = goal.lctx.clone();
         let local = goal
@@ -486,8 +465,7 @@ impl Context {
             .cloned()
             .ok_or_else(|| error(TacticError::RewriteLocation))?;
         let original = self.instantiate(&local.type_)?;
-        let (next_type, eq_proof) =
-            self.norm_cast_derive(&original, up_rules, down_rules, squash_rules)?;
+        let (next_type, eq_proof) = self.norm_cast_derive(&original, bundle)?;
         if eq_proof.is_none() && self.rewrite_same(&original, &next_type)? {
             return Ok(goal);
         }
@@ -600,25 +578,27 @@ impl Context {
     fn norm_cast_derive(
         &mut self,
         expr: &Expr,
-        up_rules: &[SimpRule<'_>],
-        down_rules: &[SimpRule<'_>],
-        squash_rules: &[SimpRule<'_>],
+        bundle: &NormCastBundle,
     ) -> Result<(Expr, Option<Expr>), NatDefinitionElabError> {
         let original = self.instantiate(expr)?;
         // Step 1: pre-processing of non-Nat numerals `(n : α) -> (Nat.cast n : α)`.
-        let (mut current, mut proof) = self.norm_cast_preprocess_numerals(&original, down_rules)?;
+        let (mut current, mut proof) = self.norm_cast_preprocess_numerals(&original, bundle)?;
 
         // Step 2: casts are moved upward, split, and eliminated.
         for _ in 0..MAX_SPLIT_ROUNDS {
             self.tick()?;
             let before_up = current.clone();
-            let (after_up, step_up) = self.simp_expression_with_rules(up_rules, &current)?;
+            let (after_up, step_up) = self.simp_expression_with_rules_indexed(
+                &bundle.up_rules,
+                &current,
+                Some(&bundle.up_index),
+            )?;
             proof = self.chain_eq_proof(&original, &before_up, &after_up, proof, step_up)?;
             current = after_up;
 
             let before_split = current.clone();
             let Some((after_split, step_split)) =
-                self.norm_cast_splitting_pass(&current, down_rules)?
+                self.norm_cast_splitting_pass(&current, bundle)?
             else {
                 break;
             };
@@ -634,8 +614,11 @@ impl Context {
 
         // Step 3: casts are squashed (`normCastExt.squash` + `reduceCtorEq`).
         let before_squash = current.clone();
-        let (after_squash, step_squash) =
-            self.simp_expression_with_rules(squash_rules, &current)?;
+        let (after_squash, step_squash) = self.simp_expression_with_rules_indexed(
+            &bundle.squash_rules,
+            &current,
+            Some(&bundle.squash_index),
+        )?;
         proof =
             self.chain_eq_proof(&original, &before_squash, &after_squash, proof, step_squash)?;
         Ok((after_squash, proof))
@@ -644,14 +627,22 @@ impl Context {
     /// Mirrors `Lean.Elab.Tactic.NormCast.proveEqUsingDown`.
     fn prove_eq_using_down(
         &mut self,
-        down_rules: &[SimpRule<'_>],
+        bundle: &NormCastBundle,
         a: &Expr,
         b: &Expr,
     ) -> Result<Option<Typed>, NatDefinitionElabError> {
         let mut trial = self.rewrite_trial();
         let result = (|| -> Result<Option<Typed>, NatDefinitionElabError> {
-            let (a_simp, a_proof) = trial.simp_expression_with_rules(down_rules, a)?;
-            let (b_simp, b_proof) = trial.simp_expression_with_rules(down_rules, b)?;
+            let (a_simp, a_proof) = trial.simp_expression_with_rules_indexed(
+                &bundle.down_rules,
+                a,
+                Some(&bundle.down_index),
+            )?;
+            let (b_simp, b_proof) = trial.simp_expression_with_rules_indexed(
+                &bundle.down_rules,
+                b,
+                Some(&bundle.down_index),
+            )?;
             if !trial.proof_types_match_default(&a_simp, &b_simp)? {
                 return Ok(None);
             }
@@ -916,7 +907,7 @@ impl Context {
     fn norm_cast_preprocess_numerals(
         &mut self,
         expr: &Expr,
-        down_rules: &[SimpRule<'_>],
+        bundle: &NormCastBundle,
     ) -> Result<(Expr, Option<Expr>), NatDefinitionElabError> {
         let original = expr.clone();
         let mut current = original.clone();
@@ -942,7 +933,7 @@ impl Context {
                 let Some(new_e) = self.mk_nat_cast_numeral(&alpha, &n)? else {
                     continue;
                 };
-                let Some(eq_typed) = self.prove_eq_using_down(down_rules, &cand, &new_e)? else {
+                let Some(eq_typed) = self.prove_eq_using_down(bundle, &cand, &new_e)? else {
                     continue;
                 };
                 let before = self.rewrite_trial();
@@ -980,12 +971,9 @@ impl Context {
     fn norm_cast_splitting_pass(
         &mut self,
         root: &Expr,
-        down_rules: &[SimpRule<'_>],
+        bundle: &NormCastBundle,
     ) -> Result<Option<(Expr, Expr)>, NatDefinitionElabError> {
-        let coes: BTreeMap<Name, CoeFnInfo> = coercions::read(&self.txn.env)
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
+        let coes = &bundle.coes;
         if coes.is_empty() {
             return Ok(None);
         }
@@ -1074,8 +1062,8 @@ impl Context {
             if !same_arg_ty {
                 continue;
             }
-            let x_coe = is_coe_of(&coes, &x);
-            let y_coe = is_coe_of(&coes, &y);
+            let x_coe = is_coe_of(coes, &x);
+            let y_coe = is_coe_of(coes, &y);
             let rewrite_arg: Option<(Expr, Typed)> = if let (Some(x_inner), Some(y_inner)) =
                 (&x_coe, &y_coe)
                 && let (Some(alpha), Some(beta)) =
@@ -1097,14 +1085,14 @@ impl Context {
                     let mut found = None;
                     if let Some(mid) = self.mk_coe_to(x_inner, &beta)?
                         && let Some(x2) = self.mk_coe_to(&mid, &gamma)?
-                        && let Some(eq) = self.prove_eq_using_down(down_rules, &x, &x2)?
+                        && let Some(eq) = self.prove_eq_using_down(bundle, &x, &x2)?
                     {
                         found = Some((x.clone(), eq));
                     }
                     if found.is_none()
                         && let Some(mid) = self.mk_coe_to(y_inner, &alpha)?
                         && let Some(y2) = self.mk_coe_to(&mid, &gamma)?
-                        && let Some(eq) = self.prove_eq_using_down(down_rules, &y, &y2)?
+                        && let Some(eq) = self.prove_eq_using_down(bundle, &y, &y2)?
                     {
                         found = Some((y.clone(), eq));
                     }
@@ -1115,7 +1103,7 @@ impl Context {
             {
                 if let Some(num) = self.mk_numeral_of_type(&alpha, &n)?
                     && let Some(y2) = self.mk_coe_to(&num, &gamma)?
-                    && let Some(eq) = self.prove_eq_using_down(down_rules, &y, &y2)?
+                    && let Some(eq) = self.prove_eq_using_down(bundle, &y, &y2)?
                 {
                     Some((y.clone(), eq))
                 } else {
@@ -1126,7 +1114,7 @@ impl Context {
             {
                 if let Some(num) = self.mk_numeral_of_type(&beta, &n)?
                     && let Some(x2) = self.mk_coe_to(&num, &gamma)?
-                    && let Some(eq) = self.prove_eq_using_down(down_rules, &x, &x2)?
+                    && let Some(eq) = self.prove_eq_using_down(bundle, &x, &x2)?
                 {
                     Some((x.clone(), eq))
                 } else {

@@ -11,6 +11,7 @@ use fln_core::name::Name;
 use fln_env::constants::{ConstantInfo, DefinitionSafety, DefinitionVal};
 use fln_env::environment::Environment;
 
+#[derive(Clone)]
 pub(crate) struct ClassProjection {
     pub structure: Name,
     pub index: u64,

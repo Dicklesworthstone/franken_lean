@@ -23,22 +23,37 @@ enum RigidSortHead {
     FVar(FVarId),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ArgumentBump {
+    None,
+    Implicit,
+    Default,
+}
+
 /// Preserve binder order within each pass. Adjacent equations at one
 /// transparency share a worklist, so they can unblock each other.
 pub(super) struct ArgumentGroup {
-    bump: bool,
+    bump: ArgumentBump,
     equations: Vec<Equation>,
+}
+
+struct ArgumentPass<'a> {
+    first: &'a [ArgumentGroup],
+    // On a stalled explicit pass these groups can determine a missing
+    // implicit parameter. Consuming the slice also tells the caller that
+    // this trial already checked the implicit arguments.
+    on_stall: &'a [ArgumentGroup],
 }
 
 impl ArgumentGroup {
     pub(super) fn single(equation: Equation) -> Self {
         Self {
-            bump: false,
+            bump: ArgumentBump::None,
             equations: vec![equation],
         }
     }
 
-    fn push(groups: &mut Vec<Self>, bump: bool, equation: Equation) {
+    fn push(groups: &mut Vec<Self>, bump: ArgumentBump, equation: Equation) {
         if let Some(group) = groups.last_mut()
             && group.bump == bump
         {
@@ -219,13 +234,11 @@ impl Engine<'_> {
             }
             if !has_mvar {
                 let binder = binders.get(i).map(|(info, _)| info);
-                let bump = !matches!(binder, None | Some(BinderInfo::Default))
-                    && (binder == Some(&BinderInfo::InstImplicit)
-                        || self.work.options.is_empty()
-                        || self.work.options.get_bool(
-                            &Name::from_components(["backward", "isDefEq", "implicitBump"]),
-                            true,
-                        ));
+                let bump = if matches!(binder, None | Some(BinderInfo::Default)) {
+                    ArgumentBump::None
+                } else {
+                    self.implicit_argument_bump(binder, false)
+                };
                 let target = if matches!(binder, None | Some(BinderInfo::Default)) {
                     &mut first
                 } else {
@@ -251,7 +264,7 @@ impl Engine<'_> {
                 Expr::sort(right.clone()),
                 locals.clone(),
             );
-            ArgumentGroup::push(&mut first, false, equation);
+            ArgumentGroup::push(&mut first, ArgumentBump::None, equation);
         }
         first.extend(implicit);
         // At `instances` transparency (or on ground pairs, where no assignment
@@ -362,6 +375,205 @@ impl Engine<'_> {
         }
     }
 
+    fn implicit_argument_bump(
+        &self,
+        binder: Option<&BinderInfo>,
+        first_pass: bool,
+    ) -> ArgumentBump {
+        let respect_transparency = self.work.options.is_empty()
+            || self.work.options.get_bool(
+                &Name::from_components(["backward", "isDefEq", "respectTransparency"]),
+                true,
+            );
+        if !respect_transparency {
+            return if first_pass {
+                ArgumentBump::None
+            } else {
+                ArgumentBump::Default
+            };
+        }
+        let implicit_bump = binder == Some(&BinderInfo::InstImplicit)
+            || self.work.options.is_empty()
+            || self.work.options.get_bool(
+                &Name::from_components(["backward", "isDefEq", "implicitBump"]),
+                true,
+            );
+        if implicit_bump {
+            ArgumentBump::Implicit
+        } else {
+            ArgumentBump::None
+        }
+    }
+
+    /// The parameters whose type mentions a higher-order `outParam` of an instance parameter:
+    /// `getElem`'s `h : valid xs i` (`dependsOnHigherOrderOutParam`, vendored
+    /// `Lean/Meta/FunInfo.lean`).
+    fn higher_order_out_dependents(
+        &mut self,
+        type_: &Expr,
+    ) -> Result<Vec<usize>, UnificationError> {
+        let mut outputs: Vec<usize> = Vec::new();
+        let mut dependents = Vec::new();
+        let mut index = 0usize;
+        let mut cursor = type_;
+        loop {
+            self.meter.node()?;
+            let (domain, info, body) = match cursor.node() {
+                ExprNode::MData { expr, .. } => {
+                    cursor = expr;
+                    continue;
+                }
+                ExprNode::ForallE {
+                    binder_type,
+                    binder_info,
+                    body,
+                    ..
+                } => (binder_type, *binder_info, body),
+                _ => return Ok(dependents),
+            };
+            if outputs.iter().any(|output| {
+                u32::try_from(index - output - 1).is_ok_and(|loose| domain.has_loose_bvar(loose))
+            }) {
+                dependents.push(index);
+            }
+            if info != BinderInfo::Default {
+                let (head, arguments) = self.congruence_spine(domain)?;
+                if let ExprNode::Const { name, .. } = head.node() {
+                    for position in self.higher_order_out_parameters(name)? {
+                        if let Some(ExprNode::BVar { idx }) =
+                            arguments.get(position).map(Expr::node)
+                            && let Some(output) = index.checked_sub(*idx as usize + 1)
+                        {
+                            outputs.push(output);
+                        }
+                    }
+                }
+            }
+            cursor = body;
+            index += 1;
+        }
+    }
+
+    /// The positions of a class's function-valued `outParam`s, such as `GetElem`'s `valid`.
+    fn higher_order_out_parameters(
+        &mut self,
+        class: &Name,
+    ) -> Result<Vec<usize>, UnificationError> {
+        let mut positions = Vec::new();
+        if !self
+            .projection_registry
+            .read(&self.work.env)
+            .map_err(UnificationError::InstanceRegistry)?
+            .is_class(class)
+        {
+            return Ok(positions);
+        }
+        let Some(info) = self.work.env.find(class) else {
+            return Ok(positions);
+        };
+        let mut cursor = &info.constant_val().type_;
+        let mut index = 0usize;
+        loop {
+            self.meter.node()?;
+            match cursor.node() {
+                ExprNode::MData { expr, .. } => cursor = expr,
+                ExprNode::ForallE {
+                    binder_type, body, ..
+                } => {
+                    if let ExprNode::App { f, a } = binder_type.node()
+                        && matches!(f.node(), ExprNode::Const { name, .. }
+                            if *name == Name::from_components(["outParam"]))
+                        && matches!(a.node(), ExprNode::ForallE { .. })
+                    {
+                        positions.push(index);
+                    }
+                    cursor = body;
+                    index += 1;
+                }
+                _ => return Ok(positions),
+            }
+        }
+    }
+
+    /// Whether two ground applications of one class projection differ in a proof the pin does not
+    /// skip. Its `isDefEqArgs` skips a proof argument unless the argument's type mentions a
+    /// higher-order `outParam`; that one it compares at `.implicit`, so `getElem xs i h` and
+    /// `getElem xs i h'` agree only if the statements of `h` and `h'` do. The projection cannot
+    /// unfold at `.reducible`, so nothing later relates the two.
+    pub(super) fn refuses_higher_order_out_proof(
+        &mut self,
+        left: &Expr,
+        right: &Expr,
+        locals: &LocalContext,
+    ) -> Result<bool, UnificationError> {
+        if self.budget.transparency != UnificationTransparency::Abbreviations
+            || self.congruence_depth >= MAX_CONGRUENCE_DEPTH
+        {
+            return Ok(false);
+        }
+        let transparency = match self.implicit_argument_bump(Some(&BinderInfo::Implicit), false) {
+            ArgumentBump::Implicit => UnificationTransparency::Implicit,
+            ArgumentBump::None => self.budget.transparency,
+            ArgumentBump::Default => return Ok(false),
+        };
+        fn application_head(mut expr: &Expr) -> Option<&Name> {
+            while let ExprNode::App { f, .. } = expr.node() {
+                expr = f;
+            }
+            match expr.node() {
+                ExprNode::Const { name, .. } => Some(name),
+                _ => None,
+            }
+        }
+        // Nearly every pair stops here, before anything is allocated.
+        let (Some(name), Some(other)) = (application_head(left), application_head(right)) else {
+            return Ok(false);
+        };
+        if name != other
+            || !self
+                .projection_registry
+                .read(&self.work.env)
+                .map_err(UnificationError::InstanceRegistry)?
+                .is_class(&name.parent())
+        {
+            return Ok(false);
+        }
+        let (_, left_arguments) = self.congruence_spine(left)?;
+        let (_, right_arguments) = self.congruence_spine(right)?;
+        if left_arguments.len() != right_arguments.len() {
+            return Ok(false);
+        }
+        let Some(type_) = self
+            .work
+            .env
+            .find(name)
+            .map(|info| info.constant_val().type_.clone())
+        else {
+            return Ok(false);
+        };
+        for index in self.higher_order_out_dependents(&type_)? {
+            let (Some(left), Some(right)) = (left_arguments.get(index), right_arguments.get(index))
+            else {
+                continue;
+            };
+            if self.same_up_to_assignment(left, right)? {
+                continue;
+            }
+            let Some((left_type, right_type)) =
+                self.k_proof_irrelevance_types(left, right, locals)?
+            else {
+                continue;
+            };
+            if !left_type.has_level_mvar()
+                && !right_type.has_level_mvar()
+                && !self.try_frozen_query(left_type, right_type, locals.clone(), transparency)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn queue_argument(
         &self,
         binder: Option<&BinderInfo>,
@@ -370,7 +582,7 @@ impl Engine<'_> {
         implicit: &mut Vec<ArgumentGroup>,
     ) {
         if matches!(binder, None | Some(BinderInfo::Default)) {
-            ArgumentGroup::push(first, false, equation);
+            ArgumentGroup::push(first, ArgumentBump::None, equation);
             return;
         }
         let bare_assignable = |expr: &Expr| {
@@ -388,12 +600,7 @@ impl Engine<'_> {
         // require comparing its replacement at this implicit position.
         // The [..] annotation, not the class of the argument, forces a bump.
         let early = bare_assignable(&equation.0) || bare_assignable(&equation.1);
-        let bump = binder == Some(&BinderInfo::InstImplicit)
-            || self.work.options.is_empty()
-            || self.work.options.get_bool(
-                &Name::from_components(["backward", "isDefEq", "implicitBump"]),
-                true,
-            );
+        let bump = self.implicit_argument_bump(binder, early);
         ArgumentGroup::push(if early { first } else { implicit }, bump, equation);
     }
 
@@ -478,7 +685,11 @@ impl Engine<'_> {
                 &mut implicit_pass,
             );
         }
-        if implicit_pass.is_empty() && !first_pass.iter().any(|group| group.bump) {
+        if implicit_pass.is_empty()
+            && !first_pass
+                .iter()
+                .any(|group| group.bump != ArgumentBump::None)
+        {
             return Ok(None);
         }
         for (lhs, rhs) in levels.iter().zip(right_levels) {
@@ -488,23 +699,72 @@ impl Engine<'_> {
                 Expr::sort(rhs.clone()),
                 locals.clone(),
             );
-            ArgumentGroup::push(&mut first_pass, false, equation);
+            ArgumentGroup::push(&mut first_pass, ArgumentBump::None, equation);
         }
 
         let generation = self.generation();
         let mut deferred_levels = Vec::new();
         let defer_levels = self.budget.max_assignments > 0;
         if !first_pass.is_empty() {
-            match self.try_congruence_equations_inner(
+            let mut pass = ArgumentPass {
+                first: &first_pass,
+                on_stall: if self.fail_fast || !defer_levels {
+                    &[]
+                } else {
+                    &implicit_pass
+                },
+            };
+            let outcome = self.run_congruence_trial(
                 &[],
-                &first_pass,
+                &mut pass,
                 self.fail_fast,
                 true,
                 defer_levels.then_some(&mut deferred_levels),
-                false,
-            )? {
+                implicit_pass.is_empty(),
+            )?;
+            if !self.fail_fast && defer_levels && pass.on_stall.is_empty() {
+                outer_pending.extend(deferred_levels);
+                return Ok(Some(outcome));
+            }
+            match outcome {
                 CongruenceResult::Solved => {}
-                refused @ CongruenceResult::Refused { .. } => return Ok(Some(refused)),
+                refused @ CongruenceResult::Refused { .. } => {
+                    if implicit_pass.is_empty()
+                        || self.fail_fast
+                        || self.budget.max_assignments == 0
+                    {
+                        return Ok(Some(refused));
+                    }
+                    // An explicit/early argument (e.g. `h : ?Dom x i.1` in `Fin.getElem_fin`)
+                    // can defer on a type metavariable (`?Dom`) that an implicit/instance
+                    // argument (`Fin.instGetElemFinVal`) in `implicit_pass` determines.
+                    // Retry both passes together in one transactional trial so later groups
+                    // can unblock earlier deferred groups before rolling back.
+                    let mut combined = first_pass;
+                    combined.extend(implicit_pass);
+                    let combined_result = self.try_congruence_equations_inner(
+                        &[],
+                        &combined,
+                        false,
+                        true,
+                        defer_levels.then_some(&mut deferred_levels),
+                        true,
+                    )?;
+                    return Ok(Some(match combined_result {
+                        CongruenceResult::Solved => {
+                            for equation in deferred_levels {
+                                outer_pending.push_back(equation);
+                            }
+                            CongruenceResult::Solved
+                        }
+                        CongruenceResult::Refused { made_assignments } => {
+                            CongruenceResult::Refused {
+                                made_assignments: made_assignments
+                                    || self.generation() != generation,
+                            }
+                        }
+                    }));
+                }
             }
         }
         if implicit_pass.is_empty() {
@@ -522,7 +782,7 @@ impl Engine<'_> {
             self.fail_fast,
             true,
             defer_levels.then_some(&mut deferred_levels),
-            false,
+            true,
         );
         let outcome = match implicit_result? {
             CongruenceResult::Solved => {
@@ -568,6 +828,29 @@ impl Engine<'_> {
         deferred_levels_out: Option<&mut Vec<Equation>>,
         defer_checks_if_nested: bool,
     ) -> Result<CongruenceResult, UnificationError> {
+        self.run_congruence_trial(
+            equations,
+            &mut ArgumentPass {
+                first: groups,
+                on_stall: &[],
+            },
+            fail_fast,
+            allow_pending,
+            deferred_levels_out,
+            defer_checks_if_nested,
+        )
+    }
+
+    fn run_congruence_trial(
+        &mut self,
+        equations: &[Equation],
+        pass: &mut ArgumentPass<'_>,
+        fail_fast: bool,
+        allow_pending: bool,
+        deferred_levels_out: Option<&mut Vec<Equation>>,
+        mut defer_checks_if_nested: bool,
+    ) -> Result<CongruenceResult, UnificationError> {
+        let groups = pass.first;
         // In-place speculative trial with O(delta) undo trails: only mutations
         // actually performed inside this trial are rolled back and metered,
         // avoiding O(mvars.len() + universes.len()) cloning per congruence call.
@@ -589,7 +872,6 @@ impl Engine<'_> {
         let saved_assigned_levels = self.assigned_levels.len();
         let saved_residuals = self.residuals.len();
         let saved_awakened = self.awakened.len();
-        let saved_next_local = self.next_local;
         let saved_nat_literals_valid = self.nat_literals_valid;
         let saved_nat_sub_model_valid = self.nat_sub_model_valid;
         let saved_fail_fast = self.fail_fast;
@@ -639,31 +921,116 @@ impl Engine<'_> {
             }
             r
         };
-        for group in groups {
-            if result.is_err() {
+        let mut active_groups: Vec<&ArgumentGroup> = groups.iter().collect();
+        let mut initial_pass = true;
+        let mut single_group = groups.len() == 1;
+        let mut had_deferred_group = false;
+        while result.is_ok() && !active_groups.is_empty() {
+            let mut next_deferred = Vec::new();
+            let mut first_deferred = None;
+            let mut cursor = 0;
+            while cursor < active_groups.len() {
+                let group = active_groups[cursor];
+                cursor += 1;
+                let saved_budget = self.budget;
+                match group.bump {
+                    ArgumentBump::None => {}
+                    ArgumentBump::Implicit => {
+                        self.budget.transparency = self
+                            .budget
+                            .transparency
+                            .max(UnificationTransparency::Implicit);
+                        enable_implicit_reductions(&mut self.budget);
+                    }
+                    ArgumentBump::Default => {
+                        self.budget.transparency = self
+                            .budget
+                            .transparency
+                            .max(UnificationTransparency::Default);
+                        enable_implicit_reductions(&mut self.budget);
+                    }
+                }
+                let group_generation = self.generation();
+                let group_result = self.solve(&group.equations, &[], &[]);
+                self.budget = saved_budget;
+                match group_result {
+                    Ok(()) => {}
+                    Err(err @ UnificationError::Deferred(_)) if !self.fail_fast => {
+                        first_deferred.get_or_insert((group_generation, err));
+                        if single_group && group.equations.len() == 1 {
+                            let (l, r_expr, loc) = &group.equations[0];
+                            failed_ground_eq = Some((
+                                l.clone(),
+                                r_expr.clone(),
+                                loc.clone(),
+                                self.ground_defeq_policy(),
+                            ));
+                        }
+                        had_deferred_group = true;
+                        next_deferred.push(group);
+                    }
+                    Err(err) => {
+                        if single_group
+                            && group.equations.len() == 1
+                            && matches!(
+                                &err,
+                                UnificationError::Deferred(_) | UnificationError::NatOffsetMismatch
+                            )
+                        {
+                            let (l, r_expr, loc) = &group.equations[0];
+                            failed_ground_eq = Some((
+                                l.clone(),
+                                r_expr.clone(),
+                                loc.clone(),
+                                self.ground_defeq_policy(),
+                            ));
+                        }
+                        result = Err(err);
+                        break;
+                    }
+                }
+                // The combined trial has this exact prefix. If it would
+                // stall on the first pass, continue in the same transaction
+                // instead of rolling back and repeating nested searches.
+                if initial_pass
+                    && cursor == active_groups.len()
+                    && !pass.on_stall.is_empty()
+                    && first_deferred
+                        .as_ref()
+                        .is_some_and(|(g, _)| self.generation() == *g)
+                {
+                    active_groups.extend(std::mem::take(&mut pass.on_stall));
+                    defer_checks_if_nested = true;
+                    single_group = false;
+                    failed_ground_eq = None;
+                }
+            }
+            initial_pass = false;
+            if result.is_err() || next_deferred.is_empty() {
                 break;
             }
-            let saved_budget = self.budget;
-            if group.bump {
-                self.budget.transparency = UnificationTransparency::Implicit;
-                enable_implicit_reductions(&mut self.budget);
+            // Assignments made before the first deferred group were already
+            // visible to every group we would retry. Only progress during or
+            // after that group can unblock it (or a later deferred group).
+            let (generation, error) = first_deferred.expect("deferred group recorded error");
+            if self.generation() == generation {
+                result = Err(error);
+                break;
             }
-            result = self.solve(&group.equations, &[], &[]);
-            if group.equations.len() == 1
-                && matches!(
-                    &result,
-                    Err(UnificationError::Deferred(_) | UnificationError::NatOffsetMismatch)
-                )
-            {
-                let (l, r_expr, loc) = &group.equations[0];
-                failed_ground_eq = Some((
-                    l.clone(),
-                    r_expr.clone(),
-                    loc.clone(),
-                    self.ground_defeq_policy(),
-                ));
+            active_groups = next_deferred;
+        }
+        if result.is_ok() && had_deferred_group {
+            let raw_typing = self.retry_assignment_types_from(saved_assigned)?;
+            if !raw_typing.is_empty() {
+                let mut typing = VecDeque::new();
+                for equation in raw_typing {
+                    self.enqueue_assignment_type_equation(equation, false, &mut typing)?;
+                }
+                if !typing.is_empty() {
+                    let typing_vec: Vec<_> = typing.into_iter().collect();
+                    result = self.solve(&typing_vec, &[], &[]);
+                }
             }
-            self.budget = saved_budget;
         }
         self.defer_congruence_checks = saved_defer_checks;
         let has_deferred_levels = self
@@ -735,7 +1102,9 @@ impl Engine<'_> {
                 self.assigned_levels.truncate(saved_assigned_levels);
                 self.residuals.truncate(saved_residuals);
                 self.awakened.truncate(saved_awakened);
-                self.next_local = saved_next_local;
+                // Keep `self.next_local` monotonic across trial rollbacks so
+                // engine-fresh binder locals are never reused with different
+                // types and remain safe keys in `ground_refused` / `ground_whnf`.
                 self.nat_literals_valid = saved_nat_literals_valid;
                 self.nat_sub_model_valid = saved_nat_sub_model_valid;
                 if let Some(constraints) = saved_constraints {
@@ -808,7 +1177,6 @@ impl Engine<'_> {
         let mvar_mark = self.work.mvars.begin_trial();
         let uvar_mark = self.work.universes.begin_trial();
         let reserved_mark = self.reserved_trail.len();
-        let saved_next_local = self.next_local;
         let saved_assigned = std::mem::take(&mut self.assigned);
         let saved_assigned_levels = std::mem::take(&mut self.assigned_levels);
         let saved_residuals = std::mem::take(&mut self.residuals);
@@ -853,7 +1221,8 @@ impl Engine<'_> {
                 undone += 1;
             }
         }
-        self.next_local = saved_next_local;
+        // Keep `self.next_local` monotonic so frozen-query binder locals never
+        // alias later binder locals in `ground_refused` / `ground_whnf`.
         self.assigned = saved_assigned;
         self.assigned_levels = saved_assigned_levels;
         self.residuals = saved_residuals;
@@ -896,9 +1265,14 @@ impl Engine<'_> {
     /// Instance candidate selection may determine parameters of the
     /// prerequisite. Keep those assignments only if the types agree at
     /// exactly .instances, and restore the ambient mode even on exhaustion.
+    ///
+    /// `max ?u ?v =?= max u v` in the class's universes is postponed, not refused, as
+    /// `isListLevelDefEq` does (Lean/Meta/LevelDefEq.lean, `postponeIsLevelDefEq`): a later
+    /// argument usually fixes `?u` and `?v`. It goes to the enclosing batch, which must solve it.
     pub(super) fn try_instance_type_equation(
         &mut self,
         equation: Equation,
+        outer_pending: &mut VecDeque<Equation>,
     ) -> Result<bool, UnificationError> {
         if self.congruence_depth >= MAX_CONGRUENCE_DEPTH {
             self.hit_congruence_depth_limit = true;
@@ -907,9 +1281,22 @@ impl Engine<'_> {
         let saved_budget = self.budget;
         self.budget.transparency = UnificationTransparency::Instances;
         enable_implicit_reductions(&mut self.budget);
-        let result = self.try_congruence_equations(&[equation], self.fail_fast, true);
+        let defer_levels = self.budget.max_assignments > 0;
+        let mut deferred_levels = Vec::new();
+        let result = self.try_congruence_equations_inner(
+            &[equation],
+            &[],
+            self.fail_fast,
+            true,
+            defer_levels.then_some(&mut deferred_levels),
+            false,
+        );
         self.budget = saved_budget;
-        Ok(matches!(result?, CongruenceResult::Solved))
+        let solved = matches!(result?, CongruenceResult::Solved);
+        if solved {
+            outer_pending.extend(deferred_levels);
+        }
+        Ok(solved)
     }
 
     /// The pin's respectTransparencyAtTypes (Lean/Meta/ExprDefEq.lean).

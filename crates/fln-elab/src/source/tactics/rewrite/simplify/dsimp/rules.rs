@@ -29,6 +29,8 @@ impl Context {
             rewrites: Vec::new(),
             rewrites_by_head: HashMap::new(),
             unkeyed_rewrites: Vec::new(),
+            pre_rewrites_by_head: HashMap::new(),
+            pre_unkeyed_rewrites: Vec::new(),
             indexed: true,
             has_pre_rewrites: false,
             tagged,
@@ -38,23 +40,35 @@ impl Context {
             reductions: config.reductions,
         };
         let mut global_heads: Vec<Option<Name>> = Vec::new();
+        let mut cached_global_unfold: HashMap<Name, bool> = HashMap::new();
+        let mut cached_global_rfl: HashMap<DsimpRflKey, bool> = HashMap::new();
+        let mut new_global_unfold: Vec<(Name, bool)> = Vec::new();
+        let mut new_global_rfl: Vec<(DsimpRflKey, bool)> = Vec::new();
         if rules.iter().any(|rule| matches!(rule, SimpRule::Global(_))) {
             let cache = Arc::clone(&self.simp_key_cache.0);
             let mut memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
-            if memo
-                .environment
-                .as_ref()
-                .is_none_or(|cached| !cached.has_same_snapshot(&environment))
-            {
-                *memo = SimpKeyMemo {
-                    environment: Some(environment.clone()),
-                    ..SimpKeyMemo::default()
-                };
+            if !memo.matches(&environment) {
+                memo.reset_for(environment.clone());
             }
             global_heads.reserve(rules.len());
             for rule in &rules {
                 let head = if let SimpRule::Global(entry) = rule {
                     let name = entry.proof.as_ref().unwrap_or(&entry.declaration);
+                    if !entry.reverse
+                        && entry.proof.is_none()
+                        && let Some(&flag) = memo.dsimp_global_unfold.get(&entry.declaration)
+                    {
+                        cached_global_unfold.insert(entry.declaration.clone(), flag);
+                    }
+                    let rfl_key = (
+                        entry.declaration.clone(),
+                        entry.proof.clone(),
+                        entry.reverse,
+                        strict_dsimp,
+                    );
+                    if let Some(&flag) = memo.dsimp_global_rfl.get(&rfl_key) {
+                        cached_global_rfl.insert(rfl_key, flag);
+                    }
                     let needs_head = match self.txn.env.find(name) {
                         Some(
                             ConstantInfo::Thm(_) | ConstantInfo::Axiom(_) | ConstantInfo::Ctor(_),
@@ -142,10 +156,61 @@ impl Context {
             // A registered definition selects itself by name: no elaboration, so no
             // speculative copy of the context, which cost one clone per registered
             // definition per call. Only an explicit term needs the trial below.
-            if matches!(rule, SimpRule::Global(_))
-                && let Some(selection) = self.simp_unfold_selection_for_rule(&rule)?
-            {
-                set.definitions.push(selection);
+            if let SimpRule::Global(entry) = &rule {
+                let is_unfold = if !entry.reverse && entry.proof.is_none() {
+                    if let Some(&flag) = cached_global_unfold.get(&entry.declaration) {
+                        flag
+                    } else {
+                        let computed = match self.txn.env.find(&entry.declaration) {
+                            Some(ConstantInfo::Defn(def))
+                                if def.safety == DefinitionSafety::Safe =>
+                            {
+                                self.dsimp_type_is_syntactic_non_prop(&def.base.type_)
+                                    || self.simp_unfold_selection_for_rule(&rule)?.is_some()
+                            }
+                            _ => false,
+                        };
+                        cached_global_unfold.insert(entry.declaration.clone(), computed);
+                        new_global_unfold.push((entry.declaration.clone(), computed));
+                        computed
+                    }
+                } else {
+                    false
+                };
+                if is_unfold
+                    && let Some(ConstantInfo::Defn(def)) = self.txn.env.find(&entry.declaration)
+                {
+                    set.definitions.push(Selection::Global(def.clone()));
+                    continue;
+                }
+                let rfl_key = (
+                    entry.declaration.clone(),
+                    entry.proof.clone(),
+                    entry.reverse,
+                    strict_dsimp,
+                );
+                let is_rfl = if let Some(&flag) = cached_global_rfl.get(&rfl_key) {
+                    flag
+                } else {
+                    self.tick()?;
+                    let mut trial = self.rewrite_trial();
+                    let classified = match trial.dsimp_reflexive_rule(&rule, &set.tagged) {
+                        Ok(reflexive) => Ok(reflexive),
+                        Err(NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
+                            TacticError::InvalidSimpTheorem | TacticError::ExpectedEquality,
+                        ))) if !strict_dsimp => Ok(false),
+                        Err(err) => Err(err),
+                    };
+                    self.charge_rewrite_trial(&trial);
+                    let computed = classified?;
+                    cached_global_rfl.insert(rfl_key.clone(), computed);
+                    new_global_rfl.push((rfl_key, computed));
+                    computed
+                };
+                if is_rfl {
+                    let head = global_heads.get_mut(rule_idx).and_then(Option::take);
+                    set.push_rewrite(rule, Some(true), head);
+                }
                 continue;
             }
             self.tick()?;
@@ -171,6 +236,18 @@ impl Context {
             }
             if reflexive {
                 set.push_rewrite(rule, Some(true), None);
+            }
+        }
+        if !new_global_unfold.is_empty() || !new_global_rfl.is_empty() {
+            let cache = Arc::clone(&self.simp_key_cache.0);
+            let mut memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
+            if memo.matches(&environment) {
+                for (name, flag) in new_global_unfold {
+                    memo.dsimp_global_unfold.insert(name, flag);
+                }
+                for (key, flag) in new_global_rfl {
+                    memo.dsimp_global_rfl.insert(key, flag);
+                }
             }
         }
         Ok(set)
@@ -358,17 +435,61 @@ impl Context {
         if set.rewrites.is_empty() {
             return Ok(target.clone());
         }
+        let (by_head, unkeyed) = if post {
+            (&set.rewrites_by_head, &set.unkeyed_rewrites)
+        } else {
+            (&set.pre_rewrites_by_head, &set.pre_unkeyed_rewrites)
+        };
+        if set.indexed && by_head.is_empty() && unkeyed.is_empty() {
+            return Ok(target.clone());
+        }
+        if set.indexed && unkeyed.is_empty() {
+            let mut head = target;
+            while let ExprNode::App { f, .. } | ExprNode::MData { expr: f, .. } = head.node() {
+                head = f;
+            }
+            if let ExprNode::Const { name, .. } = head.node()
+                && !by_head.contains_key(name)
+            {
+                let table = crate::reducibility::table(&self.txn.env).map_err(|error| {
+                    failure(SourceInferenceError::Unification(Box::new(
+                        UnificationError::Reducibility(error),
+                    )))
+                })?;
+                if !simp_key_unfolds(&self.txn.env, &table, name)
+                    && !matches!(
+                        self.txn.env.find(name),
+                        Some(ConstantInfo::Rec(_) | ConstantInfo::Quot(_))
+                    )
+                {
+                    return Ok(target.clone());
+                }
+            } else if matches!(
+                head.node(),
+                ExprNode::Sort { .. } | ExprNode::BVar { .. } | ExprNode::Lam { .. }
+            ) || matches!(
+                head.node(),
+                ExprNode::FVar { id }
+                    if self
+                        .txn
+                        .lctx
+                        .find(id)
+                        .is_none_or(|local| local.value.is_none())
+            ) {
+                return Ok(target.clone());
+            }
+        }
         let index = self.simp_root_index(target)?;
         let candidate_indices: Option<Vec<usize>> = if set.indexed
             && let Some(idx) = index.as_ref()
         {
             let mut candidates = Vec::new();
             for head in idx.head_keys() {
-                if let Some(bucket) = set.rewrites_by_head.get(head) {
+                if let Some(bucket) = by_head.get(head) {
                     candidates.extend_from_slice(bucket);
                 }
             }
-            candidates.extend_from_slice(&set.unkeyed_rewrites);
+            candidates.extend_from_slice(unkeyed);
             if candidates.is_empty() {
                 return Ok(target.clone());
             }

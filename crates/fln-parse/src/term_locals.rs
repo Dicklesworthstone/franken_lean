@@ -82,6 +82,8 @@ pub(super) struct Assertion {
 enum Form {
     Let,
     Have,
+    LetFun,
+    LetLambda,
     /// `"letI " letConfig letDecl` and `"haveI "` (`Lean/Parser/Term.lean`): `let`'s and
     /// `have`'s grammar under their own kinds.
     LetI,
@@ -93,12 +95,14 @@ enum Form {
 impl Form {
     /// A local declaration (`letDecl`), not `show`/`suffices`.
     fn declares(self) -> bool {
-        matches!(self, Form::Let | Form::Have | Form::LetI | Form::HaveI)
+        !matches!(self, Form::Show | Form::Suffices)
     }
     fn keyword(self) -> &'static str {
         match self {
             Form::Let => "let",
             Form::Have => "have",
+            Form::LetFun => "let_fun",
+            Form::LetLambda => "let_λ",
             Form::LetI => "letI",
             Form::HaveI => "haveI",
             Form::Show => "show",
@@ -339,6 +343,10 @@ impl Prefix {
             Form::LetI
         } else if word(tokens, keyword, "haveI") {
             Form::HaveI
+        } else if word(tokens, keyword, "let_fun") {
+            Form::LetFun
+        } else if word(tokens, keyword, "let_λ") {
+            Form::LetLambda
         } else if word(tokens, keyword, "show") {
             Form::Show
         } else if word(tokens, keyword, "suffices") {
@@ -752,16 +760,26 @@ impl Prefix {
             declaration.push(p.value.expect("have value"));
             let declaration = Syntax::node(parser_kind(&["Term", kind]), declaration);
             let keyword = p.form.keyword();
-            Syntax::node(
-                parser_kind(&["Term", keyword]),
-                vec![
-                    atom(leaves, p.keyword, keyword)?,
-                    Syntax::node(parser_kind(&["Term", "letConfig"]), vec![null_node(vec![])]),
-                    Syntax::node(parser_kind(&["Term", "letDecl"]), vec![declaration]),
-                    separator,
-                    body,
-                ],
-            )
+            // Both spellings of let_fun have the same kind and omit letConfig
+            // entirely (Lean/Parser/Term.lean). Preserve the original atom.
+            let mut args = Vec::with_capacity(5);
+            args.push(atom(leaves, p.keyword, keyword)?);
+            let kind = if matches!(p.form, Form::LetFun | Form::LetLambda) {
+                "let_fun"
+            } else {
+                args.push(Syntax::node(
+                    parser_kind(&["Term", "letConfig"]),
+                    vec![null_node(vec![])],
+                ));
+                keyword
+            };
+            args.push(Syntax::node(
+                parser_kind(&["Term", "letDecl"]),
+                vec![declaration],
+            ));
+            args.push(separator);
+            args.push(body);
+            Syntax::node(parser_kind(&["Term", kind]), args)
         };
         Ok((syntax, p.keyword))
     }

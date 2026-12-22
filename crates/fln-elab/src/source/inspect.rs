@@ -179,12 +179,18 @@ pub struct SourceReference {
     pub range: Range<usize>,
 }
 
-/// Original identifier or parenthesis delimiters. Inspect one layer so
+/// Original identifier, relative constructor or parenthesis delimiters. Inspect one layer so
 /// arbitrarily deep groups cost constant work per completed visit.
 fn constant_span(syntax: &Syntax) -> Option<Range<usize>> {
     use fln_syntax::source::SourceInfo::Original;
     let (first, last) = match syntax {
         Syntax::Ident { .. } => (syntax, syntax),
+        Syntax::Node { kind, args, .. } if kind == &parser_kind(&["Term", "dotIdent"]) => {
+            let [dot, ident @ Syntax::Ident { .. }] = args.as_slice() else {
+                return None;
+            };
+            (dot, ident)
+        }
         Syntax::Node { kind, args, .. } if kind == &parser_kind(&["Term", "paren"]) => {
             let [Syntax::Node { args: opener, .. }, _, closer] = args.as_slice() else {
                 return None;
@@ -207,6 +213,24 @@ pub(super) struct ReferenceCollector {
     references: Vec<SourceReference>,
     complete: bool,
     limit: usize,
+    /// The provisional family is an fvar during constructor elaboration.
+    /// Only this precise local identity denotes the declared global.
+    pub(super) family: Option<(FVarId, Name)>,
+}
+
+impl ReferenceCollector {
+    fn new(limit: usize) -> Self {
+        Self {
+            references: Vec::new(),
+            complete: true,
+            limit,
+            family: None,
+        }
+    }
+
+    fn finish(self) -> Option<Vec<SourceReference>> {
+        self.complete.then_some(self.references)
+    }
 }
 
 /// Reconstruct references in an already checked declaration using its exact
@@ -220,6 +244,19 @@ pub fn declaration_references(
     scope: &SourceScope,
     max_references: usize,
 ) -> Result<Option<Vec<SourceReference>>, NatDefinitionElabError> {
+    if is_inductive(syntax) {
+        return inductive::collect_references(
+            syntax,
+            environment,
+            kernel,
+            scope,
+            ReferenceCollector::new(max_references),
+        )
+        .map(ReferenceCollector::finish);
+    }
+    if is_record(syntax) {
+        return record_references(syntax, environment, None, kernel, scope, max_references);
+    }
     let scope = scope.for_declaration(syntax)?;
     let mut context = Context::scoped(environment, kernel, &scope)?;
     collect_references(syntax, &mut context, max_references)
@@ -233,6 +270,16 @@ pub fn public_declaration_references(
     kernel: Budget,
     max_references: usize,
 ) -> Result<Option<Vec<SourceReference>>, NatDefinitionElabError> {
+    if is_record(syntax) {
+        return record_references(
+            syntax,
+            worlds.public,
+            Some(worlds.private),
+            kernel,
+            worlds.public_scope,
+            max_references,
+        );
+    }
     let mut context = if is_theorem(syntax) {
         Context::public_theorem(syntax, worlds, kernel)?
     } else if is_instance(syntax) {
@@ -243,22 +290,41 @@ pub fn public_declaration_references(
     collect_references(syntax, &mut context, max_references)
 }
 
+// Replay the same binder and field contexts as admission. In particular, a
+// field type can use parameters or earlier fields that shadow global names.
+fn record_references(
+    syntax: &Syntax,
+    environment: &Environment,
+    private_names: Option<&Environment>,
+    kernel: Budget,
+    scope: &SourceScope,
+    max_references: usize,
+) -> Result<Option<Vec<SourceReference>>, NatDefinitionElabError> {
+    let mut collector = ReferenceCollector::new(max_references);
+    record::elaborate_record_in_world(
+        syntax,
+        environment,
+        private_names,
+        kernel,
+        crate::records::RecordBudget::default(),
+        scope,
+        Some(&mut collector),
+    )?;
+    Ok(collector.finish())
+}
+
 fn collect_references(
     syntax: &Syntax,
     context: &mut Context,
     max_references: usize,
 ) -> Result<Option<Vec<SourceReference>>, NatDefinitionElabError> {
-    context.references = Some(ReferenceCollector {
-        references: Vec::new(),
-        complete: true,
-        limit: max_references,
-    });
+    context.references = Some(ReferenceCollector::new(max_references));
     definition_in_context(syntax, context)?;
     let collected = context
         .references
         .take()
         .expect("reference collection enabled");
-    Ok(collected.complete.then_some(collected.references))
+    Ok(collected.finish())
 }
 
 impl Context {
@@ -295,7 +361,16 @@ impl Context {
         }
         let name = match term.value.node() {
             ExprNode::Const { name, .. } => name,
-            ExprNode::FVar { .. } => return Ok(()),
+            ExprNode::FVar { id } => {
+                let Some((family, name)) = &collector.family else {
+                    return Ok(());
+                };
+                if id != family {
+                    return Ok(());
+                }
+                let name = name.clone();
+                return self.record_constant_use(identifier, &name);
+            }
             // A qualified field identifier is an application/projection, whose
             // field-only source span must not be guessed from its spelling.
             _ => {
@@ -320,7 +395,8 @@ impl Context {
         let Some(range) = constant_span(syntax) else {
             return Ok(());
         };
-        if let Syntax::Node { args, .. } = syntax
+        if let Syntax::Node { kind, args, .. } = syntax
+            && kind == &parser_kind(&["Term", "paren"])
             && !collector.references.last().is_some_and(|last| {
                 last.name == *name
                     && args.get(1).and_then(constant_span).as_ref() == Some(&last.range)

@@ -48,13 +48,7 @@ impl Context {
             .extension(&crate::congr::journal_name())
             .is_some()
         {
-            for stored in crate::congr::read(&self.txn.env).map_err(|error| {
-                if error == crate::congr::CongrRegistryError::Limit {
-                    failure(SourceInferenceError::ResourceLimit)
-                } else {
-                    failure(SourceInferenceError::Congr(error))
-                }
-            })? {
+            for stored in self.cached_congr_journal()?.iter() {
                 let active = match &stored.namespace {
                     None => true,
                     Some(ns) => {
@@ -76,7 +70,7 @@ impl Context {
                     && self.txn.env.contains(&stored.entry.theorem)
                     && !entries.contains(&stored.entry)
                 {
-                    entries.push(stored.entry);
+                    entries.push(stored.entry.clone());
                 }
             }
         }
@@ -158,6 +152,102 @@ impl Context {
         )
     }
 
+    /// Orient a matched rewrite proof (`Eq` or `Iff`, optionally reversed) into
+    /// a forward `Eq` proof suitable for `CongrArgStrategy::Direct`.
+    pub(super) fn orient_congr_eq_rule(
+        &mut self,
+        rule: Typed,
+        reverse: bool,
+    ) -> Result<Option<Typed>, NatDefinitionElabError> {
+        let eq_rule = self.equivalence_rewrite_rule(rule)?;
+        if !reverse {
+            return Ok(Some(eq_rule));
+        }
+        let rule_type = self.whnf(&eq_rule.type_)?;
+        let Some((u, alpha, from, to)) = equality_target(&rule_type) else {
+            return Ok(None);
+        };
+        let from = self.instantiate(&from)?;
+        let to = self.instantiate(&to)?;
+        let alpha = self.instantiate(&alpha)?;
+        let rule_value = self.instantiate(&eq_rule.value)?;
+        let eq_symm_name = Name::from_components(["Eq", "symm"]);
+        let symm_value = if self.txn.env.contains(&eq_symm_name) {
+            app(
+                Expr::const_(eq_symm_name, vec![u.clone()]),
+                [alpha.clone(), from.clone(), to.clone(), rule_value],
+            )
+        } else {
+            let eq_refl = app(
+                Expr::const_(Name::from_components(["Eq", "refl"]), vec![u.clone()]),
+                [alpha.clone(), from.clone()],
+            );
+            let symm_motive = Expr::lam(
+                Name::from_components(["_x"]),
+                alpha.clone(),
+                Expr::lam(
+                    Name::from_components(["_h"]),
+                    equality::equation(
+                        u.clone(),
+                        alpha.clone(),
+                        from.clone(),
+                        Expr::bvar(0).expect("zero bvar"),
+                    ),
+                    equality::equation(
+                        u.clone(),
+                        alpha.clone(),
+                        Expr::bvar(1).expect("one bvar"),
+                        from.clone(),
+                    ),
+                    BinderInfo::Default,
+                ),
+                BinderInfo::Default,
+            );
+            app(
+                Expr::const_(
+                    Name::from_components(["Eq", "rec"]),
+                    vec![Level::zero(), u.clone()],
+                ),
+                [
+                    alpha.clone(),
+                    from.clone(),
+                    symm_motive,
+                    eq_refl,
+                    to.clone(),
+                    rule_value,
+                ],
+            )
+        };
+        Ok(Some(Typed {
+            value: symm_value,
+            type_: equality::equation(u, alpha, to, from),
+        }))
+    }
+
+    /// Try lifting a single pre-built equality proof `eq_rule` on `occurrence`
+    /// through a registered `@[congr]` theorem or built-in `decide` congruence
+    /// on expression `current`.
+    pub(super) fn simp_congr_theorem_expr_with_eq_rule(
+        &mut self,
+        current: &Expr,
+        occurrence: &Expr,
+        eq_rule: &Typed,
+    ) -> Result<Option<(Typed, Expr)>, NatDefinitionElabError> {
+        if !self.has_any_congr_theorems() || current.has_expr_mvar() || current.has_level_mvar() {
+            return Ok(None);
+        }
+        let strategy = CongrArgStrategy::Direct {
+            occurrence,
+            eq_rule,
+        };
+        match self.simp_congr_theorem_expr(current, &strategy, None)? {
+            Some(found) => Ok(Some(found)),
+            None => Ok(self
+                .simp_congr_theorem_binder(current, &strategy)?
+                .map(|evidence| (evidence, current.clone()))),
+        }
+    }
+
     /// Try one rewrite step on `goal.target` using any registered `@[congr]`
     /// theorem by applying a single pre-built equality proof `eq_rule` (e.g.
     /// `if_pos`/`if_neg`/`dif_pos`/`dif_neg` inside `split`) to `occurrence`.
@@ -210,9 +300,8 @@ impl Context {
     }
 
     /// Fast pre-check before cloning a speculative trial to test `@[congr]`
-    /// theorems on an opened binder body: returns `false` when no custom
-    /// `@[congr]` theorems are active and `target` contains no closed
-    /// `ite`/`dite`/`decide` application that built-in congruence can fire on.
+    /// theorems on an opened binder body: returns `false` when `target` contains
+    /// no closed application matching an active `@[congr]` theorem or `decide`.
     pub(super) fn has_open_congr_candidate(
         &mut self,
         target: &Expr,
@@ -220,19 +309,14 @@ impl Context {
         if !self.has_any_congr_theorems() || target.has_expr_mvar() || target.has_level_mvar() {
             return Ok(false);
         }
-        if !self.source_scope.congr_theorems.is_empty()
-            || self
-                .txn
-                .env
-                .extension(&crate::congr::journal_name())
-                .is_some_and(|ext| !ext.is_empty())
-        {
-            return Ok(true);
-        }
-        let ite_name = Name::from_components(["ite"]);
-        let dite_name = Name::from_components(["dite"]);
+        let entries = self.active_congr_theorems()?;
         let decidable_decide = Name::from_components(["Decidable", "decide"]);
         let plain_decide = Name::from_components(["decide"]);
+        let has_decidable_decide = self.txn.env.contains(&decidable_decide);
+        let has_plain_decide = self.txn.env.contains(&plain_decide);
+        if entries.is_empty() && !has_decidable_decide && !has_plain_decide {
+            return Ok(false);
+        }
         let mut pending = vec![target];
         let mut visited = HashSet::new();
         while let Some(sub) = pending.pop() {
@@ -242,12 +326,19 @@ impl Context {
             }
             if !sub.has_loose_bvars() {
                 let (head, args) = simp_key_spine(sub);
-                if let ExprNode::Const { name, .. } = head.node()
-                    && (((*name == ite_name || *name == dite_name) && args.len() == 5)
-                        || ((*name == decidable_decide || *name == plain_decide)
-                            && args.len() == 2))
-                {
-                    return Ok(true);
+                if let ExprNode::Const { name, .. } = head.node() {
+                    if entries
+                        .iter()
+                        .any(|entry| entry.target_fn == *name && entry.arity == args.len())
+                    {
+                        return Ok(true);
+                    }
+                    if args.len() == 2
+                        && ((has_decidable_decide && *name == decidable_decide)
+                            || (has_plain_decide && *name == plain_decide))
+                    {
+                        return Ok(true);
+                    }
                 }
             }
             for child in self.simp_visited_children(sub).into_iter().rev() {
@@ -401,7 +492,7 @@ impl Context {
         let attempt = (|| -> Result<Option<Typed>, NatDefinitionElabError> {
             let rewritten = match strategy {
                 CongrArgStrategy::Simp { rules, post_index } => {
-                    trial.simp_congr_arg_step(prop_arg, rules, *post_index, no_match)?
+                    trial.simp_congr_prop_chain(prop_arg, rules, *post_index, no_match)?
                 }
                 CongrArgStrategy::Direct {
                     occurrence,
@@ -1538,6 +1629,66 @@ impl Context {
         }
     }
 
+    /// Simplify a `Prop` argument (such as the proposition inside `@decide p inst`)
+    /// to normal form before synthesizing its new `Decidable` instance, chaining steps
+    /// via `Eq.trans.{1} Prop` so intermediate non-decidable forms (e.g.
+    /// `∀ j ≤ 0, P j` -> `∀ j, j = 0 → P j` -> `P 0`) reach a decidable normal form.
+    fn simp_congr_prop_chain(
+        &mut self,
+        prop_arg: &Expr,
+        rules: &[SimpRule<'_>],
+        post_index: Option<&PostRuleIndex>,
+        mut no_match: Option<&mut SimpNoMatchCache>,
+    ) -> Result<Option<(Expr, Expr)>, NatDefinitionElabError> {
+        let Some((mut current, mut proof)) =
+            self.simp_congr_arg_step(prop_arg, rules, post_index, no_match.as_deref_mut())?
+        else {
+            return Ok(None);
+        };
+        let eq_trans_name = Name::from_components(["Eq", "trans"]);
+        if !self.txn.env.contains(&eq_trans_name) {
+            return Ok(Some((current, proof)));
+        }
+        let prop_sort = Expr::sort(Level::zero());
+        let mut history = vec![prop_arg.clone(), current.clone()];
+        for _ in 1..MAX_SIMPLIFICATION_STEPS {
+            self.tick()?;
+            let before = self.rewrite_trial();
+            let Some((next, step_proof)) =
+                self.simp_congr_arg_step(&current, rules, post_index, no_match.as_deref_mut())?
+            else {
+                self.restore_simp_trial(before);
+                break;
+            };
+            let mut seen = false;
+            for previous in &history {
+                self.tick()?;
+                if self.rewrite_same(previous, &next)? {
+                    seen = true;
+                    break;
+                }
+            }
+            if seen {
+                self.restore_simp_trial(before);
+                break;
+            }
+            proof = app(
+                Expr::const_(eq_trans_name.clone(), vec![Level::one()]),
+                [
+                    prop_sort.clone(),
+                    prop_arg.clone(),
+                    current,
+                    next.clone(),
+                    proof,
+                    step_proof,
+                ],
+            );
+            history.push(next.clone());
+            current = next;
+        }
+        Ok(Some((current, proof)))
+    }
+
     fn simp_congr_arg_step(
         &mut self,
         arg: &Expr,
@@ -1634,6 +1785,48 @@ impl Context {
                 }
                 NodeFirstExpr::NoClosedMatch => {
                     self.restore_simp_trial(before);
+                    if self
+                        .simp_visited_target_index(arg)?
+                        .is_none_or(|ti| ti.has_binder)
+                    {
+                        let binder_before = self.rewrite_trial();
+                        match self.simp_post_node_first_binder(
+                            arg,
+                            rules,
+                            rules,
+                            index,
+                            index.permute,
+                        )? {
+                            NodeFirstExpr::Matched(evidence, occurrence, reverse, _) => {
+                                let evidence = self.equivalence_rewrite_rule(evidence)?;
+                                match self.simp_occurrence_equality(
+                                    arg,
+                                    &occurrence,
+                                    evidence,
+                                    reverse,
+                                ) {
+                                    Ok((next, eq)) if !self.rewrite_same(arg, &next)? => {
+                                        return Ok(Some((next, eq.value)));
+                                    }
+                                    Ok(_)
+                                    | Err(NatDefinitionElabError::Inference(
+                                        SourceInferenceError::Tactic(
+                                            TacticError::RewriteNoMatch
+                                            | TacticError::ApplyMismatch,
+                                        ),
+                                    )) => self.restore_simp_trial(binder_before),
+                                    Err(error) => return Err(error),
+                                }
+                            }
+                            NodeFirstExpr::NoClosedMatch => {
+                                self.restore_simp_trial(binder_before);
+                            }
+                            NodeFirstExpr::FallbackFull => {
+                                self.restore_simp_trial(binder_before);
+                                run_fallback = true;
+                            }
+                        }
+                    }
                 }
                 NodeFirstExpr::FallbackFull => {
                     self.restore_simp_trial(before);
@@ -1677,6 +1870,56 @@ impl Context {
                 }
                 self.restore_simp_trial(before);
             }
+        }
+        // 4. Try post-order simprocs (`SimpRule::Simprocs`) and `+decide` (`SimpRule::Decide`)
+        //    inside `@[congr]` / `decide` arguments (e.g. `Int.reduceLT` on `1 < 0` inside
+        //    `decide (0 - 0 < -(2 ^ (0 - 1))) = false`).
+        let proc_indices: Vec<usize> = match post_index {
+            Some(index) => index.procedure_rules.clone(),
+            None => (0..rules.len())
+                .filter(|&i| matches!(rules[i], SimpRule::Simprocs(_)))
+                .collect(),
+        };
+        for idx in proc_indices {
+            let SimpRule::Simprocs(set) = rules[idx] else {
+                continue;
+            };
+            let before = self.rewrite_trial();
+            if let Some((evidence, occurrence)) = self.simp_procedure_evidence(arg, set)? {
+                let evidence = self.equivalence_rewrite_rule(evidence)?;
+                match self.simp_occurrence_equality(arg, &occurrence, evidence, false) {
+                    Ok((next, eq)) if !self.rewrite_same(arg, &next)? => {
+                        return Ok(Some((next, eq.value)));
+                    }
+                    Ok(_)
+                    | Err(NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
+                        TacticError::RewriteNoMatch | TacticError::ApplyMismatch,
+                    ))) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            self.restore_simp_trial(before);
+        }
+        let has_decide = match post_index {
+            Some(index) => index.has_decide,
+            None => rules.iter().any(|rule| matches!(rule, SimpRule::Decide)),
+        };
+        if has_decide {
+            let before = self.rewrite_trial();
+            if let Some((evidence, occurrence)) = self.simp_decide_evidence(arg)? {
+                let evidence = self.equivalence_rewrite_rule(evidence)?;
+                match self.simp_occurrence_equality(arg, &occurrence, evidence, false) {
+                    Ok((next, eq)) if !self.rewrite_same(arg, &next)? => {
+                        return Ok(Some((next, eq.value)));
+                    }
+                    Ok(_)
+                    | Err(NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
+                        TacticError::RewriteNoMatch | TacticError::ApplyMismatch,
+                    ))) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            self.restore_simp_trial(before);
         }
         Ok(None)
     }

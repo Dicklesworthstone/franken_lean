@@ -103,11 +103,30 @@ pub(crate) struct ParserRun {
     pub steps: usize,
 }
 
-fn call(name: &str, args: Vec<CombinatorAst>) -> CombinatorAst {
-    CombinatorAst::Call {
-        func: Name::from_components(name.split('.')),
-        args,
-    }
+// Each expansion shares one immutable Lean.Parser name. Require a literal so
+// neither an alias nor a descriptor's runtime arguments can enter the cache.
+macro_rules! parser_call {
+    ($helper:literal, $args:expr $(,)?) => {{
+        static FUNC: OnceLock<Name> = OnceLock::new();
+        let operands = $args;
+        let func = FUNC.get_or_init(|| Name::from_components(["Lean", "Parser", $helper]));
+        CombinatorAst::Call {
+            func: func.clone(),
+            args: operands,
+        }
+    }};
+}
+
+fn node_ast(kind: Name, body: CombinatorAst) -> CombinatorAst {
+    parser_call!("node", vec![CombinatorAst::LitName(kind), body])
+}
+
+// Preserve the descriptor's arity until the alias consumes its children.
+// Cloning them at each nested andthen/orelse would copy an entire subtree.
+enum AliasArgs {
+    Nullary,
+    Unary(CombinatorAst),
+    Binary(CombinatorAst, CombinatorAst),
 }
 
 /// Resolve only the registered alias names supplied by the checked-in census.
@@ -115,37 +134,28 @@ fn call(name: &str, args: Vec<CombinatorAst>) -> CombinatorAst {
 #[inline(never)]
 fn alias_ast(
     alias: &Name,
-    mut args: Vec<CombinatorAst>,
+    args: AliasArgs,
     aliases: &BTreeMap<String, Name>,
 ) -> Result<CombinatorAst, CompileError> {
     let name = alias.to_display_string();
     let decl = aliases
         .get(&name)
         .ok_or_else(|| CompileError::UnresolvedDecl(name.clone()))?;
-    match (name.as_str(), args.as_slice()) {
-        ("bracketedBinder", []) => args.push(CombinatorAst::LitBool(false)),
-        ("patternIgnore", [body]) => {
-            return Ok(call(
-                "Lean.Parser.node",
-                vec![
-                    CombinatorAst::LitName(Name::from_components(["patternIgnore"])),
-                    body.clone(),
-                ],
-            ));
+    let args = match (name.as_str(), args) {
+        ("bracketedBinder", AliasArgs::Nullary) => vec![CombinatorAst::LitBool(false)],
+        ("patternIgnore", AliasArgs::Unary(body)) => {
+            return Ok(node_ast(Name::from_components(["patternIgnore"]), body));
         }
-        ("andthen", [left, right]) => {
-            return Ok(CombinatorAst::Seq(
-                Box::new(left.clone()),
-                Box::new(right.clone()),
-            ));
+        ("andthen", AliasArgs::Binary(left, right)) => {
+            return Ok(CombinatorAst::Seq(Box::new(left), Box::new(right)));
         }
-        ("orelse", [left, right]) => {
-            return Ok(CombinatorAst::OrElse(
-                Box::new(left.clone()),
-                Box::new(right.clone()),
-            ));
+        ("orelse", AliasArgs::Binary(left, right)) => {
+            return Ok(CombinatorAst::OrElse(Box::new(left), Box::new(right)));
         }
-        ("colEq" | "colGe" | "colGt" | "lineEq" | "ws" | "noWs" | "linebreak", []) => {
+        (
+            "colEq" | "colGe" | "colGt" | "lineEq" | "ws" | "noWs" | "linebreak",
+            AliasArgs::Nullary,
+        ) => {
             // The aliases in Lean/Parser.lean instantiate the default message.
             let message = match name.as_str() {
                 "ws" => "space before",
@@ -156,19 +166,19 @@ fn alias_ast(
                 "colGt" => "checkColGt",
                 _ => "checkLineEq",
             };
-            args.push(CombinatorAst::LitStr(message.to_owned()));
+            vec![CombinatorAst::LitStr(message.to_owned())]
         }
-        ("notFollowedBy", [_]) => args.push(CombinatorAst::LitStr("element".to_owned())),
-        _ => {}
-    }
-    if args.is_empty() {
-        Ok(CombinatorAst::Const(decl.clone()))
-    } else {
-        Ok(CombinatorAst::Call {
-            func: decl.clone(),
-            args,
-        })
-    }
+        ("notFollowedBy", AliasArgs::Unary(body)) => {
+            vec![body, CombinatorAst::LitStr("element".to_owned())]
+        }
+        (_, AliasArgs::Nullary) => return Ok(CombinatorAst::Const(decl.clone())),
+        (_, AliasArgs::Unary(body)) => vec![body],
+        (_, AliasArgs::Binary(left, right)) => vec![left, right],
+    };
+    Ok(CombinatorAst::Call {
+        func: decl.clone(),
+        args,
+    })
 }
 
 fn descr_ast(
@@ -184,31 +194,30 @@ fn descr_ast(
     let nat = |n: u32| CombinatorAst::LitNat(u64::from(n));
     let text = |s: &String| CombinatorAst::LitStr(s.clone());
     Ok(match descr {
-        Descr::Const(n) => alias_ast(n, Vec::new(), aliases)?,
-        Descr::Unary(n, p) => alias_ast(n, vec![child(p)?], aliases)?,
-        Descr::Binary(n, p, q) => alias_ast(n, vec![child(p)?, child(q)?], aliases)?,
-        Descr::Node { kind, prec, body } => call(
-            "Lean.Parser.leadingNode",
-            vec![name(kind), nat(*prec), child(body)?],
-        ),
+        Descr::Const(n) => alias_ast(n, AliasArgs::Nullary, aliases)?,
+        Descr::Unary(n, p) => alias_ast(n, AliasArgs::Unary(child(p)?), aliases)?,
+        Descr::Binary(n, p, q) => alias_ast(n, AliasArgs::Binary(child(p)?, child(q)?), aliases)?,
+        Descr::Node { kind, prec, body } => {
+            parser_call!("leadingNode", vec![name(kind), nat(*prec), child(body)?])
+        }
         Descr::TrailingNode {
             kind,
             prec,
             lhs_prec,
             body,
-        } => call(
-            "Lean.Parser.trailingNode",
+        } => parser_call!(
+            "trailingNode",
             vec![name(kind), nat(*prec), nat(*lhs_prec), child(body)?],
         ),
-        Descr::NodeWithAntiquot(label, kind, body) => call(
-            "Lean.Parser.withCache",
+        Descr::NodeWithAntiquot(label, kind, body) => parser_call!(
+            "withCache",
             vec![
                 name(kind),
-                call(
-                    "Lean.Parser.withAntiquot",
+                parser_call!(
+                    "withAntiquot",
                     vec![
-                        call(
-                            "Lean.Parser.mkAntiquot",
+                        parser_call!(
+                            "mkAntiquot",
                             vec![
                                 text(label),
                                 name(kind),
@@ -216,21 +225,21 @@ fn descr_ast(
                                 CombinatorAst::LitBool(false),
                             ],
                         ),
-                        call("Lean.Parser.node", vec![name(kind), child(body)?]),
+                        node_ast(kind.clone(), child(body)?),
                     ],
                 ),
             ],
         ),
-        Descr::Symbol(s) => call("Lean.Parser.symbol", vec![text(s)]),
-        Descr::NonReservedSymbol(s, include) => call(
-            "Lean.Parser.nonReservedSymbol",
+        Descr::Symbol(s) => parser_call!("symbol", vec![text(s)]),
+        Descr::NonReservedSymbol(s, include) => parser_call!(
+            "nonReservedSymbol",
             vec![text(s), CombinatorAst::LitBool(*include)],
         ),
-        Descr::UnicodeSymbol(s, ascii, preserve) => call(
-            "Lean.Parser.unicodeSymbol",
+        Descr::UnicodeSymbol(s, ascii, preserve) => parser_call!(
+            "unicodeSymbol",
             vec![text(s), text(ascii), CombinatorAst::LitBool(*preserve)],
         ),
-        Descr::Cat(cat, prec) => call("Lean.Parser.categoryParser", vec![name(cat), nat(*prec)]),
+        Descr::Cat(cat, prec) => parser_call!("categoryParser", vec![name(cat), nat(*prec)]),
         Descr::Parser(n) => CombinatorAst::Const(n.clone()),
         Descr::SepBy {
             item,
@@ -238,19 +247,19 @@ fn descr_ast(
             parser,
             trailing,
             at_least_one,
-        } => call(
-            if *at_least_one {
-                "Lean.Parser.sepBy1"
-            } else {
-                "Lean.Parser.sepBy"
-            },
-            vec![
+        } => {
+            let args = vec![
                 child(item)?,
                 text(separator),
                 child(parser)?,
                 CombinatorAst::LitBool(*trailing),
-            ],
-        ),
+            ];
+            if *at_least_one {
+                parser_call!("sepBy1", args)
+            } else {
+                parser_call!("sepBy", args)
+            }
+        }
     })
 }
 
@@ -285,8 +294,8 @@ impl BuiltinInterpreter {
         let owner = Name::from_components(["active", "descriptor"]);
         let ast = descr_ast(description, aliases, 0)?;
         let value = eval_ast(
-            reference_builtin_parser_table(),
-            &self.def_index,
+            reference_calls(),
+            &mut EvalDefinitions::new(&self.def_index),
             &owner,
             &ast,
             &mut Vec::new(),
@@ -300,10 +309,10 @@ impl BuiltinInterpreter {
         alias: &Name,
         aliases: &BTreeMap<String, Name>,
     ) -> Result<Arc<ParserOp>, CompileError> {
-        let ast = alias_ast(alias, Vec::new(), aliases)?;
+        let ast = alias_ast(alias, AliasArgs::Nullary, aliases)?;
         let value = eval_ast(
-            reference_builtin_parser_table(),
-            &self.def_index,
+            reference_calls(),
+            &mut EvalDefinitions::new(&self.def_index),
             alias,
             &ast,
             &mut Vec::new(),
@@ -363,6 +372,9 @@ impl BuiltinInterpreter {
         let mut needs_first_tokens = Vec::new();
         let mut newly_compiled_census: Vec<(usize, usize)> = Vec::new();
         {
+            // One finalized definition index for the whole batch, including
+            // forward references. Never retain a file's syntax in this map.
+            let mut nodes = CensusNodes::new();
             let guard = use_census_cache.then(|| {
                 census_compiled_cache()
                     .lock()
@@ -377,8 +389,11 @@ impl BuiltinInterpreter {
                 }
                 let ast = descr_ast(&declaration.descr, aliases, 0)?;
                 let value = eval_ast(
-                    reference_builtin_parser_table(),
-                    &out.def_index,
+                    reference_calls(),
+                    &mut EvalDefinitions {
+                        indices: &out.def_index,
+                        census_nodes: is_census.then_some(&mut nodes),
+                    },
                     &declaration.decl,
                     &ast,
                     &mut Vec::new(),
@@ -518,8 +533,8 @@ impl BuiltinInterpreter {
         let owner = Name::from_components(["active", "descriptor"]);
         let compiled = descr_ast(description, aliases, 0).and_then(|ast| {
             eval_ast(
-                reference_builtin_parser_table(),
-                &self.def_index,
+                reference_calls(),
+                &mut EvalDefinitions::new(&self.def_index),
                 &owner,
                 &ast,
                 &mut Vec::new(),
@@ -615,5 +630,136 @@ impl BuiltinInterpreter {
             next: state.pos,
             steps: state.steps,
         }
+    }
+}
+
+#[test]
+fn census_node_reuse_matches_uncached_compilation() {
+    interpreter_worker()
+        .spawn(|| {
+            let census = crate::extensions::extension_census();
+            let indices = &reference_builtin_interpreter().def_index;
+            let mut nodes = CensusNodes::new();
+            for declaration in census.decls() {
+                let ast = descr_ast(&declaration.descr, &census.alias_declarations, 0)
+                    .expect("lower embedded description");
+                let owner = &declaration.decl;
+                let compile = |census_nodes| {
+                    eval_ast(
+                        reference_calls(),
+                        &mut EvalDefinitions {
+                            indices,
+                            census_nodes,
+                        },
+                        owner,
+                        &ast,
+                        &mut Vec::new(),
+                        0,
+                    )
+                    .and_then(|v| expect_parser(owner, v))
+                };
+                assert_eq!(
+                    compile(Some(&mut nodes)),
+                    compile(None),
+                    "compiled operations for {owner:?}"
+                );
+            }
+            assert!(!nodes.is_empty());
+        })
+        .expect("spawn census comparison")
+        .join()
+        .expect("compare compiled census operations");
+}
+
+#[test]
+fn census_node_reuse_checks_body_and_depth_before_sharing() {
+    let indices = &reference_builtin_interpreter().def_index;
+    let mut nodes = CensusNodes::new();
+    let mut compile = |owner: &Name, body: Descr, depth| {
+        let descr = Descr::NodeWithAntiquot(
+            "item".to_owned(),
+            Name::from_components(["item"]),
+            Box::new(body),
+        );
+        let ast = descr_ast(&descr, &BTreeMap::new(), 0)?;
+        let mut defs = EvalDefinitions {
+            indices,
+            census_nodes: Some(&mut nodes),
+        };
+        let value = eval_ast(
+            reference_calls(),
+            &mut defs,
+            owner,
+            &ast,
+            &mut Vec::new(),
+            depth,
+        )?;
+        expect_parser(owner, value)
+    };
+    let a = Name::from_components(["A"]);
+    let b = Name::from_components(["B"]);
+    let body = || Descr::Symbol("first".to_owned());
+    let first = compile(&a, body(), 0).expect("first node");
+    let repeated = compile(&b, body(), 0).expect("same closed subtree");
+    assert!(Arc::ptr_eq(&first, &repeated));
+    assert_eq!(
+        compile(&b, body(), 128),
+        Err(CompileError::DepthExceeded("B".to_owned()))
+    );
+    let changed = compile(&b, Descr::Symbol("second".to_owned()), 0).expect("changed body");
+    assert_ne!(first, changed);
+    for owner in [&a, &b] {
+        let missing = Descr::Parser(Name::from_components(["missing"]));
+        assert_eq!(
+            compile(owner, missing, 0),
+            Err(CompileError::UnresolvedDecl(format!(
+                "missing (referenced by {})",
+                owner.to_display_string()
+            )))
+        );
+    }
+}
+
+#[test]
+fn descriptor_calls_share_only_the_fixed_helper_names() {
+    use CombinatorAst::{Call, LitBool, LitStr};
+
+    fn helper_leaf(ast: &CombinatorAst) -> &str {
+        if let Call { func, .. } = ast
+            && let LeafView::Str(s) = func.leaf_view()
+        {
+            s
+        } else {
+            panic!("expected a named helper call")
+        }
+    }
+
+    let symbol = |s: &str| Call {
+        func: Name::from_components(["Lean", "Parser", "symbol"]),
+        args: vec![LitStr(s.to_owned())],
+    };
+    for (constructor, helper, item) in [
+        ("sepBy", "Lean.Parser.sepBy", "a"),
+        ("sepBy1", "Lean.Parser.sepBy1", "β"),
+    ] {
+        let descr = Descr::parse(&format!(
+            r#"({constructor} (symbol "{item}") "," (symbol ", ") true)"#
+        ))
+        .expect("valid separator descriptor");
+        let Call { func, args } = descr_ast(&descr, &BTreeMap::new(), 0).expect("lower separator")
+        else {
+            panic!("expected a separator call")
+        };
+        assert_eq!(func, Name::from_components(helper.split('.')));
+        assert_eq!(
+            args,
+            [
+                symbol(item),
+                LitStr(",".to_owned()),
+                symbol(", "),
+                LitBool(true),
+            ]
+        );
+        assert!(std::ptr::eq(helper_leaf(&args[0]), helper_leaf(&args[2])));
     }
 }

@@ -70,6 +70,32 @@ fn parse(
 }
 
 #[test]
+fn compiling_without_the_init_prefix_preserves_commands_errors_and_steps() {
+    let active = grammar().grammar();
+    let builtin = crate::builtin_interpreter::reference_builtin_interpreter();
+    let normal = active.generated_interpreter(builtin).unwrap();
+    // Only the singleton is eligible for prefix reuse. A distinct copy
+    // forces compilation of every declaration, including the imported one.
+    let full = active.generated_interpreter(&builtin.clone()).unwrap();
+    assert!(!Rc::ptr_eq(&normal, &full));
+    for (source, valid) in [
+        ("declare% [def α : Nat := 42]\r\n", true),
+        ("declare% [def broken : Nat :=]", false),
+    ] {
+        let original = SourceText::from_utf8(source.as_bytes()).unwrap();
+        let view = SourceView::of(&original);
+        let steps = generated::remaining_steps();
+        let expected = normal.parse_single_command(&view, active.docs, steps);
+        assert_eq!(expected.is_ok(), valid, "{source}");
+        assert_eq!(
+            full.parse_single_command(&view, active.docs, steps),
+            expected,
+            "{source}"
+        );
+    }
+}
+
+#[test]
 fn nested_command_operands_preserve_full_trivia_and_unicode_crlf_positions() {
     let file = grammar();
     let source = concat!(

@@ -653,10 +653,10 @@ impl Context {
                 // toBinderViews invents identifiers before elabFunBinderViews
                 // elaborates each domain. An omitted domain is a synthetic
                 // hole at the pin, even when we infer it directly from a Pi.
-                let group = &state.binders[state.cursor];
-                for name in &group.names {
+                let group = &mut state.binders[state.cursor];
+                for name in &mut group.names {
                     if name.is_anonymous() {
-                        header.fresh()?;
+                        header.anonymous_binder(name, state.lambda, group.style)?;
                     }
                     if group.annotation.is_none() {
                         header.fresh()?;

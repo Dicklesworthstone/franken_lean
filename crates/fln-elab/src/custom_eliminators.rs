@@ -223,7 +223,7 @@ fn header_whnf(
                                 definition,
                                 || spend(remaining),
                             )?
-                            && crate::instances::InstanceRegistry::read(env)
+                            && crate::instances::InstanceRegistry::read_arc(env)
                                 .map_err(codec)?
                                 .is_class(&projection.structure)
                         {

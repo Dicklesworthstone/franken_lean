@@ -97,9 +97,6 @@ pub enum NatDefinitionExpectation {
     EndOfCommand,
     /// An attribute, or an attribute's argument, this grammar does not read (inside `@[…]`).
     Attribute,
-    /// A declaration's doc comment that links into the reference manual (`lean-manual://`):
-    /// the pin validates those links (`validateDocComment`) and this grammar does not.
-    DocCommentWithoutManualLinks,
     /// A well-formed non-empty `mutual ... end` block boundary.
     MutualBlockEnd,
     /// A supported `mutual` member kind (`inductive`, `def`, `abbrev`, `theorem`, `partial def`,
@@ -134,6 +131,12 @@ pub enum NatDefinitionParseError {
         at: BytePos,
         reason: command_scope::imports::ModuleHeaderError,
     },
+    /// A declaration's doc comment has a reference-manual link (`lean-manual://`) that the pin's
+    /// `validateDocComment` reports; the position is the link's.
+    DocCommentLink {
+        at: BytePos,
+        message: String,
+    },
     /// A registered builtin parser alias rejected its operand or exhausted its
     /// bounded native execution. This cannot be retried as a cheaper grammar.
     GeneratedParser {
@@ -165,6 +168,7 @@ impl std::fmt::Display for NatDefinitionParseError {
                 "source is outside the bounded source grammar at {at}; expected {expected:?}"
             ),
             Self::ModuleHeader { at, reason } => write!(formatter, "{reason} at {at}"),
+            Self::DocCommentLink { at, message } => write!(formatter, "{message} at {at}"),
             Self::GeneratedParser { at, error } => write!(formatter, "{error} at {at}"),
             Self::Build(error) => write!(formatter, "syntax construction failed: {error:?}"),
         }
@@ -203,6 +207,10 @@ impl NatDefinitionParseError {
             Self::ModuleHeader { at, reason } => Self::ModuleHeader {
                 at: shifted(at),
                 reason,
+            },
+            Self::DocCommentLink { at, message } => Self::DocCommentLink {
+                at: shifted(at),
+                message,
             },
             Self::GeneratedParser { at, error } => Self::GeneratedParser {
                 at: shifted(at),
@@ -243,6 +251,10 @@ impl NatDefinitionParseError {
                 at: mapped(at),
                 reason,
             },
+            Self::DocCommentLink { at, message } => Self::DocCommentLink {
+                at: mapped(at),
+                message,
+            },
             Self::GeneratedParser { at, error } => Self::GeneratedParser {
                 at: mapped(at),
                 error: error.map_end_at(mapped_end),
@@ -266,6 +278,7 @@ impl NatDefinitionParseError {
             Self::Lexical { diagnostics } => diagnostics.first().map(|diagnostic| diagnostic.at),
             Self::OutsideSeedGrammar { at, .. }
             | Self::ModuleHeader { at, .. }
+            | Self::DocCommentLink { at, .. }
             | Self::GeneratedParser { at, .. } => Some(*at),
             Self::Build(_) => None,
         }
@@ -1069,6 +1082,27 @@ impl ParsedSourceCommand {
         Some(self)
     }
 
+    /// A program may also consume a macro-generated `#check` as a read-only
+    /// query. Its term belongs to the expansion, so its offsets cannot be
+    /// used to slice the invocation. Declaration-only callers use
+    /// [`Self::with_expanded_command_declaration`] instead.
+    pub fn with_expanded_program_command(mut self, syntax: Syntax) -> Option<Self> {
+        if self.kind == SourceCommandKind::Definition
+            && let Syntax::Node { kind, args, .. } = &syntax
+            && *kind == parser_kind(&["Command", "check"])
+            && let [Syntax::Atom { val, .. }, term] = args.as_slice()
+            && val == "#check"
+            && !matches!(term, Syntax::Missing)
+        {
+            self.kind = SourceCommandKind::Check;
+            self.query_term = None;
+            self.query_identifier = matches!(term, Syntax::Ident { .. });
+            self.syntax = syntax;
+            return Some(self);
+        }
+        self.with_expanded_command_declaration(syntax)
+    }
+
     /// Retain a supported mutual group's original source metadata while
     /// expanding its members. Both trees must remain canonical mutual groups;
     /// declarations, examples and queries cannot acquire group authority.
@@ -1126,16 +1160,27 @@ impl ParsedSourceCommand {
     /// [`ParsedDefinition::expanded`]; its query term's text stays the source's.
     /// An active native command macro transfers a canonical declaration,
     /// example or supported mutual group to its ordinary checked command path.
-    pub fn expanded(mut self) -> Result<ParsedSourceCommand, NatDefinitionParseError> {
+    pub fn expanded(self) -> Result<ParsedSourceCommand, NatDefinitionParseError> {
+        self.expand_with(Self::with_expanded_command_declaration)
+    }
+
+    /// Expand as in [`Self::expanded`], allowing a registered command macro
+    /// to produce a `#check` for the program's ordinary query checker.
+    pub fn expanded_for_program(self) -> Result<Self, NatDefinitionParseError> {
+        self.expand_with(Self::with_expanded_program_command)
+    }
+
+    fn expand_with(
+        mut self,
+        convert: fn(Self, Syntax) -> Option<Self>,
+    ) -> Result<Self, NatDefinitionParseError> {
         let command_macro = self.kind == SourceCommandKind::Definition
             && extensions::is_active_command_macro(&self.syntax);
         if let Some(syntax) =
             extensions::expand_active(&self.syntax).map_err(|_| expansion_refusal())?
         {
             if command_macro {
-                return self
-                    .with_expanded_command_declaration(syntax)
-                    .ok_or_else(expansion_refusal);
+                return convert(self, syntax).ok_or_else(expansion_refusal);
             }
             self.syntax = syntax;
         }
@@ -1736,6 +1781,8 @@ fn find_let_separator(
         if delimiters.is_empty()
             && (term_locals::word(tokens, index, "let")
                 || term_locals::word(tokens, index, "have")
+                || term_locals::word(tokens, index, "let_fun")
+                || term_locals::word(tokens, index, "let_λ")
                 || term_locals::word(tokens, index, "letI")
                 || term_locals::word(tokens, index, "haveI")
                 || term_locals::word(tokens, index, "suffices")
@@ -1815,7 +1862,7 @@ fn type_end(tokens: &[LexedToken], from: usize, delimiter: &str) -> usize {
     for (index, token) in tokens.iter().enumerate().skip(from) {
         if delimiter == ":="
             && delimiters.is_empty()
-            && ["let", "have", "letI", "haveI"]
+            && ["let", "have", "letI", "haveI", "let_fun", "let_λ"]
                 .iter()
                 .any(|word| term_locals::word(tokens, index, word))
         {
@@ -4483,6 +4530,8 @@ fn bounded_term_prefix(
         term_locals::Prefix::set_option(leaves, view, tokens, index, cursor, end)?
     } else if term_locals::word(tokens, index, "let")
         || term_locals::word(tokens, index, "have")
+        || term_locals::word(tokens, index, "let_fun")
+        || term_locals::word(tokens, index, "let_λ")
         || term_locals::word(tokens, index, "letI")
         || term_locals::word(tokens, index, "haveI")
         || term_locals::word(tokens, index, "show")
@@ -5245,10 +5294,31 @@ pub fn parse_definition(source: &[u8]) -> Result<ParsedDefinition, DefinitionPar
 /// (`BuiltinInterpreter`), preserving lossless `SourceInfo`, world-gating, and `FL-INV-07`
 /// error contracts.
 pub fn parse_source_command(source: &[u8]) -> Result<ParsedSourceCommand, DefinitionParseError> {
+    parse_source_command_in(source, None)
+}
+
+impl extensions::FileGrammar {
+    /// Parse with this file's current parser declarations and lexical name
+    /// resolution. The generated parser table alone cannot resolve a dynamic
+    /// quotation of a syntax abbreviation in a namespace.
+    pub fn parse_source_command(
+        &self,
+        source: &[u8],
+    ) -> Result<ParsedSourceCommand, DefinitionParseError> {
+        extensions::with_grammar(&self.grammar(), || {
+            parse_source_command_in(source, Some(self))
+        })
+    }
+}
+
+fn parse_source_command_in(
+    source: &[u8],
+    file: Option<&extensions::FileGrammar>,
+) -> Result<ParsedSourceCommand, DefinitionParseError> {
     extensions::with_parse_errors(|| {
         let original = SourceText::from_utf8(source).map_err(NatDefinitionParseError::Source)?;
         let view = SourceView::of(&original);
-        let (syntax, epilogue) = extensions::parse_active_command(&view)?;
+        let (syntax, epilogue) = extensions::parse_command_in(&view, file)?;
         Ok(ParsedSourceCommand::from_command_syntax(
             view, syntax, epilogue,
         ))
@@ -6972,6 +7042,25 @@ mod nat_definition_tests {
         );
         for (_, command) in commands {
             parse_nat_definition(command).expect("each partition is one accepted command");
+        }
+    }
+
+    #[test]
+    fn legacy_have_spellings_share_a_kind_and_omit_the_config_node() {
+        for keyword in ["let_fun", "let_λ"] {
+            let source = format!("#check {keyword} x : Nat := 1; x");
+            let parsed = parse_source_command(source.as_bytes()).unwrap();
+            assert_eq!(
+                parsed.reconstruct_normalized().as_deref(),
+                Some(source.as_bytes())
+            );
+            let Some(Syntax::Node { kind, args, .. }) = parsed.query_term_syntax() else {
+                panic!("expected a local declaration");
+            };
+            assert_eq!(kind, &parser_kind(&["Term", "let_fun"]));
+            assert!(matches!(args.as_slice(),
+                [Syntax::Atom { val, .. }, decl, Syntax::Atom { val: semi, .. }, Syntax::Ident { .. }]
+                    if val == keyword && semi == ";" && decl.kind() == Some(&parser_kind(&["Term","letDecl"]))));
         }
     }
 

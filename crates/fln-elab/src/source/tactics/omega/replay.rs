@@ -400,6 +400,7 @@ impl Context {
     pub(super) fn omega_contradiction(
         &mut self,
         facts: Vec<(Expr, Expr)>,
+        nat_sub_le: &std::collections::HashMap<Expr, Expr>,
     ) -> Result<Expr, NatDefinitionElabError> {
         let provider = self
             .source_scope
@@ -426,7 +427,7 @@ impl Context {
             }
         }
         let mut limits = OmegaLimits::default();
-        let normalization = Normalization::collect(self, facts, limits)?;
+        let normalization = Normalization::collect(self, facts, nat_sub_le, limits)?;
         let inputs = normalization.inputs();
         if self.txn.budget.max_heartbeats != 0 {
             limits.max_steps = limits.max_steps.min(

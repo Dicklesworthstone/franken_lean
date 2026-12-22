@@ -241,14 +241,14 @@ impl Context {
         if *name != Name::from_components(["main"]) || valid_main_type(type_) {
             return Ok(false);
         }
-        if self.codegen_type_former(type_)? {
-            return Ok(false);
-        }
         if let Some(sort) = self.known_type(type_)? {
             let sort = self.whnf(&sort)?;
             if matches!(sort.node(), ExprNode::Sort { level } if level.normalize().is_zero()) {
                 return Ok(false);
             }
+        }
+        if self.codegen_type_former(type_)? {
+            return Ok(false);
         }
         if self.source_scope.noncomputable_section {
             return Ok(true);
@@ -307,14 +307,14 @@ impl Context {
         // Proof declarations and type formers have no runtime body. This is
         // also necessary for brecOn.go: its PProd result is data even with a
         // Prop-valued motive, but a projection used solely as a proof erases.
-        if self.codegen_type_former(&term.type_)? {
-            return Ok(());
-        }
         if let Some(sort) = self.known_type(&term.type_)? {
             let sort = self.whnf(&sort)?;
             if matches!(sort.node(), ExprNode::Sort { level } if level.normalize().is_zero()) {
                 return Ok(());
             }
+        }
+        if self.codegen_type_former(&term.type_)? {
+            return Ok(());
         }
         let saved = self.txn.lctx.clone();
         let result = self.check_compiled_value(&term.value, &named, &mut dependencies);
@@ -328,18 +328,20 @@ impl Context {
     /// their executable subexpressions. Unknown types are not evidence of
     /// erasure: retain the conservative recursor walk in that case. Inferred
     /// universe expressions such as imax(0, 0) must normalize before testing Prop.
+    /// Check `Prop` before `codegen_type_former` so proof types such as
+    /// `Bool.Reflects c (decide ...)` erase immediately without unfolding their
+    /// predicate or decision procedure via `whnf`.
     fn codegen_erased(&mut self, value: &Expr) -> Result<bool, NatDefinitionElabError> {
         let Some(type_) = self.known_type(value)? else {
             return Ok(false);
         };
-        if self.codegen_type_former(&type_)? {
-            return Ok(true);
+        if let Some(sort) = self.known_type(&type_)? {
+            let sort = self.whnf(&sort)?;
+            if matches!(sort.node(), ExprNode::Sort { level } if level.normalize().is_zero()) {
+                return Ok(true);
+            }
         }
-        let Some(sort) = self.known_type(&type_)? else {
-            return Ok(false);
-        };
-        let sort = self.whnf(&sort)?;
-        Ok(matches!(sort.node(), ExprNode::Sort { level } if level.normalize().is_zero()))
+        self.codegen_type_former(&type_)
     }
 
     fn check_compiled_value(

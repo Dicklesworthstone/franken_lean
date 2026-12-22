@@ -258,6 +258,454 @@ impl Context {
         }
     }
 
+    /// Fast, sound check for whether an indexed inductive hypothesis
+    /// `selected : I p_1 ... p_k e_1 ... e_m` definitely has at least one
+    /// constructor `C` that survives index refinement (`refine_index_branch`)
+    /// with zero empty/indexed fields — guaranteeing `search_empty_indexed_goal`
+    /// returns `Ok(false)` without constructing `I.casesOn` or generalizing
+    /// compound indices (e.g. `Int.NonNeg (0 - (a + 1))` or `Nat.le (k + 1) (Int.lcm ...)`).
+    fn indexed_family_has_uneliminable_constructor(
+        &mut self,
+        family: &InductiveVal,
+        levels: &[Level],
+        parameters: &[Expr],
+        indices: &[Expr],
+    ) -> Result<bool, NatDefinitionElabError> {
+        if family.ctors.is_empty() || indices.is_empty() {
+            return Ok(false);
+        }
+        // Fast path for `Nat.le a b`: `Nat.le.step` peels `Nat.succ` from `b`,
+        // and `Nat.le.refl` checks `a = b'` with zero fields.
+        // 1. If `b` reduces via `Nat.succ` peeling (within `searchFuel`) to a
+        //    bare non-let `FVar(id)` that does not occur in `a`, then `a = id`
+        //    survives with zero fields (or `searchFuel` runs out first).
+        // 2. If `a` and `b` both reduce to concrete `Nat` numerals with `a <= b`,
+        //    `Nat.le a b` is inhabited and can never be refuted.
+        if family.base.name == Name::from_components(["Nat", "le"])
+            && parameters.len() == 1
+            && indices.len() == 1
+        {
+            let mut cur = self.whnf(&indices[0])?;
+            let mut succ_count: u64 = 0;
+            for _ in 0..=16 {
+                self.tick()?;
+                if let ExprNode::FVar { id } = cur.node()
+                    && self
+                        .txn
+                        .lctx
+                        .find(id)
+                        .is_some_and(|local| local.value.is_none())
+                {
+                    if !self
+                        .elimination_reads_transitive(&parameters[0])?
+                        .contains(id)
+                    {
+                        return Ok(true);
+                    }
+                    break;
+                }
+                let (head, args) = operators::spine(&cur);
+                if args.len() == 1
+                    && matches!(head.node(), ExprNode::Const { name, .. }
+                        if *name == Name::from_components(["Nat", "succ"]))
+                {
+                    let inner = args[0].clone();
+                    succ_count += 1;
+                    cur = self.whnf(&inner)?;
+                } else {
+                    break;
+                }
+            }
+            if let Some(b_base) = Self::nat_whnf_small_literal(&cur)
+                && let Some(b_val) = b_base.checked_add(succ_count)
+                && let Some(a_val) = self.nat_whnf_small_value(&parameters[0])?
+                && a_val <= b_val
+            {
+                return Ok(true);
+            }
+        }
+        let mut whnf_indices = Vec::with_capacity(indices.len());
+        for idx in indices {
+            self.tick()?;
+            let reduced = self.whnf(idx)?;
+            let has_fvar = reduced.has_fvar();
+            let (head, _) = operators::spine(&reduced);
+            let is_ctor_or_lit = matches!(head.node(), ExprNode::Lit { .. })
+                || matches!(
+                    head.node(),
+                    ExprNode::Const { name, .. }
+                        if matches!(self.txn.env.find(name), Some(ConstantInfo::Ctor(_)))
+                );
+            whnf_indices.push((reduced, has_fvar, is_ctor_or_lit));
+        }
+        let num_params = family.num_params as usize;
+        'ctors: for ctor_name in &family.ctors {
+            self.tick()?;
+            let Some(ConstantInfo::Ctor(ctor)) = self.txn.env.find(ctor_name).cloned() else {
+                continue;
+            };
+            if ctor.induct != family.base.name
+                || ctor.num_params as usize != num_params
+                || ctor.base.level_params.len() != levels.len()
+            {
+                continue;
+            }
+            let mut ty =
+                self.instantiate_params(&ctor.base.type_, &ctor.base.level_params, levels)?;
+            for param in parameters {
+                self.tick()?;
+                let reduced = self.whnf(&ty)?;
+                let ExprNode::ForallE { body, .. } = reduced.node() else {
+                    continue 'ctors;
+                };
+                ty = self.substitute(body, param)?;
+            }
+            let num_fields = ctor.num_fields as usize;
+            for _ in 0..num_fields {
+                self.tick()?;
+                let reduced = self.whnf(&ty)?;
+                let ExprNode::ForallE {
+                    binder_type, body, ..
+                } = reduced.node()
+                else {
+                    continue 'ctors;
+                };
+                if binder_type.has_loose_bvars() {
+                    continue 'ctors;
+                }
+                let field_ty = self.whnf(binder_type)?;
+                let (fhead, _) = operators::spine(&field_ty);
+                let ExprNode::Const { name: fname, .. } = fhead.node() else {
+                    continue 'ctors;
+                };
+                let Some(ConstantInfo::Induct(f_ind)) = self.txn.env.find(fname) else {
+                    continue 'ctors;
+                };
+                if f_ind.ctors.is_empty() || f_ind.num_indices > 0 {
+                    continue 'ctors;
+                }
+                ty = body.clone();
+            }
+            let (rhead, rargs) = operators::spine(&ty);
+            if !matches!(rhead.node(), ExprNode::Const { name, .. } if *name == family.base.name)
+                || rargs.len() != num_params + whnf_indices.len()
+            {
+                continue;
+            }
+            let mut used_bvars: HashSet<u32> = HashSet::new();
+            let mut used_fvars: HashSet<FVarId> = HashSet::new();
+            let ctor_indices = &rargs[num_params..];
+            for (pos, ((e_j, e_has_fvar, e_is_ctor_or_lit), c_j)) in
+                whnf_indices.iter().zip(ctor_indices).enumerate()
+            {
+                if !c_j.has_loose_bvars() {
+                    // Form 1a: `e_j` is a non-constructor, non-literal open term
+                    // (guarding against occurs-check when `e_j` is an `FVar` in `c_j`).
+                    if *e_has_fvar && !*e_is_ctor_or_lit {
+                        if let ExprNode::FVar { id } = e_j.node()
+                            && self.elimination_reads_transitive(c_j)?.contains(id)
+                        {
+                            continue 'ctors;
+                        }
+                        continue;
+                    }
+                    // Form 1b (symmetric): `c_j` reduces to a bare non-let `FVar(id)`
+                    // not occurring in `e_j` or in any other index pair (e.g.
+                    // `Nat.le.refl` on `k ≤ s + 1 + 1 + 1` or `k ≤ 3`).
+                    let c_reduced = self.whnf(c_j)?;
+                    if let ExprNode::FVar { id } = c_reduced.node()
+                        && self
+                            .txn
+                            .lctx
+                            .find(id)
+                            .is_some_and(|local| local.value.is_none())
+                        && used_fvars.insert(id.clone())
+                        && !self.elimination_reads_transitive(e_j)?.contains(id)
+                    {
+                        let mut appears_elsewhere = false;
+                        for (other_pos, ((other_e, _, _), other_c)) in
+                            whnf_indices.iter().zip(ctor_indices).enumerate()
+                        {
+                            if other_pos != pos
+                                && (self.elimination_reads_transitive(other_e)?.contains(id)
+                                    || self.elimination_reads_transitive(other_c)?.contains(id))
+                            {
+                                appears_elsewhere = true;
+                                break;
+                            }
+                        }
+                        if !appears_elsewhere {
+                            continue;
+                        }
+                    }
+                    continue 'ctors;
+                }
+                if let ExprNode::BVar { idx } = c_j.node() {
+                    // Form 2: distinct fresh constructor field variable.
+                    if (*idx as usize) >= num_fields || !used_bvars.insert(*idx) {
+                        continue 'ctors;
+                    }
+                    continue;
+                }
+                // Form 3: constructor applied to distinct fresh constructor field
+                // variables (e.g. `Int.NonNeg.mk`'s `Int.ofNat #0`).
+                if !*e_has_fvar || *e_is_ctor_or_lit {
+                    continue 'ctors;
+                }
+                let (chead, cargs) = operators::spine(c_j);
+                let is_ctor = matches!(
+                    chead.node(),
+                    ExprNode::Const { name, .. }
+                        if matches!(self.txn.env.find(name), Some(ConstantInfo::Ctor(_)))
+                );
+                if !is_ctor || cargs.is_empty() {
+                    continue 'ctors;
+                }
+                for carg in cargs {
+                    let ExprNode::BVar { idx } = carg.node() else {
+                        continue 'ctors;
+                    };
+                    if (*idx as usize) >= num_fields || !used_bvars.insert(*idx) {
+                        continue 'ctors;
+                    }
+                }
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Transitive closure of `elimination_reads` through local `let`-values and
+    /// dependent local types in `self.txn.lctx`, ensuring `let y := x + 2; y ≤ x + 1`
+    /// and dependent index locals (`w : Fin k`) never bypass occurs-check pruning.
+    fn elimination_reads_transitive(
+        &mut self,
+        expr: &Expr,
+    ) -> Result<HashSet<FVarId>, NatDefinitionElabError> {
+        let mut seen = self.elimination_reads(expr)?;
+        let mut work: Vec<FVarId> = seen.iter().cloned().collect();
+        while let Some(id) = work.pop() {
+            self.tick()?;
+            let Some(local) = self.txn.lctx.find(&id).cloned() else {
+                continue;
+            };
+            if local.type_.has_fvar() {
+                for dep in self.elimination_reads(&local.type_)? {
+                    if seen.insert(dep.clone()) {
+                        work.push(dep);
+                    }
+                }
+            }
+            if let Some(value) = &local.value
+                && value.has_fvar()
+            {
+                for dep in self.elimination_reads(value)? {
+                    if seen.insert(dep.clone()) {
+                        work.push(dep);
+                    }
+                }
+            }
+        }
+        Ok(seen)
+    }
+
+    fn nat_whnf_small_literal(expr: &Expr) -> Option<u64> {
+        match expr.node() {
+            ExprNode::Lit {
+                literal: Literal::Nat(n),
+            } => match n.limbs_le() {
+                [] => Some(0),
+                [single] => Some(*single),
+                _ => None,
+            },
+            ExprNode::Const { name, .. } if *name == Name::from_components(["Nat", "zero"]) => {
+                Some(0)
+            }
+            _ => None,
+        }
+    }
+
+    fn nat_whnf_small_value(&mut self, expr: &Expr) -> Result<Option<u64>, NatDefinitionElabError> {
+        let mut cur = self.whnf(expr)?;
+        let mut succs: u64 = 0;
+        for _ in 0..=16 {
+            self.tick()?;
+            if let Some(base) = Self::nat_whnf_small_literal(&cur) {
+                return Ok(base.checked_add(succs));
+            }
+            let (head, args) = operators::spine(&cur);
+            if args.len() == 1
+                && matches!(head.node(), ExprNode::Const { name, .. }
+                    if *name == Name::from_components(["Nat", "succ"]))
+            {
+                let inner = args[0].clone();
+                succs += 1;
+                cur = self.whnf(&inner)?;
+            } else {
+                break;
+            }
+        }
+        Ok(None)
+    }
+
+    /// Prune `goal` down to the minimal sub-context needed by `selected` (its
+    /// own assumption without any proof `let`-value, plus the transitive
+    /// dependencies of its type) and eliminate into `False` (`Contradiction.lean:88`).
+    /// This prevents unrelated ambient hypotheses and downstream `have` proof
+    /// chains from being generalized into every trial `cases` split.
+    fn try_close_indexed_empty_candidate(
+        &mut self,
+        goal: &ProofGoal,
+        selected: FVarId,
+    ) -> Result<bool, NatDefinitionElabError> {
+        self.txn.lctx = goal.lctx.clone();
+        let Some(selected_decl) = goal.lctx.find(&selected).cloned() else {
+            return Ok(false);
+        };
+        let selected_type = self.instantiate(&selected_decl.type_)?;
+        let reduced = self.whnf(&selected_type)?;
+        let (head, args) = operators::spine(&reduced);
+        let ExprNode::Const { name, levels } = head.node() else {
+            return Ok(false);
+        };
+        let Some(ConstantInfo::Induct(family)) = self.txn.env.find(name).cloned() else {
+            return Ok(false);
+        };
+        if !family.ctors.is_empty() && family.num_indices == 0 {
+            return Ok(false);
+        }
+        let num_params = family.num_params as usize;
+        let num_indices = family.num_indices as usize;
+        if num_indices > 0 && args.len() == num_params + num_indices {
+            let params: Vec<Expr> = args[..num_params].iter().map(|e| (*e).clone()).collect();
+            let indices: Vec<Expr> = args[num_params..].iter().map(|e| (*e).clone()).collect();
+            if self
+                .indexed_family_has_uneliminable_constructor(&family, levels, &params, &indices)?
+            {
+                return Ok(false);
+            }
+        }
+        let false_name = Name::from_components(["False"]);
+        let false_elim_name = Name::from_components(["False", "elim"]);
+        let use_exfalso =
+            self.txn.env.contains(&false_name) && self.txn.env.contains(&false_elim_name);
+        let mut needed = self.elimination_reads(&selected_type)?;
+        if !use_exfalso {
+            let target = self.instantiate(&goal.target)?;
+            needed.extend(self.elimination_reads(&target)?);
+        }
+        needed.remove(&selected);
+        let mut kept: Vec<LocalDecl> = Vec::new();
+        for local in goal.lctx.decls().iter().rev() {
+            self.tick()?;
+            if local.id == selected || !needed.contains(&local.id) {
+                continue;
+            }
+            let ty = self.instantiate(&local.type_)?;
+            needed.extend(self.elimination_reads(&ty)?);
+            let value = if let Some(val) = &local.value {
+                let val = self.instantiate(val)?;
+                needed.extend(self.elimination_reads(&val)?);
+                Some(val)
+            } else {
+                None
+            };
+            kept.push(LocalDecl {
+                id: local.id.clone(),
+                user_name: local.user_name.clone(),
+                type_: ty,
+                value,
+                binder_info: local.binder_info,
+                index: 0,
+            });
+        }
+        kept.reverse();
+        let mut pruned_lctx = LocalContext::new();
+        for mut local in kept {
+            local.index = pruned_lctx.len();
+            eliminate::add_local(&mut pruned_lctx, &local);
+        }
+        let selected_pruned = LocalDecl {
+            id: selected_decl.id,
+            user_name: selected_decl.user_name,
+            type_: selected_type,
+            value: None,
+            binder_info: selected_decl.binder_info,
+            index: pruned_lctx.len(),
+        };
+        eliminate::add_local(&mut pruned_lctx, &selected_pruned);
+
+        // Empty matches already supply a False goal. Search that goal in
+        // the reduced context instead of creating a second metavariable
+        // for the same obligation. Even an unused fresh name shifts the
+        // binder names of subsequent exported declarations.
+        if goal.introduced.is_empty() && goal.target == Expr::const_(false_name.clone(), Vec::new())
+        {
+            let mut trial = goal.clone();
+            trial.lctx = pruned_lctx;
+            let result = self.search_empty_indexed_goal(trial, selected, &mut 16);
+            self.txn.lctx = goal.lctx.clone();
+            return result;
+        }
+
+        let saved = self.clone();
+        let attempt = (|| -> Result<Option<Expr>, NatDefinitionElabError> {
+            self.txn.lctx = pruned_lctx;
+            let trial_target = if use_exfalso {
+                Expr::const_(false_name.clone(), Vec::new())
+            } else {
+                self.instantiate(&goal.target)?
+            };
+            let (proof_mvar, trial_goal) = self.proof_goal(trial_target)?;
+            if !self.search_empty_indexed_goal(trial_goal, selected, &mut 16)? {
+                return Ok(None);
+            }
+            let proof_term = self.instantiate(&proof_mvar)?;
+            Ok(Some(proof_term))
+        })();
+        match attempt {
+            Ok(Some(proof_term)) => {
+                self.txn.lctx = goal.lctx.clone();
+                let final_proof = if use_exfalso {
+                    let false_type = Expr::const_(false_name, Vec::new());
+                    let Some(eliminated) = self.empty_evidence(
+                        &Typed {
+                            value: proof_term,
+                            type_: false_type,
+                        },
+                        &goal.target,
+                    )?
+                    else {
+                        let consumed = self.txn.budget.heartbeats_consumed;
+                        let aux_names = self.aux_names.take();
+                        *self = saved;
+                        self.txn.budget.heartbeats_consumed = consumed;
+                        self.aux_names = aux_names;
+                        return Ok(false);
+                    };
+                    eliminated
+                } else {
+                    proof_term
+                };
+                self.close_proof_goal(goal.clone(), final_proof)?;
+                Ok(true)
+            }
+            result => {
+                let consumed = self.txn.budget.heartbeats_consumed;
+                let aux_names = self.aux_names.take();
+                *self = saved;
+                self.txn.budget.heartbeats_consumed = consumed;
+                self.aux_names = aux_names;
+                match result {
+                    Ok(None) => Ok(false),
+                    Err(problem) if backtrack::recoverable(&problem) => Ok(false),
+                    Err(problem) => Err(problem),
+                    Ok(Some(_)) => unreachable!(),
+                }
+            }
+        }
+    }
+
     pub(super) fn close_indexed_empty_leaf(
         &mut self,
         goal: ProofGoal,
@@ -277,7 +725,7 @@ impl Context {
             let ExprNode::FVar { id } = evidence.value.node() else {
                 continue;
             };
-            if self.search_empty_indexed_goal(goal.clone(), id.clone(), &mut 16)? {
+            if self.try_close_indexed_empty_candidate(&goal, id.clone())? {
                 return Ok(true);
             }
         }
@@ -398,6 +846,13 @@ impl Context {
                     return Err(error(TacticError::EliminationCoverage));
                 }
                 *splits -= 1;
+            }
+            // A selected False column is itself the requested contradiction.
+            // Splitting it again would turn an atomic proof into a nested
+            // recursor and cause proof abstraction to emit a spurious theorem.
+            if family.ctors.is_empty() && type_ == goal.target {
+                self.close_proof_goal(goal, Expr::fvar(local.id))?;
+                continue;
             }
             let fields = self.empty_field_names(&family)?;
             let mut ordered_fields = Vec::new();

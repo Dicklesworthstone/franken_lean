@@ -49,11 +49,12 @@ enum RewriteKey {
     Head(Option<(HeadIndex, usize)>),
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum RigidTypeHead {
     Sort,
     Forall,
     Inductive(Name),
+    FVar(FVarId),
 }
 
 impl Context {
@@ -116,6 +117,19 @@ impl Context {
                 }
                 ExprNode::ForallE { .. } if arguments == 0 => {
                     return Ok(Some(RigidTypeHead::Forall));
+                }
+                ExprNode::FVar { id } if arguments == 0 && !self.has_matrix_aliases() => {
+                    let rigid_sort_param = self.txn.lctx.find(id).is_some_and(|local| {
+                        if local.value.is_some() {
+                            return false;
+                        }
+                        let mut ty = &local.type_;
+                        while let ExprNode::MData { expr, .. } = ty.node() {
+                            ty = expr;
+                        }
+                        matches!(ty.node(), ExprNode::Sort { .. })
+                    });
+                    return Ok(rigid_sort_param.then(|| RigidTypeHead::FVar(id.clone())));
                 }
                 ExprNode::Const { name, levels } => {
                     let Some(fln_env::constants::ConstantInfo::Induct(family)) =
@@ -215,8 +229,17 @@ impl Context {
         left: &Expr,
         right: &Expr,
     ) -> Result<Option<KnownTypePair>, NatDefinitionElabError> {
-        let left_raw = self.known_type(left)?;
-        let right_raw = self.known_type(right)?;
+        if left == right {
+            return Ok(Some((None, None)));
+        }
+        let left_raw = match self.syntactic_known_type(left)? {
+            Some(ty) => Some(ty),
+            None => self.known_type(left)?,
+        };
+        let right_raw = match self.syntactic_known_type(right)? {
+            Some(ty) => Some(ty),
+            None => self.known_type(right)?,
+        };
         let (Some(mut left_sort), Some(mut right_sort)) = (left_raw.clone(), right_raw.clone())
         else {
             return Ok(Some((left_raw, right_raw)));
@@ -330,17 +353,34 @@ impl Context {
                 _ => break,
             }
         }
-        let ExprNode::Const { name, levels } = head.node() else {
-            return Ok(None);
+        let mut result = match head.node() {
+            ExprNode::Const { name, levels } => {
+                let Some(info) = self.txn.env.find(name) else {
+                    return Ok(None);
+                };
+                let base = info.constant_val();
+                if levels.len() != base.level_params.len() {
+                    return Ok(None);
+                }
+                base.type_.clone()
+            }
+            ExprNode::FVar { id } => {
+                let Some(local) = self.txn.lctx.find(id) else {
+                    return Ok(None);
+                };
+                if local.type_.has_expr_mvar() {
+                    return Ok(None);
+                }
+                local.type_.clone()
+            }
+            ExprNode::Sort { .. } | ExprNode::ForallE { .. } if arguments == 0 => {
+                return Ok(Some(RigidTypeHead::Sort));
+            }
+            ExprNode::Lam { .. } if arguments == 0 => {
+                return Ok(Some(RigidTypeHead::Forall));
+            }
+            _ => return Ok(None),
         };
-        let Some(info) = self.txn.env.find(name) else {
-            return Ok(None);
-        };
-        let base = info.constant_val();
-        if levels.len() != base.level_params.len() {
-            return Ok(None);
-        }
-        let mut result = base.type_.clone();
         while arguments != 0 {
             self.tick()?;
             match result.node() {
@@ -392,6 +432,7 @@ impl Context {
     pub(in crate::source::tactics) fn charge_rewrite_trial(&mut self, trial: &Self) {
         self.txn.budget.heartbeats_consumed = trial.txn.budget.heartbeats_consumed;
         self.txn.adopt_checked_locals(&trial.txn);
+        self.synth_instance_cache = trial.synth_instance_cache.clone();
     }
 
     pub(super) fn rewrite_nonmatch(error: &NatDefinitionElabError) -> bool {
@@ -465,6 +506,136 @@ impl Context {
     /// ground equations must be established before a rule can be selected.
     /// `rewrite` is `rw`'s query, the pin's `kabstract` `isDefEq` under
     /// `Rewrite.Config` (reducible, offset constraints); otherwise `instances`.
+    /// O(1) type lookup for an already-elaborated mvar-free term when the
+    /// result type is syntactically determined by its head without inspecting
+    /// argument types (literals, sorts, locals, constants, or constant
+    /// applications whose declared codomain after `k` `ForallE` binders is
+    /// closed, a bound argument `BVar(i)`, or `f (BVar i)` with closed `f`).
+    /// Returns `None` whenever full `known_type` inference is needed.
+    fn syntactic_known_type(
+        &mut self,
+        expr: &Expr,
+    ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        let mut cur = expr;
+        while let ExprNode::MData { expr: inner, .. } = cur.node() {
+            cur = inner;
+        }
+        if cur.has_loose_bvars() || cur.has_expr_mvar() || cur.has_level_mvar() {
+            return Ok(None);
+        }
+        match cur.node() {
+            ExprNode::Lit {
+                literal: Literal::Nat(_),
+            } => Ok(Some(Expr::const_(
+                Name::from_components(["Nat"]),
+                Vec::new(),
+            ))),
+            ExprNode::Lit {
+                literal: Literal::Str(_),
+            } => Ok(Some(Expr::const_(
+                Name::from_components(["String"]),
+                Vec::new(),
+            ))),
+            ExprNode::Sort { level } => Ok(Level::succ(level.clone()).ok().map(Expr::sort)),
+            ExprNode::FVar { id } => Ok(self
+                .txn
+                .lctx
+                .find(id)
+                .filter(|l| !l.type_.has_expr_mvar() && !l.type_.has_level_mvar())
+                .map(|l| l.type_.clone())),
+            ExprNode::Const { name, levels } => {
+                let Some(info) = self.txn.env.find(name) else {
+                    return Ok(None);
+                };
+                let val = info.constant_val();
+                if levels.len() != val.level_params.len() {
+                    return Ok(None);
+                }
+                if val.level_params.is_empty() {
+                    Ok(Some(val.type_.clone()))
+                } else {
+                    let ty = val.type_.clone();
+                    let params = val.level_params.clone();
+                    Ok(Some(self.instantiate_params(&ty, &params, levels)?))
+                }
+            }
+            ExprNode::App { .. } => {
+                let mut head = cur;
+                let mut args_rev = Vec::new();
+                while let ExprNode::App { f, a } = head.node() {
+                    args_rev.push(a);
+                    head = f;
+                }
+                while let ExprNode::MData { expr: inner, .. } = head.node() {
+                    head = inner;
+                }
+                let ExprNode::Const { name, levels } = head.node() else {
+                    return Ok(None);
+                };
+                let Some(info) = self.txn.env.find(name) else {
+                    return Ok(None);
+                };
+                let val = info.constant_val();
+                if levels.len() != val.level_params.len() {
+                    return Ok(None);
+                }
+                let k = args_rev.len();
+                let mut ret = &val.type_;
+                for _ in 0..k {
+                    while let ExprNode::MData { expr: inner, .. } = ret.node() {
+                        ret = inner;
+                    }
+                    let ExprNode::ForallE { body, .. } = ret.node() else {
+                        return Ok(None);
+                    };
+                    ret = body;
+                }
+                while let ExprNode::MData { expr: inner, .. } = ret.node() {
+                    ret = inner;
+                }
+                if !ret.has_loose_bvars() {
+                    if let ExprNode::Sort { level } = ret.node()
+                        && level.is_always_zero()
+                    {
+                        return Ok(Some(Expr::sort(Level::zero())));
+                    }
+                    if val.level_params.is_empty() {
+                        return Ok(Some(ret.clone()));
+                    }
+                    let ty = ret.clone();
+                    let params = val.level_params.clone();
+                    return Ok(Some(self.instantiate_params(&ty, &params, levels)?));
+                }
+                match ret.node() {
+                    ExprNode::BVar { idx } => Ok(usize::try_from(*idx)
+                        .ok()
+                        .and_then(|offset| args_rev.get(offset))
+                        .map(|arg| (*arg).clone())),
+                    ExprNode::App { f, a } if !f.has_loose_bvars() => {
+                        if let ExprNode::BVar { idx } = a.node()
+                            && let Some(&arg) = usize::try_from(*idx)
+                                .ok()
+                                .and_then(|offset| args_rev.get(offset))
+                        {
+                            let f_inst = if val.level_params.is_empty() {
+                                f.clone()
+                            } else {
+                                let f_owned = f.clone();
+                                let params = val.level_params.clone();
+                                self.instantiate_params(&f_owned, &params, levels)?
+                            };
+                            Ok(Some(Expr::app(f_inst, arg.clone())))
+                        } else {
+                            Ok(None)
+                        }
+                    }
+                    _ => Ok(None),
+                }
+            }
+            _ => Ok(None),
+        }
+    }
+
     fn match_rewrite_occurrence(
         &mut self,
         pattern: &Expr,
@@ -485,7 +656,10 @@ impl Context {
         {
             return Ok(false);
         }
-        let Some(type_) = self.known_type(occurrence)? else {
+        let Some(type_) = (match self.syntactic_known_type(occurrence)? {
+            Some(ty) => Some(ty),
+            None => self.known_type(occurrence)?,
+        }) else {
             return Ok(false);
         };
         // In a dependent recursor, most visited subterms are types, proofs or
@@ -523,7 +697,7 @@ impl Context {
             occurrence,
             pattern,
             Some(Some(type_.clone())),
-            None,
+            Some(Some(alpha.clone())),
             rewrite,
         )?;
         let matched = self.flush(true).and_then(|()| {
@@ -539,6 +713,8 @@ impl Context {
         if let Err(error) = matched {
             let mut restored = before;
             restored.txn.budget.heartbeats_consumed = self.txn.budget.heartbeats_consumed;
+            restored.txn.adopt_checked_locals(&self.txn);
+            restored.synth_instance_cache = self.synth_instance_cache.clone();
             *self = restored;
             return Err(error);
         }
@@ -643,6 +819,20 @@ impl Context {
         &mut self,
         target: &Expr,
     ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        let mut peek = target;
+        while let ExprNode::ForallE { body, .. } | ExprNode::MData { expr: body, .. } = peek.node()
+        {
+            peek = body;
+        }
+        let mut peek_head = peek;
+        while let ExprNode::App { f, .. } | ExprNode::MData { expr: f, .. } = peek_head.node() {
+            peek_head = f;
+        }
+        match peek_head.node() {
+            ExprNode::MVar { .. } => {}
+            ExprNode::Const { name, .. } if *name == Name::from_components(["Eq"]) => {}
+            _ => return Ok(None),
+        }
         let mut trial = self.rewrite_trial();
         let saved_lctx = trial.txn.lctx.clone();
         let attempt = (|| {
@@ -1140,6 +1330,168 @@ impl Context {
         )
     }
 
+    /// Fast syntactic first-order pre-check for permutation rules (`Int.add_comm`,
+    /// `Int.add_left_comm`, `Nat.add_comm`, `Nat.mul_comm`, ...) before running full
+    /// unification and K1 assignment checks. When `pattern` has a non-reducible
+    /// constant head and matches `term` structurally node-for-node (binding every
+    /// rule hole appearing in `rhs`), unification can only assign those exact
+    /// subterms (or fail). Evaluating `simp_ac_lt(rhs, term)` first rejects
+    /// non-decreasing permutations immediately without paying wasted K1 checks.
+    /// Returns:
+    /// - `Ok(Some((false, None)))`: provably rejected (`noop` or `!acLt`).
+    /// - `Ok(Some((true, Some(rhs))))`: provably decreasing for this exact `rhs`.
+    /// - `Ok(None)`: pattern did not match syntactically; fall through to full unify.
+    fn syntactic_perm_aclt_precheck(
+        &mut self,
+        pattern: &Expr,
+        rule_type: &Expr,
+        reverse: bool,
+        term: &Expr,
+        holes: &[MVarId],
+    ) -> Result<Option<(bool, Option<Expr>)>, NatDefinitionElabError> {
+        if term.has_expr_mvar() || term.has_level_mvar() {
+            return Ok(None);
+        }
+        let Some((_, _, eq_lhs, eq_rhs)) = equality_target(rule_type) else {
+            return Ok(None);
+        };
+        let replacement_template = if reverse { eq_lhs } else { eq_rhs };
+        if replacement_template.has_level_mvar() {
+            return Ok(None);
+        }
+        let mut head = pattern;
+        while let ExprNode::App { f, .. } | ExprNode::MData { expr: f, .. } = head.node() {
+            head = f;
+        }
+        let ExprNode::Const {
+            name: head_name, ..
+        } = head.node()
+        else {
+            return Ok(None);
+        };
+        let table = crate::reducibility::table(&self.txn.env).map_err(|error| {
+            failure(SourceInferenceError::Unification(Box::new(
+                UnificationError::Reducibility(error),
+            )))
+        })?;
+        let mut head_is_reducible_proj = false;
+        if table.status(head_name) == crate::reducibility::Reducibility::Reducible {
+            let is_class_proj = matches!(
+                self.txn.env.find(head_name),
+                Some(ConstantInfo::Defn(def))
+                    if crate::records::projection::generated_projection(
+                        &self.txn.env,
+                        def,
+                        || Ok::<(), NatDefinitionElabError>(()),
+                    )
+                    .ok()
+                    .flatten()
+                    .is_some()
+            );
+            if !is_class_proj {
+                return Ok(None);
+            }
+            head_is_reducible_proj = true;
+        }
+        // Structural syntactic match of `pattern` against `term`.
+        let mut subst: Vec<(&MVarId, &Expr)> = Vec::with_capacity(holes.len());
+        let mut stack = vec![(pattern, term)];
+        while let Some((mut pat, mut occ)) = stack.pop() {
+            self.tick()?;
+            while let ExprNode::MData { expr, .. } = pat.node() {
+                pat = expr;
+            }
+            while let ExprNode::MData { expr, .. } = occ.node() {
+                occ = expr;
+            }
+            if pat.allocation_identity() == occ.allocation_identity() {
+                continue;
+            }
+            if let ExprNode::MVar { id } = pat.node() {
+                if !holes.contains(id) {
+                    return Ok(None);
+                }
+                if let Some((_, existing)) = subst.iter().find(|(k, _)| *k == id) {
+                    if existing.allocation_identity() != occ.allocation_identity() {
+                        return Ok(None);
+                    }
+                } else {
+                    subst.push((id, occ));
+                }
+                continue;
+            }
+            match (pat.node(), occ.node()) {
+                (ExprNode::App { f: f1, a: a1 }, ExprNode::App { f: f2, a: a2 }) => {
+                    stack.push((a1, a2));
+                    stack.push((f1, f2));
+                }
+                (
+                    ExprNode::Const {
+                        name: n1,
+                        levels: l1,
+                    },
+                    ExprNode::Const {
+                        name: n2,
+                        levels: l2,
+                    },
+                ) if n1 == n2
+                    && l1.len() == l2.len()
+                    && l1.iter().zip(l2).all(|(a, b)| !a.has_mvar() && a == b) => {}
+                (ExprNode::FVar { id: a }, ExprNode::FVar { id: b }) if a == b => {}
+                (ExprNode::Lit { literal: a }, ExprNode::Lit { literal: b }) if a == b => {}
+                (ExprNode::Sort { level: a }, ExprNode::Sort { level: b })
+                    if !a.has_mvar() && a == b => {}
+                _ => return Ok(None),
+            }
+        }
+        fn subst_expr(
+            expr: &Expr,
+            subst: &[(&MVarId, &Expr)],
+            memo: &mut HashMap<usize, Expr>,
+        ) -> Option<Expr> {
+            if !expr.has_expr_mvar() {
+                return Some(expr.clone());
+            }
+            if let Some(cached) = memo.get(&expr.allocation_identity()) {
+                return Some(cached.clone());
+            }
+            let out = match expr.node() {
+                ExprNode::MVar { id } => {
+                    let (_, val) = subst.iter().find(|(k, _)| *k == id)?;
+                    (*val).clone()
+                }
+                ExprNode::App { f, a } => {
+                    Expr::app(subst_expr(f, subst, memo)?, subst_expr(a, subst, memo)?)
+                }
+                ExprNode::MData { data, expr: inner } => {
+                    Expr::mdata(data.clone(), subst_expr(inner, subst, memo)?)
+                }
+                ExprNode::Proj {
+                    struct_name,
+                    idx,
+                    expr: inner,
+                } => Expr::proj(struct_name.clone(), *idx, subst_expr(inner, subst, memo)?),
+                _ => return None,
+            };
+            memo.insert(expr.allocation_identity(), out.clone());
+            Some(out)
+        }
+        if head_is_reducible_proj && subst.len() != holes.len() {
+            return Ok(None);
+        }
+        let mut memo = HashMap::new();
+        let Some(candidate_rhs) = subst_expr(&replacement_template, &subst, &mut memo) else {
+            return Ok(None);
+        };
+        if !self.simp_allow_root_noop && self.rewrite_same(term, &candidate_rhs)? {
+            return Ok(Some((false, None)));
+        }
+        if !self.simp_ac_lt(&candidate_rhs, term)? {
+            return Ok(Some((false, None)));
+        }
+        Ok(Some((true, Some(candidate_rhs))))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn instantiate_rewrite_rule_with_scope(
         &mut self,
@@ -1154,6 +1506,11 @@ impl Context {
         mut failed_discharges: Option<super::simplify::FailedDischargeCache<'_>>,
     ) -> Result<Option<RewriteMatch>, NatDefinitionElabError> {
         let global_index = inside_out && self.simp_uses_global_index(&rule.value)?;
+        // Only a global constant is prepared under the default configuration, and a header
+        // parameter's type has no redex at its head at the pin.
+        let reduced_type = global_index
+            || matches!(rule.value.node(), ExprNode::FVar { id } if self.header_parameters.contains(id));
+        let mut retained_redex = false;
         let root_only = matches!(
             occurrences,
             Occurrences::Root | Occurrences::PreRoot | Occurrences::RootDeferred
@@ -1203,6 +1560,16 @@ impl Context {
                 // of every candidate simp theorem.
                 let already_whnf_forall = matches!(rule.type_.node(), ExprNode::ForallE { .. });
                 let already_eq = !already_whnf_forall && equality_target(&rule.type_).is_some();
+                if inside_out
+                    && !reduced_type
+                    && !already_whnf_forall
+                    && !already_eq
+                    && let Some(redex) = template.simp_retained_redex(&rule.type_)?
+                {
+                    rule.type_ = redex;
+                    retained_redex = true;
+                    break;
+                }
                 if !already_whnf_forall && !already_eq {
                     // The pin prepares simp theorems at reducible transparency without
                     // unfolding local lets. Preserve the final proposition's head too:
@@ -1239,20 +1606,24 @@ impl Context {
                     break;
                 }
                 let ExprNode::ForallE {
+                    binder_name,
                     binder_type,
                     body,
                     binder_info,
-                    ..
                 } = rule.type_.node()
                 else {
                     break;
                 };
+                let binder_name = binder_name.clone();
                 let domain = binder_type.clone();
                 let body = body.clone();
                 // Simp theorem parameters are patterns; ordinary rw retains
-                // its existing elaboration-time dictionary synthesis.
+                // its existing elaboration-time dictionary synthesis and preserves
+                // binder user names in `mvars.user_names` (`forallMetaTelescopeReducing`).
                 let argument = if !inside_out && *binder_info == BinderInfo::InstImplicit {
                     template.instance_hole(domain)?
+                } else if !inside_out && !binder_name.is_anonymous() {
+                    template.hole_named(binder_name, domain)?
                 } else {
                     template.hole(domain)?
                 };
@@ -1280,6 +1651,10 @@ impl Context {
                 rule
             } else {
                 let compiled = (|| {
+                    if retained_redex {
+                        let rule = template.simp_proposition_rewrite_rule(rule, reverse)?;
+                        return template.equivalence_rewrite_rule(rule);
+                    }
                     let rule = template.equivalence_rewrite_rule(rule)?;
                     if inside_out {
                         let rule = template.simp_proposition_rewrite_rule(rule, reverse)?;
@@ -1442,8 +1817,16 @@ impl Context {
         // are visited under the complete application's congruence policy.
         // Distinguish that root-only visit from a later ordinary occurrence
         // of the same shared Expr.
+        let owned_selections;
         let selections = if preorder {
-            Some(self.conditional_selections(selected_rules)?)
+            if let Some(cached) =
+                post_index.and_then(|pi| pi.conditional_selections_for(selected_rules.len()))
+            {
+                Some(cached)
+            } else {
+                owned_selections = self.conditional_selections(selected_rules)?;
+                Some(&owned_selections)
+            }
         } else {
             None
         };
@@ -1517,6 +1900,7 @@ impl Context {
         } else {
             None
         };
+        let mut template = Some(template);
         let mut pending = vec![(target, false, false)];
         let mut visited = HashSet::new();
         // The phase's ordinal is shared by every rule and its conditional pre-step.
@@ -1551,7 +1935,7 @@ impl Context {
                     } else {
                         self.simp_conditional_head_exposed(
                             term,
-                            selections.as_ref().expect("preorder selections"),
+                            selections.expect("preorder selections"),
                         )?
                     };
                     if !exposed {
@@ -1644,8 +2028,18 @@ impl Context {
             {
                 continue;
             }
-            let mut trial = template.rewrite_trial();
-            trial.txn.budget = self.txn.budget.clone();
+            let mut trial = if root_only {
+                let mut t = template.take().expect("root_only visits one node");
+                t.txn.budget = self.txn.budget.clone();
+                t
+            } else {
+                let mut t = template
+                    .as_ref()
+                    .expect("non-root_only keeps template")
+                    .rewrite_trial();
+                t.txn.budget = self.txn.budget.clone();
+                t
+            };
             let saved_level_scope = if !target_level_mvars.is_empty() {
                 let saved = trial.txn.universes.save_assignment_scope();
                 trial.txn.universes.restrict_assignments_to_new();
@@ -1657,8 +2051,24 @@ impl Context {
                 None
             };
             let attempt = (|| {
-                if global_index && !trial.simp_global_index_admits(&pattern, term)? {
+                if global_index && !trial.simp_global_index_admits(&pattern, term)?
+                    || retained_redex && !trial.simp_keyed_other(term)?
+                {
                     return Ok(None);
+                }
+                let mut prechecked_perm_rhs: Option<Expr> = None;
+                if perm && inside_out && !deferred && !reflexive {
+                    match trial.syntactic_perm_aclt_precheck(
+                        &pattern,
+                        &rule.type_,
+                        reverse,
+                        term,
+                        &holes,
+                    )? {
+                        Some((false, _)) => return Ok(None),
+                        Some((true, rhs)) => prechecked_perm_rhs = rhs,
+                        None => {}
+                    }
                 }
                 let matched = if reflexive {
                     // The pattern selects `l = l` (or `l ↔ l`); whether `r` is `l` is the pin's
@@ -1774,7 +2184,14 @@ impl Context {
                     // `src/Lean/Meta/Tactic/Simp/Rewrite.lean:143-150`): a permutation rule
                     // rewrites only to a term `acLt` puts below this occurrence. The rule may
                     // still apply at a later occurrence.
-                    if perm && !trial.simp_ac_lt(&replacement, &occurrence)? {
+                    let already_aclt_ok = match prechecked_perm_rhs.as_ref() {
+                        Some(rhs) => {
+                            occurrence.allocation_identity() == term.allocation_identity()
+                                && trial.rewrite_same(&replacement, rhs)?
+                        }
+                        None => false,
+                    };
+                    if perm && !already_aclt_ok && !trial.simp_ac_lt(&replacement, &occurrence)? {
                         return Ok(None);
                     }
                 }
@@ -2219,7 +2636,7 @@ impl Context {
             return Ok(false);
         };
         let mut budget = UnificationBudget::new(self.kernel);
-        budget.zeta_delta = false;
+        budget.zeta_delta = self.simp_reductions.is_some_and(|c| c.zeta_delta);
         budget.max_assignments = 0;
         self.proof_types_match_with_budget(&left, &right, budget)
     }

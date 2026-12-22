@@ -77,7 +77,7 @@ impl ActiveScopes {
         self.validate_prefix(env)?;
         // Validate even an empty activation: damaged metadata is not an empty
         // registry, and a failed activation must leave this value unchanged.
-        InstanceRegistry::read(env)?;
+        InstanceRegistry::read_arc(env)?;
         if self.is_active(namespace) {
             return Ok(());
         }
@@ -102,7 +102,7 @@ impl ActiveScopes {
         priority: u32,
     ) -> Result<(), InstanceRegistryError> {
         self.validate_prefix(env)?;
-        let registry = InstanceRegistry::read(env)?;
+        let registry = InstanceRegistry::read_arc(env)?;
         let class = validate_instance(env, declaration)?;
         if !registry.is_class(&class) {
             return Err(InstanceRegistryError::UnknownClass(class));
@@ -499,7 +499,7 @@ pub fn register(
     declaration: &Name,
     priority: u32,
 ) -> Result<Environment, InstanceRegistryError> {
-    let registry = InstanceRegistry::read(env)?;
+    let registry = InstanceRegistry::read_arc(env)?;
     let class = validate_instance(env, declaration)?;
     if !registry.is_class(&class) {
         return Err(InstanceRegistryError::UnknownClass(class));

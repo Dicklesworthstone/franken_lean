@@ -613,7 +613,10 @@ impl Context {
                 *self = trial;
                 self.insert_implicits(term, ImplicitInsertion::ExplicitArgument)
             }
-            None => Err(failure(SourceInferenceError::ExpectedFunction)),
+            None => {
+                self.synth_instance_cache = trial.synth_instance_cache;
+                Err(failure(SourceInferenceError::ExpectedFunction))
+            }
         }
     }
 
@@ -759,8 +762,12 @@ impl Context {
                 *self = trial;
                 return Ok(term);
             }
-            Ok(Some(false)) => {}
-            Err(error) if nonmatch(&error) => {}
+            Ok(Some(false)) => {
+                self.synth_instance_cache = trial.synth_instance_cache;
+            }
+            Err(error) if nonmatch(&error) => {
+                self.synth_instance_cache = trial.synth_instance_cache;
+            }
             Err(error) => return Err(error),
         }
         // The pin tries a registered monad lift before ordinary value coercions.
@@ -794,6 +801,7 @@ impl Context {
                 *self = trial;
                 return Ok(candidate);
             }
+            self.synth_instance_cache = trial.synth_instance_cache;
         }
         if is_sort {
             let mut trial = self.clone();
@@ -811,6 +819,7 @@ impl Context {
                 *self = trial;
                 return Ok(candidate);
             }
+            self.synth_instance_cache = trial.synth_instance_cache;
         }
         // No path yet. While the value is open, the pin postpones a coercion
         // (`mkCoe`'s `.undef`); instance synthesis resumes it.

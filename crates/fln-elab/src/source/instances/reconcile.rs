@@ -10,13 +10,13 @@ use std::collections::HashSet;
 impl Context {
     fn instance_output_holes(
         &mut self,
-        frame: &Frame,
+        key: &Expr,
         expected: &Expr,
     ) -> Result<Vec<MVarId>, NatDefinitionElabError> {
         if !expected.has_expr_mvar() {
             return Ok(Vec::new());
         }
-        let mut key = &frame.key;
+        let mut key = key;
         let mut target = expected;
         let mut roots = Vec::new();
         // Only actual output slots receive permission. Semi-outputs use other
@@ -87,8 +87,10 @@ impl Context {
         }
         let mut pending = HashSet::new();
         for index in 0..self.instance_goals.len() {
-            self.tick()?;
-            pending.insert(self.instance_goals[index].clone());
+            if !self.txn.mvars.is_assigned(&self.instance_goals[index]) {
+                self.tick()?;
+                pending.insert(self.instance_goals[index].clone());
+            }
         }
         candidates.retain(|id| pending.contains(id));
         Ok(candidates)
@@ -100,7 +102,16 @@ impl Context {
         actual: Expr,
         expected: Expr,
     ) -> Result<(), NatDefinitionElabError> {
-        let holes = self.instance_output_holes(frame, &expected)?;
+        self.reconcile_instance_outputs_for_key(&frame.key, actual, expected)
+    }
+
+    pub(super) fn reconcile_instance_outputs_for_key(
+        &mut self,
+        key: &Expr,
+        actual: Expr,
+        expected: Expr,
+    ) -> Result<(), NatDefinitionElabError> {
+        let holes = self.instance_output_holes(key, &expected)?;
         if holes.is_empty() {
             self.equations
                 .push(SourceEquation::instance_result(actual, expected));

@@ -145,11 +145,70 @@ fn append(env: &Environment, name: &Name, kind: Kind) -> Result<Environment, Mac
         .map_err(|_| MacroInlineError::Malformed)
 }
 
-/// Read a single kind without granting the other kinds macro semantics.
-pub fn read_kind(env: &Environment, kind: Kind) -> Result<BTreeSet<Name>, MacroInlineError> {
+struct CachedKind {
+    base_env: Environment,
+    last_env: Environment,
+    hidden_names: BTreeSet<Name>,
+    names: std::sync::Arc<BTreeSet<Name>>,
+}
+
+thread_local! {
+    static MACRO_INLINE_CACHE: std::cell::RefCell<[Option<CachedKind>; 5]> =
+        const { std::cell::RefCell::new([None, None, None, None, None]) };
+}
+
+fn kind_slot(kind: Kind) -> usize {
+    match kind {
+        Kind::MacroInline => 0,
+        Kind::AlwaysInline => 1,
+        Kind::Inline => 2,
+        Kind::NoInline => 3,
+        Kind::InlineIfReduce => 4,
+    }
+}
+
+/// Read a single kind without granting the other kinds macro semantics,
+/// reusing the validated `Arc<BTreeSet<Name>>` across monotone extensions.
+pub fn read_kind_arc(
+    env: &Environment,
+    kind: Kind,
+) -> Result<std::sync::Arc<BTreeSet<Name>>, MacroInlineError> {
     let desc = kind.descriptor();
+    let exts = [&desc.name];
+    let slot = kind_slot(kind);
+    if let Some(hit) = MACRO_INLINE_CACHE
+        .try_with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let cached = borrow[slot].as_mut()?;
+            if cached.last_env.has_same_snapshot(env) {
+                return Some(std::sync::Arc::clone(&cached.names));
+            }
+            let matches_anchor = |anchor: &Environment| {
+                env.preserves_extensions_from(anchor, &exts)
+                    && env.hidden_names_still_absent(anchor, &cached.hidden_names)
+            };
+            if !matches_anchor(&cached.last_env) && !matches_anchor(&cached.base_env) {
+                return None;
+            }
+            cached.last_env = env.clone();
+            Some(std::sync::Arc::clone(&cached.names))
+        })
+        .ok()
+        .flatten()
+    {
+        return Ok(hit);
+    }
     let Some(extension) = env.extension(&desc.name) else {
-        return Ok(BTreeSet::new());
+        let empty = std::sync::Arc::new(BTreeSet::new());
+        let _ = MACRO_INLINE_CACHE.try_with(|cell| {
+            cell.borrow_mut()[slot] = Some(CachedKind {
+                base_env: env.clone(),
+                last_env: env.clone(),
+                hidden_names: BTreeSet::new(),
+                names: std::sync::Arc::clone(&empty),
+            });
+        });
+        return Ok(empty);
     };
     if extension.descriptor != desc {
         return Err(MacroInlineError::Malformed);
@@ -175,8 +234,29 @@ pub fn read_kind(env: &Environment, kind: Kind) -> Result<BTreeSet<Name>, MacroI
             return Err(MacroInlineError::Duplicate(name));
         }
     }
-    names.retain(|name| env.contains(name));
+    let mut hidden_names = BTreeSet::new();
+    names.retain(|name| {
+        let visible = env.contains(name);
+        if !visible {
+            hidden_names.insert(name.clone());
+        }
+        visible
+    });
+    let names = std::sync::Arc::new(names);
+    let _ = MACRO_INLINE_CACHE.try_with(|cell| {
+        cell.borrow_mut()[slot] = Some(CachedKind {
+            base_env: env.clone(),
+            last_env: env.clone(),
+            hidden_names,
+            names: std::sync::Arc::clone(&names),
+        });
+    });
     Ok(names)
+}
+
+/// Read a single kind without granting the other kinds macro semantics.
+pub fn read_kind(env: &Environment, kind: Kind) -> Result<BTreeSet<Name>, MacroInlineError> {
+    read_kind_arc(env, kind).map(|arc| (*arc).clone())
 }
 
 /// Tag one admitted definition `@[macro_inline]`.

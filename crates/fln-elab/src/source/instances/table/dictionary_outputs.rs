@@ -129,7 +129,7 @@ fn path(ctx: &Context) -> [Frame; 1] {
         key: constant("Root"),
         input_mvars: vec![],
         binders: vec![],
-        base: ctx.clone(),
+        base: Box::new(ctx.clone()),
         candidates: vec![],
         cursor: 0,
         chosen: None,

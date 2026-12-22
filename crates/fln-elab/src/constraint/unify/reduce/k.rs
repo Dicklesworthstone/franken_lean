@@ -236,7 +236,7 @@ impl Engine<'_> {
     /// return `None` so they are never eta-expanded here; any definition
     /// unfolding needed to match the synthesized type against `expected` runs
     /// on the enclosing reduction machine's heap continuation stack.
-    fn neutral_major_type(
+    pub(super) fn neutral_major_type(
         &mut self,
         expr: &Expr,
         locals: &LocalContext,

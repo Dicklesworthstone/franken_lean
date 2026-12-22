@@ -105,6 +105,8 @@ pub struct ScalarMacroCoercions {
     /// Final macro_rules values coerced from TSyntax to raw Syntax. Direct
     /// macro declarations instead generate an explicit TSyntax.raw application.
     pub raw_results: Vec<Name>,
+    /// A captured keyword is injected into a quoted rawStx slot.
+    pub raw_input: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,7 +121,7 @@ pub fn scalar_macro_coercion_requirements(
     command: &Syntax,
     builtin: &dyn Fn(&Name) -> Option<MacroBuiltin>,
 ) -> Result<ScalarMacroCoercions, &'static str> {
-    Ok(macro_command_requirements(command, builtin)?.0)
+    Ok(macro_body::macro_command_requirements(None, command, builtin)?.0)
 }
 
 /// The declaration head of a mixfix or scalar application notation. For
@@ -209,7 +211,7 @@ impl FileGrammar {
                     let Some(rule) = rules.get(kind) else {
                         return false;
                     };
-                    if !rule.prechecked || !rule.fallbacks.is_empty() || !exported(kind) {
+                    if !rule.is_notation() || !rule.fallbacks.is_empty() || !exported(kind) {
                         return false;
                     }
                     has_operator = true;
@@ -237,13 +239,16 @@ impl FileGrammar {
     }
 }
 
-/// Validate the conversions for the command and retain the pin's grouping
-/// of standalone macro_rules alternatives by first occurrence of their kind.
-pub fn macro_command_requirements(
-    command: &Syntax,
-    builtin: &dyn Fn(&Name) -> Option<MacroBuiltin>,
-) -> Result<(ScalarMacroCoercions, Vec<MacroRuleRegistration>), &'static str> {
-    macro_body::macro_command_requirements(command, builtin)
+impl FileGrammar {
+    /// Validate conversions in the declaration's parser scope and retain the pin's
+    /// grouping of standalone macro_rules alternatives by first occurrence of their kind.
+    pub fn macro_command_requirements(
+        &self,
+        command: &Syntax,
+        builtin: &dyn Fn(&Name) -> Option<MacroBuiltin>,
+    ) -> Result<(ScalarMacroCoercions, Vec<MacroRuleRegistration>), &'static str> {
+        macro_body::macro_command_requirements(Some(self), command, builtin)
+    }
 }
 mod macro_rules;
 mod modules;
@@ -474,6 +479,27 @@ fn json_string(text: &str) -> Result<(String, usize), DescrError> {
 }
 
 impl Descr {
+    /// A choice of named syntax abbreviations has no enclosing syntax node.
+    /// Logical data uses constant references, executable data their expansions.
+    pub fn is_parser_choice(&self, expanded: bool) -> bool {
+        if !matches!(self, Self::Binary(..)) {
+            return false;
+        }
+        let mut pending = vec![self];
+        while let Some(item) = pending.pop() {
+            match item {
+                Self::Binary(op, left, right) if simple(op).as_deref() == Some("orelse") => {
+                    pending.push(right);
+                    pending.push(left);
+                }
+                Self::Parser(name) if !expanded && !name.is_anonymous() => {}
+                Self::NodeWithAntiquot(_, kind, _) if expanded && !kind.is_anonymous() => {}
+                _ => return false,
+            }
+        }
+        true
+    }
+
     /// Parse one description as `gen_grammar_census.lean`'s `descrRepr` prints it.
     pub fn parse(text: &str) -> Result<Descr, DescrError> {
         let mut reader = Reader { text, at: 0 };
@@ -679,6 +705,7 @@ struct AliasInfo {
 /// aliases, and the categories.
 #[derive(Debug, Clone)]
 pub struct ExtensionCensus {
+    builtin_kinds: BTreeSet<Name>,
     decls: Vec<Arc<SyntaxDecl>>,
     aliases: BTreeMap<String, AliasInfo>,
     /// Actual declaration backing each registered alias; not source visibility.
@@ -713,6 +740,7 @@ impl ExtensionCensus {
         let mut alias_declarations = BTreeMap::new();
         let mut categories = BTreeMap::new();
         let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+        let mut builtin_kinds = BTreeSet::new();
         for (index, row) in text.lines().enumerate() {
             let line = index + 1;
             let fail = |reason: &str| ExtensionCensusError {
@@ -723,10 +751,16 @@ impl ExtensionCensus {
             match fields.as_slice() {
                 [
                     "count",
-                    what @ ("init-std-syntax-descrs" | "parser-aliases"),
+                    what @ ("init-std-syntax-descrs" | "parser-aliases" | "builtin-node-kinds"),
                     n,
                 ] => {
                     counts.insert(what, n.parse().map_err(|_| fail("a count is a numeral"))?);
+                }
+                ["builtin-node-kind", name] => {
+                    let kind = rendered_name(name).ok_or_else(|| fail("builtin syntax kind"))?;
+                    if !builtin_kinds.insert(kind) {
+                        return Err(fail("a builtin syntax kind appears twice"));
+                    }
                 }
                 [
                     "syntax-decl",
@@ -829,6 +863,7 @@ impl ExtensionCensus {
                     if matches!(
                         *tag,
                         "syntax-decl"
+                            | "builtin-node-kind"
                             | "syntax-descr"
                             | "parser-alias"
                             | "category"
@@ -843,6 +878,7 @@ impl ExtensionCensus {
         for (what, found) in [
             ("init-std-syntax-descrs", descrs.len()),
             ("parser-aliases", aliases.len()),
+            ("builtin-node-kinds", builtin_kinds.len()),
         ] {
             if counts.get(what) != Some(&found) {
                 return Err(ExtensionCensusError {
@@ -880,6 +916,7 @@ impl ExtensionCensus {
             });
         }
         Ok(ExtensionCensus {
+            builtin_kinds,
             decls,
             aliases,
             alias_declarations,
@@ -948,9 +985,192 @@ fn trailing_operator(body: &Descr) -> Option<(&Descr, Option<u32>)> {
     matches!(symbol, Descr::Symbol(_) | Descr::UnicodeSymbol(..)).then_some((symbol, rhs))
 }
 
+/// The macro probe, scope selector and declaration parser read the same
+/// command in succession. Share only its unexpanded tree, within the exact
+/// immutable grammar (including doc options) that recognized it.
+struct LastCommand {
+    view: SourceView,
+    max_steps: usize,
+    parsed: crate::builtin_interpreter::CompletedCommand,
+}
+
+impl std::fmt::Debug for LastCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Keep source bytes and potentially deep VM trees out of grammar dumps.
+        f.debug_struct("LastCommand").finish_non_exhaustive()
+    }
+}
+
+/// The complete variable inputs to `generated_interpreter` with the reference
+/// base and census aliases, plus the VM's doc options. Keep the Arcs alive:
+/// neither a recycled address nor an equal set in a different order matches.
+struct CommandGrammar {
+    decls: Vec<Arc<SyntaxDecl>>,
+    tokens: TokenTable,
+    behaviors: BTreeMap<Name, IdentBehavior>,
+    quotations: Option<BTreeSet<Name>>,
+    docs: DocOptions,
+}
+
+impl CommandGrammar {
+    fn matches(&self, grammar: &ActiveGrammar) -> bool {
+        let decls = grammar.command_declarations();
+        self.docs == grammar.docs
+            && self.decls.len() == decls.len()
+            && self.decls.iter().zip(decls).all(|(a, b)| Arc::ptr_eq(a, b))
+            && self.behaviors == grammar.command_category_behaviors
+            && self.quotations == grammar.command_quot_categories
+            && self.tokens == grammar.table
+    }
+}
+
+#[derive(Default)]
+struct CommandHistory {
+    current: std::rc::Weak<ActiveGrammar>,
+    grammar: Option<CommandGrammar>,
+    commands: BTreeMap<String, Rc<LastCommand>>,
+    bytes: usize,
+    nodes: usize,
+    // Slicing reads a different, smaller set of grammar inputs than command
+    // parsing. Keep original byte ranges across changes of the VM grammar.
+    partitions: BTreeMap<Box<[u8]>, Box<[Range<usize>]>>,
+    partition_bytes: usize,
+}
+
+impl CommandHistory {
+    fn lookup(
+        &mut self,
+        grammar: &Rc<ActiveGrammar>,
+        view: &SourceView,
+        max_steps: usize,
+    ) -> Option<Rc<LastCommand>> {
+        // Compare tables once per activation. A weak link keeps the allocation
+        // identity unique without retaining its interpreter or macro expander.
+        let current = Rc::downgrade(grammar);
+        if !self.current.ptr_eq(&current) {
+            if !self
+                .grammar
+                .as_ref()
+                .is_some_and(|key| key.matches(grammar))
+            {
+                self.grammar = Some(CommandGrammar {
+                    decls: grammar.command_declarations().to_vec(),
+                    tokens: grammar.table.clone(),
+                    behaviors: grammar.command_category_behaviors.clone(),
+                    quotations: grammar.command_quot_categories.clone(),
+                    docs: grammar.docs,
+                });
+                self.commands.clear();
+                self.bytes = 0;
+                self.nodes = 0;
+            }
+            self.current = current;
+        }
+        // Normalized text locates a candidate. The original CRLF map and
+        // exact step limit still have to agree before any reuse.
+        let command = self.commands.get(view.normalized().as_str())?;
+        (command.max_steps == max_steps && command.view == *view).then(|| Rc::clone(command))
+    }
+
+    fn remember(&mut self, grammar: &Rc<ActiveGrammar>, command: &Rc<LastCommand>) {
+        let bytes = command.view.original_len_bytes();
+        let nodes = command.parsed.tree_nodes();
+        if self.commands.len() >= 512
+            || self.bytes + bytes > 64 * 1024
+            || self.nodes + nodes > 16 * 1024
+            || !self.current.ptr_eq(&Rc::downgrade(grammar))
+        {
+            return;
+        }
+        // Keep the first value for each normalized spelling. A scan beyond
+        // capacity cannot evict the whole prefix before the next pass.
+        let text = command.view.normalized().as_str().to_owned();
+        if let std::collections::btree_map::Entry::Vacant(slot) = self.commands.entry(text) {
+            slot.insert(Rc::clone(command));
+            self.bytes += bytes;
+            self.nodes += nodes;
+        }
+    }
+}
+
+thread_local! {
+    static COMMAND_HISTORY: RefCell<Option<Box<CommandHistory>>> = const { RefCell::new(None) };
+}
+
+/// Within a synchronous build, share successful unexpanded commands across
+/// repeated reads under the same census grammar. Nested builds have independent
+/// histories. Nothing is installed on other workers or kept after this call.
+pub fn with_command_history<R>(build: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Box<CommandHistory>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            COMMAND_HISTORY.with(|slot| slot.replace(self.0.take()));
+        }
+    }
+    let _restore = Restore(COMMAND_HISTORY.with(|slot| slot.replace(Some(Box::default()))));
+    build()
+}
+
+type PartitionResult<'a> = Result<Vec<(BytePos, &'a [u8])>, crate::DefinitionParseError>;
+
+/// Reuse only the standalone partitioner's lexical world. In particular a
+/// scoped command head can be a boundary even when its parser is inactive.
+/// Interpolation can only change a run starting at a double quote. Source
+/// declarations add their own heads deterministically from these same bytes.
+pub(crate) fn partition_with_history<'a>(
+    source: &'a [u8],
+    split: impl FnOnce() -> PartitionResult<'a>,
+) -> PartitionResult<'a> {
+    const MAX_BYTES: usize = 128 * 1024;
+    // For small bodies the full token trie comparison can cost more than
+    // splitting. The floor also bounds the number of retained files.
+    if !(4096..=MAX_BYTES).contains(&source.len())
+        || !COMMAND_HISTORY.with_borrow(Option::is_some)
+        || active().is_some_and(|grammar| {
+            grammar.partition_table.is_some()
+                || !grammar.partition_commands.is_empty()
+                || !grammar.commands.is_empty()
+                || (!grammar.interpolated.is_empty() && source.contains(&b'"'))
+                || &grammar.table != production_table()
+        })
+    {
+        return split();
+    }
+    if let Some(commands) = COMMAND_HISTORY.with_borrow(|slot| {
+        let ranges = slot.as_ref()?.partitions.get(source)?;
+        Some(
+            ranges
+                .iter()
+                .map(|range| (BytePos(range.start), &source[range.clone()]))
+                .collect(),
+        )
+    }) {
+        return Ok(commands);
+    }
+    // Never retain a refusal or borrow the history across a parser call.
+    // The last range can end at #exit before the end of the keyed input.
+    let commands = split()?;
+    COMMAND_HISTORY.with_borrow_mut(|slot| {
+        let bytes = source.len() + commands.len() * size_of::<Range<usize>>();
+        if let Some(history) = slot
+            && history.partition_bytes + bytes <= MAX_BYTES
+        {
+            let ranges = commands
+                .iter()
+                .map(|(start, bytes)| start.0..start.0 + bytes.len())
+                .collect();
+            history.partitions.insert(source.into(), ranges);
+            history.partition_bytes += bytes;
+        }
+    });
+    Ok(commands)
+}
+
 /// The grammar one command is parsed under: its token table and the active declarations.
 #[derive(Debug)]
 pub struct ActiveGrammar {
+    recent_commands: RefCell<Vec<Rc<LastCommand>>>,
+    census_only: bool,
     /// Lazily compiled exact builtin combinators plus this scope's descriptors.
     generated: RefCell<
         Option<
@@ -1032,6 +1252,113 @@ impl ActiveGrammar {
         self.docs
     }
 
+    fn command_declarations(&self) -> &[Arc<SyntaxDecl>] {
+        self.command_decls.as_deref().unwrap_or(&self.decls)
+    }
+
+    fn matches_init_prefix(&self) -> bool {
+        let ptrs = default_own_syntax_init_ptrs();
+        let decls = self.command_declarations();
+        !ptrs.is_empty()
+            && decls.len() >= ptrs.len()
+            && decls
+                .iter()
+                .zip(ptrs)
+                .all(|(d, &ptr)| Arc::as_ptr(d) as usize == ptr)
+    }
+
+    fn remember_command(&self, command: Rc<LastCommand>) {
+        // Interleaved declaration shapes can repeat after several commands.
+        // Keep at most 4096 nodes and 16 KiB across the whole window. A
+        // larger command can occupy the original single slot by itself.
+        const WINDOW: usize = 8;
+        let small = |c: &LastCommand| {
+            c.view.original_len_bytes() <= u128::BITS as usize
+                && c.parsed.tree_nodes() <= 4096 / WINDOW
+        };
+        let mut recent = self.recent_commands.borrow_mut();
+        if !small(&command) || recent.last().is_some_and(|last| !small(last)) {
+            recent.clear();
+        } else if recent.len() == WINDOW {
+            recent.remove(0);
+        }
+        recent.push(command);
+    }
+
+    fn replay_command(
+        &self,
+        interp: &crate::builtin_interpreter::BuiltinInterpreter,
+        view: &SourceView,
+        max_steps: usize,
+    ) -> Option<crate::builtin_interpreter::CompletedCommand> {
+        self.recent_commands
+            .borrow()
+            .iter()
+            .rev()
+            .filter(|c| c.max_steps == max_steps)
+            .find_map(|c| c.parsed.replay_rename(interp, &c.view, view))
+    }
+
+    fn parse_command(
+        self: &Rc<Self>,
+        view: &SourceView,
+        max_steps: usize,
+        file: Option<&FileGrammar>,
+    ) -> Result<crate::builtin_interpreter::CompletedCommand, crate::NatDefinitionParseError> {
+        // A live FileGrammar additionally resolves names in dynamic quotations
+        // and nested opens. Neither read nor populate this slot on that path.
+        if file.is_none()
+            && let Some(last) = self.recent_commands.borrow().last()
+            && last.max_steps == max_steps
+            && last.view == *view
+        {
+            return Ok(last.parsed.clone());
+        }
+        let retain = file.is_none() && view.original_len_bytes() <= 16 * 1024;
+        if retain
+            && self.census_only
+            && let Some(command) =
+                COMMAND_HISTORY.with_borrow_mut(|slot| slot.as_mut()?.lookup(self, view, max_steps))
+        {
+            let parsed = command.parsed.clone();
+            self.remember_command(command);
+            return Ok(parsed);
+        }
+        let interp = self
+            .generated_interpreter(crate::builtin_interpreter::reference_builtin_interpreter())
+            .map_err(|error| crate::NatDefinitionParseError::GeneratedParser {
+                at: view.to_original(BytePos(0)),
+                error: crate::builtin_interpreter::ParserFailure::Description(error),
+            })?;
+        let replay = if retain {
+            self.replay_command(&interp, view, max_steps)
+        } else {
+            None
+        };
+        let parsed = match replay {
+            Some(parsed) => parsed,
+            None => interp.parse_single_command_in(view, self.docs, max_steps, file)?,
+        };
+        // These ceilings only limit retention. Large commands still parse and
+        // materialize under the same VM limits, without retaining their DAG.
+        if retain && parsed.tree_nodes() <= 4096 {
+            let command = Rc::new(LastCommand {
+                view: view.clone(),
+                max_steps,
+                parsed: parsed.clone(),
+            });
+            if self.census_only {
+                COMMAND_HISTORY.with_borrow_mut(|slot| {
+                    if let Some(history) = slot {
+                        history.remember(self, &command);
+                    }
+                });
+            }
+            self.remember_command(command);
+        }
+        Ok(parsed)
+    }
+
     pub(crate) fn generated_interpreter(
         &self,
         base: &crate::builtin_interpreter::BuiltinInterpreter,
@@ -1040,7 +1367,7 @@ impl ActiveGrammar {
         crate::builtin_interpreter::CompileError,
     > {
         let census = extension_census();
-        let decls = self.command_decls.as_deref().unwrap_or(&self.decls);
+        let decls = self.command_declarations();
         let behaviors = &self.command_category_behaviors;
         let quot_cats = self.command_quot_categories.as_ref();
         if std::ptr::eq(
@@ -1050,32 +1377,35 @@ impl ActiveGrammar {
             let mut cache = self.generated.borrow_mut();
             return cache
                 .get_or_insert_with(|| {
-                    let (prefix_ptrs, prefix_interp) = default_own_syntax_init_base();
-                    if decls.len() >= prefix_ptrs.len()
-                        && decls[..prefix_ptrs.len()]
-                            .iter()
-                            .zip(prefix_ptrs.iter())
-                            .all(|(d, &ptr)| Arc::as_ptr(d) as usize == ptr)
-                    {
-                        prefix_interp
-                            .with_active_descriptions(
-                                &self.table,
-                                &decls[prefix_ptrs.len()..],
-                                behaviors,
-                                &census.alias_declarations,
-                                quot_cats,
-                            )
-                            .map(Rc::new)
+                    // Only initialize the full ~600-decl Init base interpreter
+                    // when `decls` actually starts with that exact `Arc` pointer
+                    // prefix; `prelude` files with a smaller subset skip the
+                    // ~150 ms compilation of the full Init base entirely.
+                    let (interpreter, delta) = if self.matches_init_prefix() {
+                        match default_own_syntax_init_base() {
+                            Some((ptrs, interpreter))
+                                if decls.len() >= ptrs.len()
+                                    && decls
+                                        .iter()
+                                        .zip(ptrs)
+                                        .all(|(d, &ptr)| Arc::as_ptr(d) as usize == ptr) =>
+                            {
+                                (interpreter, &decls[ptrs.len()..])
+                            }
+                            _ => (base, decls),
+                        }
                     } else {
-                        base.with_active_descriptions(
+                        (base, decls)
+                    };
+                    interpreter
+                        .with_active_descriptions(
                             &self.table,
-                            decls,
+                            delta,
                             behaviors,
                             &census.alias_declarations,
                             quot_cats,
                         )
                         .map(Rc::new)
-                    }
                 })
                 .clone();
         }
@@ -1090,44 +1420,102 @@ impl ActiveGrammar {
     }
 }
 
+/// Fast (<1 ms) `Arc<SyntaxDecl>` pointer prefix of `FileGrammar::new(false, &[], None).own_syntax_only()`
+/// without compiling the full ~600-decl `Init` interpreter. Used to skip
+/// `default_own_syntax_init_base()` on `prelude` files whose declaration prefix
+/// cannot match full `Init`.
+fn default_own_syntax_init_ptrs() -> &'static [usize] {
+    static PTRS: OnceLock<Vec<usize>> = OnceLock::new();
+    PTRS.get_or_init(|| {
+        let fg = FileGrammar::new(false, &[], None)
+            .expect("invariant: the grammar census describes Init")
+            .own_syntax_only();
+        let grammar = fg.grammar();
+        let decls = grammar.command_decls.as_deref().unwrap_or(&grammar.decls);
+        decls.iter().map(|d| Arc::as_ptr(d) as usize).collect()
+    })
+}
+
 /// Cached `Init` (`own_syntax_only`) base interpreter + exact `Arc<SyntaxDecl>`
 /// pointer prefix so per-file grammars (`FileGrammar::declare`, `import_artifact`,
 /// etc.) only compile and index their delta declarations instead of rebuilding
 /// all ~600 `Init` census declarations on every mutation.
-fn default_own_syntax_init_base() -> (
-    &'static [usize],
-    &'static crate::builtin_interpreter::BuiltinInterpreter,
-) {
-    static BASE: OnceLock<(Vec<usize>, crate::builtin_interpreter::BuiltinInterpreter)> =
-        OnceLock::new();
-    let (ptrs, interp) = BASE.get_or_init(|| {
-        std::thread::Builder::new()
-            .name("fln-default-own-init-base".to_owned())
-            .stack_size(8 * 1024 * 1024)
-            .spawn(|| {
-                let fg = FileGrammar::new(false, &[], None)
-                    .expect("invariant: the grammar census describes Init")
-                    .own_syntax_only();
-                let grammar = fg.grammar();
-                let decls = grammar.command_decls.as_deref().unwrap_or(&grammar.decls);
-                let ptrs: Vec<usize> = decls.iter().map(|d| Arc::as_ptr(d) as usize).collect();
-                let census = extension_census();
-                let interp = crate::builtin_interpreter::reference_builtin_interpreter()
-                    .with_active_descriptions(
-                        &grammar.table,
-                        decls,
-                        &grammar.command_category_behaviors,
-                        &census.alias_declarations,
-                        grammar.command_quot_categories.as_ref(),
-                    )
-                    .expect("invariant: default own-syntax Init base compiles");
-                (ptrs, interp)
-            })
-            .expect("spawn default own-syntax Init base thread")
-            .join()
-            .expect("default own-syntax Init base thread panicked")
+type OwnSyntaxBase = (Vec<usize>, crate::builtin_interpreter::BuiltinInterpreter);
+static OWN_SYNTAX_BASE: OnceLock<Option<OwnSyntaxBase>> = OnceLock::new();
+
+fn own_syntax_worker() -> std::thread::Builder {
+    std::thread::Builder::new()
+        .name("fln-default-own-init-base".to_owned())
+        .stack_size(8 * 1024 * 1024)
+}
+
+fn compile_own_syntax_base() -> OwnSyntaxBase {
+    let fg = FileGrammar::new(false, &[], None)
+        .expect("invariant: the grammar census describes Init")
+        .own_syntax_only();
+    let grammar = fg.grammar();
+    let decls = grammar.command_declarations();
+    let ptrs = decls.iter().map(|d| Arc::as_ptr(d) as usize).collect();
+    let census = extension_census();
+    let interp = crate::builtin_interpreter::reference_builtin_interpreter()
+        .with_active_descriptions(
+            &grammar.table,
+            decls,
+            &grammar.command_category_behaviors,
+            &census.alias_declarations,
+            grammar.command_quot_categories.as_ref(),
+        )
+        .expect("invariant: default own-syntax Init base compiles");
+    (ptrs, interp)
+}
+
+/// Use one spare worker to compile the active grammar's exact Init prefix
+/// during partition. A cold builtin interpreter needs its own worker, so
+/// leave that case to ordinary lazy initialization.
+pub fn with_own_syntax_warmup<T>(partition: impl FnOnce() -> T) -> T {
+    if OWN_SYNTAX_BASE.get().is_some()
+        || !crate::builtin_interpreter::builtin_interpreter_ready()
+        || !active().is_some_and(|grammar| grammar.matches_init_prefix())
+    {
+        return partition();
+    }
+    // Scope classification can itself request the interpreter. Give the
+    // worker the initialization slot first so that lookup waits for the
+    // same compilation instead of spawning a second helper.
+    let started = std::sync::Once::new();
+    std::thread::scope(|scope| {
+        let worker = own_syntax_worker().spawn_scoped(scope, || {
+            OWN_SYNTAX_BASE.get_or_init(|| {
+                started.call_once(|| {});
+                Some(compile_own_syntax_base())
+            });
+            // Another parser may already have initialized the base.
+            started.call_once(|| {});
+        });
+        if worker.is_ok() {
+            started.wait();
+        } else {
+            // As on demand, use full declarations after a refused spawn.
+            // A concurrent initializer keeps its result if it got there first.
+            OWN_SYNTAX_BASE.get_or_init(|| None);
+        }
+        partition()
+    })
+}
+
+fn default_own_syntax_init_base() -> Option<&'static OwnSyntaxBase> {
+    // Only the prefix cache needs this extra worker. If the OS refuses it,
+    // use the full declaration path for this process, just like a prefix miss.
+    // Avoid retrying the spawn for every grammar under resource pressure.
+    let base = OWN_SYNTAX_BASE.get_or_init(|| {
+        let worker = own_syntax_worker().spawn(compile_own_syntax_base).ok()?;
+        Some(
+            worker
+                .join()
+                .expect("default own-syntax Init base thread panicked"),
+        )
     });
-    (ptrs.as_slice(), interp)
+    base.as_ref()
 }
 
 /// Cached implicit-`Init` unified registry interpreter for standalone command
@@ -1165,19 +1553,20 @@ pub(crate) fn default_init_interpreter() -> &'static crate::builtin_interpreter:
 pub(crate) fn parse_active_command(
     view: &SourceView,
 ) -> Result<(Syntax, ByteSpan), crate::NatDefinitionParseError> {
+    parse_command_in(view, None)
+}
+
+pub(crate) fn parse_command_in(
+    view: &SourceView,
+    file: Option<&FileGrammar>,
+) -> Result<(Syntax, ByteSpan), crate::NatDefinitionParseError> {
     let max_steps = generated::remaining_steps();
-    let result = if let Some(grammar) = active() {
-        let interp = grammar
-            .generated_interpreter(crate::builtin_interpreter::reference_builtin_interpreter())
-            .map_err(|error| crate::NatDefinitionParseError::GeneratedParser {
-                at: view.to_original(BytePos(0)),
-                error: crate::builtin_interpreter::ParserFailure::Description(error),
-            })?;
-        interp.parse_single_command(view, grammar.docs, max_steps)
+    let (syntax, epilogue, steps) = if let Some(grammar) = active() {
+        grammar.parse_command(view, max_steps, file)?.materialize()
     } else {
-        default_init_interpreter().parse_single_command(view, DocOptions::default(), max_steps)
+        default_init_interpreter().parse_single_command(view, DocOptions::default(), max_steps)?
     };
-    let (syntax, epilogue, steps) = result?;
+    // Replay charges the successful VM run in full, including nested budgets.
     generated::charge_steps(steps);
     Ok((syntax, epilogue))
 }
@@ -1447,6 +1836,8 @@ impl ActiveGrammar {
             .map(|(name, (behavior, _))| (name.clone(), *behavior))
             .collect();
         ActiveGrammar {
+            recent_commands: RefCell::default(),
+            census_only: false,
             generated: RefCell::new(None),
             command_decls: None,
             command_category_behaviors: behaviors.clone(),
@@ -1826,6 +2217,9 @@ pub struct FileGrammar {
     /// fresh-name loop checks the environment for them).
     constants: BTreeSet<Name>,
     declared: Vec<Arc<SyntaxDecl>>,
+    // Unlike nodeWithAntiquot, an expanded choice carries no owner name.
+    // Keep the original references for declarations that used one.
+    choice_sources: BTreeMap<Name, (Arc<SyntaxDecl>, Descr)>,
     local_declared: BTreeSet<Name>,
     declared_categories: BTreeMap<Name, IdentBehavior>,
     native_export_refusal: Option<&'static str>,
@@ -1888,6 +2282,7 @@ impl Clone for FileGrammar {
             abbreviations: self.abbreviations.clone(),
             constants: self.constants.clone(),
             declared: self.declared.clone(),
+            choice_sources: self.choice_sources.clone(),
             local_declared: self.local_declared.clone(),
             declared_categories: self.declared_categories.clone(),
             native_export_refusal: self.native_export_refusal,
@@ -1910,14 +2305,35 @@ impl Clone for FileGrammar {
     }
 }
 
-impl FileGrammar {
-    /// The state at the top of a file with this header. `module`, the file's own module name,
-    /// names its `local` syntax (`mkPrivateName`); without it a `local` declaration is refused.
-    pub fn new(
-        prelude: bool,
-        imports: &[Name],
-        module: Option<Name>,
-    ) -> Result<FileGrammar, UnknownModule> {
+/// Only the census projection can be shared across files. Cloning gives each
+/// file its own editable collections while retaining the census declarations
+/// in order and the immutable kind sets.
+#[derive(Clone)]
+struct CensusGrammar {
+    base_tokens: BTreeSet<String>,
+    imported: Vec<Arc<SyntaxDecl>>,
+    scoped: BTreeMap<Name, Vec<Arc<SyntaxDecl>>>,
+    scoped_tokens: BTreeMap<Name, BTreeSet<String>>,
+    categories: BTreeMap<Name, IdentBehavior>,
+    abbreviations: BTreeMap<Name, Descr>,
+    constants: BTreeSet<Name>,
+    interpolation_kinds: Arc<BTreeSet<Name>>,
+    scoped_expansion_kinds: Arc<BTreeSet<Name>>,
+    closure_kinds: Arc<BTreeSet<Name>>,
+}
+
+impl CensusGrammar {
+    fn for_header(prelude: bool, imports: &[Name]) -> Result<Self, UnknownModule> {
+        if prelude || !imports.is_empty() {
+            return Self::build(prelude, imports);
+        }
+        // One fixed header, including when all user imports were filtered
+        // out by new_with_census_imports. Never retain a caller's module.
+        static INIT: OnceLock<Result<CensusGrammar, UnknownModule>> = OnceLock::new();
+        INIT.get_or_init(|| Self::build(false, &[])).clone()
+    }
+
+    fn build(prelude: bool, imports: &[Name]) -> Result<Self, UnknownModule> {
         let tokens = reference_census();
         let closure = tokens.closure(prelude, imports)?;
         let census = extension_census();
@@ -1984,10 +2400,34 @@ impl FileGrammar {
             .chain(scoped.values().flatten())
             .map(|decl| decl.decl.clone())
             .collect();
-        Ok(FileGrammar {
-            module,
+        Ok(Self {
             base_tokens: tokens.tokens_for(prelude, imports)?,
             imported,
+            scoped,
+            scoped_tokens,
+            categories,
+            abbreviations,
+            constants,
+            interpolation_kinds: Arc::new(interpolation_kinds),
+            scoped_expansion_kinds: Arc::new(scoped_expansion_kinds),
+            closure_kinds: Arc::new(closure_kinds),
+        })
+    }
+}
+
+impl FileGrammar {
+    /// The state at the top of a file with this header. `module`, the file's own module name,
+    /// names its `local` syntax (`mkPrivateName`); without it a `local` declaration is refused.
+    pub fn new(
+        prelude: bool,
+        imports: &[Name],
+        module: Option<Name>,
+    ) -> Result<FileGrammar, UnknownModule> {
+        let census = CensusGrammar::for_header(prelude, imports)?;
+        Ok(FileGrammar {
+            module,
+            base_tokens: census.base_tokens,
+            imported: census.imported,
             native_imported: Vec::new(),
             native_scoped: BTreeMap::new(),
             native_abbreviations: BTreeSet::new(),
@@ -1995,13 +2435,14 @@ impl FileGrammar {
             artifact: artifacts::ArtifactGrammar::default(),
             native_rule_counts: BTreeMap::new(),
             artifact_macro_keys: BTreeMap::new(),
-            scoped,
-            scoped_tokens,
+            scoped: census.scoped,
+            scoped_tokens: census.scoped_tokens,
             scoped_declared: BTreeMap::new(),
-            categories,
-            abbreviations,
-            constants,
+            categories: census.categories,
+            abbreviations: census.abbreviations,
+            constants: census.constants,
             declared: Vec::new(),
+            choice_sources: BTreeMap::new(),
             local_declared: BTreeSet::new(),
             declared_categories: BTreeMap::new(),
             native_export_refusal: None,
@@ -2013,11 +2454,11 @@ impl FileGrammar {
             runtime_macro_kinds: BTreeSet::new(),
             runtime_macro_namespaces: BTreeSet::new(),
             initial_macro_scopes: BTreeSet::new(),
-            interpolation_kinds: Arc::new(interpolation_kinds),
-            scoped_expansion_kinds: Arc::new(scoped_expansion_kinds),
+            interpolation_kinds: census.interpolation_kinds,
+            scoped_expansion_kinds: census.scoped_expansion_kinds,
             expansions: Rc::new(Cell::new(0)),
             imports_entered: true,
-            closure_kinds: Arc::new(closure_kinds),
+            closure_kinds: census.closure_kinds,
             scopes: vec![FileScope {
                 namespace: Name::anonymous(),
                 trail: Vec::new(),
@@ -2100,6 +2541,64 @@ impl FileGrammar {
     /// The declarations this file has registered so far, in order.
     pub fn declared(&self) -> &[Arc<SyntaxDecl>] {
         &self.declared
+    }
+
+    /// The pin's checkSyntaxNodeKindAtNamespaces consults parser kinds, never
+    /// arbitrary constants or open namespaces. Check a local parser's private
+    /// spelling before falling back to the enclosing namespace.
+    pub fn resolve_syntax_kind(&self, name: &Name) -> Option<Name> {
+        let grammar = self.grammar();
+        let registered = |kind: &Name| {
+            grammar.kinds.contains(kind)
+                || grammar.is_registered_artifact_kind(kind)
+                || extension_census().builtin_kinds.contains(kind)
+        };
+        let mut namespace = self.top().namespace.clone();
+        loop {
+            let kind = namespace.append_core(name);
+            if registered(&kind) {
+                return Some(kind);
+            }
+            if let Some(module) = &self.module {
+                let private = private_name(module, &kind);
+                if registered(&private) {
+                    return Some(private);
+                }
+            }
+            if namespace.is_anonymous() {
+                return None;
+            }
+            namespace = namespace.parent();
+        }
+    }
+
+    /// Tactic evaluation suppresses nested deprecations while executing a
+    /// deprecated tactic. A user can give a tactic any name, so use the
+    /// active parser category, including scoped and imported declarations.
+    pub fn tactic_kinds(&self) -> BTreeSet<Name> {
+        let grammar = self.grammar();
+        let mut kinds = BTreeSet::new();
+        if let Some(indices) = grammar
+            .category_decls
+            .get(&Name::from_components(["tactic"]))
+        {
+            for &index in indices {
+                if let Descr::Node { kind, .. } | Descr::TrailingNode { kind, .. } =
+                    &grammar.decls[index].descr
+                {
+                    kinds.insert(kind.clone());
+                }
+            }
+        }
+        let namespace = Name::from_components(["Lean", "Parser", "Tactic"]);
+        kinds.extend(
+            extension_census()
+                .builtin_kinds
+                .iter()
+                .filter(|kind| kind.parent() == namespace)
+                .cloned(),
+        );
+        kinds
     }
 
     /// Namespace lookup includes parents with no scoped entries of their own.
@@ -2294,23 +2793,12 @@ impl FileGrammar {
         snapshot: &FileScope,
         name: &Name,
     ) -> Option<&Descr> {
-        let mut prefix = snapshot.namespace.clone();
-        loop {
-            if let Some(descr) = self.abbreviations.get(&prefix.append_core(name)) {
-                return Some(descr);
-            }
-            if prefix.is_anonymous() {
-                break;
-            }
-            prefix = prefix.parent();
-        }
-        snapshot
-            .opens
-            .iter()
-            .enumerate()
-            .rev()
-            .filter(|(position, _)| !snapshot.excludes(*position, name))
-            .find_map(|(_, open)| self.abbreviations.get(&open.append_core(name)))
+        let key = self.abbreviation_name(snapshot, name)?;
+        self.abbreviations.get(&key)
+    }
+
+    fn abbreviation_name(&self, scope: &FileScope, name: &Name) -> Option<Name> {
+        self.resolve_name_in(scope, name, |key| self.abbreviations.contains_key(key))
     }
 
     pub(crate) fn resolve_name_in(
@@ -2608,6 +3096,9 @@ impl FileGrammar {
         grammar.closure_kinds = Some(Arc::clone(&self.closure_kinds));
         grammar.expander = Some(self.expander_for(&key.0));
         grammar.docs = docs;
+        // Only the unextended initial grammar can enter the build history.
+        // Generation and trail are eligibility checks, never cache identities.
+        grammar.census_only = self.generation == 0 && key.0.is_empty();
         let grammar = Rc::new(grammar);
         self.cache.borrow_mut().insert(key, Rc::clone(&grammar));
         grammar
@@ -2880,23 +3371,50 @@ impl FileGrammar {
                     .ok_or("a macro's right-hand side")?;
                 // A template this does not translate leaves the syntax without a rule: its uses
                 // reach the elaborator unexpanded and are refused there.
-                let translated = macro_body::direct(
-                    template, &category, &variables, &items, builtin,
-                )
-                .and_then(|body| {
-                    quotation::capture_kinds::direct(&body.template, &variables, &items)?;
-                    Ok(body)
-                });
-                let translated = match translated {
+                let translated =
+                    macro_body::direct(self, template, &category, &variables, &items, builtin)
+                        .and_then(|body| {
+                            if body.argument_pattern.is_none() {
+                                quotation::capture_kinds::direct(
+                                    &body.template,
+                                    &variables,
+                                    &items,
+                                )?;
+                            }
+                            Ok(body)
+                        });
+                let mut translated = match translated {
                     Err(reason) if quotation::capture_kinds::registration_error(reason) => {
                         return Err(reason.into());
                     }
                     translated => translated,
                 };
-                if translated.is_ok() {
+                if let Ok(body) = &mut translated {
+                    let matched = body.argument_pattern.take();
                     direct_pattern = quotation::capture_kinds::direct_pattern(
-                        self, arguments, &variables, &items,
+                        self,
+                        arguments,
+                        &variables,
+                        &items,
+                        matched.is_some(),
                     )?;
+                    if let Some((subject, pattern)) = matched {
+                        let children = direct_pattern
+                            .as_mut()
+                            .ok_or("an unsupported macro argument pattern")?;
+                        let slot = variables
+                            .iter()
+                            .find_map(|(path, name)| match path.as_slice() {
+                                [index] if name == &subject => Some(*index),
+                                _ => None,
+                            })
+                            .ok_or("an unbound macro pattern subject")?;
+                        *children
+                            .get_mut(slot)
+                            .ok_or("a macro argument outside its pattern")? = pattern;
+                        variables = quotation::variables(children)?;
+                        quotation::capture_kinds::pattern(&body.template, &variables, children)?;
+                    }
                 }
                 rule = translated.ok().map(|body| NotationRule {
                     variables,
@@ -3002,6 +3520,108 @@ impl FileGrammar {
     /// [`Expander::expand`]).
     pub fn expand(&mut self, syntax: &Syntax) -> Result<Syntax, &'static str> {
         self.expander().expand(syntax)
+    }
+
+    /// Inspect uses of syntax in a diagnostic pass. A template selects which
+    /// operands survive, so walking the call's raw children can both invent
+    /// uses and miss generated ones. Never advance real macro scopes here.
+    /// The visitor sees the immediate producer and its caller. Returning false
+    /// suppresses inspection of this subtree.
+    pub fn visit_syntax_uses(
+        &self,
+        syntax: &Syntax,
+        mut visit: impl FnMut(&Syntax, Option<&Syntax>, Option<&Syntax>) -> bool,
+    ) -> Result<(), &'static str> {
+        fn walk(
+            expander: &Expander,
+            syntax: &Syntax,
+            stack: (Option<&Syntax>, Option<&Syntax>),
+            depth: usize,
+            remaining: &mut usize,
+            visit: &mut impl FnMut(&Syntax, Option<&Syntax>, Option<&Syntax>) -> bool,
+        ) -> Result<(), &'static str> {
+            if depth > MAX_EXPANSION_DEPTH {
+                return Err("syntax use expansion depth past the budget");
+            }
+            let mut pending = vec![(syntax, stack)];
+            while let Some((node, stack)) = pending.pop() {
+                *remaining = remaining
+                    .checked_sub(1)
+                    .ok_or("syntax use traversal past the budget")?;
+                let Syntax::Node { kind, args, .. } = node else {
+                    continue;
+                };
+                if !visit(node, stack.0, stack.1) || is_quotation_node(kind) {
+                    continue;
+                }
+                if let Some(rule) = expander.rules.get(kind) {
+                    let reference = quotation::templates::quotation_span(
+                        std::slice::from_ref(node),
+                        false,
+                        &mut 0,
+                    )
+                    .map_err(|_| "syntax use reference past the budget")?
+                    .unwrap_or(SourceInfo::None);
+                    let scope = expander
+                        .expansions
+                        .get()
+                        .checked_add(1)
+                        .ok_or("syntax use macro scopes past the budget")?;
+                    expander.expansions.set(scope);
+                    // The ordinary expansion path retains definition spans for
+                    // diagnostics on templates. Only expand_root marks quoted
+                    // leaves synthetic while preserving captured input spans.
+                    if let Some(expanded) = rule
+                        .expand_root(node, &expander.context, scope, reference)
+                        .map_err(|error| match error {
+                            TemplateExpansionError::Invalid(reason) => reason,
+                            TemplateExpansionError::Limit(_) => {
+                                "syntax use template past the budget"
+                            }
+                        })?
+                    {
+                        walk(
+                            expander,
+                            &expanded,
+                            (Some(node), stack.0),
+                            depth + 1,
+                            remaining,
+                            visit,
+                        )?;
+                        continue;
+                    }
+                }
+                // The pin expands parentheses as a macro. Keep its caller
+                // context for the enclosed term even when no template runs.
+                let next = if kind.leaf_view() == LeafView::Str("paren")
+                    && *kind == crate::parser_kind(&["Term", "paren"])
+                {
+                    (Some(node), stack.0)
+                } else {
+                    stack
+                };
+                pending.extend(args.iter().rev().map(|arg| (arg, next)));
+            }
+            Ok(())
+        }
+        let mut expander = self.expander();
+        expander.expansions = Rc::new(Cell::new(self.expansions.get()));
+        let mut remaining = 1 << 20;
+        walk(
+            &expander,
+            syntax,
+            (None, None),
+            0,
+            &mut remaining,
+            &mut visit,
+        )
+    }
+
+    /// Whether a macro scope has been allocated or reserved in this file.
+    /// Even a builtin expansion such as string interpolation can advance the
+    /// shared counter through an entered grammar.
+    pub fn has_allocated_macro_scopes(&self) -> bool {
+        self.expansions.get() != 0
     }
 
     /// Keep subsequent expansions fresh relative to already admitted generated
@@ -3145,10 +3765,15 @@ impl FileGrammar {
         }
         let descr =
             Descr::NodeWithAntiquot(name.to_display_string(), decl_name.clone(), Box::new(descr));
-        descr.collect_tokens(&mut self.declared_tokens);
-        self.abbreviations.insert(decl_name.clone(), descr.clone());
-        self.constants.insert(decl_name.clone());
-        let decl = Arc::new(SyntaxDecl {
+        self.register_abbreviation(decl_name, descr)
+    }
+
+    fn register_abbreviation(
+        &mut self,
+        decl_name: Name,
+        descr: Descr,
+    ) -> Result<Arc<SyntaxDecl>, &'static str> {
+        let decl = self.expand_choice_references(SyntaxDecl {
             module: self.module.clone().unwrap_or_else(Name::anonymous),
             decl: decl_name,
             category: None,
@@ -3156,7 +3781,11 @@ impl FileGrammar {
             priority: 0,
             scope: None,
             descr,
-        });
+        })?;
+        decl.descr.collect_tokens(&mut self.declared_tokens);
+        self.abbreviations
+            .insert(decl.decl.clone(), decl.descr.clone());
+        self.constants.insert(decl.decl.clone());
         self.declared.push(Arc::clone(&decl));
         Ok(decl)
     }
@@ -3262,8 +3891,7 @@ impl FileGrammar {
                 body: Box::new(body),
             },
         };
-        self.constants.insert(full_name);
-        let decl = Arc::new(SyntaxDecl {
+        let decl = self.expand_choice_references(SyntaxDecl {
             module: self.module.clone().unwrap_or_else(Name::anonymous),
             decl: kind,
             category: Some(declaration.category),
@@ -3271,7 +3899,8 @@ impl FileGrammar {
             priority: declaration.priority.unwrap_or(DEFAULT_PRIORITY),
             scope: scope.clone(),
             descr,
-        });
+        })?;
+        self.constants.insert(full_name);
         let index = self.declared.len();
         self.declared.push(Arc::clone(&decl));
         // `ScopedEnvExtension` (`Lean/ScopedEnvExtension.lean`): a global entry joins every
@@ -3455,7 +4084,11 @@ impl FileGrammar {
             return Err("a precedence on a parser that is not a category");
         }
         // `resolveParserNameCore`: scope-aware declarations before aliases, which are global.
-        if let Some(descr) = self.abbreviation(name) {
+        if let Some(key) = self.abbreviation_name(self.top(), name) {
+            let descr = &self.abbreviations[&key];
+            if descr.is_parser_choice(true) {
+                return Ok((Descr::Parser(key), 1));
+            }
             return Ok((descr.clone(), 1));
         }
         if let Some(alias) = simple(name)
@@ -3577,14 +4210,6 @@ impl Expander {
         if depth > MAX_EXPANSION_DEPTH {
             return Err("notation expands past the expansion depth");
         }
-        fn is_quotation_node(kind: &Name) -> bool {
-            *kind == crate::parser_kind(&["Term", "quot"])
-                || *kind == crate::parser_kind(&["Term", "quotSeq"])
-                || *kind == crate::parser_kind(&["Term", "dynamicQuot"])
-                || *kind == crate::parser_kind(&["Tactic", "quot"])
-                || *kind == crate::parser_kind(&["Tactic", "quotSeq"])
-                || *kind == crate::parser_kind(&["Command", "quot"])
-        }
         // A macro sees the original syntax of its arguments, not their expansions.
         // Ordinary (non-macro) children are still walked on an explicit stack.
         // Inside syntax quotations (`quot_depth > 0`), macros never expand quoted
@@ -3595,6 +4220,10 @@ impl Expander {
             Build(fln_syntax::source::SourceInfo, &'a Name, usize, usize),
         }
         let atom_rules = self.rules.keys().any(atoms::is_kind);
+        // The rule table is fixed for this walk. Each occurrence still matches
+        // its own operands and allocates its own macro scopes.
+        let ident_rule = self.rules.get(&Name::from_components(["ident"]));
+        let debug_trace = crate::parser_kind(&["Term", "dbgTrace"]);
         let mut tasks = vec![Task::Visit(syntax, atoms::Position::Term, 0)];
         let mut built: Vec<Syntax> = Vec::new();
         while let Some(task) = tasks.pop() {
@@ -3646,10 +4275,9 @@ impl Expander {
                     built.push(syntax.clone());
                 }
                 Task::Visit(syntax @ Syntax::Ident { .. }, _, 0) => {
-                    let kind = Name::from_components(["ident"]);
                     let args = std::slice::from_ref(syntax);
                     let mut expansion = None;
-                    if let Some(rule) = self.rules.get(&kind) {
+                    if let Some(rule) = ident_rule {
                         expansion = self.expand_rule(rule, args)?;
                     }
                     built.push(match expansion {
@@ -3672,7 +4300,7 @@ impl Expander {
                             return Err("no matching quoted macro rule");
                         }
                     }
-                    if self.rules.contains_key(&Name::from_components(["ident"]))
+                    if ident_rule.is_some()
                         && let Some(expansion) = atoms::field_abbreviation(syntax)
                     {
                         built.push(self.expand_at(&expansion, depth + 1)?);
@@ -3702,7 +4330,7 @@ impl Expander {
                 Task::Visit(leaf, _, _) => built.push(leaf.clone()),
                 Task::Build(info, kind, count, quot_depth) => {
                     let args = built.split_off(built.len() - count);
-                    if quot_depth == 0 && kind == &crate::parser_kind(&["Term", "dbgTrace"]) {
+                    if quot_depth == 0 && kind == &debug_trace {
                         built.push(self.expand_debug_trace(args)?);
                     } else {
                         built.push(Syntax::Node {
@@ -3916,6 +4544,117 @@ pub fn raw_identifier_slot(kind: &Name, index: usize) -> bool {
 pub enum MacroBuiltin {
     Pure,
     ThrowUnsupported,
+    WithRef,
+    SyntaxIsMissing,
+}
+
+/// These nodes quote syntax instead of using the enclosed terms or tactics.
+fn is_quotation_node(kind: &Name) -> bool {
+    matches!(
+        kind.leaf_view(),
+        LeafView::Str("quot" | "quotSeq" | "dynamicQuot")
+    ) && (*kind == crate::parser_kind(&["Term", "quot"])
+        || *kind == crate::parser_kind(&["Term", "quotSeq"])
+        || *kind == crate::parser_kind(&["Term", "dynamicQuot"])
+        || *kind == crate::parser_kind(&["Tactic", "quot"])
+        || *kind == crate::parser_kind(&["Tactic", "quotSeq"])
+        || *kind == crate::parser_kind(&["Command", "quot"]))
+}
+
+// A numeric root is not a parser kind expressible by a source identifier.
+// Keep the capture inside the template so substitution, persistence and
+// unused-variable accounting cannot drop the dependency.
+fn reference_kind() -> Name {
+    Name::str(Name::num(Name::anonymous(), 0), "withRef")
+}
+
+fn missing_case_kind() -> Name {
+    Name::str(Name::num(Name::anonymous(), 0), "ifMissing")
+}
+
+fn raw_input_kind() -> Name {
+    Name::str(Name::num(Name::anonymous(), 0), "rawStx")
+}
+
+/// Preserve the slot that accepts raw Syntax after stripping the surrounding
+/// antiquotation. A plain typed splice cannot consume a captured keyword.
+pub fn quotation_raw_input(syntax: &Syntax) -> Result<Option<&Name>, &'static str> {
+    let Syntax::Node { kind, args, .. } = syntax else {
+        return Ok(None);
+    };
+    if kind.leaf_view() != LeafView::Str("rawStx") || *kind != raw_input_kind() {
+        return Ok(None);
+    }
+    let [Syntax::Ident { val, .. }] = args.as_slice() else {
+        return Err("a malformed raw syntax capture");
+    };
+    Ok(Some(val))
+}
+
+/// A terminal choice between two syntax quotations. The capture name stays
+/// in the template so that scope resolution and persistence see its use.
+pub struct MissingCase<'a> {
+    pub variable: &'a Name,
+    pub missing: &'a Syntax,
+    pub present: &'a Syntax,
+}
+
+/// Decode the same checked branch for source expansion and both producers.
+pub fn quotation_missing_case(rhs: &Syntax) -> Result<Option<MissingCase<'_>>, &'static str> {
+    let Syntax::Node { kind, args, .. } = rhs else {
+        return Ok(None);
+    };
+    if kind.leaf_view() != LeafView::Str("ifMissing") || *kind != missing_case_kind() {
+        return Ok(None);
+    }
+    let [Syntax::Ident { val, .. }, missing, present] = args.as_slice() else {
+        return Err("a malformed missing-syntax conditional");
+    };
+    Ok(Some(MissingCase {
+        variable: val,
+        missing,
+        present,
+    }))
+}
+
+/// A named `token%$id` binds raw Syntax in a pattern. In a template the
+/// token is literal and only its source information comes from the capture.
+pub fn token_antiquotation(syntax: &Syntax) -> Result<Option<(&str, &Name)>, &'static str> {
+    let Syntax::Node { kind, args, .. } = syntax else {
+        return Ok(None);
+    };
+    if kind.leaf_view() != LeafView::Str("token_antiquot") || !kind.parent().is_anonymous() {
+        return Ok(None);
+    }
+    if let [
+        Syntax::Atom { val, .. },
+        Syntax::Atom { val: percent, .. },
+        Syntax::Atom { val: dollar, .. },
+        Syntax::Ident { val: name, .. },
+    ] = args.as_slice()
+        && percent == "%"
+        && dollar == "$"
+        && !name.is_anonymous()
+        && !val.is_empty()
+    {
+        return Ok(Some((val, name)));
+    }
+    Err("a token antiquotation without a literal token and a named capture")
+}
+
+/// Decode a scoped quotation for expansion and both compiler backends.
+/// The first child names a scalar capture, never a literal identifier.
+pub fn quotation_reference(syntax: &Syntax) -> Result<Option<(&Name, &Syntax)>, &'static str> {
+    let Syntax::Node { kind, args, .. } = syntax else {
+        return Ok(None);
+    };
+    if kind.leaf_view() != LeafView::Str("withRef") || *kind != reference_kind() {
+        return Ok(None);
+    }
+    let [Syntax::Ident { val, .. }, body] = args.as_slice() else {
+        return Err("a malformed scoped quotation");
+    };
+    Ok(Some((val, body)))
 }
 
 /// What a node of a notation the file declared expands to: `elabNotation`'s `macro_rules` (the
@@ -3930,8 +4669,8 @@ pub struct NotationRule {
     /// syntax. Its `rhs` is `Missing`; dispatch skips the remaining clauses of
     /// this registration before trying an older macro registration.
     pub throws_unsupported: bool,
-    /// Whether the pin prechecks the template's names where it is declared: a notation's are,
-    /// a `macro`'s or `macro_rules`' are not (an unknown name is refused only where it is used).
+    /// Check names at the definition site for notation and explicitly
+    /// prechecked term quotations. Ordinary quotations defer unknown names.
     pub prechecked: bool,
     /// Quoted pattern, including retained MacroArgUtil patterns for direct
     /// sequence arguments. `None` is an unconditional notation/macro template.
@@ -3947,6 +4686,12 @@ pub struct NotationRule {
 }
 
 impl NotationRule {
+    /// A prechecked macro_rules clause still dispatches on its pattern.
+    /// It cannot serve as a notation operator or inherit its reference policy.
+    pub fn is_notation(&self) -> bool {
+        self.prechecked && self.pattern.is_none()
+    }
+
     pub fn cases(&self) -> impl Iterator<Item = &Self> {
         std::iter::once(self).chain(&self.fallbacks)
     }
@@ -4721,6 +5466,19 @@ impl Drop for Entered {
 pub fn with_grammar<R>(grammar: &Rc<ActiveGrammar>, parse: impl FnOnce() -> R) -> R {
     ACTIVE.with(|active| active.borrow_mut().push(Rc::clone(grammar)));
     let _entered = Entered;
+    parse()
+}
+
+/// Run `parse` with no file grammar in effect, whatever the caller entered: the text of a
+/// built-in expansion reads the same in every file, and may be kept for the next one.
+pub fn without_grammar<R>(parse: impl FnOnce() -> R) -> R {
+    struct Suspended(Vec<Rc<ActiveGrammar>>);
+    impl Drop for Suspended {
+        fn drop(&mut self) {
+            ACTIVE.with(|active| *active.borrow_mut() = std::mem::take(&mut self.0));
+        }
+    }
+    let _suspended = Suspended(ACTIVE.with(|active| active.take()));
     parse()
 }
 
@@ -6030,5 +6788,324 @@ impl Run<'_> {
             }
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod census_grammar_tests {
+    use super::*;
+    use crate::command_scope::partition;
+
+    #[test]
+    fn own_syntax_warmup_joins_on_partition_error_without_installing_a_file_parser() {
+        crate::builtin_interpreter::reference_builtin_interpreter();
+        let restricted = FileGrammar::new(true, &[], None).unwrap().own_syntax_only();
+        assert!(!restricted.grammar().matches_init_prefix());
+        let mut file = FileGrammar::new(false, &[], None)
+            .unwrap()
+            .own_syntax_only();
+        let grammar = file.grammar();
+        assert!(grammar.matches_init_prefix());
+        // Same declarations, wrong order. A length or set check would admit it.
+        file.imported.reverse();
+        file.cache.borrow_mut().clear();
+        assert!(!file.grammar().matches_init_prefix());
+
+        let error = with_grammar(&grammar, || {
+            with_own_syntax_warmup(|| partition(b"def x := 1\r\n\xff"))
+        })
+        .unwrap_err();
+        assert_eq!(error.primary_offset(), Some(BytePos(12)));
+        assert!(grammar.generated.borrow().is_none());
+        let (ptrs, _) = OWN_SYNTAX_BASE.get().and_then(Option::as_ref).unwrap();
+        assert_eq!(ptrs, default_own_syntax_init_ptrs());
+    }
+
+    #[test]
+    fn command_replay_tracks_renames_and_rechecks_limits_against_a_fresh_vm() {
+        use crate::builtin_interpreter::{DEFAULT_STEP_BUDGET, reference_builtin_interpreter};
+        let file = FileGrammar::new(false, &[], None)
+            .unwrap()
+            .own_syntax_only();
+        let grammar = file.grammar();
+        let interp = grammar
+            .generated_interpreter(reference_builtin_interpreter())
+            .unwrap();
+        let view = |bytes: &[u8]| SourceView::of(&SourceText::from_utf8(bytes).unwrap());
+        let compare = |input: &SourceView, cap, file| {
+            let fresh = interp
+                .parse_single_command_in(input, grammar.docs, cap, file)
+                .map(|c| c.materialize());
+            let cached = grammar
+                .parse_command(input, cap, file)
+                .map(|c| c.materialize());
+            assert_eq!(
+                cached,
+                fresh,
+                "{:?}, cap {cap}",
+                input.normalized().as_str()
+            );
+            cached
+        };
+        with_command_history(|| {
+            let a = view(b"def left (x : Nat) := x");
+            let b = view(b"def same (x : Nat) := x");
+            let c = view(b"def same (y : Nat) := x");
+            let (_, _, steps) = compare(&a, DEFAULT_STEP_BUDGET, None).unwrap();
+            compare(&b, DEFAULT_STEP_BUDGET, None).unwrap();
+            compare(&c, DEFAULT_STEP_BUDGET, None).unwrap();
+            compare(&b, DEFAULT_STEP_BUDGET, None).unwrap();
+            compare(&b, DEFAULT_STEP_BUDGET, Some(&file)).unwrap();
+            for cap in [0, steps - 1, steps, DEFAULT_STEP_BUDGET] {
+                let result = compare(&a, cap, None);
+                assert_eq!(result.is_ok(), cap >= steps);
+            }
+            for source in [
+                "def name (x : Nat) := x",
+                "theorem demo (h : True) : True := h",
+                "@[inline] def name := 1 -- note",
+                "def name := \"text\"",
+                "def name := by\n  exact foo",
+                "def name := /- comment -/ foo",
+            ] {
+                let original = view(source.as_bytes());
+                for at in 0..source.len() {
+                    for byte in b"a4_ )" {
+                        let mut changed = source.as_bytes().to_vec();
+                        changed[at] = *byte;
+                        let _ = compare(&original, DEFAULT_STEP_BUDGET, None);
+                        let _ = compare(&view(&changed), DEFAULT_STEP_BUDGET, None);
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn interleaved_commands_replay_only_within_the_local_window() {
+        use crate::builtin_interpreter::{DEFAULT_STEP_BUDGET, reference_builtin_interpreter};
+        let file = FileGrammar::new(false, &[], None)
+            .unwrap()
+            .own_syntax_only();
+        let grammar = file.grammar();
+        let interp = grammar
+            .generated_interpreter(reference_builtin_interpreter())
+            .unwrap();
+        let view = |s: &str| SourceView::of(&SourceText::from_utf8(s.as_bytes()).unwrap());
+        let cap = DEFAULT_STEP_BUDGET;
+        let parse = |v: &SourceView, context| {
+            let actual = grammar
+                .parse_command(v, cap, context)
+                .map(|c| c.materialize());
+            let fresh = interp
+                .parse_single_command_in(v, grammar.docs, cap, context)
+                .map(|c| c.materialize());
+            assert_eq!(actual, fresh);
+            actual
+        };
+        let next = view("def next (x : Nat) := x");
+        parse(&view("def prev (x : Nat) := x"), None).unwrap();
+        parse(&view("theorem proofA (h : True) : True := h"), None).unwrap();
+        assert!(parse(&view("def bad :="), None).is_err());
+        parse(&next, Some(&file)).unwrap();
+        assert_eq!(grammar.recent_commands.borrow().len(), 2);
+        assert!(grammar.replay_command(&interp, &next, cap - 1).is_none());
+        let replay = grammar.replay_command(&interp, &next, cap).unwrap();
+        assert_eq!(replay.materialize(), parse(&next, None).unwrap());
+        for i in 0..8 {
+            parse(&view(&format!("def other{i} := 0")), None).unwrap();
+        }
+        assert_eq!(grammar.recent_commands.borrow().len(), 8);
+        assert!(grammar.replay_command(&interp, &next, cap).is_none());
+        let large = view(&format!("def large := 1 -- {}", "x".repeat(128)));
+        parse(&large, None).unwrap();
+        assert_eq!(grammar.recent_commands.borrow().len(), 1);
+        parse(&next, None).unwrap();
+        assert_eq!(grammar.recent_commands.borrow().len(), 1);
+    }
+
+    #[test]
+    fn partition_history_preserves_original_ranges_and_rechecks_changed_bytes() {
+        let source = format!(
+            "-- {}\r\nsyntax \"forward \" command : command\r\nforward def δ := 1\r\n#exit\r\n#check δ",
+            "α".repeat(2048)
+        );
+        let expected = partition(source.as_bytes()).unwrap();
+        assert_eq!(expected.len(), 3);
+        assert_eq!(expected[1].1, "forward def δ := 1\r\n".as_bytes());
+        // The splitter maps the token end with SourceView::to_original,
+        // so the original CR before the normalized LF belongs to this slice.
+        assert_eq!(expected[2].1, b"#exit\r");
+        let mut grammar = FileGrammar::new(false, &[], None)
+            .unwrap()
+            .own_syntax_only();
+        grammar.retain_imported_expansions(|_| false);
+        let retained =
+            || COMMAND_HISTORY.with_borrow(|slot| slot.as_ref().unwrap().partitions.len());
+        with_command_history(|| {
+            let first = with_grammar(&grammar.grammar(), || partition(source.as_bytes())).unwrap();
+            assert_eq!(first, expected);
+            assert_eq!(retained(), 1);
+            with_command_history(|| assert_eq!(retained(), 0));
+            let mut copy = source.as_bytes().to_vec();
+            let replay = partition_with_history(&copy, || unreachable!("expected a hit")).unwrap();
+            assert_eq!(replay, expected);
+            for (start, bytes) in replay {
+                assert!(std::ptr::eq(bytes, &copy[start.0..start.0 + bytes.len()]));
+            }
+            // Even bytes after #exit participate in UTF-8 validation.
+            *copy.last_mut().unwrap() = 0xff;
+            assert!(matches!(
+                partition(&copy),
+                Err(crate::DefinitionParseError::Source(_))
+            ));
+            assert_eq!(retained(), 1);
+        });
+        assert!(COMMAND_HISTORY.with_borrow(Option::is_none));
+    }
+
+    #[test]
+    fn partition_history_distinguishes_interpolation_and_scoped_command_heads() {
+        const COMMAND_HEAD: &str = "scopedDeclare!";
+        let mut file = FileGrammar::new(false, &[], None)
+            .unwrap()
+            .own_syntax_only();
+        let check = |body: &str, grammar: Rc<ActiveGrammar>| {
+            let source = format!("-- {}\n{body}", "x".repeat(4096));
+            let source = source.as_bytes();
+            let plain = partition(source).unwrap();
+            let active = with_grammar(&grammar, || partition(source)).unwrap();
+            assert_ne!(plain, active);
+            with_command_history(|| {
+                assert_eq!(partition(source).unwrap(), plain);
+                assert_eq!(
+                    with_grammar(&grammar, || partition(source)).unwrap(),
+                    active
+                );
+                assert_eq!(partition(source).unwrap(), plain);
+            });
+        };
+        check("def text := s!\"{def}\"\ndef next := 1", file.grammar());
+        let scope = Name::from_components(["Commands"]);
+        let kind = Name::from_components(["Library", "scopedCommand"]);
+        file.import_artifact(&ImportedSyntaxModule {
+            entries: vec![
+                ImportedSyntaxEntry::Token {
+                    scope: Some(scope.clone()),
+                    token: COMMAND_HEAD.to_owned(),
+                },
+                ImportedSyntaxEntry::Parser(Arc::new(SyntaxDecl {
+                    module: Name::from_components(["Library"]),
+                    decl: kind.clone(),
+                    category: Some(Name::from_components(["command"])),
+                    leading: true,
+                    priority: DEFAULT_PRIORITY,
+                    scope: Some(scope.clone()),
+                    descr: Descr::Node {
+                        kind,
+                        prec: LEAD_PREC,
+                        body: Box::new(Descr::Symbol(COMMAND_HEAD.to_owned())),
+                    },
+                })),
+            ],
+        })
+        .unwrap();
+        let body = format!("open scoped Commands\n{COMMAND_HEAD}\ndef after := 1");
+        check(&body, file.grammar());
+        file.apply(&ScopeCommand::OpenScoped(vec![scope]));
+        check(&body, file.grammar());
+    }
+
+    #[test]
+    fn expansion_dispatch_respects_grammar_snapshots_and_quotation_depth() {
+        let mut file = FileGrammar::new(false, &[], None)
+            .unwrap()
+            .own_syntax_only();
+        let before = file.expander();
+        let (rule, query) = with_grammar(&file.grammar(), || {
+            (
+                crate::parse_source_command(b"macro_rules | `(magic) => `(7)").unwrap(),
+                crate::parse_source_command(b"#check magic").unwrap(),
+            )
+        });
+        file.declare(rule.syntax()).unwrap();
+        let after = file.expander();
+        let ident = query.query_term_syntax().unwrap();
+        let malformed = Syntax::node(crate::parser_kind(&["Term", "dbgTrace"]), Vec::new());
+        let quoted = Syntax::node(
+            crate::parser_kind(&["Term", "quot"]),
+            vec![ident.clone(), malformed.clone()],
+        );
+        let input = null_node(vec![ident.clone(), quoted.clone(), ident.clone()]);
+        let expanded = after.expand(&input).unwrap();
+        let args = null_args(&expanded).unwrap();
+        assert_eq!(args[0].kind(), Some(&Name::from_components(["num"])));
+        assert_eq!(args[1], quoted);
+        assert_eq!(args[2], args[0]);
+        assert_eq!(file.expansions.get(), 2);
+        assert_eq!(before.expand(&input).unwrap(), input);
+        assert_eq!(after.expand(&malformed), Err("a dbg_trace syntax shape"));
+    }
+
+    #[test]
+    fn implicit_init_reuses_the_census_but_isolates_file_syntax() {
+        let provider = Name::from_components(["Provider"]);
+        let consumer = Name::from_components(["Consumer"]);
+        let mut first = FileGrammar::new(false, &[], Some(provider.clone()))
+            .unwrap()
+            .own_syntax_only();
+        let command = with_grammar(&first.grammar(), || {
+            crate::parse_source_command(b"syntax (name := onlyHere) \"onlyHere!\" : term")
+        })
+        .unwrap();
+        let decl = first.declare(command.syntax()).unwrap().unwrap();
+        assert_eq!(decl.module, provider);
+        assert!(first.grammar().table().contains("onlyHere!"));
+        first.apply(&ScopeCommand::Namespace(Name::from_components(["Inner"])));
+        first.expansions.set(1);
+        first.retain_imported_expansions(|_| false);
+
+        let second =
+            FileGrammar::new_with_census_imports(false, &[provider], Some(consumer.clone()));
+        assert!(Arc::ptr_eq(&first.closure_kinds, &second.closure_kinds));
+        assert_eq!(second.module, Some(consumer));
+        assert!(second.top().namespace.is_anonymous());
+        assert_eq!(second.expansions.get(), 0);
+        assert!(second.cache.borrow().is_empty());
+        assert!(second.declared().is_empty());
+        assert!(!second.constants.contains(&decl.decl));
+        assert!(!second.grammar().table().contains("onlyHere!"));
+        assert!(!second.interpolation_kinds.is_empty());
+
+        let explicit = FileGrammar::new(true, &[Name::from_components(["Init"])], None).unwrap();
+        assert_eq!(second.imported, explicit.imported);
+        assert_eq!(second.scoped, explicit.scoped);
+        assert_eq!(second.base_tokens, explicit.base_tokens);
+        assert_eq!(second.abbreviations, explicit.abbreviations);
+    }
+
+    #[test]
+    fn explicit_headers_preserve_unknown_order_and_empty_prelude() {
+        let left = Name::from_components(["MissingLeft"]);
+        let right = Name::from_components(["MissingRight"]);
+        for prelude in [false, true] {
+            let imports = [left.clone(), right.clone()];
+            assert_eq!(
+                FileGrammar::new(prelude, &imports, None).err(),
+                Some(UnknownModule(right.clone()))
+            );
+        }
+        let empty = FileGrammar::new_with_census_imports(true, &[left], None);
+        assert!(empty.imported.is_empty());
+        let builtins: BTreeSet<_> = reference_census()
+            .builtin_tokens()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(empty.base_tokens, builtins);
+        // Init.Data.ToString.Macro contributes the string interpolation opener.
+        assert!(!empty.base_tokens.contains("s!"));
+        let ordinary = FileGrammar::new(false, &[], None).unwrap();
+        assert!(ordinary.base_tokens.contains("s!"));
+        assert!(ordinary.module.is_none());
     }
 }

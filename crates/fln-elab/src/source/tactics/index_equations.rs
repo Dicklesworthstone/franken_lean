@@ -394,7 +394,11 @@ impl Context {
                         source_index && self.index_equation_selects_let(&left, &right)?;
                     let left = self.whnf(&left)?;
                     let right = self.whnf(&right)?;
-                    if self.proof_types_match(&left, &right)? {
+                    // The fallback equality in Meta.unifyEq? uses ambient
+                    // transparency. A selected let can reduce to the same
+                    // index as the constructor even if a definition separates
+                    // them. Keep the raw endpoint selection above intact.
+                    if self.proof_types_match_default(&left, &right)? {
                         continue;
                     }
                     if !selected_let

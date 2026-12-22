@@ -56,12 +56,20 @@ enum Progress {
 struct Search {
     queries: Vec<Query>,
     keys: HashMap<Expr, Vec<(table::Key, usize)>>,
+    all_keys: Vec<(table::Key, usize)>,
     generators: Vec<Generator>,
     resumes: Vec<(Rc<Waiter>, Rc<Answer>)>,
     attempts: usize,
     events: usize,
     key_units: usize,
     root_telescope: Vec<LocalDecl>,
+    /// Pure-`std` Tarjan SCC dependency graph & telemetry for Subsumption-SLG
+    /// (beads `fln-rc1218-bridge-program-gtxv.55` & `.56`).
+    slg_deps: crate::instances::slg_table::SlgDependencyGraph,
+    subsumption_active: bool,
+    table_hits: u64,
+    subsumption_reuses: u64,
+    scc_cycles: u64,
     /// Ground `(lhs, rhs)` pairs already checked by K1 at `Default` unfolding
     /// inside this search's fixed `ambient` local context (`true` = refuted,
     /// `false` = equal/deferred), skipping repeated `Instances`-transparency
@@ -150,7 +158,7 @@ impl Search {
     }
 
     fn find_query(
-        &self,
+        &mut self,
         context: &mut Context,
         key: &table::Key,
     ) -> Result<Option<usize>, NatDefinitionElabError> {
@@ -158,7 +166,50 @@ impl Search {
             for (stored, index) in bucket {
                 context.tick()?;
                 if stored == key {
+                    self.table_hits += 1;
                     return Ok(Some(*index));
+                }
+            }
+        }
+        // Subsumption-Tabled SLG reuse (`G ⪯ G'`) in Sound/Frontier mode when enabled:
+        // consult the injected Rank-14 Roaring+Leapfrog `CompiledDTree` index (or pure-std
+        // fallback) for a previously tabled generator in the identical local scope whose
+        // pattern subsumes `key` and already holds a ground verified answer.
+        if self.subsumption_active && !self.all_keys.is_empty() {
+            let mode = fln_core::mode::Mode::Sound;
+            let norm_budget = fln_core::level_norm::LevelNormBudget::default();
+            let candidates: Vec<usize> = if let Some(ext) = context.source_scope.subsumption_index {
+                let indexed: Vec<(Expr, usize)> = self
+                    .all_keys
+                    .iter()
+                    .filter(|(_, idx)| !self.queries[*idx].answers.is_empty())
+                    .map(|(k, idx)| (k.bucket().clone(), *idx))
+                    .collect();
+                if indexed.is_empty() {
+                    Vec::new()
+                } else {
+                    (ext.0)(&indexed, key.bucket())
+                }
+            } else {
+                self.all_keys
+                    .iter()
+                    .filter(|(_, idx)| !self.queries[*idx].answers.is_empty())
+                    .map(|(_, idx)| *idx)
+                    .collect()
+            };
+            for idx in candidates {
+                context.tick()?;
+                if let Some((stored, _)) = self.all_keys.get(idx)
+                    && stored.same_scope_and_ancestors(key)
+                    && crate::instances::slg_table::goal_subsumes(
+                        stored.bucket(),
+                        key.bucket(),
+                        mode,
+                        norm_budget,
+                    )
+                {
+                    self.subsumption_reuses += 1;
+                    return Ok(Some(idx));
                 }
             }
         }
@@ -184,10 +235,12 @@ impl Search {
         self.event(context)?;
         self.key_units += key.units();
         let index = self.queries.len();
+        self.all_keys.push((key.clone(), index));
         self.keys
             .entry(key.bucket().clone())
             .or_default()
             .push((key, index));
+        self.slg_deps.add_node(index);
         self.queries.push(Query {
             frame,
             answers: Vec::new(),
@@ -251,6 +304,10 @@ impl Search {
             let Some(query) = query else {
                 return Ok(Progress::Unsupported);
             };
+            if self.slg_deps.creates_cycle(consumer.query, query) {
+                self.scc_cycles += 1;
+            }
+            self.slg_deps.add_dependency(consumer.query, query);
             // On the first reduced-key miss, the pin prepends a body goal to
             // the original function goal. Both consume the canonical answer;
             // later reduced-key hits replay it only once. Retain this cost
@@ -608,14 +665,17 @@ impl Context {
             }
             let mut head = &local.type_;
             let mut under_forall = false;
+            let mut has_args = false;
             loop {
                 match head.node() {
                     ExprNode::ForallE { body, .. } => {
                         under_forall = true;
+                        has_args = false;
                         head = body;
                     }
                     ExprNode::MData { expr: body, .. } => head = body,
                     ExprNode::App { f, .. } => {
+                        has_args = true;
                         head = f;
                         while let ExprNode::App { f, .. } = head.node() {
                             head = f;
@@ -630,23 +690,46 @@ impl Context {
                     if registry.is_class(name) {
                         return Ok(true);
                     }
-                    if matches!(self.txn.env.find(name), Some(ConstantInfo::Defn(_))) {
-                        if under_forall {
+                    match self.txn.env.find(name) {
+                        Some(ConstantInfo::Defn(def)) => {
+                            let reducible_or_matcher = def.safety == DefinitionSafety::Safe
+                                && ((has_args
+                                    && crate::source::matcher::journal::matcher_shaped(name))
+                                    || UnificationTransparency::Abbreviations
+                                        .can_unfold(&self.txn.env, name, def.hints)
+                                        .map_err(|problem| {
+                                            failure(SourceInferenceError::Unification(Box::new(
+                                                UnificationError::Reducibility(problem),
+                                            )))
+                                        })?);
+                            if reducible_or_matcher {
+                                if under_forall {
+                                    return Ok(true);
+                                }
+                                if self.local_instance_class(&local.type_, registry)?.is_some() {
+                                    return Ok(true);
+                                }
+                            }
+                        }
+                        Some(ConstantInfo::Rec(_) | ConstantInfo::Quot(_)) => {
                             return Ok(true);
                         }
-                        if self.local_instance_class(&local.type_, registry)?.is_some() {
-                            return Ok(true);
-                        }
+                        _ => {}
                     }
                 }
-                ExprNode::Sort { .. } | ExprNode::Lit { .. } => {}
+                ExprNode::Sort { .. } | ExprNode::Lit { .. } | ExprNode::BVar { .. } => {}
+                ExprNode::FVar { .. } => {}
                 _ => return Ok(true),
             }
         }
         Ok(false)
     }
 
-    fn lookup_synth_cache(&self, key: &Expr, ambient: &LocalContext) -> Option<(Expr, Expr)> {
+    fn lookup_synth_cache(
+        &self,
+        key: &Expr,
+        ambient: &LocalContext,
+    ) -> Option<Option<(Expr, Expr)>> {
         if !self.synth_cache_matches_snapshot() {
             return None;
         }
@@ -658,7 +741,7 @@ impl Context {
                     .is_some_and(|local| local.value.is_none() && local.type_ == *ty)
             });
             if compatible {
-                return Some((entry.value.clone(), entry.actual.clone()));
+                return Some(entry.answer.clone());
             }
         }
         None
@@ -667,11 +750,14 @@ impl Context {
     fn remember_synth_cache(
         &mut self,
         key: Expr,
-        value: Expr,
-        actual: Expr,
+        answer: Option<(Expr, Expr)>,
         ambient: &LocalContext,
     ) {
-        let Some(fvar_types) = collect_ambient_fvar_types(ambient, &[&key, &value, &actual]) else {
+        let fvar_types = match &answer {
+            Some((value, actual)) => collect_ambient_fvar_types(ambient, &[&key, value, actual]),
+            None => collect_ambient_fvar_types(ambient, &[&key]),
+        };
+        let Some(fvar_types) = fvar_types else {
             return;
         };
         let snapshot_matches = self.synth_cache_matches_snapshot();
@@ -700,11 +786,7 @@ impl Context {
         if bucket.iter().any(|entry| entry.fvar_types == fvar_types) {
             return;
         }
-        bucket.push(CachedSynthAnswer {
-            value,
-            actual,
-            fvar_types,
-        });
+        bucket.push(CachedSynthAnswer { answer, fvar_types });
         cache.count += 1;
     }
 
@@ -720,50 +802,117 @@ impl Context {
             .ok_or_else(|| failure(SourceInferenceError::Scope))?
             .lctx
             .clone();
-        let Some(first) = self.instance_frame(root, registry, &ambient, None, true)? else {
+        let Some(ready) = self.prepare_instance_frame(root, registry, None, true)? else {
             return Ok(Some(SearchResult::Stuck));
         };
-        if !first.input_mvars.is_empty() {
+        if !ready.prepared.input_mvars.is_empty() {
             return Ok(None);
         }
-        let cache_key = (first.binders.is_empty()
-            && first.base.equations.is_empty()
-            && !first
+        let synod_mode = if self.source_scope.synod_faithful {
+            fln_core::mode::Mode::Faithful
+        } else {
+            fln_core::mode::Mode::Sound
+        };
+        let subsumption_active = crate::instances::slg_table::synod_subsumption_active(synod_mode);
+        // Consult the cross-call ground synthesis cache BEFORE scanning
+        // `ambient` for local candidates, narrowing the discrimination tree,
+        // or cloning the entire `Context` into `Frame::base`.
+        let candidate_cache_key = (ready.binders.is_empty()
+            && self.equations.is_empty()
+            && cacheable_root_key(&ready.prepared.key))
+        .then(|| {
+            if subsumption_active {
+                crate::instances::slg_table::normalize_expr_levels(
+                    &ready.prepared.key,
+                    fln_core::level_norm::LevelNormBudget::default(),
+                )
+                .unwrap_or_else(|_| ready.prepared.key.clone())
+            } else {
+                ready.prepared.key.clone()
+            }
+        });
+        let mut ambient_has_local: Option<bool> = None;
+        let cache_exact_ground = candidate_cache_key.is_some()
+            && ready.prepared.key == ready.prepared.expected
+            && !ready.prepared.expected.has_expr_mvar()
+            && !ready.prepared.expected.has_level_mvar();
+        if let Some(ref key) = candidate_cache_key
+            && let Some(cached) = self.lookup_synth_cache(key, &ambient)
+        {
+            let has_local = self.ambient_has_any_local_instance(&ambient, registry)?;
+            ambient_has_local = Some(has_local);
+            if !has_local {
+                match cached {
+                    None if cache_exact_ground => {
+                        self.tick()?;
+                        return Ok(Some(SearchResult::Failed));
+                    }
+                    None => {}
+                    Some((value, actual)) => {
+                        self.tick()?;
+                        self.txn.lctx = ambient;
+                        let expected = self.instantiate(&ready.prepared.expected)?;
+                        let reconciled = if !expected.has_expr_mvar()
+                            && !expected.has_level_mvar()
+                            && expected == actual
+                        {
+                            Ok(())
+                        } else {
+                            self.reconcile_instance_outputs_for_key(
+                                &ready.prepared.key,
+                                actual,
+                                expected,
+                            )
+                        };
+                        return match reconciled {
+                            Ok(()) => {
+                                self.txn
+                                    .assign_mvar(
+                                        ready.goal,
+                                        value,
+                                        AssignmentJustification::InstanceSearch {
+                                            class_name: ready.class,
+                                        },
+                                    )
+                                    .map(|_| ())
+                                    .map_err(|error| {
+                                        failure(SourceInferenceError::Unification(Box::new(
+                                            UnificationError::Metavariable(error),
+                                        )))
+                                    })?;
+                                Ok(Some(SearchResult::Solved))
+                            }
+                            Err(error) if nonmatch(&error) => Ok(Some(SearchResult::Failed)),
+                            Err(error) => Err(error),
+                        };
+                    }
+                }
+            }
+        }
+        let first = self.finish_instance_frame(ready, registry, &ambient, None)?;
+        let cache_key = if let Some(key) = candidate_cache_key {
+            if first
                 .candidates
                 .iter()
                 .any(|c| matches!(c, Candidate::Local(_)))
-            && cacheable_root_key(&first.key)
-            && !self.ambient_has_any_local_instance(&ambient, registry)?)
-        .then(|| first.key.clone());
-        if let Some(ref key) = cache_key
-            && let Some((value, actual)) = self.lookup_synth_cache(key, &ambient)
-        {
-            self.tick()?;
-            self.txn.lctx = first.base.txn.lctx.clone();
-            let expected = self.instantiate(&first.expected)?;
-            let reconciled =
-                if !expected.has_expr_mvar() && !expected.has_level_mvar() && expected == actual {
-                    Ok(())
-                } else {
-                    self.reconcile_instance_outputs(&first, actual, expected)
+            {
+                None
+            } else {
+                let has_local = match ambient_has_local {
+                    Some(v) => v,
+                    None => self.ambient_has_any_local_instance(&ambient, registry)?,
                 };
-            match reconciled {
-                Ok(()) => {
-                    let value = self.close_instance_answer(&first, value)?;
-                    self.assign_instance_answer(&first, value)?;
-                    return Ok(Some(SearchResult::Solved));
-                }
-                Err(error) if nonmatch(&error) => {
-                    return Ok(Some(SearchResult::Failed));
-                }
-                Err(error) => return Err(error),
+                (!has_local).then_some(key)
             }
-        }
+        } else {
+            None
+        };
         let Some(key) = table::shared_key(self, &first, true)? else {
             return Ok(None);
         };
         let mut search = Search {
             root_telescope: first.binders.clone(),
+            subsumption_active,
             ..Search::default()
         };
         if search.query(self, Rc::new(first), key, 0)?.is_none() {
@@ -774,11 +923,38 @@ impl Context {
             match search.step(self, registry, &ambient)? {
                 Progress::Continue => {}
                 Progress::Finished(result) => {
-                    if result == SearchResult::Solved
-                        && let Some(key) = cache_key
-                        && let Some((value, actual)) = search.solved_root
-                    {
-                        self.remember_synth_cache(key, value, actual, &ambient);
+                    if let Some(sink) = &self.source_scope.trace_sink {
+                        let scc_count = search
+                            .scc_cycles
+                            .max(search.slg_deps.cyclic_sccs().len() as u64);
+                        sink.emit(fln_core::trace_port::TraceRecord::new(
+                            fln_core::trace_port::TracePhaseTag::InstanceSearch,
+                            fln_core::trace_port::TraceEventKind::InstanceSearch,
+                            fln_core::trace_port::TraceCompleteness::Observed,
+                            format!(
+                                "synod_slg mode={:?} subsumption={} table_hits={} subsumption_reuses={} scc_cycles={} result={result:?}",
+                                synod_mode,
+                                search.subsumption_active,
+                                search.table_hits,
+                                search.subsumption_reuses,
+                                scc_count,
+                            ),
+                        ));
+                    }
+                    match result {
+                        SearchResult::Solved => {
+                            if let Some(key) = cache_key
+                                && let Some((value, actual)) = search.solved_root
+                            {
+                                self.remember_synth_cache(key, Some((value, actual)), &ambient);
+                            }
+                        }
+                        SearchResult::Failed if cache_exact_ground => {
+                            if let Some(key) = cache_key {
+                                self.remember_synth_cache(key, None, &ambient);
+                            }
+                        }
+                        _ => {}
                     }
                     return Ok(Some(result));
                 }

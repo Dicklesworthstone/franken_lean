@@ -35,6 +35,28 @@ impl Context {
         major: &Expr,
         minors: &[Expr],
     ) -> Result<Typed, NatDefinitionElabError> {
+        let mut typed_minors = Vec::with_capacity(minors.len());
+        for minor in minors {
+            self.tick()?;
+            let type_ = self
+                .known_type(minor)?
+                .ok_or_else(|| failure(SourceInferenceError::ExpectedType))?;
+            typed_minors.push(Typed {
+                value: minor.clone(),
+                type_,
+            });
+        }
+        self.well_founded_cases_on_typed(family, domain, motive, major, &typed_minors)
+    }
+
+    pub(super) fn well_founded_cases_on_typed(
+        &mut self,
+        family: &str,
+        domain: &Expr,
+        motive: &Expr,
+        major: &Expr,
+        minors: &[Typed],
+    ) -> Result<Typed, NatDefinitionElabError> {
         let domain = self.whnf(domain)?;
         let (head, parameters) = operators::spine(&domain);
         let family_name = Name::from_components([family]);
@@ -73,13 +95,16 @@ impl Context {
             .iter()
             .cloned()
             .chain([motive.clone(), major.clone()])
-            .chain(minors.iter().cloned())
         {
             self.tick()?;
             let type_ = self
                 .known_type(&value)?
                 .ok_or_else(|| failure(SourceInferenceError::ExpectedType))?;
             function = self.match_apply(function, Typed { value, type_ })?;
+        }
+        for minor in minors {
+            self.tick()?;
+            function = self.match_apply(function, minor.clone())?;
         }
         Ok(function)
     }
@@ -277,12 +302,12 @@ impl Context {
                     self.well_founded_motive(&parameters[index..], &tail.type_, &result_type)?;
                 let minor = self.packing_lambda(&tails[index + 1], body)?;
                 let minor = self.packing_lambda(&parameters[index], minor)?;
-                body = self.well_founded_cases_on(
+                body = self.well_founded_cases_on_typed(
                     "PSigma",
                     &tail.type_,
                     &motive,
                     &Expr::fvar(tail.id.clone()),
-                    &[minor.value],
+                    &[minor],
                 )?;
             }
             self.packing_lambda(&tails[0], body)

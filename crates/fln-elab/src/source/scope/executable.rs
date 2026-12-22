@@ -1,6 +1,7 @@
 //! Source executable attributes describe checked declarations; they never alter
 //! logical bodies or authorize an unrecognised native symbol.
 use super::*;
+use crate::delaborator_tags::SourceTag;
 use crate::externs::{ExternEntry, ExternTable};
 use crate::implemented_by::ImplementedByTable;
 use fln_env::constants::ConstantInfo;
@@ -15,7 +16,7 @@ pub enum Attribute {
     TaggedReturn,
     Unbox,
     NeverExtract,
-    AnonymousConstructor,
+    Delaborator(SourceTag),
     Coe,
     CoeDecl,
     MatchPattern,
@@ -36,7 +37,7 @@ impl Attribute {
                 | Self::TaggedReturn
                 | Self::Unbox
                 | Self::NeverExtract
-                | Self::AnonymousConstructor
+                | Self::Delaborator(_)
                 | Self::Coe
                 | Self::CoeDecl
                 | Self::MatchPattern
@@ -195,7 +196,10 @@ pub(in crate::source) fn attribute(
                 Attribute::CoeDecl
             } else if val == &Name::from_components(["pp_using_anonymous_constructor"]) {
                 require_no_arguments(argument)?;
-                Attribute::AnonymousConstructor
+                Attribute::Delaborator(SourceTag::AnonymousConstructor)
+            } else if val == &Name::from_components(["pp_nodot"]) {
+                require_no_arguments(argument)?;
+                Attribute::Delaborator(SourceTag::NoDot)
             } else if val == &Name::from_components(["csimp"]) {
                 expect_empty_null(argument, "csimp without arguments")?;
                 Attribute::CSimp
@@ -368,7 +372,7 @@ pub(in crate::source) fn attribute(
         value,
         Attribute::Unbox
             | Attribute::TaggedReturn
-            | Attribute::AnonymousConstructor
+            | Attribute::Delaborator(_)
             | Attribute::ImplementedBy(_)
             | Attribute::Extern(_)
     ) && let [kind] = expect_null_args(&scope[0], "attribute scope")?
@@ -501,7 +505,7 @@ pub fn command(
             if let Syntax::Node { kind, args, .. } = entry
                 && kind == &parser_kind(&["Command", "eraseAttr"])
                 && let [minus, Syntax::Ident { val, .. }] = args.as_slice()
-                && ["unbox", "pp_using_anonymous_constructor"]
+                && ["unbox", "pp_using_anonymous_constructor", "pp_nodot"]
                     .iter()
                     .any(|tag| val == &Name::from_components([*tag]))
             {
@@ -776,17 +780,18 @@ fn apply_inner(
                 }
                 crate::match_pattern::register(&result, declaration).map_err(match_pattern_error)?
             }
-            Attribute::AnonymousConstructor => {
-                crate::delaborator_tags::register_anonymous_constructor(&result, declaration)
-                    .map_err(|error| match error {
+            Attribute::Delaborator(kind) => {
+                crate::delaborator_tags::register_source(&result, *kind, declaration).map_err(
+                    |error| match error {
                         crate::delaborator_tags::DelaboratorTagError::Limit => {
                             failure(SourceInferenceError::ResourceLimit)
                         }
                         crate::delaborator_tags::DelaboratorTagError::UnknownDeclaration(_) => {
-                            refused("pp_using_anonymous_constructor on an admitted declaration")
+                            refused("a delaborator tag on an admitted declaration")
                         }
                         _ => refused("a valid delaborator tag journal"),
-                    })?
+                    },
+                )?
             }
             Attribute::Coe => {
                 crate::delaborator_tags::coercions::register_source(&result, declaration).map_err(

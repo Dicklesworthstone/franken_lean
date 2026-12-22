@@ -15,18 +15,21 @@
 //! a constant without elaborating it, and record nothing. The option `linter.deprecated`, which
 //! falls back to `linter.all` (`getLinterValue`), is read where the constant resolves.
 use super::*;
-use crate::deprecations::{DeprecatedUse, Deprecation};
+use crate::deprecations::{DeprecatedSubject, DeprecatedUse, Deprecation};
+use fln_env::constants::ConstantInfo;
+use fln_syntax::source::SourceInfo;
 
 /// At most this many uses in one elaboration: past it the elaboration is refused rather than a
 /// warning dropped.
 const MAX_USES: usize = 4096;
 
 /// A `@[deprecated …]` attribute as written (`"deprecated" (ident)? (str)? ("(" "since" ":="
-/// str ")")?`): the replacement as written, the message, the version, and the offset of the
-/// attribute, where the pin logs its own warnings.
+/// str ")")?`): the replacement as written and its span, the message, the version, and the
+/// offset of the attribute, where the pin logs its own warnings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeprecatedAttribute {
     pub replacement: Option<Name>,
+    pub replacement_span: Option<(usize, usize)>,
     pub text: Option<String>,
     pub type_changed: bool,
     pub since: Option<String>,
@@ -44,43 +47,11 @@ pub struct DeprecatedArgAttribute {
     pub at: usize,
 }
 
-impl DeprecatedArgAttribute {
-    /// The warning `Lean/Elab/DeprecatedArg.lean:90-92` logs when `(since := ...)` is omitted.
-    pub fn warnings(&self) -> Vec<&'static str> {
-        let mut warnings = Vec::new();
-        if self.since.is_none() {
-            warnings.push(
-                "`[deprecated_arg]` attribute should specify the date or library version at which the deprecation was introduced, using `(since := \"...\")`",
-            );
-        }
-        warnings
-    }
-}
-
-impl DeprecatedAttribute {
-    /// The warnings the pin's `getParam` logs for this attribute, in its order
-    /// (`src/Lean/Linter/Deprecated.lean:41-44`).
-    pub fn warnings(&self) -> Vec<&'static str> {
-        let mut warnings = Vec::new();
-        if self.replacement.is_none() && self.text.is_none() {
-            warnings.push(
-                "`[deprecated]` attribute should specify either a new name or a deprecation message",
-            );
-        }
-        if self.since.is_none() {
-            warnings.push(
-                "`[deprecated]` attribute should specify the date or library version at which the deprecation was introduced, using `(since := \"...\")`",
-            );
-        }
-        warnings
-    }
-}
-
 fn refused(expected: &'static str) -> NatDefinitionElabError {
     NatDefinitionElabError::UnexpectedSyntax { expected }
 }
 
-fn string_literal(syntax: &Syntax) -> Result<String, NatDefinitionElabError> {
+pub(super) fn string_literal(syntax: &Syntax) -> Result<String, NatDefinitionElabError> {
     let parts = expect_node(
         syntax,
         &Name::str(Name::anonymous(), "str"),
@@ -122,11 +93,14 @@ pub(in crate::source) fn deprecated_attribute(
         .pos(false)
         .ok_or_else(|| refused("a positioned deprecated attribute"))?
         .0;
-    let replacement = match expect_null_args(&parts[1], "deprecated replacement")? {
-        [] => None,
-        [Syntax::Ident { val, .. }] if !val.is_anonymous() => Some(val.clone()),
-        _ => return Err(refused("deprecated replacement identifier")),
-    };
+    let (replacement, replacement_span) =
+        match expect_null_args(&parts[1], "deprecated replacement")? {
+            [] => (None, None),
+            [written @ Syntax::Ident { val, .. }] if !val.is_anonymous() => {
+                (Some(val.clone()), syntax_span(written))
+            }
+            _ => return Err(refused("deprecated replacement identifier")),
+        };
     let text = match expect_null_args(&parts[2], "deprecated message")? {
         [] => None,
         [literal] => Some(string_literal(literal)?),
@@ -174,6 +148,7 @@ pub(in crate::source) fn deprecated_attribute(
     };
     Ok(Some(DeprecatedAttribute {
         replacement,
+        replacement_span,
         text,
         type_changed,
         since,
@@ -411,6 +386,16 @@ pub fn deprecation_entry(
                 .resolve_source_name(written)?
                 .filter(|name| context.txn.env.contains(name))
                 .ok_or_else(|| failure(SourceInferenceError::UnknownConstant(written.clone())))?;
+            if &resolved == declared {
+                return Err(NatDefinitionElabError::InvalidAttribute {
+                    message: format!(
+                        "Invalid `[deprecated]` attribute: `{}` cannot be deprecated in favor of \
+                         itself",
+                        scope.user_name(declared).to_display_string()
+                    ),
+                    offset: Some(fln_syntax::source::BytePos(attribute.at)),
+                });
+            }
             Some(resolved)
         }
     };
@@ -422,25 +407,39 @@ pub fn deprecation_entry(
     }))
 }
 
-/// Whether two closed types are definitionally equal with only reducible constants unfolded:
-/// the comparison `checkDeprecated` makes between a deprecated constant's type and its
-/// replacement's (`withReducible <| isDefEqGuarded`). The pin's reducible transparency unfolds
+/// Whether two declarations' types are definitionally equal with only reducible constants
+/// unfolded, their universe parameters taken in order: the comparison made between a deprecated
+/// constant and its replacement (`areTypesReduciblyDefEq`, vendored
+/// `src/Lean/Linter/Deprecated.lean:66-72`). The pin's reducible transparency unfolds
 /// `@[reducible]` constants; this unfolds those and `@[implicit_reducible]` ones (the
 /// `instances` transparency). A comparison that does not complete counts as unequal, as a
 /// guarded failure does.
 pub fn reducibly_same_type(
     environment: &Environment,
-    left: &Expr,
-    right: &Expr,
+    left: &ConstantInfo,
+    right: &ConstantInfo,
     kernel: Budget,
 ) -> bool {
-    if left == right {
+    let (left, right) = (left.constant_val(), right.constant_val());
+    if left.level_params.len() != right.level_params.len() {
+        return false;
+    }
+    if left.level_params == right.level_params && left.type_ == right.type_ {
         return true;
     }
+    let levels: Vec<Level> = (0..left.level_params.len() as u64)
+        .map(|index| Level::param(Name::num(Name::from_components(["_deprecated"]), index)))
+        .collect();
     let mut context = Context::new(environment, kernel);
+    let (Ok(left), Ok(right)) = (
+        context.instantiate_params(&left.type_, &left.level_params, &levels),
+        context.instantiate_params(&right.type_, &right.level_params, &levels),
+    ) else {
+        return false;
+    };
     let mut budget = UnificationBudget::new(kernel);
     budget.transparency = UnificationTransparency::Instances;
-    context.txn.unify(left, right, budget).is_ok()
+    context.txn.unify(&left, &right, budget).is_ok()
 }
 
 /// The node kind wrapping a pattern matrix's first input with the matrix's atomic
@@ -510,37 +509,110 @@ pub(super) fn field_spans(syntax: Option<&Syntax>, path: &Name) -> Vec<Option<(u
 }
 
 impl Context {
+    fn deprecation_linter_enabled(&self) -> bool {
+        let options = &self.txn.options;
+        match options.find(&Name::from_components(["linter", "deprecated"])) {
+            Some(fln_core::options::DataValue::OfBool(value)) => *value,
+            _ => options.get_bool(&Name::from_components(["linter", "all"]), true),
+        }
+    }
+
+    /// elabLetFunDecl calls logLintIf even outside checkDeprecated.
+    pub(super) fn note_let_fun(&mut self, keyword: &Syntax) -> Result<(), NatDefinitionElabError> {
+        if self.deprecation_linter_enabled() {
+            self.push_deprecation(DeprecatedSubject::LetFun, syntax_span(keyword), None)?;
+        }
+        Ok(())
+    }
+
     /// Record a resolution of `constant` at `span` where the pin's `checkDeprecated` runs, if
-    /// the constant is `@[deprecated]` and the linter is on.
+    /// the constant is `@[deprecated]` and the linter is on. The syntax there is no identifier
+    /// that names the constant, so the pin offers no edit.
     pub(super) fn note_deprecated(
         &mut self,
         constant: &Name,
         span: Option<(usize, usize)>,
     ) -> Result<(), NatDefinitionElabError> {
-        if !self.check_deprecated {
-            return Ok(());
-        }
-        let options = &self.txn.options;
-        let linted = match options.find(&Name::from_components(["linter", "deprecated"])) {
-            Some(fln_core::options::DataValue::OfBool(value)) => *value,
-            _ => options.get_bool(&Name::from_components(["linter", "all"]), true),
+        self.note_deprecated_reference(constant, None, span)
+    }
+
+    /// [`Self::note_deprecated`] for the identifier `syntax`, which the pin offers to replace.
+    pub(super) fn note_deprecated_identifier(
+        &mut self,
+        constant: &Name,
+        syntax: &Syntax,
+    ) -> Result<(), NatDefinitionElabError> {
+        let written = match syntax {
+            Syntax::Ident { val, .. } => Some((val, syntax.info())),
+            _ => None,
         };
-        if !linted {
+        self.note_deprecated_reference(constant, written, syntax_span(syntax))
+    }
+
+    /// [`Self::note_deprecated`] with the name written at `span`, if an identifier or its
+    /// leading components are there, and that identifier's position information.
+    pub(super) fn note_deprecated_reference(
+        &mut self,
+        constant: &Name,
+        written: Option<(&Name, SourceInfo)>,
+        span: Option<(usize, usize)>,
+    ) -> Result<(), NatDefinitionElabError> {
+        if !self.check_deprecated || !self.deprecation_linter_enabled() {
             return Ok(());
         }
         let deprecations = self
             .deprecation_cache
             .read(&self.txn.env)
             .map_err(|_| failure(SourceInferenceError::Scope))?;
-        if deprecations.get(constant).is_none() {
+        let Some(entry) = deprecations.get(constant) else {
             return Ok(());
+        };
+        let replacement = match (written, &entry.text, &entry.new_name) {
+            (Some((written, info)), None, Some(new_name)) => {
+                self.deprecated_replacement(constant, new_name, written, info)?
+            }
+            _ => None,
+        };
+        self.push_deprecation(
+            DeprecatedSubject::Constant(constant.clone()),
+            span,
+            replacement,
+        )
+    }
+
+    /// `mkDeprecationHint?` (vendored `src/Lean/Linter/Deprecated.lean:172-180`): how to refer
+    /// to `new_name` in place of `written`, when `written` is source text whose global
+    /// resolution is `constant` and nothing else.
+    fn deprecated_replacement(
+        &mut self,
+        constant: &Name,
+        new_name: &Name,
+        written: &Name,
+        info: SourceInfo,
+    ) -> Result<Option<Name>, NatDefinitionElabError> {
+        if written.has_macro_scopes() || info.pos(true).is_none() {
+            return Ok(None);
         }
+        if !self.resolves_globally_to(written, constant)? {
+            return Ok(None);
+        }
+        let lctx = self.txn.lctx.clone();
+        self.unresolve_avoiding_locals(new_name, &lctx)
+    }
+
+    fn push_deprecation(
+        &mut self,
+        subject: DeprecatedSubject,
+        span: Option<(usize, usize)>,
+        replacement: Option<Name>,
+    ) -> Result<(), NatDefinitionElabError> {
         if self.deprecated_uses.len() >= MAX_USES {
             return Err(failure(SourceInferenceError::ResourceLimit));
         }
         self.deprecated_uses.push(DeprecatedUse {
-            constant: constant.clone(),
+            subject,
             span,
+            replacement,
         });
         Ok(())
     }
@@ -559,7 +631,7 @@ impl Context {
                 continue;
             };
             if let Some(constant) = self.discriminant_constant(identifier) {
-                self.note_deprecated(&constant, syntax_span(identifier))?;
+                self.note_deprecated_identifier(&constant, identifier)?;
             }
         }
         Ok(())

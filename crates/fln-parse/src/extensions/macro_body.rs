@@ -7,7 +7,7 @@
 //! is valid for a bound syntax value, but not for an unevaluated quotation.
 //! `Macro.throwUnsupported` is a separate result, never a syntax template. A
 //! matching clause returns it to the registration dispatcher. Arbitrary calls,
-//! state changes, control flow, and mutable locals still refuse.
+//! state changes, general control flow, and mutable locals still refuse.
 
 use super::*;
 use quotation::capture_kinds::{self, CaptureKind};
@@ -26,6 +26,8 @@ struct Value {
 pub(super) struct Body {
     pub template: Syntax,
     pub throws_unsupported: bool,
+    /// The quoted pattern replaces one scalar argument in the generated rule.
+    pub argument_pattern: Option<(Name, Syntax)>,
 }
 
 impl Body {
@@ -33,11 +35,29 @@ impl Body {
         Self {
             template,
             throws_unsupported: false,
+            argument_pattern: None,
         }
     }
 }
 
 impl Value {
+    fn caller_capture(&self) -> Result<&Name, &'static str> {
+        if !self.monadic
+            && let Syntax::Ident { val, .. } = &self.template
+            && *val == macro_variable(&val.erase_macro_scopes())
+        {
+            return Ok(val);
+        }
+        Err(TYPE_MISMATCH)
+    }
+
+    fn scalar_capture(&self) -> Result<&Name, &'static str> {
+        if self.family != CaptureKind::Scalar {
+            return Err(TYPE_MISMATCH);
+        }
+        self.caller_capture()
+    }
+
     fn unsupported() -> Self {
         Self {
             template: Syntax::Missing,
@@ -51,24 +71,46 @@ impl Value {
 
 struct Compiler<'a> {
     bound: BTreeMap<Name, Value>,
+    file: Option<&'a FileGrammar>,
     builtin: &'a dyn Fn(&Name) -> Option<MacroBuiltin>,
     coercions: BTreeSet<(Name, Name)>,
     kind_literals: BTreeSet<Name>,
     raw_results: BTreeSet<Name>,
+    raw_input: bool,
     visited: usize,
 }
 
 mod coercions;
 pub(super) use coercions::macro_command_requirements;
 
-fn item_category(item: &StxItem) -> Option<Name> {
+// getQuotKind and mkAntiquotNode use the declaration name of a syntax
+// abbreviation. A category has priority and retains its own identity.
+// Never infer the declaration from the parsed node or a matching suffix.
+fn parser_kind_in(file: Option<&FileGrammar>, name: Name) -> Name {
+    if let Some(file) = file
+        && !file.categories.contains_key(&name)
+        && let Some(resolved) = file.resolve_name_in(file.top(), &name, |candidate| {
+            file.abbreviations.contains_key(candidate)
+        })
+    {
+        return resolved;
+    }
+    name
+}
+
+fn item_category(file: Option<&FileGrammar>, item: &StxItem) -> Option<Name> {
     match item {
-        StxItem::Cat(name, _) => Some(name.clone()),
-        StxItem::Paren(items) if items.len() == 1 => item_category(&items[0]),
+        // The builtin tacticSeq parser and its quotation slot both use
+        // the declaration name from Lean/Parser/Term/Basic.lean.
+        StxItem::Cat(name, _) if simple(name).as_deref() == Some("tacticSeq") => {
+            Some(crate::parser_kind(&["Tactic", "tacticSeq"]))
+        }
+        StxItem::Cat(name, _) => Some(parser_kind_in(file, name.clone())),
+        StxItem::Paren(items) if items.len() == 1 => item_category(file, &items[0]),
         StxItem::Unary(name, items)
             if simple(name).as_deref() == Some("withPosition") && items.len() == 1 =>
         {
-            item_category(&items[0])
+            item_category(file, &items[0])
         }
         _ => None,
     }
@@ -236,6 +278,7 @@ fn coerce_declaration_names<'syntax>(
 }
 
 pub(super) fn direct(
+    file: &FileGrammar,
     rhs: &Syntax,
     category: &Name,
     variables: &[(Vec<usize>, Name)],
@@ -245,7 +288,7 @@ pub(super) fn direct(
     // Direct quotations preserve their capture paths. Only declaration-name slots
     // require a structural scalar coercion before ordinary template compilation.
     if let Some((actual, contents)) = quotation_contents(rhs) {
-        if actual != *category {
+        if parser_kind_in(Some(file), actual) != *category {
             return Err("a macro whose right-hand side is not a quotation of its category");
         }
         let contents = coerce_declaration_names(contents, &mut 0, |name, visited| {
@@ -259,26 +302,42 @@ pub(super) fn direct(
             let item = items.get(*index).ok_or(TYPE_MISMATCH)?;
             Ok((
                 capture_kinds::item_kind(item, visited, 0)?,
-                item_category(item),
+                item_category(Some(file), item),
             ))
         })?;
         return quotation::templates::checked(&contents, variables).map(Body::template);
     }
-    let mut compiler = Compiler::new(builtin);
+    let mut compiler = Compiler::new(Some(file), builtin);
     for (path, name) in variables {
         let [index] = path.as_slice() else {
             return Err(TYPE_MISMATCH);
         };
         let item = items.get(*index).ok_or(TYPE_MISMATCH)?;
         let family = capture_kinds::item_kind(item, &mut compiler.visited, 0)?;
-        compiler.capture(name, family, item_category(item))?;
+        compiler.capture(name, family, item_category(Some(file), item))?;
     }
-    compiler.finish(rhs, Some(category))
+    compiler.finish_direct(rhs, category)
+}
+
+/// The extra backtick requests a definition-site check of the enclosed term.
+/// Keep it on the clause, never on a pattern or a nested quotation.
+pub(super) fn rule_rhs(rhs: &Syntax) -> Result<(&Syntax, bool), &'static str> {
+    if !kind_is(rhs, &["Lean", "Parser", "Term", "precheckedQuot"]) {
+        return Ok((rhs, false));
+    }
+    let Some([Syntax::Atom { val, .. }, quoted]) = node_args(rhs) else {
+        return Err(UNSUPPORTED);
+    };
+    if val != "`" || !kind_is(quoted, &["Lean", "Parser", "Term", "quot"]) {
+        return Err(UNSUPPORTED);
+    }
+    Ok((quoted, true))
 }
 
 /// A `macro_rules` function returns raw Syntax, so its result need not have
 /// the input category. Sequence and optional values are still not Syntax.
 pub(super) fn rule(
+    file: &FileGrammar,
     rhs: &Syntax,
     variables: &[(Vec<usize>, Name)],
     children: &[Syntax],
@@ -297,7 +356,7 @@ pub(super) fn rule(
         })?;
         return quotation::templates::checked(&contents, variables).map(Body::template);
     }
-    let mut compiler = Compiler::new(builtin);
+    let mut compiler = Compiler::new(Some(file), builtin);
     for (path, name) in variables {
         let family = capture_kinds::pattern_kind(children, path, &mut compiler.visited)?;
         compiler.capture(name, family, pattern_category(children, path))?;
@@ -305,14 +364,35 @@ pub(super) fn rule(
     compiler.finish(rhs, None)
 }
 
+fn single_pattern_arm(arm: &Syntax) -> Result<(&Syntax, &Syntax), &'static str> {
+    if !kind_is(arm, &["Lean", "Parser", "Term", "matchAlt"]) {
+        return Err(UNSUPPORTED);
+    }
+    let Some([_, groups, _, rhs]) = node_args(arm) else {
+        return Err(UNSUPPORTED);
+    };
+    let Some([row]) = null_args(groups) else {
+        return Err(UNSUPPORTED);
+    };
+    let Some([pattern]) = null_args(row) else {
+        return Err(UNSUPPORTED);
+    };
+    Ok((pattern, rhs))
+}
+
 impl<'a> Compiler<'a> {
-    fn new(builtin: &'a dyn Fn(&Name) -> Option<MacroBuiltin>) -> Self {
+    fn new(
+        file: Option<&'a FileGrammar>,
+        builtin: &'a dyn Fn(&Name) -> Option<MacroBuiltin>,
+    ) -> Self {
         Self {
             bound: BTreeMap::new(),
+            file,
             builtin,
             coercions: BTreeSet::new(),
             kind_literals: BTreeSet::new(),
             raw_results: BTreeSet::new(),
+            raw_input: false,
             visited: 0,
         }
     }
@@ -344,8 +424,76 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    /// A single quotation match on a syntax parameter, with an unsupported
+    /// catch-all, is a guard on the generated macro rule. The dispatcher
+    /// already tries the next registration on a mismatch. Check the fallback
+    /// before introducing the pattern locals, in its own lexical scope.
+    fn finish_direct(&mut self, rhs: &Syntax, category: &Name) -> Result<Body, &'static str> {
+        if !kind_is(rhs, &["Lean", "Parser", "Term", "match"]) {
+            return self.finish(rhs, Some(category));
+        }
+        let Some([_, generalizing, motive, inputs, _, arms]) = node_args(rhs) else {
+            return Err(UNSUPPORTED);
+        };
+        let Some([input]) = null_args(inputs) else {
+            return Err(UNSUPPORTED);
+        };
+        let Some([proof, subject]) = node_args(input) else {
+            return Err(UNSUPPORTED);
+        };
+        if !kind_is(input, &["Lean", "Parser", "Term", "matchDiscr"])
+            || !kind_is(arms, &["Lean", "Parser", "Term", "matchAlts"])
+            || [generalizing, motive, proof]
+                .iter()
+                .any(|slot| null_args(slot) != Some(&[]))
+        {
+            return Err(UNSUPPORTED);
+        }
+        let variable = macro_variable(&ident_name(subject).ok_or(UNSUPPORTED)?);
+        let Some([first, last]) = node_args(arms).and_then(|args| match args {
+            [rows] => null_args(rows),
+            _ => None,
+        }) else {
+            return Err(UNSUPPORTED);
+        };
+        let (pattern, yes) = single_pattern_arm(first)?;
+        let (wildcard, no) = single_pattern_arm(last)?;
+        if !kind_is(wildcard, &["Lean", "Parser", "Term", "hole"])
+            || !self.eval(no, 1)?.throws_unsupported
+        {
+            return Err(UNSUPPORTED);
+        }
+        let (kind, pattern) = quotation_contents(pattern).ok_or(UNSUPPORTED)?;
+        let kind = parser_kind_in(self.file, kind);
+        let input = self.bound.remove(&variable).ok_or(UNSUPPORTED)?;
+        if input.family != CaptureKind::Scalar || input.category.as_ref() != Some(&kind) {
+            return Err(UNSUPPORTED);
+        }
+        self.kind_literals.insert(kind);
+        let children = std::slice::from_ref(pattern);
+        for (path, name) in quotation::variables(children)? {
+            let family = capture_kinds::pattern_kind(children, &path, &mut self.visited)?;
+            self.capture(&name, family, pattern_category(children, &path))?;
+        }
+        let mut body = self.finish(yes, Some(category))?;
+        body.argument_pattern = Some((
+            variable,
+            quotation::templates::copy_capture(pattern, &mut self.visited)?,
+        ));
+        Ok(body)
+    }
+
     fn finish(&mut self, rhs: &Syntax, expected: Option<&Name>) -> Result<Body, &'static str> {
-        let value = self.eval(rhs, 0)?;
+        let rhs = if expected.is_none() {
+            rule_rhs(rhs)?.0
+        } else {
+            rhs
+        };
+        let value = if kind_is(rhs, &["termIfThenElse"]) {
+            self.missing_case(rhs)?
+        } else {
+            self.eval(rhs, 0)?
+        };
         if !value.monadic
             || value.family != CaptureKind::Scalar
             || expected.is_some_and(|expected| {
@@ -374,13 +522,66 @@ impl<'a> Compiler<'a> {
             Body {
                 template: Syntax::Missing,
                 throws_unsupported: true,
+                argument_pattern: None,
             }
         } else {
             Body::template(value.template)
         })
     }
 
-    fn quote(&mut self, category: Name, contents: &Syntax) -> Result<Value, &'static str> {
+    /// `if x.raw.isMissing then ... else ...` tests the Syntax constructor,
+    /// including parser recovery nodes. Neither quotation is an invocation
+    /// until its branch is selected. Validate both under the same budget.
+    fn missing_case(&mut self, rhs: &Syntax) -> Result<Value, &'static str> {
+        self.charge(0)?;
+        let Some([_, condition, _, yes, _, no]) = node_args(rhs) else {
+            return Err(UNSUPPORTED);
+        };
+        let field = ident_name(condition).ok_or(UNSUPPORTED)?;
+        let raw = field.parent();
+        let binder = raw.parent();
+        if field.leaf_view() != LeafView::Str("isMissing")
+            || raw.leaf_view() != LeafView::Str("raw")
+            || binder.is_anonymous()
+            || !binder.parent().is_anonymous()
+            || (self.builtin)(&Name::from_components(["Lean", "Syntax", "isMissing"]))
+                != Some(MacroBuiltin::SyntaxIsMissing)
+        {
+            return Err(UNSUPPORTED);
+        }
+        let bound = self
+            .bound
+            .get(&macro_variable(&binder))
+            .ok_or(UNSUPPORTED)?;
+        let variable = bound.scalar_capture()?.clone();
+        if bound.category.is_none() {
+            return Err(TYPE_MISMATCH);
+        }
+        let (category, yes) = quotation_contents(yes).ok_or(UNSUPPORTED)?;
+        let (other, no) = quotation_contents(no).ok_or(UNSUPPORTED)?;
+        if parser_kind_in(self.file, category.clone()) != parser_kind_in(self.file, other.clone()) {
+            return Err(TYPE_MISMATCH);
+        }
+        let mut result = self.quote(category, yes, false)?;
+        let alternative = self.quote(other, no, false)?;
+        result.template = Syntax::node(
+            missing_case_kind(),
+            vec![
+                synthetic_ident(variable),
+                result.template,
+                alternative.template,
+            ],
+        );
+        Ok(result)
+    }
+
+    fn quote(
+        &mut self,
+        category: Name,
+        contents: &Syntax,
+        scoped: bool,
+    ) -> Result<Value, &'static str> {
+        let category = parser_kind_in(self.file, category);
         self.kind_literals.insert(category.clone());
         let bound = &self.bound;
         let coercions = &mut self.coercions;
@@ -397,7 +598,7 @@ impl<'a> Compiler<'a> {
             }
             Ok((value.family.clone(), value.category.clone()))
         })?;
-        self.validate_quotation(&contents, 0)?;
+        self.validate_quotation(&contents, 0, scoped)?;
         let variables: Vec<_> = self
             .bound
             .keys()
@@ -414,16 +615,39 @@ impl<'a> Compiler<'a> {
         })
     }
 
-    fn validate_quotation(&mut self, syntax: &Syntax, depth: usize) -> Result<(), &'static str> {
+    fn validate_quotation(
+        &mut self,
+        syntax: &Syntax,
+        depth: usize,
+        scoped: bool,
+    ) -> Result<(), &'static str> {
         self.charge(depth)?;
         // Sequence families are checked after alias substitution against the
         // original capture paths by capture_kinds::{direct, pattern}.
-        if quotation::templates::is_repetition(syntax)? {
+        if scoped && let Some(sequence) = quotation::repetition::whole(syntax)? {
+            // Forwarding an intact caller sequence constructs no syntax under
+            // the new reference. Keep rejecting computed and mixed splices.
+            let name = macro_variable(&sequence.name()?);
+            let value = self.bound.get(&name).ok_or(UNSUPPORTED)?;
+            value.caller_capture()?;
             return Ok(());
+        }
+        if quotation::templates::is_repetition(syntax)? {
+            return if scoped { Err(UNSUPPORTED) } else { Ok(()) };
         }
         if let Some(name) = antiquotation_name(syntax) {
             let value = self.bound.get(&macro_variable(&name)).ok_or(UNSUPPORTED)?;
+            // A previously constructed quotation belongs to its original
+            // reference. Only caller captures can safely cross this boundary.
             let expected = antiquotation_category(syntax).ok_or(TYPE_MISMATCH)?;
+            if expected == Name::from_components(["rawStx"]) && value.family == CaptureKind::Token {
+                value.caller_capture()?;
+                self.raw_input = true;
+                return Ok(());
+            }
+            if scoped {
+                value.scalar_capture()?;
+            }
             if value.monadic
                 || value.family != CaptureKind::Scalar
                 || value
@@ -442,7 +666,7 @@ impl<'a> Compiler<'a> {
         }
         if let Syntax::Node { args, .. } = syntax {
             for child in args {
-                self.validate_quotation(child, depth + 1)?;
+                self.validate_quotation(child, depth + 1, scoped)?;
             }
         }
         Ok(())
@@ -475,7 +699,7 @@ impl<'a> Compiler<'a> {
     fn eval(&mut self, syntax: &Syntax, depth: usize) -> Result<Value, &'static str> {
         self.charge(depth)?;
         if let Some((category, contents)) = quotation_contents(syntax) {
-            return self.quote(category, contents);
+            return self.quote(category, contents, false);
         }
         if let Some(name) = ident_name(syntax) {
             if let Some(value) = self.bound.get(&macro_variable(&name)) {
@@ -519,15 +743,35 @@ impl<'a> Compiler<'a> {
                 return Err(UNSUPPORTED);
             };
             let name = ident_name(function).ok_or(UNSUPPORTED)?;
-            let Some([operand]) = null_args(operands) else {
-                return Err(UNSUPPORTED);
-            };
-            if self.bound.contains_key(&macro_variable(&name))
-                || (self.builtin)(&name) != Some(MacroBuiltin::Pure)
-            {
+            if self.bound.contains_key(&macro_variable(&name)) {
                 return Err(UNSUPPORTED);
             }
-            return self.pure(operand, depth + 1);
+            return match ((self.builtin)(&name), null_args(operands)) {
+                (Some(MacroBuiltin::Pure), Some([operand])) => self.pure(operand, depth + 1),
+                (Some(MacroBuiltin::WithRef), Some([reference, quoted])) => {
+                    let reference = self.eval(reference, depth + 1)?;
+                    let variable = reference.caller_capture()?.clone();
+                    match reference.family {
+                        // A named keyword is already Syntax. Only a typed
+                        // argument needs the TSyntax.raw conversion.
+                        CaptureKind::Token => {}
+                        CaptureKind::Scalar => {
+                            self.raw_results
+                                .insert(reference.category.ok_or(TYPE_MISMATCH)?);
+                        }
+                        _ => return Err(TYPE_MISMATCH),
+                    }
+                    let (category, contents) = quotation_contents(quoted).ok_or(UNSUPPORTED)?;
+                    let mut result = self.quote(category, contents, true)?;
+                    self.charge(depth + 1)?;
+                    result.template = Syntax::node(
+                        reference_kind(),
+                        vec![synthetic_ident(variable), result.template],
+                    );
+                    Ok(result)
+                }
+                _ => Err(UNSUPPORTED),
+            };
         }
         if ["do", "doNested"]
             .into_iter()

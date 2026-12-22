@@ -15,8 +15,8 @@
 //! Modelled: discriminants that are the definition's own parameters (section variables and
 //! named lambda binders, including typed groups, and a recursive call naming the definition
 //! with or without its namespace), patterns that are variables, `_`, constructor applications
-//! (by name, `.c`, `⟨…⟩`, a tuple), `Nat` literals and `n + k`, list literals and `::`, and `x@p`, over
-//! inductive types without indices.
+//! (by name, `.c`, `⟨…⟩`, a tuple), `Nat` literals and `n + k`, list literals and `::`, and `x@p`. An
+//! inductive type with indices is modelled for a discriminant itself, not inside its patterns.
 //!
 //! The pin shares a matcher between matches of the same shape (`mkMatcherAuxDefinition` keys
 //! its cache by the matcher's closed value, Match.lean:1087-1122), and the first one names the
@@ -51,6 +51,19 @@ struct IndexedDiscrSpec {
     prepended_cols: Vec<usize>,
 }
 
+/// The prepended index columns' values, and those of the written `_` index columns.
+type IndexSolution = (Vec<Expr>, Vec<(FVarId, Expr)>);
+
+/// A top-level pattern of an indexed inductive discriminant.
+struct IndexedPattern {
+    value: Expr,
+    /// The prepended index columns' patterns, in order.
+    indices: Vec<Expr>,
+    /// What the constructor's indices make of the `_` patterns of earlier written index
+    /// columns: in `| _, .cons k x xs`, the first column is `k + 1`.
+    solved: Vec<(FVarId, Expr)>,
+}
+
 /// A definition's recorded match, and the matcher built from it when the match is modelled.
 pub(in crate::source) struct Captured {
     pub record: Option<Record>,
@@ -67,6 +80,20 @@ fn replace_fvar(expr: &Expr, id: &FVarId, value: &Expr) -> Option<Expr> {
 
 fn hole_kind() -> Name {
     parser_kind(&["Term", "hole"])
+}
+
+/// Take the written argument of a constructor's explicit parameter, which only a promoted
+/// index has. The pin reads it as inaccessible (`isNextArgAccessible`, vendored
+/// Lean/Elab/PatternVar.lean:178-188) and the expected type already gives its value, so `_`
+/// is the only argument modelled here.
+fn take_parameter_argument<'a>(
+    binder_info: BinderInfo,
+    remaining: &mut impl Iterator<Item = &'a &'a Syntax>,
+) -> bool {
+    binder_info != BinderInfo::Default
+        || remaining
+            .next()
+            .is_some_and(|argument| is_kind(argument, &hole_kind()))
 }
 
 fn is_kind(syntax: &Syntax, kind: &Name) -> bool {
@@ -140,7 +167,7 @@ impl Context {
     /// Register only the body that definition elaboration keeps alive until
     /// capture. Nested owned macro trees cannot populate this observation.
     pub(in crate::source) fn watch_equation_patterns(&mut self, body: &Syntax) {
-        let body = under_lambdas(body);
+        let (_, body) = peel_leading_lets(under_lambdas(body));
         let parsed = (body.kind() == Some(&parser_kind(&["Term", "match"])))
             .then(|| match_parts_with_eqs(body))
             .flatten();
@@ -168,7 +195,7 @@ impl Context {
         body: &Syntax,
         sections: usize,
     ) -> Result<Option<Captured>, NatDefinitionElabError> {
-        let body = under_lambdas(body);
+        let (leading_lets, body) = peel_leading_lets(under_lambdas(body));
         if crate::source::syntax_quot::has_quotation_patterns(body) {
             return Ok(None);
         }
@@ -223,6 +250,7 @@ impl Context {
         cx.level_params = definition.base.level_params.clone();
         let result = cx.capture(
             definition,
+            &leading_lets,
             &discriminants,
             &alternatives,
             sections,
@@ -277,6 +305,7 @@ impl Context {
     fn capture(
         &mut self,
         definition: &DefinitionVal,
+        leading_lets: &[LeadingLet<'_>],
         discriminants: &[WrittenDiscriminant<'_>],
         alternatives: &[(Vec<&Syntax>, &Syntax)],
         sections: usize,
@@ -357,11 +386,39 @@ impl Context {
             recursion.push(id);
         }
         recursion.push(self.bind_typed_predefinition(name, name.clone(), applied)?);
+        let mut let_bindings: Vec<(FVarId, Expr)> = Vec::with_capacity(leading_lets.len());
+        for leading in leading_lets {
+            self.tick()?;
+            let expected_ty = match leading.ty {
+                Some(ty_stx) => {
+                    let typed = self.term(ty_stx, None).and_then(|t| self.finish(t));
+                    let Some(typed) = super::macro_replay::capture_result(typed)? else {
+                        return Ok(None);
+                    };
+                    Some(self.instantiate(&typed.value)?)
+                }
+                None => None,
+            };
+            let elaborated_val = self
+                .term(leading.value, expected_ty)
+                .and_then(|t| self.finish(t));
+            let Some(val) = super::macro_replay::capture_result(elaborated_val)? else {
+                return Ok(None);
+            };
+            let val_ty = self.instantiate(&val.type_)?;
+            let val_expr = self.instantiate(&val.value)?;
+            let id = FVarId(self.fresh_name()?);
+            self.txn
+                .lctx
+                .add_let(id.clone(), leading.name.clone(), val_ty, val_expr.clone());
+            let_bindings.push((id, val_expr));
+        }
         let has_named_eq = discriminants.iter().any(|discr| discr.h_name.is_some());
         let mut positions = Vec::new();
         let mut all_param_discrs = true;
         for discr in discriminants {
             if let Syntax::Ident { val, .. } = unwrap_explicit(discr.term)
+                && !leading_lets.iter().any(|leading| &leading.name == val)
                 && let Some(position) = parameters.iter().rposition(|id| {
                     self.txn
                         .lctx
@@ -376,7 +433,7 @@ impl Context {
                 break;
             }
         }
-        if has_named_eq && !all_param_discrs {
+        if (has_named_eq || !leading_lets.is_empty()) && !all_param_discrs {
             return Ok(None);
         }
         let written_positions = positions;
@@ -386,6 +443,7 @@ impl Context {
         let mut prepended_indices: Vec<usize> = Vec::new();
         let mut written_index_specs: Vec<Option<IndexedDiscrSpec>> =
             (0..written_discr_count).map(|_| None).collect();
+        let mut inaccessible_written: Vec<usize> = Vec::new();
         let mut positions = Vec::new();
         if all_param_discrs {
             // `Lean/Elab/Match.lean` (`generalize := true` default):
@@ -453,10 +511,26 @@ impl Context {
                             idx_expr,
                             &parameters,
                             &written_positions,
+                            w_idx,
                             &prepended_indices,
                             &mut idx_positions,
                         )? {
                             return Ok(None);
+                        }
+                    }
+                    // `match n, xs with | _, .nil => …`: a written index column whose
+                    // patterns are all `_` is refined by this one, as a prepended one is.
+                    for (earlier, &earlier_pos) in written_positions[..w_idx].iter().enumerate() {
+                        if indices
+                            .iter()
+                            .any(|index| mentions(index, &parameters[earlier_pos]))
+                            && alternatives.iter().all(|(arm_patterns, _)| {
+                                arm_patterns
+                                    .get(earlier)
+                                    .is_some_and(|pattern| is_kind(pattern, &hole_kind()))
+                            })
+                        {
+                            inaccessible_written.push(earlier);
                         }
                     }
                     let start_col = prepended_indices.len();
@@ -518,7 +592,8 @@ impl Context {
                     .find(&parameters[position])
                     .ok_or_else(|| failure(SourceInferenceError::Scope))?;
                 let type_ = local.type_.clone();
-                let is_index = index < prepended_count;
+                let is_index = index < prepended_count
+                    || inaccessible_written.contains(&(index - prepended_count));
                 let h_name =
                     if index >= prepended_count && index < prepended_count + written_discr_count {
                         discriminants[index - prepended_count].h_name.clone()
@@ -653,6 +728,28 @@ impl Context {
             };
             elaborated.push(alternative);
             self.txn.lctx.truncate(opened);
+        }
+        if !let_bindings.is_empty() {
+            // Mirror Lean 4's `expandRHS?` (`Lean/Elab/PreDefinition/Eqns.lean:213-223`):
+            // zeta-reduce leading `let`/`have` wrappers into each arm's RHS before
+            // recording pattern equations, so the recorded alternatives stay closed
+            // over `parameters` and `alternative.fields`.
+            for alternative in &mut elaborated {
+                for (let_id, let_val) in let_bindings.iter().rev() {
+                    if alternative.patterns.iter().any(|pat| mentions(pat, let_id))
+                        || alternative
+                            .fields
+                            .iter()
+                            .any(|field| mentions(&field.type_, let_id))
+                    {
+                        return Ok(None);
+                    }
+                    let Some(rhs) = replace_fvar(&alternative.rhs, let_id, let_val) else {
+                        return Ok(None);
+                    };
+                    alternative.rhs = rhs;
+                }
+            }
         }
         for alternative in &mut elaborated {
             for id in &recursion {
@@ -909,15 +1006,21 @@ impl Context {
         }
         // Build the matcher for both non-recursive definitions (whose value applies it) and
         // recursive definitions (whose auxiliary matcher is declared before the owner and
-        // applied by `<f>._sunfold` when structurally recursive).
-        let matcher = self.build_matcher(&crate::source::matcher::Site {
-            definition,
-            parameters: &parameters,
-            discriminants: &site_discrs,
-            motive_names: &motive_names,
-            result: &result,
-            arms: &elaborated,
-        })?;
+        // applied by `<f>._sunfold` when structurally recursive). When leading `let`/`have`
+        // bindings wrap the root `match`, keep only the split equation `Record` and do not
+        // replace the definition body with a bare matcher that would drop those bindings.
+        let matcher = if let_bindings.is_empty() {
+            self.build_matcher(&crate::source::matcher::Site {
+                definition,
+                parameters: &parameters,
+                discriminants: &site_discrs,
+                motive_names: &motive_names,
+                result: &result,
+                arms: &elaborated,
+            })?
+        } else {
+            None
+        };
         if has_named_eq && matcher.is_none() {
             return Ok(None);
         }
@@ -982,7 +1085,26 @@ impl Context {
                     }
                     refined_indices.push(expr);
                 }
-                let Some((pattern, idx_patterns)) = self.indexed_pattern(
+                // An earlier column's `_` is a metavariable to the pin until this pattern's
+                // type decides it.
+                let holes: Vec<FVarId> = patterns[..w_idx]
+                    .iter()
+                    .zip(&slots[prepended_count..])
+                    .filter(|(earlier, _)| is_kind(earlier, &hole_kind()))
+                    .filter_map(|(_, slot)| match slot.as_ref().map(Expr::node) {
+                        Some(ExprNode::FVar { id })
+                            if refined_indices.iter().any(|index| mentions(index, id)) =>
+                        {
+                            Some(id.clone())
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                let Some(IndexedPattern {
+                    value: pattern,
+                    indices: idx_patterns,
+                    solved,
+                }) = self.indexed_pattern(
                     &mut builder,
                     syntax,
                     &expected,
@@ -991,6 +1113,7 @@ impl Context {
                     discriminants,
                     &refined_indices,
                     &spec.prepended_cols,
+                    &holes,
                 )?
                 else {
                     return Ok(None);
@@ -1013,6 +1136,11 @@ impl Context {
                     slots[idx_col] = Some(idx_pat);
                 }
                 slots[column] = Some(pattern);
+                for (hole, value) in &solved {
+                    if !builder.solve_hole(self, fields_start, hole, value, &mut slots)? {
+                        return Ok(None);
+                    }
+                }
             } else {
                 // Prepared patterns are the rows the matrix actually compiled.
                 // This context has no live provider; RHS replay is installed only
@@ -1446,15 +1574,19 @@ impl Context {
             if !self.is_nat(expected)? || offset > 4096 {
                 return Ok(None);
             }
-            let Some(mut value) = self.pattern(builder, base, expected, name)? else {
+            let Some(base) = self.pattern(builder, base, expected, name)? else {
                 return Ok(None);
             };
+            let mut value = base.clone();
             for _ in 0..offset {
                 self.tick()?;
                 value = Expr::app(
                     Expr::const_(Name::from_components(["Nat", "succ"]), Vec::new()),
                     value,
                 );
+            }
+            if let Some(written) = self.nat_add_lit_expr(&base, offset) {
+                builder.offsets.push((value.clone(), written));
             }
             return Ok(Some(value));
         }
@@ -1473,13 +1605,29 @@ impl Context {
             if !self.is_nat(expected)? {
                 return Ok(None);
             }
-            let Some(value) = self.pattern(builder, inner, expected, name)? else {
+            // `k + 2` is lowered to two of these around `k`, and a literal to one per unit.
+            let (mut inner, mut offset) = (inner, 1u64);
+            while let Some([next]) = node_args(inner, &parser_kind(&["Term", "flnOffsetSucc"])) {
+                self.tick()?;
+                (inner, offset) = (next, offset + 1);
+            }
+            let Some(base) = self.pattern(builder, inner, expected, name)? else {
                 return Ok(None);
             };
-            return Ok(Some(Expr::app(
-                Expr::const_(Name::from_components(["Nat", "succ"]), Vec::new()),
-                value,
-            )));
+            let mut value = base.clone();
+            for _ in 0..offset {
+                self.tick()?;
+                value = Expr::app(
+                    Expr::const_(Name::from_components(["Nat", "succ"]), Vec::new()),
+                    value,
+                );
+            }
+            if base.has_fvar()
+                && let Some(written) = self.nat_add_lit_expr(&base, offset)
+            {
+                builder.offsets.push((value.clone(), written));
+            }
+            return Ok(Some(value));
         }
         if let Some([inner]) = node_args(syntax, &parser_kind(&["Term", "flnIntNatCast"])) {
             let expected = self.whnf(expected)?;
@@ -1794,11 +1942,19 @@ impl Context {
         expr: &Expr,
         parameters: &[FVarId],
         written_positions: &[usize],
+        written: usize,
         prepended_indices: &[usize],
         out: &mut Vec<usize>,
     ) -> Result<bool, NatDefinitionElabError> {
         self.tick()?;
         if let ExprNode::FVar { id } = expr.node() {
+            // An earlier written column supplies this index's pattern itself.
+            if written_positions[..written]
+                .iter()
+                .any(|&position| &parameters[position] == id)
+            {
+                return Ok(true);
+            }
             if let Some(idx_pos) = parameters.iter().position(|p| p == id)
                 && !written_positions.contains(&idx_pos)
                 && !out.contains(&idx_pos)
@@ -1825,6 +1981,7 @@ impl Context {
                         &reduced,
                         parameters,
                         written_positions,
+                        written,
                         prepended_indices,
                         out,
                     );
@@ -1842,6 +1999,7 @@ impl Context {
                 field,
                 parameters,
                 written_positions,
+                written,
                 prepended_indices,
                 out,
             )? {
@@ -1935,23 +2093,33 @@ impl Context {
         parameters: &[FVarId],
         discriminants: &[crate::source::matcher::Discriminant],
         idx_cols: &[usize],
-    ) -> Result<Option<Vec<Expr>>, NatDefinitionElabError> {
+        holes: &[FVarId],
+    ) -> Result<Option<IndexSolution>, NatDefinitionElabError> {
         if expected_indices.len() != ctor_indices.len() {
             return Ok(None);
         }
-        let mut param_to_slot = Vec::with_capacity(idx_cols.len());
+        let mut param_to_slot = Vec::with_capacity(idx_cols.len() + holes.len());
         for (slot_idx, &idx_col) in idx_cols.iter().enumerate() {
             let Some(pos) = discriminants[idx_col].parameter else {
                 return Ok(None);
             };
             param_to_slot.push((parameters[pos].clone(), slot_idx));
         }
-        let mut out_slots: Vec<Option<Expr>> = vec![None; idx_cols.len()];
+        for hole in holes {
+            param_to_slot.push((hole.clone(), param_to_slot.len()));
+        }
+        let mut out_slots: Vec<Option<Expr>> = vec![None; param_to_slot.len()];
         for (exp_i, ctor_i) in expected_indices.iter().zip(ctor_indices) {
             if !self.unify_index_pattern_expr(exp_i, ctor_i, &param_to_slot, &mut out_slots)? {
                 return Ok(None);
             }
         }
+        let solved = holes
+            .iter()
+            .cloned()
+            .zip(out_slots.split_off(idx_cols.len()))
+            .filter_map(|(hole, value)| value.map(|value| (hole, value)))
+            .collect();
         let mut resolved = Vec::with_capacity(out_slots.len());
         for slot in out_slots {
             let Some(expr) = slot else {
@@ -1959,7 +2127,7 @@ impl Context {
             };
             resolved.push(expr);
         }
-        Ok(Some(resolved))
+        Ok(Some((resolved, solved)))
     }
 
     /// Elaborate a top-level pattern for an indexed inductive discriminant, returning
@@ -1975,7 +2143,8 @@ impl Context {
         discriminants: &[crate::source::matcher::Discriminant],
         expected_indices: &[Expr],
         idx_cols: &[usize],
-    ) -> Result<Option<(Expr, Vec<Expr>)>, NatDefinitionElabError> {
+        holes: &[FVarId],
+    ) -> Result<Option<IndexedPattern>, NatDefinitionElabError> {
         self.tick()?;
         let paren = parser_kind(&["Term", "paren"]);
         let mut aliases = Vec::new();
@@ -1993,7 +2162,7 @@ impl Context {
             break;
         }
         let pattern_name = aliases.last().map(|(alias, _)| alias).unwrap_or(name);
-        let Some((value, indices)) = self.indexed_pattern_inner(
+        let Some(pattern) = self.indexed_pattern_inner(
             builder,
             syntax,
             expected,
@@ -2002,14 +2171,15 @@ impl Context {
             discriminants,
             expected_indices,
             idx_cols,
+            holes,
         )?
         else {
             return Ok(None);
         };
         for (alias, eq_name) in aliases.into_iter().rev() {
-            builder.named.push((alias, value.clone(), eq_name));
+            builder.named.push((alias, pattern.value.clone(), eq_name));
         }
-        Ok(Some((value, indices)))
+        Ok(Some(pattern))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2023,12 +2193,14 @@ impl Context {
         discriminants: &[crate::source::matcher::Discriminant],
         expected_indices: &[Expr],
         idx_cols: &[usize],
-    ) -> Result<Option<(Expr, Vec<Expr>)>, NatDefinitionElabError> {
+        holes: &[FVarId],
+    ) -> Result<Option<IndexedPattern>, NatDefinitionElabError> {
         self.tick()?;
         let unbound_index_params: Vec<FVarId> = idx_cols
             .iter()
             .filter_map(|&idx_col| discriminants[idx_col].parameter)
             .map(|pos| parameters[pos].clone())
+            .chain(holes.iter().cloned())
             .collect();
         // Wildcard or variable pattern on an indexed inductive: bind fresh index variables
         // first, then bind the value at the refined indexed type.
@@ -2046,17 +2218,22 @@ impl Context {
                 else {
                     return Ok(None);
                 };
-                let Some(resolved) = self.unify_indexed_ctor_indices(
+                let Some((indices, solved)) = self.unify_indexed_ctor_indices(
                     expected_indices,
                     &ctor_indices,
                     parameters,
                     discriminants,
                     idx_cols,
+                    holes,
                 )?
                 else {
                     return Ok(None);
                 };
-                return Ok(Some((value, resolved)));
+                return Ok(Some(IndexedPattern {
+                    value,
+                    indices,
+                    solved,
+                }));
             }
             if self.is_non_variable_pattern_ident(syntax, val)? {
                 return Ok(None);
@@ -2107,7 +2284,11 @@ impl Context {
                 }
             }
             let var = builder.variable(self, var_name, refined_expected, inaccessible)?;
-            return Ok(Some((var, idx_exprs)));
+            return Ok(Some(IndexedPattern {
+                value: var,
+                indices: idx_exprs,
+                solved: Vec::new(),
+            }));
         }
         let app = parser_kind(&["Term", "app"]);
         if let Some([head, arguments]) = node_args(syntax, &app) {
@@ -2135,17 +2316,22 @@ impl Context {
             else {
                 return Ok(None);
             };
-            let Some(resolved) = self.unify_indexed_ctor_indices(
+            let Some((indices, solved)) = self.unify_indexed_ctor_indices(
                 expected_indices,
                 &ctor_indices,
                 parameters,
                 discriminants,
                 idx_cols,
+                holes,
             )?
             else {
                 return Ok(None);
             };
-            return Ok(Some((value, resolved)));
+            return Ok(Some(IndexedPattern {
+                value,
+                indices,
+                solved,
+            }));
         }
         if is_kind(syntax, &parser_kind(&["Term", "dotIdent"])) {
             let Some(constructor) = self.indexed_dotted_constructor(syntax, expected)? else {
@@ -2161,17 +2347,22 @@ impl Context {
             else {
                 return Ok(None);
             };
-            let Some(resolved) = self.unify_indexed_ctor_indices(
+            let Some((indices, solved)) = self.unify_indexed_ctor_indices(
                 expected_indices,
                 &ctor_indices,
                 parameters,
                 discriminants,
                 idx_cols,
+                holes,
             )?
             else {
                 return Ok(None);
             };
-            return Ok(Some((value, resolved)));
+            return Ok(Some(IndexedPattern {
+                value,
+                indices,
+                solved,
+            }));
         }
         Ok(None)
     }
@@ -2207,7 +2398,7 @@ impl Context {
             return Ok(None);
         };
         if self
-            .unify_indexed_ctor_indices(&expected_indices, &ctor_indices, &[], &[], &[])?
+            .unify_indexed_ctor_indices(&expected_indices, &ctor_indices, &[], &[], &[], &[])?
             .is_none()
         {
             return Ok(None);
@@ -2451,17 +2642,23 @@ impl Context {
             &levels,
         )?;
         let mut value = Expr::const_(constructor.base.name.clone(), levels);
+        let mut remaining = arguments.iter();
         for param in &params {
             if !matches!(type_.node(), ExprNode::ForallE { .. }) {
                 type_ = self.whnf(&type_)?;
             }
-            let ExprNode::ForallE { body, .. } = type_.node() else {
+            let ExprNode::ForallE {
+                body, binder_info, ..
+            } = type_.node()
+            else {
                 return Ok(None);
             };
+            if !take_parameter_argument(*binder_info, &mut remaining) {
+                return Ok(None);
+            }
             type_ = self.substitute(body, param)?;
             value = Expr::app(value, param.clone());
         }
-        let mut remaining = arguments.iter();
         for pre_val_opt in &pre_solved {
             self.tick()?;
             if !matches!(type_.node(), ExprNode::ForallE { .. }) {
@@ -2662,17 +2859,23 @@ impl Context {
             return Ok(None);
         };
         let mut value = Expr::const_(constructor.base.name.clone(), levels);
+        let mut remaining = arguments.iter();
         for param in &params {
             if !matches!(type_.node(), ExprNode::ForallE { .. }) {
                 type_ = self.whnf(&type_)?;
             }
-            let ExprNode::ForallE { body, .. } = type_.node() else {
+            let ExprNode::ForallE {
+                body, binder_info, ..
+            } = type_.node()
+            else {
                 return Ok(None);
             };
+            if !take_parameter_argument(*binder_info, &mut remaining) {
+                return Ok(None);
+            }
             type_ = self.substitute(body, param)?;
             value = Expr::app(value, param.clone());
         }
-        let mut remaining = arguments.iter();
         for _ in 0..constructor.num_fields {
             self.tick()?;
             if !matches!(type_.node(), ExprNode::ForallE { .. }) {
@@ -2818,6 +3021,9 @@ impl Context {
 pub(in crate::source) struct PatternBuilder {
     pub fields: Vec<(FVarId, Name)>,
     pub named: Vec<(Name, Expr, Option<Name>)>,
+    /// Each `e + k` pattern as its constructor form and as the sum it was written as, the inner
+    /// ones first.
+    pub offsets: Vec<(Expr, Expr)>,
 }
 
 impl PatternBuilder {
@@ -2844,6 +3050,10 @@ impl PatternBuilder {
         }
         for (_, alias, _) in &mut self.named {
             refine(alias)?;
+        }
+        for (value, written) in &mut self.offsets {
+            refine(value)?;
+            refine(written)?;
         }
         let Some(locals) = cx.txn.lctx.decls().get(start..) else {
             return Ok(false);
@@ -2880,6 +3090,31 @@ impl PatternBuilder {
             tactics::eliminate::add_local(&mut cx.txn.lctx, &local);
             self.fields.push((local.id, name));
         }
+        Ok(true)
+    }
+
+    /// Replace an earlier column's `_` by the value a later column's index gives it, and
+    /// drop its variable: it is no field of the alternative.
+    fn solve_hole(
+        &mut self,
+        cx: &mut Context,
+        start: usize,
+        hole: &FVarId,
+        value: &Expr,
+        slots: &mut [Option<Expr>],
+    ) -> Result<bool, NatDefinitionElabError> {
+        if !self.refine_index(cx, start, hole, value, slots)? {
+            return Ok(false);
+        }
+        let Some(locals) = cx.txn.lctx.decls().get(start..) else {
+            return Ok(false);
+        };
+        let kept: Vec<LocalDecl> = locals.iter().filter(|d| &d.id != hole).cloned().collect();
+        cx.txn.lctx.truncate(start);
+        for local in &kept {
+            tactics::eliminate::add_local(&mut cx.txn.lctx, local);
+        }
+        self.fields.retain(|(id, _)| id != hole);
         Ok(true)
     }
 
@@ -3204,6 +3439,77 @@ fn unwrap_explicit(mut syntax: &Syntax) -> &Syntax {
         syntax = inner;
     }
     syntax
+}
+
+pub(in crate::source) struct LeadingLet<'a> {
+    name: Name,
+    ty: Option<&'a Syntax>,
+    value: &'a Syntax,
+}
+
+/// Peel leading simple `let x (: T)? := v; ...` and `have x (: T)? := v; ...`
+/// bindings wrapping a root `match` (matching `Lean/Elab/PreDefinition/Eqns.lean`'s
+/// `expandRHS?` before `splitMatch?`).
+pub(in crate::source) fn peel_leading_lets(mut body: &Syntax) -> (Vec<LeadingLet<'_>>, &Syntax) {
+    let mut bindings = Vec::new();
+    let let_kind = parser_kind(&["Term", "let"]);
+    let have_kind = parser_kind(&["Term", "have"]);
+    let config_kind = parser_kind(&["Term", "letConfig"]);
+    let decl_kind = parser_kind(&["Term", "letDecl"]);
+    let id_decl_kind = parser_kind(&["Term", "letIdDecl"]);
+    let id_kind = parser_kind(&["Term", "letId"]);
+    let hygiene_kind = Name::from_components(["hygieneInfo"]);
+    loop {
+        let candidate = unwrap_explicit(body);
+        let Syntax::Node { kind, args, .. } = candidate else {
+            break;
+        };
+        let is_have = if kind == &let_kind {
+            false
+        } else if kind == &have_kind {
+            true
+        } else {
+            break;
+        };
+        let [_, config, decl, _, next_body] = args.as_slice() else {
+            break;
+        };
+        if !matches!(
+            node_args(config, &config_kind),
+            Some([options]) if null_args(options).is_some_and(<[Syntax]>::is_empty)
+        ) {
+            break;
+        }
+        let Some([inner_decl]) = node_args(decl, &decl_kind) else {
+            break;
+        };
+        let Some([id_node, binders, annotation, assign, value]) =
+            node_args(inner_decl, &id_decl_kind)
+        else {
+            break;
+        };
+        if !null_args(binders).is_some_and(<[Syntax]>::is_empty)
+            || !matches!(assign, Syntax::Atom { val, .. } if val == ":=")
+        {
+            break;
+        }
+        let Some([id_inner]) = node_args(id_node, &id_kind) else {
+            break;
+        };
+        let name = match id_inner {
+            Syntax::Ident { val, .. } if !val.is_anonymous() && val.parent().is_anonymous() => {
+                val.clone()
+            }
+            _ if is_have && is_kind(id_inner, &hygiene_kind) => Name::from_components(["this"]),
+            _ => break,
+        };
+        let Ok(ty) = optional_type_syntax(annotation) else {
+            break;
+        };
+        bindings.push(LeadingLet { name, ty, value });
+        body = next_body;
+    }
+    (bindings, body)
 }
 
 /// The written body under ordinary lambdas, including typed, implicit, and

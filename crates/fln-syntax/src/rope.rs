@@ -321,7 +321,7 @@ impl Rope {
         false
     }
 
-    fn check_span(&self, span: ByteSpan) -> Result<(), EditError> {
+    pub(crate) fn check_span(&self, span: ByteSpan) -> Result<(), EditError> {
         if span.end().0 > self.len_bytes {
             return Err(EditError::OutOfRange {
                 span,

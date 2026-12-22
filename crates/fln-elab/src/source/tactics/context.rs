@@ -606,7 +606,8 @@ impl Context {
         }
         let target = self.instantiate(&goal.target)?;
         self.txn.lctx = retained;
-        let (value, child) = self.proof_goal(target)?;
+        let (value, mut child) = self.proof_goal(target)?;
+        child.no_implicit_lambda = goal.no_implicit_lambda;
         self.inherit_goal_tag(&goal, &child);
         proof.work.push(Work::Close(goal, value));
         Ok(child)
@@ -679,7 +680,8 @@ impl Context {
         }
         let target = self.instantiate(&goal.target)?;
         self.txn.lctx = context;
-        let (value, child) = self.proof_goal(target)?;
+        let (value, mut child) = self.proof_goal(target)?;
+        child.no_implicit_lambda = goal.no_implicit_lambda;
         self.inherit_goal_tag(&goal, &child);
         proof.work.push(Work::Close(goal, value));
         Ok(child)
@@ -815,7 +817,8 @@ impl Context {
         }
         let target = self.instantiate(&goal.target)?;
         self.txn.lctx = context;
-        let (value, child) = self.proof_goal(target)?;
+        let (value, mut child) = self.proof_goal(target)?;
+        child.no_implicit_lambda = goal.no_implicit_lambda;
         self.inherit_goal_tag(&goal, &child);
         proof.work.push(Work::Close(goal, value));
         Ok(child)

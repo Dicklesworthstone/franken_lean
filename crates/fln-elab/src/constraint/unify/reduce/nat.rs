@@ -344,9 +344,10 @@ impl Engine<'_> {
         arguments: &mut [Expr],
     ) -> Result<Option<NatOperation>, UnificationError> {
         // Closed literal evaluation also applies when checkTypesAndAssign
-        // compares result types at Implicit, even with offsets disabled.
+        // compares result types at Implicit, even with offsets disabled, and
+        // inside `whnfMatcher` (`reduceNat?` for literal-test matchers).
         // Symbolic smart unfolding still requires Default below.
-        if self.budget.transparency < UnificationTransparency::Implicit {
+        if !self.matcher_unfold && self.budget.transparency < UnificationTransparency::Implicit {
             return Ok(None);
         }
         let Some(operation) = self.nat_operation_signature(head, arguments.len())? else {
@@ -899,10 +900,7 @@ impl Engine<'_> {
             Mul | Div | Mod => {
                 width.saturating_add(left_width.saturating_mul(right_width).saturating_mul(64))
             }
-            Gcd => width
-                .saturating_mul(width)
-                .saturating_mul(width)
-                .saturating_mul(64),
+            Gcd => width.saturating_add(width.saturating_mul(width).saturating_mul(64)),
             Pow if !left.is_zero() && left.to_u64() != Some(1) => {
                 let result_width = u128::from(left.bit_length())
                     .saturating_mul(u128::from(exponent))
@@ -972,10 +970,44 @@ impl Engine<'_> {
     /// unless `expr` (after stripping `MData`, anonymous identity lets, and
     /// following assigned `MVar` heads) can possibly match `class_offset` or
     /// `class_nat_value`. Avoids full `instantiate` + `scan` walks on non-Nat
+    /// True when `ty` is syntactically a rigid type expression that can never be
+    /// definitionally equal to `Nat` at any transparency (a `Sort`, `ForallE`, or
+    /// saturated non-`Nat` safe inductive such as `Int`, `BitVec w`, `Fin n`, `String`).
+    fn is_rigid_non_nat_type(&self, ty: &Expr) -> bool {
+        let mut cursor = ty;
+        let mut arity = 0usize;
+        loop {
+            match cursor.node() {
+                ExprNode::MData { expr, .. } => cursor = expr,
+                ExprNode::App { f, .. } => {
+                    arity += 1;
+                    cursor = f;
+                }
+                _ => break,
+            }
+        }
+        match cursor.node() {
+            ExprNode::Sort { .. } | ExprNode::ForallE { .. } => arity == 0,
+            ExprNode::Const { name, levels } => {
+                if *name == Name::from_components(["Nat"]) {
+                    return false;
+                }
+                let Some(ConstantInfo::Induct(family)) = self.work.env.find(name) else {
+                    return false;
+                };
+                !family.is_unsafe
+                    && levels.len() == family.base.level_params.len()
+                    && arity == (family.num_params as usize) + (family.num_indices as usize)
+            }
+            _ => false,
+        }
+    }
+
     /// terms (`Exists`, `And`, `Eq`, `Lam`, `ForallE`, `Option`, etc.).
     fn may_be_class_offset_or_nat(&mut self, expr: &Expr) -> Result<bool, UnificationError> {
         let mut cursor = expr.clone();
         let mut arity = 0usize;
+        let mut first_arg: Option<Expr> = None;
         loop {
             self.meter.tick()?;
             match cursor.node() {
@@ -991,8 +1023,9 @@ impl Engine<'_> {
                 {
                     cursor = value.clone();
                 }
-                ExprNode::App { f, .. } => {
+                ExprNode::App { f, a } => {
                     arity += 1;
+                    first_arg = Some(a.clone());
                     cursor = f.clone();
                 }
                 ExprNode::MVar { id } => {
@@ -1006,6 +1039,13 @@ impl Engine<'_> {
                     literal: Literal::Nat(_),
                 } => return Ok(arity == 0),
                 ExprNode::Const { name, .. } => {
+                    if arity >= 3
+                        && first_arg
+                            .as_ref()
+                            .is_some_and(|ty| self.is_rigid_non_nat_type(ty))
+                    {
+                        return Ok(false);
+                    }
                     let is = |path: &[&str]| name == &Name::from_components(path.iter().copied());
                     let matched = match arity {
                         0 => is(&["Nat", "zero"]),
@@ -1050,13 +1090,91 @@ impl Engine<'_> {
     /// side cancels against the other side's, and two literals are compared. Offset
     /// dictionaries use the pin's read-only `matchesInstance` conversion; `evalNat`
     /// retains its separate structural instance tests.
+    fn is_rigid_non_let_nat_fvar(expr: &Expr, locals: &LocalContext) -> bool {
+        let mut cursor = expr;
+        while let ExprNode::MData { expr: inner, .. } = cursor.node() {
+            cursor = inner;
+        }
+        let ExprNode::FVar { id } = cursor.node() else {
+            return false;
+        };
+        let Some(local) = locals.find(id) else {
+            return false;
+        };
+        if local.value.is_some() {
+            return false;
+        }
+        let mut ty = &local.type_;
+        while let ExprNode::MData { expr: inner, .. } = ty.node() {
+            ty = inner;
+        }
+        matches!(
+            ty.node(),
+            ExprNode::Const { name, levels }
+                if levels.is_empty() && *name == Name::from_components(["Nat"])
+        )
+    }
+
+    fn has_syntactic_nat_offset_head(expr: &Expr) -> bool {
+        let mut cursor = expr;
+        let mut arity = 0usize;
+        loop {
+            match cursor.node() {
+                ExprNode::MData { expr: inner, .. } => cursor = inner,
+                ExprNode::App { f, .. } => {
+                    arity += 1;
+                    cursor = f;
+                }
+                _ => break,
+            }
+        }
+        let ExprNode::Const { name, .. } = cursor.node() else {
+            return false;
+        };
+        let is = |path: &[&str]| name == &Name::from_components(path.iter().copied());
+        match arity {
+            1 => is(&["Nat", "succ"]),
+            2 => is(&["Nat", "add"]),
+            4 => is(&["Add", "add"]),
+            6 => is(&["HAdd", "hAdd"]),
+            _ => false,
+        }
+    }
+
     pub(in crate::constraint::unify) fn class_offset_equation(
         &mut self,
         left: &Expr,
         right: &Expr,
         locals: &LocalContext,
     ) -> Result<ClassOffset, UnificationError> {
-        if !self.may_be_class_offset_or_nat(left)? || !self.may_be_class_offset_or_nat(right)? {
+        let left_maybe = self.may_be_class_offset_or_nat(left)?;
+        let right_maybe = self.may_be_class_offset_or_nat(right)?;
+        if !left_maybe || !right_maybe {
+            let offset_side = if !left_maybe
+                && right_maybe
+                && Self::is_rigid_non_let_nat_fvar(left, locals)
+                && Self::has_syntactic_nat_offset_head(right)
+            {
+                Some(right)
+            } else if left_maybe
+                && !right_maybe
+                && Self::is_rigid_non_let_nat_fvar(right, locals)
+                && Self::has_syntactic_nat_offset_head(left)
+            {
+                Some(left)
+            } else {
+                None
+            };
+            if let Some(side) = offset_side
+                && self.has_nat_literals()?
+            {
+                let side = self.instantiate(side)?;
+                if let Some((_, k)) = self.class_offset(&side, locals)?
+                    && !BigNatView::from_limbs_le(k.limbs_le()).is_zero()
+                {
+                    return Ok(ClassOffset::Refuted);
+                }
+            }
             return Ok(ClassOffset::Undecided);
         }
         if !self.has_nat_literals()? {
@@ -1136,6 +1254,14 @@ impl Engine<'_> {
         if same_terms(dictionary, &expected, &mut self.meter)? {
             return Ok(true);
         }
+        if heterogeneous
+            && let Some((name, args)) = class_spine(dictionary)
+            && name == &Name::from_components(["instHAdd"])
+            && args.len() == 2
+            && self.is_rigid_non_nat_type(args[0])
+        {
+            return Ok(false);
+        }
         self.try_frozen_query(
             dictionary.clone(),
             expected,
@@ -1176,23 +1302,37 @@ impl Engine<'_> {
                 break;
             };
             let add = |path: &[&str]| name == &Name::from_components(path.iter().copied());
-            let (next, operand) = if add(&["Nat", "succ"]) && arguments.len() == 1 {
-                (arguments[0].clone(), None)
+            let (next, operand, instance_check) = if add(&["Nat", "succ"]) && arguments.len() == 1 {
+                (arguments[0].clone(), None, None)
             } else if add(&["Nat", "add"]) && arguments.len() == 2 {
-                (arguments[0].clone(), Some(arguments[1].clone()))
+                (arguments[0].clone(), Some(arguments[1].clone()), None)
             } else if add(&["Add", "add"])
                 && arguments.len() == 4
-                && self.offset_instance_matches(arguments[1], false, locals)?
+                && !self.is_rigid_non_nat_type(arguments[0])
             {
-                (arguments[2].clone(), Some(arguments[3].clone()))
+                (
+                    arguments[2].clone(),
+                    Some(arguments[3].clone()),
+                    Some((arguments[1].clone(), false)),
+                )
             } else if add(&["HAdd", "hAdd"])
                 && arguments.len() == 6
-                && self.offset_instance_matches(arguments[3], true, locals)?
+                && !self.is_rigid_non_nat_type(arguments[0])
+                && !self.is_rigid_non_nat_type(arguments[1])
+                && !self.is_rigid_non_nat_type(arguments[2])
             {
-                (arguments[4].clone(), Some(arguments[5].clone()))
+                (
+                    arguments[4].clone(),
+                    Some(arguments[5].clone()),
+                    Some((arguments[3].clone(), true)),
+                )
             } else {
                 break;
             };
+            // Evaluate the right operand structurally first: `offset_instance_matches`
+            // is read-only (`try_frozen_query`), so rejecting non-literal right operands
+            // (e.g. `a + b` or `?a + ?b`) avoids spawning an `.instances` unification
+            // query whenever the expression cannot be a Nat offset.
             let increment = match operand {
                 None => NatLit::from_u64(1),
                 Some(operand) => match self.class_nat_value(&operand)? {
@@ -1200,6 +1340,11 @@ impl Engine<'_> {
                     None => break,
                 },
             };
+            if let Some((dict, heterogeneous)) = instance_check
+                && !self.offset_instance_matches(&dict, heterogeneous, locals)?
+            {
+                break;
+            }
             total = self.combine_nat_offsets(&total, &increment, false)?;
             base = next;
             found = true;

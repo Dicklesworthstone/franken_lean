@@ -175,6 +175,29 @@ impl SourceScope {
         self.private_module.is_some() && self.public_declarations
     }
 
+    /// The explicit documentation source forwarded to a generated meta
+    /// definition. Only a single global attribute is supported here. A caller
+    /// must resolve the returned name before registering the parser or macro.
+    /// All other attribute lists still need the ordinary visibility checks.
+    pub fn explicit_parser_doc_source(command: &Syntax) -> Option<Name> {
+        let Syntax::Node { kind, args, .. } = command else {
+            return None;
+        };
+        if *kind != parser_kind(&["Command", "syntax"])
+            && *kind != parser_kind(&["Command", "macro_rules"])
+        {
+            return None;
+        }
+        let tags = attributes(args.get(1)?).ok()?;
+        let [tag] = tags.as_slice() else {
+            return None;
+        };
+        match executable::attribute(tag).ok()?? {
+            executable::Attribute::InheritDoc(target) => Some(target),
+            _ => None,
+        }
+    }
+
     /// Select a generated parser's exposure from its optional inline attributes.
     /// The pin forwards these attributes to an ordinary meta definition. Other
     /// attributes require their own checked elaboration before this door can
@@ -476,6 +499,33 @@ mod tests {
         )
         .unwrap();
         command[1].clone()
+    }
+
+    #[test]
+    fn explicit_parser_doc_source_requires_one_global_named_target() {
+        for (tags, accepted) in [
+            ("inherit_doc Nat.sub", true),
+            ("inherit_doc", false),
+            ("inherit_doc 1", false),
+            ("local inherit_doc Nat.sub", false),
+            ("scoped inherit_doc Nat.sub", false),
+            ("inherit_doc Nat.sub, expose", false),
+            ("inherit_doc Nat.sub, inherit_doc Nat.sub", false),
+            ("Other.inherit_doc Nat.sub", false),
+        ] {
+            for declaration in [
+                r#"syntax "tagged!" term : term"#,
+                "macro_rules | `(id $x) => `($x)",
+            ] {
+                let source = format!("@[{tags}] {declaration}");
+                let parsed = fln_parse::parse_source_command(source.as_bytes()).unwrap();
+                assert_eq!(
+                    SourceScope::explicit_parser_doc_source(parsed.syntax()),
+                    accepted.then(|| Name::from_components(["Nat", "sub"])),
+                    "{source}"
+                );
+            }
+        }
     }
 
     #[test]

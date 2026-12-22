@@ -15,7 +15,7 @@ impl Context {
     /// ambient reducibility table. Any unresolved metavariable defers to final
     /// admission; any kernel non-answer (`Inconclusive`/`InternalFault`)
     /// propagates untouched (FL-INV-07).
-    pub(super) fn substitution_motive_is_type_correct(
+    pub(in crate::source) fn substitution_motive_is_type_correct(
         &mut self,
         motive: &Expr,
         motive_type: &Expr,

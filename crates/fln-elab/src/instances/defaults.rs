@@ -32,6 +32,17 @@ pub struct DefaultInstance {
 }
 
 pub fn read(env: &Environment) -> Result<Vec<DefaultInstance>, InstanceRegistryError> {
+    if env.extension(&name()).is_none() {
+        return Ok(Vec::new());
+    }
+    let (registry, _) = InstanceRegistry::read_unsorted_arc_from(env, None)?;
+    read_with_registry(env, &registry)
+}
+
+pub(super) fn read_with_registry(
+    env: &Environment,
+    registry: &InstanceRegistry,
+) -> Result<Vec<DefaultInstance>, InstanceRegistryError> {
     let Some(extension) = env.extension(&name()) else {
         return Ok(Vec::new());
     };
@@ -41,7 +52,6 @@ pub fn read(env: &Environment) -> Result<Vec<DefaultInstance>, InstanceRegistryE
     if extension.len() > MAX_ROWS {
         return Err(InstanceRegistryError::Limit);
     }
-    let (registry, _) = InstanceRegistry::read_unsorted(env)?;
     let mut result = Vec::new();
     for (order, (entry, validation)) in env.metadata_validation_entries(&name()).enumerate() {
         if entry.payload.len() > MAX_ENTRY_BYTES {
@@ -97,7 +107,7 @@ pub fn register(
         return Err(InstanceRegistryError::Limit);
     }
     let class = validate_instance(env, declaration)?;
-    if !InstanceRegistry::read(env)?.is_class(&class) {
+    if !InstanceRegistry::read_arc(env)?.is_class(&class) {
         return Err(InstanceRegistryError::UnknownClass(class));
     }
     append(env, declaration, priority)

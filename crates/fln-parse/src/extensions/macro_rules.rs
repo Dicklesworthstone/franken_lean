@@ -86,13 +86,14 @@ pub(super) fn declare(
             continue;
         }
         let translated = quotation::variables(&children).and_then(|variables| {
-            macro_body::rule(rhs, &variables, &children, builtin).and_then(|body| {
+            let (rhs, prechecked) = macro_body::rule_rhs(rhs)?;
+            macro_body::rule(file, rhs, &variables, &children, builtin).and_then(|body| {
                 quotation::capture_kinds::pattern(&body.template, &variables, &children)?;
                 Ok(NotationRule {
                     variables,
                     rhs: body.template,
                     throws_unsupported: body.throws_unsupported,
-                    prechecked: false,
+                    prechecked,
                     pattern: Some(Syntax::node(kind.clone(), children)),
                     source: None,
                     starts_registration: false,

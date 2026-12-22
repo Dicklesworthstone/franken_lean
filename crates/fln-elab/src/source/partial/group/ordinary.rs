@@ -700,6 +700,7 @@ fn elaborate_with_meter(
                             &bodies[index],
                             &component_names,
                             max_wrapper_height,
+                            computed,
                         )
                     {
                         declarations.push(Declaration::Defn(sunfold));

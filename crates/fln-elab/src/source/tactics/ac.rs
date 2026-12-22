@@ -23,8 +23,14 @@ struct Laws {
     associative: Expr,
     commutative: Option<Expr>,
     idempotent: Option<Expr>,
+    /// Pre-synthesized `Std.LawfulIdentity α op ?e` when `lctx` has no local
+    /// instance declarations: `Some(Some((e, inst)))` if the operator has a
+    /// unique identity element, `Some(None)` if none exists, `None` to fall
+    /// back to per-atom instance search.
+    identity: Option<Option<(Expr, Expr)>>,
 }
 
+#[derive(Clone)]
 struct Normalized {
     value: Expr,
     proof: Option<Expr>,
@@ -168,7 +174,81 @@ impl Context {
             }
         })();
         self.txn.budget.heartbeats_consumed = trial.txn.budget.heartbeats_consumed;
+        self.synth_instance_cache = trial.synth_instance_cache.clone();
         if matches!(&result, Ok(Some(_))) {
+            trial.txn.lctx = locals;
+            *self = trial;
+        }
+        result
+    }
+
+    fn ac_identity_for_operator(
+        &mut self,
+        alpha: &Expr,
+        operator: &Expr,
+        level: &Level,
+    ) -> Result<Option<Option<(Expr, Expr)>>, NatDefinitionElabError> {
+        let class_name = name("Std.LawfulIdentity");
+        if !self.txn.env.contains(&class_name) {
+            return Ok(Some(None));
+        }
+        let left_id = name("Std.LawfulLeftIdentity");
+        let right_id = name("Std.LawfulRightIdentity");
+        if self.txn.lctx.decls().iter().any(|local| {
+            if local.binder_info == BinderInfo::InstImplicit {
+                return true;
+            }
+            let mut cursor = &local.type_;
+            while let ExprNode::ForallE { body, .. } | ExprNode::MData { expr: body, .. } =
+                cursor.node()
+            {
+                cursor = body;
+            }
+            let mut head = cursor;
+            while let ExprNode::App { f, .. } | ExprNode::MData { expr: f, .. } = head.node() {
+                head = f;
+            }
+            matches!(
+                head.node(),
+                ExprNode::Const { name, .. }
+                    if *name == class_name || *name == left_id || *name == right_id
+            )
+        }) {
+            return Ok(None);
+        }
+        let mut trial = self.clone();
+        let locals = trial.txn.lctx.clone();
+        let result = (|| {
+            let elem_hole = trial.hole(alpha.clone())?;
+            let target = apply(
+                Expr::const_(class_name, vec![level.clone()]),
+                [alpha.clone(), operator.clone(), elem_hole.clone()],
+            );
+            let hole = trial.instance_hole(target)?;
+            let ExprNode::MVar { id } = hole.node() else {
+                return Err(failure(SourceInferenceError::Scope));
+            };
+            let registry = trial
+                .registry_cache
+                .read_with_scopes(&trial.txn.env, &trial.source_scope.instance_scopes)
+                .map_err(|problem| failure(SourceInferenceError::InstanceRegistry(problem)))?;
+            match trial.search_instance(id.clone(), &registry)? {
+                super::super::instances::SearchResult::Solved => {
+                    let elem = trial.instantiate(&elem_hole)?;
+                    let inst = trial.instantiate(&hole)?;
+                    if elem.has_expr_mvar() || inst.has_expr_mvar() {
+                        Ok(None)
+                    } else {
+                        Ok(Some(Some((elem, inst))))
+                    }
+                }
+                super::super::instances::SearchResult::Failed => Ok(Some(None)),
+                super::super::instances::SearchResult::Stuck => Ok(None),
+            }
+        })();
+        self.txn.budget.heartbeats_consumed = trial.txn.budget.heartbeats_consumed;
+        self.synth_instance_cache = trial.synth_instance_cache.clone();
+        if matches!(&result, Ok(Some(Some(_)))) {
             trial.txn.lctx = locals;
             *self = trial;
         }
@@ -225,6 +305,7 @@ impl Context {
         };
         let commutative = self.ac_instance(class("Std.Commutative"))?;
         let idempotent = self.ac_instance(class("Std.IdempotentOp"))?;
+        let identity = self.ac_identity_for_operator(&alpha, operator, &level)?;
         Ok(Some(Laws {
             operator: operator.clone(),
             alpha,
@@ -232,6 +313,7 @@ impl Context {
             associative,
             commutative,
             idempotent,
+            identity,
         }))
     }
 
@@ -360,7 +442,8 @@ impl Context {
                 children: Vec<Expr>,
                 start: usize,
                 incomplete: bool,
-                deferred: bool,
+                deferred_operator: Option<Expr>,
+                cache_as_root: bool,
             },
         }
         let mut pending = vec![Task::Visit {
@@ -369,6 +452,7 @@ impl Context {
         }];
         let mut values: Vec<Normalized> = Vec::new();
         let mut laws: HashMap<Expr, Option<Laws>> = HashMap::new();
+        let mut root_cache: HashMap<Expr, Normalized> = HashMap::new();
         let mut visited = 0usize;
         while let Some(task) = pending.pop() {
             self.tick()?;
@@ -378,19 +462,16 @@ impl Context {
                     if visited > MAX_AC_NODES {
                         return Err(failure(SourceInferenceError::ResourceLimit));
                     }
-                    let operator = binary(&original)
-                        .map(|(operator, _, _)| operator)
-                        .filter(|operator| {
-                            matches!(
-                                operator.node(),
-                                ExprNode::Const { .. } | ExprNode::FVar { .. }
-                            )
-                        })
-                        .cloned();
-                    let deferred = matches!(
-                        (&position, &operator),
-                        (Position::Operand(parent), Some(operator)) if parent == operator
-                    );
+                    let is_root = matches!(position, Position::Root);
+                    if is_root && let Some(cached) = root_cache.get(&original) {
+                        values.push(cached.clone());
+                        continue;
+                    }
+                    let operator = binary(&original).map(|(operator, _, _)| operator).cloned();
+                    let deferred_operator = match (&position, &operator) {
+                        (Position::Operand(parent), Some(op)) if parent == op => Some(op.clone()),
+                        _ => None,
+                    };
                     let mut incomplete = false;
                     let children = match original.node() {
                         ExprNode::App { f, a } => {
@@ -433,7 +514,8 @@ impl Context {
                         children: children.clone(),
                         start: values.len(),
                         incomplete,
-                        deferred,
+                        deferred_operator,
+                        cache_as_root: is_root,
                     });
                     for (slot, child) in children.into_iter().enumerate().rev() {
                         let position = match (&position, &operator, slot) {
@@ -454,7 +536,8 @@ impl Context {
                     children,
                     start,
                     mut incomplete,
-                    deferred,
+                    deferred_operator,
+                    cache_as_root,
                 } => {
                     let descendants = values.split_off(start);
                     let mut current = original.clone();
@@ -471,6 +554,9 @@ impl Context {
                         proof = Some(self.ac_join(&original, &current, &next, proof, step)?);
                         current = next;
                     }
+                    let deferred = deferred_operator.as_ref().is_some_and(|orig_op| {
+                        binary(&current).is_some_and(|(cur_op, _, _)| cur_op == orig_op)
+                    });
                     if !deferred && let Some((operator, left, _)) = binary(&current) {
                         let operator = operator.clone();
                         if !laws.contains_key(&operator) {
@@ -486,11 +572,15 @@ impl Context {
                             }
                         }
                     }
-                    values.push(Normalized {
+                    let result = Normalized {
                         value: current,
                         proof,
                         incomplete,
-                    });
+                    };
+                    if cache_as_root {
+                        root_cache.insert(original, result.clone());
+                    }
+                    values.push(result);
                 }
             }
         }

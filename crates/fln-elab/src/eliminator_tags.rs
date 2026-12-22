@@ -217,12 +217,12 @@ pub fn register_generated(
     register_module(&staged, TagKind::ElabAsElim, names)
 }
 
-fn read_types(
+fn read_types_with_hidden(
     env: &Environment,
     kind: TagKind,
-) -> Result<BTreeMap<Name, Expr>, EliminatorTagError> {
+) -> Result<(BTreeMap<Name, Expr>, BTreeSet<Name>), EliminatorTagError> {
     let Some(extension) = env.extension(&journal_name(kind)) else {
-        return Ok(BTreeMap::new());
+        return Ok((BTreeMap::new(), BTreeSet::new()));
     };
     if !supports(kind, &extension.descriptor) {
         return Err(EliminatorTagError::Malformed);
@@ -268,12 +268,75 @@ fn read_types(
             return Err(EliminatorTagError::Malformed);
         }
     }
-    names.retain(|name, _| env.contains(name));
+    let mut hidden_names = BTreeSet::new();
+    names.retain(|name, _| {
+        if env.contains(name) {
+            true
+        } else {
+            hidden_names.insert(name.clone());
+            false
+        }
+    });
+    Ok((names, hidden_names))
+}
+
+pub fn read_arc(
+    env: &Environment,
+    kind: TagKind,
+) -> Result<Arc<BTreeSet<Name>>, EliminatorTagError> {
+    struct CachedElimTags {
+        env: Environment,
+        hidden_names: BTreeSet<Name>,
+        names: Arc<BTreeSet<Name>>,
+    }
+    thread_local! {
+        static SHARED_ELIM_TAGS: std::cell::RefCell<[Option<CachedElimTags>; 2]> =
+            const { std::cell::RefCell::new([None, None]) };
+    }
+    let slot = match kind {
+        TagKind::ElabAsElim => 0usize,
+        TagKind::SparseCasesOn => 1usize,
+    };
+    let tag_journal = journal_name(kind);
+    if let Some(hit) = SHARED_ELIM_TAGS.with(|cell| {
+        let mut borrow = cell.borrow_mut();
+        let entry = borrow[slot].as_mut()?;
+        if entry.env.has_same_snapshot(env) {
+            return Some(Arc::clone(&entry.names));
+        }
+        let journals_preserved = match kind {
+            TagKind::SparseCasesOn => env.preserves_extensions_from(&entry.env, &[&tag_journal]),
+            TagKind::ElabAsElim => {
+                let red = crate::reducibility::extension_name();
+                let [inst, imp] = crate::instances::InstanceRegistry::journal_names();
+                env.preserves_extensions_from(&entry.env, &[&tag_journal, &red, &inst, &imp])
+                    && env.constants_added_since(&entry.env).all(|(added, _)| {
+                        !matches!(added.leaf_view(), fln_core::name::LeafView::Str("_sunfold"))
+                    })
+            }
+        };
+        if journals_preserved && env.hidden_names_still_absent(&entry.env, &entry.hidden_names) {
+            entry.env = env.clone();
+            return Some(Arc::clone(&entry.names));
+        }
+        None
+    }) {
+        return Ok(hit);
+    }
+    let (raw, hidden_names) = read_types_with_hidden(env, kind)?;
+    let names = Arc::new(raw.into_keys().collect());
+    SHARED_ELIM_TAGS.with(|cell| {
+        cell.borrow_mut()[slot] = Some(CachedElimTags {
+            env: env.clone(),
+            hidden_names,
+            names: Arc::clone(&names),
+        });
+    });
     Ok(names)
 }
 
 pub fn read(env: &Environment, kind: TagKind) -> Result<BTreeSet<Name>, EliminatorTagError> {
-    Ok(read_types(env, kind)?.into_keys().collect())
+    read_arc(env, kind).map(|names| (*names).clone())
 }
 
 /// Exact environment identity binds both the checked declarations and their
@@ -297,7 +360,7 @@ impl ElabAsElimCache {
             .as_ref()
             .is_some_and(|(cached, _)| cached.has_same_snapshot(env));
         if !unchanged {
-            let names = Arc::new(read(env, TagKind::ElabAsElim)?);
+            let names = read_arc(env, TagKind::ElabAsElim)?;
             *self.last.borrow_mut() = Some((env.clone(), names));
             *self.types.borrow_mut() = Arc::default();
         }

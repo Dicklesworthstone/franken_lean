@@ -223,6 +223,7 @@ fn set_field(
         "beta" => config.reductions.beta = value,
         "iota" => config.reductions.iota = value,
         "zeta" => config.reductions.zeta = value,
+        "zetaDelta" => config.reductions.zeta_delta = value,
         "zetaUnused" => config.reductions.zeta_unused = value,
         "arith" => config.arith = value,
         "decide" => config.decide = value,
@@ -370,11 +371,13 @@ mod tests {
         set_field(&mut config, SIMP_FIELDS, &field("beta"), false).unwrap();
         set_field(&mut config, DSIMP_FIELDS, &field("iota"), false).unwrap();
         set_field(&mut config, DSIMP_FIELDS, &field("zetaUnused"), false).unwrap();
+        set_field(&mut config, SIMP_FIELDS, &field("zetaDelta"), true).unwrap();
         assert!(
             !config.reductions.zeta
                 && !config.reductions.beta
                 && !config.reductions.iota
                 && !config.reductions.zeta_unused
+                && config.reductions.zeta_delta
         );
         set_field(&mut config, SIMP_FIELDS, &field("contextual"), true).unwrap();
         set_field(&mut config, SIMP_FIELDS, &field("dsimp"), false).unwrap();

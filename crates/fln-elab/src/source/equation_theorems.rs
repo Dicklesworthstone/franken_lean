@@ -707,7 +707,12 @@ fn expand_head(mut rhs: Expr) -> Result<Expr, NatDefinitionElabError> {
             ExprNode::LetE { value, body, .. } => body
                 .subst_loose(0, std::slice::from_ref(value))
                 .map_err(|_| failure(SourceInferenceError::Scope))?,
-            ExprNode::MData { expr, .. } => expr.clone(),
+            ExprNode::MData { data, expr }
+                if !data.contains(&matching::split_info::key())
+                    && !data.contains(&matching::split_info::compiled_match_key()) =>
+            {
+                expr.clone()
+            }
             _ => return Ok(rhs),
         };
     }
@@ -1456,7 +1461,10 @@ impl Context {
         else {
             return Ok(None);
         };
-        if compiled_match(&self.txn.env, &rhs) || mentions_well_founded(&rhs) {
+        let rhs = self.head_beta_preserving_match_mdata(rhs)?;
+        if mentions_well_founded(&rhs)
+            || !self.wf_equation_rhs_admissible(&rhs, &telescope.locals, suffix)
+        {
             return Ok(None);
         }
         let fix_eq_proof = app_n(
@@ -1657,6 +1665,7 @@ impl Context {
             BuildLam(Name, BinderInfo),
             BuildForall(Name, BinderInfo),
             BuildLet(Name, bool),
+            BuildMData(KVMap),
             BuildProj(Name, u64),
         }
         let mut tasks = vec![Task::Visit(root.clone())];
@@ -1665,8 +1674,17 @@ impl Context {
             self.tick()?;
             match task {
                 Task::Visit(mut expr) => {
-                    while let ExprNode::MData { expr: inner, .. } = expr.node() {
+                    let mut preserved_mdata = Vec::new();
+                    while let ExprNode::MData { data, expr: inner } = expr.node() {
+                        if data.contains(&matching::split_info::key())
+                            || data.contains(&matching::split_info::compiled_match_key())
+                        {
+                            preserved_mdata.push(data.clone());
+                        }
                         expr = inner.clone();
+                    }
+                    for data in preserved_mdata {
+                        tasks.push(Task::BuildMData(data));
                     }
                     match expr.node() {
                         ExprNode::FVar { id } if id == cont_id => return Ok(None),
@@ -1820,6 +1838,12 @@ impl Context {
                         .ok_or_else(|| failure(SourceInferenceError::Scope))?;
                     built.push(Expr::let_e(name, ty, val, body, non_dep));
                 }
+                Task::BuildMData(data) => {
+                    let inner = built
+                        .pop()
+                        .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+                    built.push(Expr::mdata(data, inner));
+                }
                 Task::BuildProj(struct_name, idx) => {
                     let inner = built
                         .pop()
@@ -1829,6 +1853,138 @@ impl Context {
             }
         }
         Ok(built.pop())
+    }
+
+    /// Beta-reduce head lambda applications (and zeta-unfold internal `_fln`
+    /// generalization `let` wrappers from `generalized_proof_goal`) on `expr`
+    /// without stripping match `MData` wrappers (exposing generalized
+    /// `match h : e with ...` directly in `f.eq_1` / `f.eq_def`).
+    fn head_beta_preserving_match_mdata(
+        &mut self,
+        mut expr: Expr,
+    ) -> Result<Expr, NatDefinitionElabError> {
+        loop {
+            if let ExprNode::LetE {
+                decl_name,
+                value,
+                body,
+                ..
+            } = expr.node()
+                && decl_name.to_display_string().starts_with("_fln")
+            {
+                self.tick()?;
+                expr = self.substitute(body, value)?;
+                continue;
+            }
+            if !matches!(expr.node(), ExprNode::App { .. }) {
+                return Ok(expr);
+            }
+            let (head, args) = spine_args(&expr);
+            if !matches!(head.node(), ExprNode::Lam { .. }) {
+                return Ok(expr);
+            }
+            let mut cur = head.clone();
+            let mut idx = 0usize;
+            while idx < args.len() {
+                let ExprNode::Lam { body, .. } = cur.node() else {
+                    break;
+                };
+                self.tick()?;
+                cur = self.substitute(body, &args[idx])?;
+                idx += 1;
+            }
+            for rest in &args[idx..] {
+                cur = Expr::app(cur, rest.clone());
+            }
+            expr = cur;
+        }
+    }
+
+    /// Whether a well-founded equation RHS is admissible for a single unsplit
+    /// equation theorem (`f.eq_1` / `f.eq_def` / `f.eq_unfold`). Rejects internal
+    /// helper constants, `brecOn`/`binductionOn`, unrecorded `match_*`, and — for
+    /// `f.eq_1` — matches whose major premise is a bare definition parameter
+    /// (which the pin splits into `f.eq_1`, `f.eq_2`, ... rather than keeping unsplit).
+    /// Computed-discriminant matches (e.g. `match hwi : w - k with ...`) are
+    /// kept unsplit by the pin (`mkEqns`), so `f.eq_1 = f.eq_def`.
+    fn wf_equation_rhs_admissible(&self, rhs: &Expr, locals: &[FVarId], suffix: Suffix) -> bool {
+        let mut pending = vec![rhs];
+        let mut seen = std::collections::HashSet::new();
+        while let Some(expr) = pending.pop() {
+            if !seen.insert(expr.allocation_identity()) {
+                continue;
+            }
+            let internal = |name: &Name| name.to_display_string().starts_with("_fln");
+            match expr.node() {
+                ExprNode::Const { name, .. } => {
+                    if internal(name)
+                        || (is_matcher_name(name) && !local_matcher(&self.txn.env, name))
+                        || matches!(name.leaf_view(), LeafView::Str("brecOn" | "binductionOn"))
+                    {
+                        return false;
+                    }
+                }
+                ExprNode::App { f, a } => {
+                    if let Some(args) = subst_eq_rec_args(expr) {
+                        pending.extend(args);
+                        continue;
+                    }
+                    if suffix == Suffix::Equation {
+                        let (head, args) = spine_args(expr);
+                        if let ExprNode::Const { name, .. } = head.node() {
+                            let major_pos = match self.txn.env.find(name) {
+                                Some(ConstantInfo::Rec(rec)) if rec.rules.len() > 1 => Some(
+                                    rec.num_params as usize
+                                        + rec.num_motives as usize
+                                        + rec.num_minors as usize
+                                        + rec.num_indices as usize,
+                                ),
+                                _ if matches!(
+                                    name.leaf_view(),
+                                    LeafView::Str("casesOn" | "recOn")
+                                ) =>
+                                {
+                                    if let Some(ConstantInfo::Induct(ind)) =
+                                        self.txn.env.find(&name.parent())
+                                        && ind.ctors.len() > 1
+                                    {
+                                        Some(ind.num_params as usize + 1 + ind.num_indices as usize)
+                                    } else {
+                                        None
+                                    }
+                                }
+                                _ => None,
+                            };
+                            if let Some(pos) = major_pos
+                                && let Some(major) = args.get(pos)
+                            {
+                                let mut major_ref = major;
+                                while let ExprNode::MData { expr: inner, .. } = major_ref.node() {
+                                    major_ref = inner;
+                                }
+                                if matches!(major_ref.node(), ExprNode::FVar { id } if locals.contains(id))
+                                {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                    pending.extend([f, a]);
+                }
+                ExprNode::Lam {
+                    binder_type, body, ..
+                }
+                | ExprNode::ForallE {
+                    binder_type, body, ..
+                } => pending.extend([binder_type, body]),
+                ExprNode::LetE {
+                    type_, value, body, ..
+                } => pending.extend([type_, value, body]),
+                ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => pending.push(expr),
+                _ => {}
+            }
+        }
+        true
     }
 
     /// The source matcher supplies only the right-hand side. Split the
@@ -2326,7 +2482,9 @@ pub fn realize(
                     return context.matched_equations(&definition, &record);
                 }
                 Some(_) if super::scope::structurally_recursive(env, &declaration) => {
-                    if let Some(companion) = structural_matcher(env, &definition)? {
+                    if let Some(companion) = structural_matcher(env, &definition)?
+                        .or_else(|| structural_unfold_companion(env, &definition))
+                    {
                         return context.structural_unfold(&definition, companion, suffix);
                     }
                     reason = Unsupported::MatchInStatement;
@@ -2354,7 +2512,10 @@ pub fn realize(
     // A definition applying its matcher on a parameter discriminant: its equations split
     // the recorded `match`, while `eq_def`, `eq_unfold`, and non-parameter matches (e.g.
     // `Int.subNatNat`) state the unsplit value, matcher and all, as the pin's `mkEqns` does.
-    if suffix == Suffix::Equation && applies_splittable_matcher(env, &definition.value) {
+    if suffix == Suffix::Equation
+        && (applies_splittable_matcher(env, &definition.value)
+            || journal::find(env, &declaration)?.is_some())
+    {
         let record = match journal::find(env, &declaration)? {
             Some(record) => Some(record),
             None => context.reconstruct_imported_matcher_record(&definition)?,
@@ -2407,7 +2568,9 @@ pub fn pattern_equation_candidates(
     let reason = unsupported_reason(env, declaration, &definition.value);
     if is_matcher_name(declaration)
         || !(reason == Some(Unsupported::CompiledMatch)
-            || (reason.is_none() && applies_local_matcher(env, &definition.value)))
+            || (reason.is_none()
+                && (applies_local_matcher(env, &definition.value)
+                    || journal::find(env, declaration)?.is_some())))
     {
         return Ok(None);
     }

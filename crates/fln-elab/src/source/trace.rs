@@ -389,6 +389,59 @@ impl Context {
         Ok(())
     }
 
+    /// Remember the matrix columns that are no variable of a row whose alternative shows its
+    /// goal: the pin elaborates an alternative in the context of its pattern variables alone.
+    pub(super) fn remember_matched_columns(
+        &mut self,
+        witness: &Name,
+        matched: &[Name],
+        body: &Syntax,
+    ) {
+        if self.traces.enabled() && !matched.is_empty() && contains_trace(body) {
+            self.trace_matched_columns
+                .entry(witness.clone())
+                .or_default()
+                .extend(matched.iter().cloned());
+        }
+    }
+
+    /// Entering such a row, give each of those fields a private name of its own, so that the
+    /// goals of this alternative leave it out while another row still shows it. The context
+    /// to restore afterwards is returned; no declaration changes identity.
+    pub(super) fn hide_matched_columns(
+        &mut self,
+        witness: &Name,
+    ) -> Result<Option<LocalContext>, NatDefinitionElabError> {
+        let Some(matched) = self.trace_matched_columns.get(witness) else {
+            return Ok(None);
+        };
+        let hidden: Vec<FVarId> = self
+            .txn
+            .lctx
+            .decls()
+            .iter()
+            .filter(|local| {
+                local.is_param()
+                    && matched.contains(&local.user_name)
+                    && !self.is_matrix_input_column(&local.user_name)
+            })
+            .map(|local| local.id.clone())
+            .collect();
+        if hidden.is_empty() {
+            return Ok(None);
+        }
+        let saved = self.txn.lctx.clone();
+        for id in hidden {
+            let name = self.matrix_name()?;
+            self.txn
+                .lctx
+                .set_user_name(&id, name.clone())
+                .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+            self.trace_hidden_columns.insert(name);
+        }
+        Ok(Some(saved))
+    }
+
     /// Rewrite display terms through compiler-only lets and aliases in reverse
     /// order. Their values can only refer to earlier locals.
     fn instantiate_trace_term(
@@ -624,7 +677,9 @@ impl Context {
             };
             for local in ordered {
                 self.tick()?;
-                if self.is_matrix_hypothesis(local) {
+                if self.is_matrix_hypothesis(local)
+                    || self.trace_hidden_columns.contains(&local.user_name)
+                {
                     continue;
                 }
                 if let Some((major, case)) = &source_case {

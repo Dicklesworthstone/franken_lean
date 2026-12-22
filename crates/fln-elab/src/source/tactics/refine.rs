@@ -199,6 +199,54 @@ impl Context {
         name: Option<Name>,
         expected: Option<&Expr>,
     ) -> Result<Typed, NatDefinitionElabError> {
+        // Mirror Lean 4's `elabSyntheticHole` (`Lean/Elab/BuiltinTerm.lean:70-105`):
+        // a named hole `?x` first checks whether `mvars.user_names` already holds a
+        // metavariable with that user name (e.g. from an earlier `rw [lemma]`),
+        // reusing it (or its well-formed instantiated assignment) even outside `refine`.
+        if let Some(ref hole_name) = name
+            && !self.named_refinement_holes.contains_key(hole_name)
+            && let Some(mvar_id) = self.txn.mvars.find_user_name(hole_name)
+            && let Some(decl) = self.txn.mvars.get_decl(&mvar_id).cloned()
+        {
+            self.tick()?;
+            let current_decls = self.txn.lctx.decls().to_vec();
+            if current_decls.starts_with(decl.lctx.decls()) {
+                let value = self.instantiate(&Expr::mvar(mvar_id))?;
+                let actual = self.instantiate(&decl.type_)?;
+                if let Some(expected) = expected {
+                    self.constrain_type(&actual, expected)?;
+                }
+                return Ok(Typed {
+                    value,
+                    type_: actual,
+                });
+            }
+            if self.txn.mvars.is_assigned(&mvar_id) {
+                let value = self.instantiate(&Expr::mvar(mvar_id))?;
+                let actual = self.instantiate(&decl.type_)?;
+                let mut scoped_value = value.clone();
+                let mut scoped_type = actual.clone();
+                for local in &current_decls {
+                    self.tick()?;
+                    scoped_value = scoped_value
+                        .abstract_fvar(&local.id, 0)
+                        .map_err(|_| failure(SourceInferenceError::Scope))?;
+                    scoped_type = scoped_type
+                        .abstract_fvar(&local.id, 0)
+                        .map_err(|_| failure(SourceInferenceError::Scope))?;
+                }
+                if !scoped_value.has_fvar() && !scoped_type.has_fvar() {
+                    if let Some(expected) = expected {
+                        self.constrain_type(&actual, expected)?;
+                    }
+                    return Ok(Typed {
+                        value,
+                        type_: actual,
+                    });
+                }
+                return Err(error(TacticError::IncompatibleSyntheticHole));
+            }
+        }
         if self.refinements.is_empty() {
             return Err(error(TacticError::SyntheticHoleOutsideRefine));
         }
@@ -421,7 +469,12 @@ impl Context {
     /// src/Lean/Elab/Tactic/ElabTerm.lean): among the holes still unassigned, in creation order
     /// (`sortMVarIdsByIndex`), a lone anonymous one takes the parent's tag, and several each take
     /// the parent's tag with `suffix_i` appended. A named hole `?x` is tagged `x`.
-    fn tag_refinement_goals(&mut self, parent: &ProofGoal, frame: &RefinementFrame, suffix: &str) {
+    pub(super) fn tag_refinement_goals(
+        &mut self,
+        parent: &ProofGoal,
+        frame: &RefinementFrame,
+        suffix: &str,
+    ) {
         let open: Vec<&(Option<Name>, ProofGoal)> = frame
             .holes
             .iter()

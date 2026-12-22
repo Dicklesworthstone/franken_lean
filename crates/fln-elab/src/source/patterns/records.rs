@@ -425,6 +425,69 @@ impl Context {
         Ok(paths)
     }
 
+    /// Collect every leaf field reachable through an unmentioned subobject
+    /// parent when a record pattern uses `..` (`{..}` / `{ field := x, .. }`).
+    /// Mirrors `Lean/Elab/StructInst.lean`'s pattern-mode ellipsis expansion,
+    /// which expands parent subobjects so `have {..} := h` exposes inherited
+    /// fields (such as `DivModState.Lawful`'s hypotheses under `Poised`) as
+    /// inaccessible locals in the branch context.
+    fn record_ellipsis_subobject_paths(
+        &mut self,
+        type_: &Expr,
+        explicit_paths: &[Vec<Name>],
+    ) -> Result<Vec<Vec<Name>>, NatDefinitionElabError> {
+        let mut trial = self.clone();
+        let result = (|| {
+            let structures = ImportedStructures::read(&trial.txn.env).map_err(metadata_error)?;
+            let id = FVarId(trial.fresh_name()?);
+            trial.txn.lctx.add_param(
+                id.clone(),
+                Name::anonymous(),
+                type_.clone(),
+                BinderInfo::Default,
+            );
+            let root = Typed {
+                value: Expr::fvar(id),
+                type_: type_.clone(),
+            };
+            let mut leaves = Vec::new();
+            let mut pending = vec![(root, Vec::<Name>::new())];
+            while let Some((current, prefix)) = pending.pop() {
+                trial.tick()?;
+                if prefix.len() > 256 {
+                    return Err(failure(SourceInferenceError::ResourceLimit));
+                }
+                let Ok(owner) = trial.pattern_record_family(&current) else {
+                    continue;
+                };
+                let Some(entry) = structures.get(&owner) else {
+                    continue;
+                };
+                // Push in reverse so DFS visits inherited fields in declaration order.
+                for field in entry.fields.iter().rev() {
+                    trial.tick()?;
+                    let mut path = prefix.clone();
+                    path.push(field.name.clone());
+                    if explicit_paths.iter().any(|p| p == &path) {
+                        continue;
+                    }
+                    if field.subobject.is_some() {
+                        if let Ok(child) =
+                            trial.record_field_from_record(current.clone(), &field.name)
+                        {
+                            pending.push((child, path));
+                        }
+                    } else if path.len() >= 2 {
+                        leaves.push(path);
+                    }
+                }
+            }
+            Ok(leaves)
+        })();
+        self.txn.budget.heartbeats_consumed = trial.txn.budget.heartbeats_consumed;
+        result
+    }
+
     /// The matrix's labels resolve only here, after the actual family is known.
     pub(in crate::source) fn bind_record_pattern_layout(
         &mut self,
@@ -449,6 +512,11 @@ impl Context {
             columns.push(column);
         }
         let paths = self.record_pattern_paths(type_, &labels, ellipsis)?;
+        let ellipsis_subobject_paths = if ellipsis {
+            self.record_ellipsis_subobject_paths(type_, &paths)?
+        } else {
+            Vec::new()
+        };
         let mut cursor = constructor.base.type_.clone();
         let mut telescope = Vec::new();
         while let ExprNode::ForallE {
@@ -532,6 +600,44 @@ impl Context {
                 }
             }
         }
+        for path in ellipsis_subobject_paths {
+            self.tick()?;
+            let mut selected = None;
+            for (index, label) in telescope
+                .iter()
+                .enumerate()
+                .skip(constructor.num_params as usize)
+            {
+                self.tick()?;
+                if label == &path[0] {
+                    selected = Some(index);
+                    break;
+                }
+            }
+            let Some(index) = selected else {
+                continue;
+            };
+            let root = match &fields[index] {
+                Some(root) => root.clone(),
+                None => {
+                    let root = self.matrix_name()?;
+                    fields[index] = Some(root.clone());
+                    root
+                }
+            };
+            self.matrix_shared_columns.insert(root.clone());
+            let sub_path = path[1..].to_vec();
+            let already = self
+                .matrix_record_projections
+                .get(&root)
+                .is_some_and(|rows| rows.iter().any(|(_, known)| known == &sub_path));
+            if !already {
+                self.matrix_record_projections
+                    .entry(root)
+                    .or_default()
+                    .push((Name::anonymous(), sub_path));
+            }
+        }
         Ok(())
     }
 
@@ -552,15 +658,21 @@ impl Context {
                     value: Expr::fvar(root.id.clone()),
                     type_: root.type_.clone(),
                 };
-                for label in path {
+                for label in &path {
                     self.tick()?;
-                    value = self.record_field_from_record(value, &label)?;
+                    value = self.record_field_from_record(value, label)?;
                 }
                 value.value = self.whnf(&value.value)?;
                 let id = FVarId(self.fresh_name()?);
+                if name.is_anonymous()
+                    && let Some(leaf) = path.last()
+                {
+                    self.trace_hygienic_name(&id, leaf);
+                }
                 self.txn
                     .lctx
                     .add_let(id.clone(), name, value.type_, value.value.clone());
+                self.pattern_projection_locals.insert(id.clone());
                 if matches!(value.value.node(), ExprNode::FVar { .. }) {
                     self.matrix_aliases.insert(id.clone(), value.value);
                 }

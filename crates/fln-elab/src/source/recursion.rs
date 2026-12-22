@@ -24,6 +24,7 @@ pub(in crate::source) use mutual_structural::{StructuralMember, StructuralPlan};
 pub(super) use obligation::OriginalBody;
 use std::collections::{HashMap, HashSet};
 pub(super) use well_founded::Executable as WellFoundedExecutable;
+pub(super) use well_founded::Hint as WellFoundedHint;
 pub(super) use well_founded::State as WellFounded;
 pub(in crate::source) use well_founded::decreasing_tactic_expansion;
 pub(in crate::source) use well_founded::mutual::{
@@ -214,6 +215,7 @@ pub(super) struct StructuralHint<'a> {
     measure: &'a Syntax,
 }
 
+#[derive(Clone)]
 pub(super) enum TerminationHint<'a> {
     Structural(StructuralHint<'a>),
     /// Only safe definitions enter the structural-then-well-founded fallback.
@@ -255,7 +257,7 @@ pub(super) fn structural_obligation_name(parameters: usize) -> Name {
 }
 
 /// The `h` of [`structural_obligation_name`], or `None` for any other binder name.
-pub(super) fn structural_obligation_parameters(name: &Name) -> Option<usize> {
+pub(crate) fn structural_obligation_parameters(name: &Name) -> Option<usize> {
     let fln_core::name::LeafView::Num(parameters) = name.leaf_view() else {
         return None;
     };
@@ -1029,12 +1031,36 @@ impl Recursion {
         self.course_name.is_some()
     }
 
+    pub(super) fn course_name(&self) -> Option<&Name> {
+        self.course_name.as_ref()
+    }
+
     /// Only a selected primitive split may postpone work beyond its private
     /// self binder. Ordinary candidates must still expose self to select a
     /// recursive retry; course-of-values candidates have a different closure.
     pub(super) fn selected_primitive(&self) -> bool {
         !self.pending && self.family.is_some() && self.course_name.is_none()
     }
+}
+
+/// Fast syntactic check whether `syntax` contains any identifier whose leaf
+/// component matches `name`'s leaf (covering plain `f`, qualified `Ns.f`, and
+/// dot-notation `x.f`). Used only as a sound hint to skip a redundant
+/// non-recursive elaboration pass when an explicit `termination_by` is present.
+fn syntax_mentions_leaf(syntax: &Syntax, name: &Name) -> bool {
+    let target = name.leaf_view();
+    if matches!(target, fln_core::name::LeafView::Anonymous) {
+        return false;
+    }
+    let mut stack = vec![syntax];
+    while let Some(node) = stack.pop() {
+        match node {
+            Syntax::Ident { val, .. } if val.leaf_view() == target => return true,
+            Syntax::Node { args, .. } => stack.extend(args.iter()),
+            _ => {}
+        }
+    }
+    false
 }
 
 impl Context {
@@ -1339,13 +1365,26 @@ impl Context {
     /// Implicit higher-order inference can produce `fun x => P x` for the fixed
     /// parameter `P`. Recognize only that exact eta shape, checking every domain
     /// against P's dependent function telescope. Unlike general conversion this
-    /// cannot erase a let, application argument, annotation, or recursive call.
+    /// cannot erase a let or an annotation.
+    ///
+    /// An expected type can also supply `(fun _ => P) x`. The pin compares with `isDefEq` at
+    /// reducible transparency (`getFixedParamsInfo`), so a redex at the head is reduced first.
     fn fixed_recursive_argument(
         &mut self,
         argument: &Expr,
         parameter: &LocalDecl,
     ) -> Result<bool, NatDefinitionElabError> {
+        let mut head = argument;
+        while let ExprNode::App { f, .. } = head.node() {
+            self.tick()?;
+            head = f;
+        }
+        let reduced;
         let mut body = argument;
+        if !std::ptr::eq(head, argument) && matches!(head.node(), ExprNode::Lam { .. }) {
+            reduced = self.head_beta(argument.clone())?;
+            body = &reduced;
+        }
         let type_ = self.instantiate(&parameter.type_)?;
         let mut domain = &type_;
         let mut arity = 0u32;
@@ -1754,44 +1793,65 @@ impl Context {
             }
             return result;
         }
-        // Mutual groups already installed their private peer references. A
-        // singleton ordinary declaration needs the same header/body boundary.
-        let initial = if self.partial.is_none() {
-            self.ordinary_definition_body(name, parameters, syntax, expected.clone())
+        // When an explicit `termination_by <measure>` hint is supplied on a
+        // typed singleton declaration whose body syntactically mentions its own
+        // leaf name, go straight to `well_founded_body` instead of elaborating
+        // the entire body once in `ordinary_definition_body` only to discard it.
+        // If the leaf name turns out to be shadowed (zero recursive calls),
+        // fall back cleanly to `ordinary_definition_body`.
+        let skip_ordinary = self.partial.is_none()
+            && expected.is_some()
+            && matches!(
+                hint,
+                Some(TerminationHint::WellFounded {
+                    hint,
+                    allowed: true,
+                }) if hint.has_explicit_measure()
+            )
+            && syntax_mentions_leaf(syntax, name);
+        let initial_obligation = if skip_ordinary {
+            None
         } else {
-            self.term(syntax, expected.clone())
-                .map(InitialBody::Complete)
+            // Mutual groups already installed their private peer references. A
+            // singleton ordinary declaration needs the same header/body boundary.
+            let initial = if self.partial.is_none() {
+                self.ordinary_definition_body(name, parameters, syntax, expected.clone())
+            } else {
+                self.term(syntax, expected.clone())
+                    .map(InitialBody::Complete)
+            };
+            let obligation = match initial {
+                Ok(InitialBody::Complete(body)) => return Ok(body),
+                Ok(InitialBody::Recursive { obligation }) => obligation,
+                Err(problem) => {
+                    self.restore_recursion_error(&mut snapshot, &problem);
+                    return Err(problem);
+                }
+            };
+            self.retry_recursion_from(&snapshot);
+            obligation
         };
-        let initial_obligation = match initial {
-            Ok(InitialBody::Complete(body)) => return Ok(body),
-            Ok(InitialBody::Recursive { obligation }) => obligation,
-            Err(problem) => {
-                self.restore_recursion_error(&mut snapshot, &problem);
-                return Err(problem);
-            }
-        };
-        self.retry_recursion_from(&snapshot);
         // The body refers to the definition itself: whichever lowering follows,
         // this is a recursive definition.
         self.recursive_definition = true;
-        let mut parameters = parameters.to_vec();
+        let mut parameters_vec = parameters.to_vec();
         let result = (|| {
-            let (body, expected, lambdas) =
-                self.open_recursive_lambdas(syntax, expected, &mut parameters, None)?;
+            let (body, expected_inner, lambdas) =
+                self.open_recursive_lambdas(syntax, expected.clone(), &mut parameters_vec, None)?;
             let precomputed_obligation = lambdas
                 .is_empty()
                 .then_some(initial_obligation.as_ref())
                 .flatten();
-            let expected = match expected {
+            let expected_inner = match expected_inner {
                 Some(expected) => Some(expected),
                 None => {
-                    let omitted = self.omitted_result_type(&parameters)?;
+                    let omitted = self.omitted_result_type(&parameters_vec)?;
                     let body = omitted.body.clone();
                     self.omitted_results.push(omitted);
                     Some(body)
                 }
             };
-            let omitted = expected.as_ref().and_then(|expected| {
+            let omitted = expected_inner.as_ref().and_then(|expected| {
                 self.omitted_results
                     .iter()
                     .rev()
@@ -1802,14 +1862,40 @@ impl Context {
                 Some(TerminationHint::WellFounded {
                     hint,
                     allowed: true,
-                }) => self.well_founded_body(
-                    name,
-                    &parameters,
-                    body,
-                    expected,
-                    hint,
-                    header_parameters,
-                )?,
+                }) => {
+                    if skip_ordinary {
+                        match self.well_founded_body_or_nonrecursive(
+                            name,
+                            &parameters_vec,
+                            body,
+                            expected_inner,
+                            hint,
+                            header_parameters,
+                        )? {
+                            Some(value) => value,
+                            None => {
+                                self.retry_recursion_from(&snapshot);
+                                return match self
+                                    .ordinary_definition_body(name, parameters, syntax, expected)?
+                                {
+                                    InitialBody::Complete(body) => Ok(body),
+                                    InitialBody::Recursive { .. } => {
+                                        Err(error(RecursionError::WellFoundedArgumentRequired))
+                                    }
+                                };
+                            }
+                        }
+                    } else {
+                        self.well_founded_body(
+                            name,
+                            &parameters_vec,
+                            body,
+                            expected_inner,
+                            hint,
+                            header_parameters,
+                        )?
+                    }
+                }
                 Some(TerminationHint::WellFounded { allowed: false, .. }) => {
                     return Err(NatDefinitionElabError::UnexpectedSyntax {
                         expected: "well-founded recursion in a safe def declaration",
@@ -1823,9 +1909,9 @@ impl Context {
                     let mut structural = self.clone();
                     match self.structural_definition_body(
                         name,
-                        &parameters,
+                        &parameters_vec,
                         body,
-                        expected.clone(),
+                        expected_inner.clone(),
                         None,
                         precomputed_obligation,
                     ) {
@@ -1855,9 +1941,9 @@ impl Context {
                             }
                             self.well_founded_body(
                                 name,
-                                &parameters,
+                                &parameters_vec,
                                 body,
-                                expected,
+                                expected_inner,
                                 &well_founded::Hint::automatic(),
                                 header_parameters,
                             )?
@@ -1867,16 +1953,20 @@ impl Context {
                 }
                 _ => {
                     let selected = match hint {
-                        Some(TerminationHint::Structural(hint)) => Some(
-                            self.structural_hint_parameter(hint, &parameters, header_parameters)?,
-                        ),
+                        Some(TerminationHint::Structural(hint)) => {
+                            Some(self.structural_hint_parameter(
+                                hint,
+                                &parameters_vec,
+                                header_parameters,
+                            )?)
+                        }
                         _ => None,
                     };
                     self.structural_definition_body(
                         name,
-                        &parameters,
+                        &parameters_vec,
                         body,
-                        expected,
+                        expected_inner,
                         selected,
                         precomputed_obligation,
                     )?
@@ -3120,6 +3210,42 @@ mod tests {
                 .fixed_recursive_argument(&expanded(Expr::bvar(0).unwrap(), 1, 1), &parameter)
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn fixed_parameter_is_recognized_under_a_head_redex_only() {
+        let mut context = Context::new(&Environment::new(), Budget::DEFAULT);
+        let id = |name: &str| FVarId(Name::from_components([name]));
+        let parameter = LocalDecl {
+            id: id("fixed"),
+            user_name: id("fixed").0,
+            type_: Expr::sort(Level::one()),
+            value: None,
+            binder_info: BinderInfo::Default,
+            index: 0,
+        };
+        // `(fun _ => body) x`, also with `x` a variable bound outside the redex.
+        let mut fixed = |body: Expr, argument: Expr| {
+            let function = Expr::lam(
+                Name::anonymous(),
+                Expr::sort(Level::one()),
+                body,
+                BinderInfo::Default,
+            );
+            context
+                .fixed_recursive_argument(&Expr::app(function, argument), &parameter)
+                .unwrap()
+        };
+        let other = Expr::fvar(id("other"));
+        assert!(fixed(Expr::fvar(id("fixed")), other.clone()));
+        assert!(fixed(Expr::fvar(id("fixed")), Expr::bvar(3).unwrap()));
+        assert!(fixed(Expr::bvar(0).unwrap(), Expr::fvar(id("fixed"))));
+        assert!(!fixed(Expr::bvar(0).unwrap(), other.clone()));
+        assert!(!fixed(other.clone(), Expr::fvar(id("fixed"))));
+        assert!(!fixed(
+            Expr::app(Expr::fvar(id("fixed")), Expr::bvar(0).unwrap()),
+            other
+        ));
     }
 
     #[test]

@@ -373,7 +373,7 @@ fn orphan_parent_rows_missing_native_parents_and_rewritten_prefixes_are_refused(
     let missing = raw
         .register_extension(descriptor())
         .unwrap()
-        .push_extension_entry(&extension_name(), encode(&rows[1]).unwrap())
+        .push_extension_entry(&extension_name(), encode(&rows[1], &[]).unwrap())
         .unwrap();
     assert!(registrations(&Environment::new(), &missing, MAX_NODES).is_err());
 
@@ -401,9 +401,9 @@ fn malformed_inherited_payloads_and_foreign_descriptors_do_not_gain_validity() {
     let duplicate = raw
         .register_extension(descriptor())
         .unwrap()
-        .push_extension_entry(&extension_name(), encode(&row).unwrap())
+        .push_extension_entry(&extension_name(), encode(&row, &[]).unwrap())
         .unwrap()
-        .push_extension_entry(&extension_name(), encode(&row).unwrap())
+        .push_extension_entry(&extension_name(), encode(&row, &[]).unwrap())
         .unwrap();
     assert_eq!(
         registrations(&Environment::new(), &duplicate, MAX_NODES),

@@ -1,4 +1,4 @@
-//! Anonymous binders in module record and instance headers. The declaration
+//! Anonymous binders in module headers and opaque bodies. The declaration
 //! name seeds Lean's quotation context, but here an anonymous instance only
 //! gets its name *after* its type checks. Keep scopes by local identity until
 //! then. The ordinary local and metavariable supply must remain independent.
@@ -11,6 +11,7 @@ use fln_core::name::hygiene::{FIRST_FRONTEND_MACRO_SCOPE, MacroScope, add_macro_
 pub(super) struct HeaderHygiene {
     pub(super) next: MacroScope,
     binders: Vec<(FVarId, &'static str, MacroScope)>,
+    body_context: Option<Name>,
 }
 
 impl HeaderHygiene {
@@ -25,6 +26,25 @@ impl HeaderHygiene {
     pub(super) fn fresh(&mut self) -> Result<MacroScope, NatDefinitionElabError> {
         Ok(self.reserve(1)?.start)
     }
+
+    pub(super) fn anonymous_binder(
+        &mut self,
+        name: &mut Name,
+        lambda: bool,
+        style: BinderInfo,
+    ) -> Result<(), NatDefinitionElabError> {
+        let scope = self.fresh()?;
+        if lambda && let Some(context) = &self.body_context {
+            let stem = if style == BinderInfo::InstImplicit {
+                "inst"
+            } else {
+                "x"
+            };
+            *name = add_macro_scope(context, &Name::from_components([stem]), scope)
+                .map_err(|_| failure(SourceInferenceError::Scope))?;
+        }
+        Ok(())
+    }
 }
 
 impl Context {
@@ -33,6 +53,7 @@ impl Context {
             self.header_hygiene = Some(Box::new(HeaderHygiene {
                 next: FIRST_FRONTEND_MACRO_SCOPE + 1,
                 binders: Vec::new(),
+                body_context: None,
             }));
         }
     }
@@ -69,6 +90,44 @@ impl Context {
         }
     }
 
+    fn quotation_context(
+        &self,
+        declaration: &Name,
+        mutual: bool,
+    ) -> Result<Option<Name>, NatDefinitionElabError> {
+        let module = self
+            .source_scope
+            .source_module
+            .as_ref()
+            .or(self.source_scope.private_module.as_ref())
+            .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+        let Some(short) = own_short_name(declaration).pop() else {
+            return Ok(None);
+        };
+        // Records use Name.hash. A single opaque or instance enters
+        // MutualDef.elabMutualDef with a singleton array of names.
+        let hash = if mutual {
+            mix_hash(7, short.hash())
+        } else {
+            short.hash()
+        };
+        Ok(Some(Name::str(
+            Name::num(module.clone(), u64::from(hash as u32)),
+            "_hygCtx",
+        )))
+    }
+
+    pub(super) fn begin_opaque_body(
+        &mut self,
+        declaration: &Name,
+    ) -> Result<(), NatDefinitionElabError> {
+        let context = self.quotation_context(declaration, true)?;
+        if let Some(header) = &mut self.header_hygiene {
+            header.body_context = context;
+        }
+        Ok(())
+    }
+
     pub(super) fn finish_header_hygiene(
         &mut self,
         declaration: &Name,
@@ -81,23 +140,9 @@ impl Context {
         if header.binders.is_empty() {
             return Ok(());
         }
-        let module = self
-            .source_scope
-            .source_module
-            .as_ref()
-            .or(self.source_scope.private_module.as_ref())
-            .ok_or_else(|| failure(SourceInferenceError::Scope))?;
-        let Some(short) = own_short_name(declaration).pop() else {
+        let Some(context) = self.quotation_context(declaration, instance)? else {
             return Ok(());
         };
-        // Declaration.elabDeclaration uses Name.hash for records. Instances
-        // enter MutualDef.elabMutualDef with a singleton array of names.
-        let hash = if instance {
-            mix_hash(7, short.hash())
-        } else {
-            short.hash()
-        };
-        let context = Name::str(Name::num(module.clone(), u64::from(hash as u32)), "_hygCtx");
         let mut binders = header.binders.into_iter().peekable();
         for parameter in parameters {
             if let Some((_, stem, scope)) = binders.next_if(|(id, ..)| *id == parameter.id) {

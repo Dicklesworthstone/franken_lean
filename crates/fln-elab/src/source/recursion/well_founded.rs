@@ -34,8 +34,8 @@ pub(in crate::source) struct Hint<'a> {
 enum Guess {
     #[default]
     None,
-    /// Inference may complete the selected measure lexicographically with these Nat
-    /// parameters, when it decreases some calls and increases none.
+    /// Inference may search the call matrix. These parameters are measured directly, being
+    /// `Nat`s; every other varying one is measured by its `sizeOf`.
     Solve(Vec<usize>),
     /// A solution: the lexicographic tuple of these measures, in order.
     /// Derived measures still reference only the original parameter context.
@@ -77,7 +77,7 @@ fn inferred_nat_relation(strict: bool) -> Expr {
 }
 
 impl Hint<'_> {
-    pub(super) fn automatic() -> Self {
+    pub(in crate::source) fn automatic() -> Self {
         Self {
             aliases: Vec::new(),
             measure: None,
@@ -85,6 +85,10 @@ impl Hint<'_> {
             inferred: None,
             guess: Guess::None,
         }
+    }
+
+    pub(super) fn has_explicit_measure(&self) -> bool {
+        self.measure.is_some()
     }
 }
 
@@ -103,6 +107,9 @@ pub(in crate::source) struct State {
     natural_measure: bool,
     continuation: LocalDecl,
     proof_inaccessible: Vec<FVarId>,
+    /// The `let` variables around a local function. Closing the function turns them into
+    /// parameters, so a decreasing proof receives them and may not assume their values.
+    enclosing_lets: HashSet<FVarId>,
     proof_hidden: HashSet<Name>,
     /// `ite_eq_dite` supplies these facts to termination proofs, after the
     /// source body has elaborated at the pin. Our eager call lowering retains
@@ -148,18 +155,467 @@ struct Obligation {
     mutual_callee: Option<usize>,
 }
 
+/// Repacking changes the varying parameters, but never the original header
+/// boundary or whether this body can fall back to nonrecursive elaboration.
+#[derive(Clone, Copy)]
+struct BodyOptions<'a> {
+    header_parameters: usize,
+    allow_nonrecursive: bool,
+    /// The source name of a `let rec`: a local of its own body, bound outside its
+    /// parameters. A declaration is found under its full name instead.
+    local: Option<&'a Name>,
+}
+
 enum Attempt {
     Complete(Typed),
+    /// Explicit `termination_by` body turned out to contain zero recursive calls
+    /// (e.g. a shadowed identifier), so the caller should fall back to ordinary
+    /// non-recursive elaboration.
+    NotRecursive,
     Repack(Vec<usize>),
-    /// Typed calls showed that this inferred parameter is fixed. Continue
+    /// Typed calls showed that this inferred parameter is fixed, and that these vary. Continue
     /// with the next candidate without catching failures from the body.
-    FixedCandidate,
+    FixedCandidate(Vec<usize>),
     /// Inference has already selected this measure. A final aggregate proof
     /// failure cannot authorize guessing a later measure.
     SelectedFailure(NatDefinitionElabError),
     /// The inferred measure decreases some calls and increases none, and GuessLex's
     /// `solve` completed it to the lexicographic order of these measures.
     Lexicographic(MeasureSolution),
+}
+
+struct RepackedWellFounded {
+    varying_parameters: Vec<LocalDecl>,
+    fix: Typed,
+    current: Typed,
+    continuation: LocalDecl,
+    value: Expr,
+    obligations: Vec<Obligation>,
+}
+
+struct RepackCallTarget {
+    new_transport: MVarId,
+    non_let_capture_count: usize,
+}
+
+/// PackMutual keeps the original call only for a unary varying suffix.
+fn keeps_fixed_call_arguments(varying: &[usize], arity: usize) -> bool {
+    matches!(varying, [last] if *last + 1 == arity)
+}
+
+fn peel_packed_elements(old_packed: &Expr, count: usize) -> Option<Vec<Expr>> {
+    if count == 0 {
+        return None;
+    }
+    let mut elems = Vec::with_capacity(count);
+    let mut cursor = old_packed.clone();
+    for _ in 0..count - 1 {
+        let (head, args) = operators::spine(&cursor);
+        if !matches!(head.node(), ExprNode::Const { name, .. }
+            if name == &Name::from_components(["PSigma", "mk"]))
+        {
+            return None;
+        }
+        let [_, _, elem, rest]: [Expr; 4] = args.try_into().ok()?;
+        elems.push(elem);
+        cursor = rest;
+    }
+    elems.push(cursor);
+    Some(elems)
+}
+
+fn repack_packed_elements_with_bvars(domain: &Expr, selected: &[Expr]) -> Option<Expr> {
+    let (last, prefix) = selected.split_last()?;
+    if prefix.is_empty() {
+        return Some(last.clone());
+    }
+    let mut tail_type = domain.clone();
+    let mut layers = Vec::with_capacity(prefix.len());
+    for elem in prefix {
+        let (head, args) = operators::spine(&tail_type);
+        let ExprNode::Const { name, levels } = head.node() else {
+            return None;
+        };
+        if name != &Name::from_components(["PSigma"]) || args.len() != 2 || levels.len() != 2 {
+            return None;
+        }
+        let type_ = args[0].clone();
+        let family = args[1].clone();
+        let ExprNode::Lam { body, .. } = family.node() else {
+            return None;
+        };
+        tail_type = body.subst_loose(0, std::slice::from_ref(elem)).ok()?;
+        layers.push((levels.clone(), type_, family, elem.clone()));
+    }
+    let mut packed = last.clone();
+    for (levels, type_, family, elem) in layers.into_iter().rev() {
+        let mk = Expr::const_(Name::from_components(["PSigma", "mk"]), levels);
+        packed = Expr::app(
+            Expr::app(Expr::app(Expr::app(mk, type_), family), elem),
+            packed,
+        );
+    }
+    Some(packed)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rewrite_well_founded_repack_calls(
+    context: &mut Context,
+    root: &Expr,
+    old_cont: &FVarId,
+    new_cont: &FVarId,
+    new_domain: &Expr,
+    old_varying_len: usize,
+    selected_positions: &[usize],
+    repack_map: &HashMap<MVarId, RepackCallTarget>,
+) -> Result<Option<Expr>, NatDefinitionElabError> {
+    #[allow(clippy::too_many_arguments)]
+    fn go(
+        context: &mut Context,
+        expr: &Expr,
+        old_cont: &FVarId,
+        new_cont: &FVarId,
+        new_domain: &Expr,
+        old_varying_len: usize,
+        selected_positions: &[usize],
+        repack_map: &HashMap<MVarId, RepackCallTarget>,
+        cache: &mut HashMap<usize, Expr>,
+        depth: usize,
+    ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        context.tick()?;
+        if !expr.has_fvar() {
+            return Ok(Some(expr.clone()));
+        }
+        if depth >= 256 {
+            return Ok(None);
+        }
+        let key = expr.allocation_identity();
+        if let Some(cached) = cache.get(&key) {
+            return Ok(Some(cached.clone()));
+        }
+        if let ExprNode::App {
+            f,
+            a: old_transported,
+        } = expr.node()
+            && let ExprNode::App {
+                f: head,
+                a: old_packed,
+            } = f.node()
+            && matches!(head.node(), ExprNode::FVar { id } if id == old_cont)
+        {
+            let (transport_head, old_transport_args) = operators::spine(old_transported);
+            if let ExprNode::MVar { id: old_transport } = transport_head.node()
+                && let Some(target) = repack_map.get(old_transport)
+                && old_transport_args.len() == target.non_let_capture_count
+                && let Some(peeled) = peel_packed_elements(old_packed, old_varying_len)
+            {
+                let mut selected = Vec::with_capacity(selected_positions.len());
+                for &pos in selected_positions {
+                    let Some(elem) = peeled.get(pos) else {
+                        return Ok(None);
+                    };
+                    let Some(rewritten_elem) = go(
+                        context,
+                        elem,
+                        old_cont,
+                        new_cont,
+                        new_domain,
+                        old_varying_len,
+                        selected_positions,
+                        repack_map,
+                        cache,
+                        depth + 1,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    selected.push(rewritten_elem);
+                }
+                let Some(new_packed) = repack_packed_elements_with_bvars(new_domain, &selected)
+                else {
+                    return Ok(None);
+                };
+                let mut new_transported = Expr::mvar(target.new_transport.clone());
+                for arg in &old_transport_args {
+                    let rewritten_arg = if matches!(arg.node(), ExprNode::FVar { id } if id == old_cont)
+                    {
+                        Expr::fvar(new_cont.clone())
+                    } else {
+                        let Some(rewritten) = go(
+                            context,
+                            arg,
+                            old_cont,
+                            new_cont,
+                            new_domain,
+                            old_varying_len,
+                            selected_positions,
+                            repack_map,
+                            cache,
+                            depth + 1,
+                        )?
+                        else {
+                            return Ok(None);
+                        };
+                        rewritten
+                    };
+                    new_transported = Expr::app(new_transported, rewritten_arg);
+                }
+                let replacement = Expr::app(
+                    Expr::app(Expr::fvar(new_cont.clone()), new_packed),
+                    new_transported,
+                );
+                cache.insert(key, replacement.clone());
+                return Ok(Some(replacement));
+            }
+            return Ok(None);
+        }
+        let rebuilt = match expr.node() {
+            ExprNode::FVar { id } if id == old_cont => return Ok(None),
+            ExprNode::App { f, a } => {
+                let Some(nf) = go(
+                    context,
+                    f,
+                    old_cont,
+                    new_cont,
+                    new_domain,
+                    old_varying_len,
+                    selected_positions,
+                    repack_map,
+                    cache,
+                    depth + 1,
+                )?
+                else {
+                    return Ok(None);
+                };
+                let Some(na) = go(
+                    context,
+                    a,
+                    old_cont,
+                    new_cont,
+                    new_domain,
+                    old_varying_len,
+                    selected_positions,
+                    repack_map,
+                    cache,
+                    depth + 1,
+                )?
+                else {
+                    return Ok(None);
+                };
+                if nf == *f && na == *a {
+                    expr.clone()
+                } else {
+                    Expr::app(nf, na)
+                }
+            }
+            ExprNode::Lam {
+                binder_name,
+                binder_type,
+                body,
+                binder_info,
+            } => {
+                let Some(nt) = go(
+                    context,
+                    binder_type,
+                    old_cont,
+                    new_cont,
+                    new_domain,
+                    old_varying_len,
+                    selected_positions,
+                    repack_map,
+                    cache,
+                    depth + 1,
+                )?
+                else {
+                    return Ok(None);
+                };
+                let Some(nb) = go(
+                    context,
+                    body,
+                    old_cont,
+                    new_cont,
+                    new_domain,
+                    old_varying_len,
+                    selected_positions,
+                    repack_map,
+                    cache,
+                    depth + 1,
+                )?
+                else {
+                    return Ok(None);
+                };
+                if nt == *binder_type && nb == *body {
+                    expr.clone()
+                } else {
+                    Expr::lam(binder_name.clone(), nt, nb, *binder_info)
+                }
+            }
+            ExprNode::ForallE {
+                binder_name,
+                binder_type,
+                body,
+                binder_info,
+            } => {
+                let Some(nt) = go(
+                    context,
+                    binder_type,
+                    old_cont,
+                    new_cont,
+                    new_domain,
+                    old_varying_len,
+                    selected_positions,
+                    repack_map,
+                    cache,
+                    depth + 1,
+                )?
+                else {
+                    return Ok(None);
+                };
+                let Some(nb) = go(
+                    context,
+                    body,
+                    old_cont,
+                    new_cont,
+                    new_domain,
+                    old_varying_len,
+                    selected_positions,
+                    repack_map,
+                    cache,
+                    depth + 1,
+                )?
+                else {
+                    return Ok(None);
+                };
+                if nt == *binder_type && nb == *body {
+                    expr.clone()
+                } else {
+                    Expr::forall_e(binder_name.clone(), nt, nb, *binder_info)
+                }
+            }
+            ExprNode::LetE {
+                decl_name,
+                type_,
+                value,
+                body,
+                non_dep,
+            } => {
+                let Some(nt) = go(
+                    context,
+                    type_,
+                    old_cont,
+                    new_cont,
+                    new_domain,
+                    old_varying_len,
+                    selected_positions,
+                    repack_map,
+                    cache,
+                    depth + 1,
+                )?
+                else {
+                    return Ok(None);
+                };
+                let Some(nv) = go(
+                    context,
+                    value,
+                    old_cont,
+                    new_cont,
+                    new_domain,
+                    old_varying_len,
+                    selected_positions,
+                    repack_map,
+                    cache,
+                    depth + 1,
+                )?
+                else {
+                    return Ok(None);
+                };
+                let Some(nb) = go(
+                    context,
+                    body,
+                    old_cont,
+                    new_cont,
+                    new_domain,
+                    old_varying_len,
+                    selected_positions,
+                    repack_map,
+                    cache,
+                    depth + 1,
+                )?
+                else {
+                    return Ok(None);
+                };
+                if nt == *type_ && nv == *value && nb == *body {
+                    expr.clone()
+                } else {
+                    Expr::let_e(decl_name.clone(), nt, nv, nb, *non_dep)
+                }
+            }
+            ExprNode::MData { data, expr: inner } => {
+                let Some(ni) = go(
+                    context,
+                    inner,
+                    old_cont,
+                    new_cont,
+                    new_domain,
+                    old_varying_len,
+                    selected_positions,
+                    repack_map,
+                    cache,
+                    depth + 1,
+                )?
+                else {
+                    return Ok(None);
+                };
+                if ni == *inner {
+                    expr.clone()
+                } else {
+                    Expr::mdata(data.clone(), ni)
+                }
+            }
+            ExprNode::Proj {
+                struct_name,
+                idx,
+                expr: inner,
+            } => {
+                let Some(ni) = go(
+                    context,
+                    inner,
+                    old_cont,
+                    new_cont,
+                    new_domain,
+                    old_varying_len,
+                    selected_positions,
+                    repack_map,
+                    cache,
+                    depth + 1,
+                )?
+                else {
+                    return Ok(None);
+                };
+                if ni == *inner {
+                    expr.clone()
+                } else {
+                    Expr::proj(struct_name.clone(), *idx, ni)
+                }
+            }
+            _ => expr.clone(),
+        };
+        cache.insert(key, rebuilt.clone());
+        Ok(Some(rebuilt))
+    }
+    let mut cache = HashMap::new();
+    go(
+        context,
+        root,
+        old_cont,
+        new_cont,
+        new_domain,
+        old_varying_len,
+        selected_positions,
+        repack_map,
+        &mut cache,
+        0,
+    )
 }
 
 enum MeasureProbe {
@@ -174,7 +630,9 @@ enum InitialMeasure<'a> {
         index: usize,
         row: &'a [CallRelation],
     },
-    Unusable {
+    /// Its known relations, to be used where the search reaches it. A row shorter than the
+    /// calls stopped at one the measure may increase.
+    Row {
         index: usize,
         row: &'a [CallRelation],
     },
@@ -190,7 +648,10 @@ enum CachedRelation {
 /// Unvisited entries differ from completed `no_idea` results. No proof assignments
 /// or local contexts escape this solve, and selected measures are proved again.
 struct MatrixMeasure {
+    /// The compared value, a `Nat`.
     measure: Typed,
+    /// The parameter whose `sizeOf` that is; the relation may then be given the parameter.
+    sized: Option<usize>,
     body: Option<Expr>,
     calls: std::collections::BTreeMap<usize, CachedRelation>,
 }
@@ -212,6 +673,9 @@ pub(in crate::source) struct Executable {
     pub name: Name,
     pub factory: Typed,
     pub captures: Vec<LocalDecl>,
+    /// The `let` variables a local function reads whose values its typing needs. Closing
+    /// the function replaces them by those values; every other one becomes a parameter.
+    pub unfolded: Vec<LocalDecl>,
 }
 
 impl State {
@@ -335,35 +799,42 @@ pub(in crate::source) fn hint(syntax: &Syntax) -> Result<Option<Hint<'_>>, NatDe
 }
 
 /// [`automatic_decreasing_proof`], built once, for a script that names `decreasing_tactic`
-/// itself: the same expansion the default `decreasing_by` runs.
+/// itself: the expansion the default `decreasing_by` runs, and the `fail` that ends the pin's
+/// `decreasing_with` (vendored `src/Init/WFTactics.lean:68-71`). The default run keeps the
+/// reason its search stopped for.
 pub(in crate::source) fn decreasing_tactic_expansion() -> &'static Syntax {
     static EXPANSION: std::sync::OnceLock<Syntax> = std::sync::OnceLock::new();
-    EXPANSION.get_or_init(automatic_decreasing_proof)
+    EXPANSION.get_or_init(|| build_decreasing_proof(true, true, true, true))
 }
 
 fn direct_decreasing_proof() -> &'static Syntax {
     static DIRECT: std::sync::OnceLock<Syntax> = std::sync::OnceLock::new();
-    DIRECT.get_or_init(|| build_decreasing_proof(false, true, true))
+    DIRECT.get_or_init(|| build_decreasing_proof(false, true, true, false))
 }
 
 fn direct_prod_decreasing_proof() -> &'static Syntax {
     static DIRECT_PROD: std::sync::OnceLock<Syntax> = std::sync::OnceLock::new();
-    DIRECT_PROD.get_or_init(|| build_decreasing_proof(false, true, false))
+    DIRECT_PROD.get_or_init(|| build_decreasing_proof(false, true, false, false))
 }
 
 fn direct_scalar_decreasing_proof() -> &'static Syntax {
     static DIRECT_SCALAR: std::sync::OnceLock<Syntax> = std::sync::OnceLock::new();
-    DIRECT_SCALAR.get_or_init(|| build_decreasing_proof(false, false, false))
+    DIRECT_SCALAR.get_or_init(|| build_decreasing_proof(false, false, false, false))
 }
 
 /// The pin's lexicographic constructor prefix and Nat base-case fragment of
 /// decreasing_tactic after the checked continuation has exposed its measure.
 /// This is native syntax expansion; no Reference metaprogram is executed.
 fn automatic_decreasing_proof() -> Syntax {
-    build_decreasing_proof(true, true, true)
+    build_decreasing_proof(true, true, true, false)
 }
 
-fn build_decreasing_proof(include_simp: bool, include_prod: bool, include_psigma: bool) -> Syntax {
+fn build_decreasing_proof(
+    include_simp: bool,
+    include_prod: bool,
+    include_psigma: bool,
+    explain: bool,
+) -> Syntax {
     fn null(args: Vec<Syntax>) -> Syntax {
         Syntax::node(Name::from_components(["null"]), args)
     }
@@ -428,7 +899,7 @@ fn build_decreasing_proof(include_simp: bool, include_prod: bool, include_psigma
             vec![atom("repeat"), sequence(vec![first(alternatives)])],
         )
     }
-    let alternatives: Vec<_> = ["done", "assumption", "omega"]
+    let mut alternatives: Vec<_> = ["done", "assumption", "omega"]
         .into_iter()
         .map(|name| {
             let mut args = vec![atom(name)];
@@ -438,6 +909,40 @@ fn build_decreasing_proof(include_simp: bool, include_prod: bool, include_psigma
             Syntax::node(parser_kind(&["Tactic", name]), args)
         })
         .collect();
+    if include_simp {
+        // `first | decreasing_trivial | subst_vars; decreasing_trivial`. The two rules that
+        // need no `simp` stay ahead of the rest, and `omega` reports a failure of them all.
+        let trivial = tactics::decreasing_trivial_expansion();
+        let substituted = Syntax::node(
+            parser_kind(&["Tactic", "substVars"]),
+            vec![atom("subst_vars")],
+        );
+        let block = |body: Syntax| {
+            Syntax::node(
+                parser_kind(&["Tactic", "paren"]),
+                vec![atom("("), body, atom(")")],
+            )
+        };
+        let omega = alternatives.pop().expect("the omega alternative");
+        alternatives.push(block(trivial.clone()));
+        alternatives.push(block(sequence(vec![substituted, block(trivial.clone())])));
+        alternatives.push(omega);
+    }
+    if explain {
+        let message = Syntax::node(
+            Name::from_components(["str"]),
+            vec![atom(
+                "\"failed to prove termination, possible solutions:
+  - Use `have`-expressions to prove the remaining goals
+  - Use `termination_by` to specify a different well-founded relation
+  - Use `decreasing_by` to specify your own tactic for discharging this kind of goal\"",
+            )],
+        );
+        alternatives.push(Syntax::node(
+            parser_kind(&["Tactic", "fail"]),
+            vec![atom("fail"), null(vec![message])],
+        ));
+    }
     let mut steps = Vec::with_capacity(4);
     if include_simp {
         let simp = Syntax::node(
@@ -562,8 +1067,23 @@ impl Context {
         let mut tuple = coordinates
             .next()
             .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+        let nat = Expr::const_(Name::from_components(["Nat"]), Vec::new());
+        let mut natural = tuple.type_ == nat;
         for coordinate in coordinates {
             self.tick()?;
+            natural &= coordinate.type_ == nat;
+            if !natural {
+                // A coordinate of another type may live in a higher universe.
+                let pair = self.well_founded_application(
+                    &["Prod", "mk"],
+                    [coordinate.type_, tuple.type_, coordinate.value, tuple.value],
+                )?;
+                tuple = Typed {
+                    value: self.instantiate(&pair.value)?,
+                    type_: self.instantiate(&pair.type_)?,
+                };
+                continue;
+            }
             let levels = vec![Level::zero(), Level::zero()];
             let types = [coordinate.type_.clone(), tuple.type_.clone()];
             let pair = [
@@ -593,13 +1113,18 @@ impl Context {
         header_parameters: usize,
     ) -> Result<Typed, NatDefinitionElabError> {
         if let Some(index) = hint.inferred {
-            return parameters
+            let parameter = parameters
                 .get(index)
-                .map(|parameter| Typed {
-                    value: Expr::fvar(parameter.id.clone()),
-                    type_: parameter.type_.clone(),
-                })
-                .ok_or_else(|| failure(SourceInferenceError::Scope));
+                .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+            if matches!(&hint.guess, Guess::Solve(direct) if !direct.contains(&index)) {
+                return self
+                    .size_measure(parameter)?
+                    .ok_or_else(|| error(RecursionError::WellFoundedMeasureRequired));
+            }
+            return Ok(Typed {
+                value: Expr::fvar(parameter.id.clone()),
+                type_: parameter.type_.clone(),
+            });
         }
         if let Guess::Tuple(order) = &hint.guess {
             return self.lexicographic_measure(&order.measures);
@@ -654,30 +1179,106 @@ impl Context {
         hint: &Hint<'_>,
         header_parameters: usize,
     ) -> Result<Typed, NatDefinitionElabError> {
-        if hint.measure.is_some() {
-            return match self.well_founded_selected_body(
-                name,
-                parameters,
-                syntax,
-                expected,
-                hint,
+        match self.well_founded_body_inner(
+            name,
+            parameters,
+            syntax,
+            expected,
+            hint,
+            BodyOptions {
                 header_parameters,
-            )? {
-                Attempt::Complete(value) => Ok(value),
+                allow_nonrecursive: false,
+                local: None,
+            },
+        )? {
+            Some(value) => Ok(value),
+            None => Err(error(RecursionError::WellFoundedArgumentRequired)),
+        }
+    }
+
+    /// [`Self::well_founded_body`] for a `let rec` or `where` function, whose body names
+    /// itself by the local `short` name and whose definition will be called `name`.
+    pub(in crate::source) fn local_well_founded_body(
+        &mut self,
+        (name, short): (&Name, &Name),
+        parameters: &[LocalDecl],
+        syntax: &Syntax,
+        expected: Option<Expr>,
+        hint: &Hint<'_>,
+        header_parameters: usize,
+    ) -> Result<Typed, NatDefinitionElabError> {
+        match self.well_founded_body_inner(
+            name,
+            parameters,
+            syntax,
+            expected,
+            hint,
+            BodyOptions {
+                header_parameters,
+                allow_nonrecursive: false,
+                local: Some(short),
+            },
+        )? {
+            Some(value) => Ok(value),
+            None => Err(error(RecursionError::WellFoundedArgumentRequired)),
+        }
+    }
+
+    pub(in crate::source) fn well_founded_body_or_nonrecursive(
+        &mut self,
+        name: &Name,
+        parameters: &[LocalDecl],
+        syntax: &Syntax,
+        expected: Option<Expr>,
+        hint: &Hint<'_>,
+        header_parameters: usize,
+    ) -> Result<Option<Typed>, NatDefinitionElabError> {
+        self.well_founded_body_inner(
+            name,
+            parameters,
+            syntax,
+            expected,
+            hint,
+            BodyOptions {
+                header_parameters,
+                allow_nonrecursive: true,
+                local: None,
+            },
+        )
+    }
+
+    fn well_founded_body_inner(
+        &mut self,
+        name: &Name,
+        parameters: &[LocalDecl],
+        syntax: &Syntax,
+        expected: Option<Expr>,
+        hint: &Hint<'_>,
+        options: BodyOptions<'_>,
+    ) -> Result<Option<Typed>, NatDefinitionElabError> {
+        if hint.measure.is_some() {
+            return match self
+                .well_founded_selected_body(name, parameters, syntax, expected, hint, options)?
+            {
+                Attempt::Complete(value) => Ok(Some(value)),
+                Attempt::NotRecursive => Ok(None),
                 Attempt::SelectedFailure(problem) => Err(problem),
-                Attempt::Repack(_) | Attempt::FixedCandidate | Attempt::Lexicographic(_) => {
+                Attempt::Repack(_) | Attempt::FixedCandidate(_) | Attempt::Lexicographic(_) => {
                     Err(failure(SourceInferenceError::Scope))
                 }
             };
         }
-        // Automatic inference remains the direct-Nat slice. Explicit measures
-        // select their own dictionary after their actual type is elaborated.
+        // Explicit measures select their own dictionary after their actual type is elaborated.
         if !self.native_nat_well_founded_relation()? {
             return Err(error(RecursionError::WellFoundedRelationUnsupported));
         }
-        // GuessLex walks the varying parameter telescope in order. This slice
-        // supports direct Nat measures; fixed positions are discarded after
-        // typed call analysis, before any decreasing proof is attempted.
+        // Only explicit measures can authorize a nonrecursive fallback.
+        let options = BodyOptions {
+            allow_nonrecursive: false,
+            ..options
+        };
+        // GuessLex walks the varying parameter telescope in order. Fixed positions are
+        // discarded after typed call analysis, before any decreasing proof is attempted.
         let mut candidates = Vec::new();
         for (index, parameter) in parameters.iter().enumerate() {
             self.tick()?;
@@ -693,13 +1294,32 @@ impl Context {
                 candidates.push(index);
             }
         }
-        if candidates.is_empty() {
-            return Err(error(RecursionError::WellFoundedMeasureRequired));
+        // The body is elaborated once, under some measure, before its calls can be compared:
+        // under a varying Nat parameter where there is one. The matrix keeps the pin's order.
+        // A supplied script can tell those runs apart, so it is given Nat parameters only.
+        let mut attempts = candidates.clone();
+        if hint.decreasing.is_none() {
+            attempts.extend((0..parameters.len()).filter(|index| !candidates.contains(index)));
         }
+        let mut known_varying: Option<Vec<usize>> = None;
         let snapshot = self.clone();
         let mut first_error = None;
-        for &index in &candidates {
+        for &index in &attempts {
             self.tick()?;
+            if known_varying
+                .as_ref()
+                .is_some_and(|varying| !varying.contains(&index))
+            {
+                continue;
+            }
+            if !candidates.contains(&index) {
+                match self.size_measure(&parameters[index]) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => continue,
+                    Err(problem) if tactics::backtrack::recoverable(&problem) => continue,
+                    Err(problem) => return Err(problem),
+                }
+            }
             let selected = Hint {
                 aliases: Vec::new(),
                 measure: None,
@@ -707,7 +1327,7 @@ impl Context {
                 inferred: Some(index),
                 // The pin's later measures are every varying parameter, a non-Nat one by its
                 // `sizeOf`, decided by the default proof. Solve only where a supplied script
-                // cannot differ and those are these Nat parameters (checked in the body).
+                // cannot differ.
                 guess: match hint.decreasing {
                     None => Guess::Solve(candidates.clone()),
                     Some(_) => Guess::None,
@@ -719,10 +1339,11 @@ impl Context {
                 syntax,
                 expected.clone(),
                 &selected,
-                header_parameters,
+                options,
             );
             let problem = match result {
-                Ok(Attempt::Complete(value)) => return Ok(value),
+                Ok(Attempt::Complete(value)) => return Ok(Some(value)),
+                Ok(Attempt::NotRecursive) => return Ok(None),
                 Ok(Attempt::SelectedFailure(problem)) => return Err(problem),
                 Ok(Attempt::Lexicographic(order)) => {
                     let spent = self.txn.budget.heartbeats_consumed;
@@ -739,24 +1360,23 @@ impl Context {
                         guess: Guess::Tuple(order),
                     };
                     return match self.well_founded_selected_body(
-                        name,
-                        parameters,
-                        syntax,
-                        expected,
-                        &selected,
-                        header_parameters,
+                        name, parameters, syntax, expected, &selected, options,
                     )? {
-                        Attempt::Complete(value) => Ok(value),
+                        Attempt::Complete(value) => Ok(Some(value)),
+                        Attempt::NotRecursive => Ok(None),
                         Attempt::SelectedFailure(problem) => Err(problem),
                         Attempt::Repack(_)
-                        | Attempt::FixedCandidate
+                        | Attempt::FixedCandidate(_)
                         | Attempt::Lexicographic(_) => Err(failure(SourceInferenceError::Scope)),
                     };
                 }
                 Ok(Attempt::Repack(_)) => {
                     return Err(failure(SourceInferenceError::Scope));
                 }
-                Ok(Attempt::FixedCandidate) => None,
+                Ok(Attempt::FixedCandidate(varying)) => {
+                    known_varying = Some(varying);
+                    None
+                }
                 Err(problem) => Some(problem),
             };
             let spent = self.txn.budget.heartbeats_consumed;
@@ -772,7 +1392,13 @@ impl Context {
             }
             first_error.get_or_insert(problem);
         }
-        Err(first_error.unwrap_or_else(|| error(RecursionError::WellFoundedMeasureSearchFailed)))
+        Err(first_error.unwrap_or_else(|| {
+            error(if candidates.is_empty() {
+                RecursionError::WellFoundedMeasureRequired
+            } else {
+                RecursionError::WellFoundedMeasureSearchFailed
+            })
+        }))
     }
 
     /// Ordinary scoped instance search honors local dictionaries and user
@@ -854,9 +1480,9 @@ impl Context {
         syntax: &Syntax,
         expected: Option<Expr>,
         hint: &Hint<'_>,
-        header_parameters: usize,
+        options: BodyOptions<'_>,
     ) -> Result<Attempt, NatDefinitionElabError> {
-        let measure = self.well_founded_measure(hint, parameters, header_parameters)?;
+        let measure = self.well_founded_measure(hint, parameters, options.header_parameters)?;
         let measure = self.select_well_founded_relation(measure, parameters)?;
         let snapshot = self.clone();
         let initial = match &hint.guess {
@@ -874,11 +1500,12 @@ impl Context {
                 &varying,
                 (syntax, expected.clone()),
                 (hint, &measure),
-                header_parameters,
+                options,
             )?;
             match result {
                 result @ (Attempt::Complete(_)
-                | Attempt::FixedCandidate
+                | Attempt::NotRecursive
+                | Attempt::FixedCandidate(_)
                 | Attempt::SelectedFailure(_)
                 | Attempt::Lexicographic(_)) => return Ok(result),
                 Attempt::Repack(next) => {
@@ -908,7 +1535,7 @@ impl Context {
         varying: &[usize],
         (syntax, expected): (&Syntax, Option<Expr>),
         (hint, measure): (&Hint<'_>, &relation::Measure),
-        header_parameters: usize,
+        options: BodyOptions<'_>,
     ) -> Result<Attempt, NatDefinitionElabError> {
         let expected = expected.ok_or_else(|| error(RecursionError::ResultTypeRequired))?;
         // The body hole lives in the original parameter context. Only its
@@ -918,7 +1545,8 @@ impl Context {
         if varying.is_empty() {
             return Err(error(RecursionError::WellFoundedArgumentRequired));
         }
-        let varying_parameters: Vec<_> = varying
+        let mut varying_indices: Vec<usize> = varying.to_vec();
+        let mut varying_parameters: Vec<_> = varying_indices
             .iter()
             .map(|index| parameters[*index].clone())
             .collect();
@@ -934,8 +1562,8 @@ impl Context {
             .iter()
             .map(|parameter| Expr::fvar(parameter.id.clone()))
             .collect();
-        let current = self.pack_well_founded_arguments(&domain, &current_arguments)?;
-        let fix = self.well_founded_fix(domain, motive, measure_fn.value, &measure.relation)?;
+        let mut current = self.pack_well_founded_arguments(&domain, &current_arguments)?;
+        let mut fix = self.well_founded_fix(domain, motive, measure_fn.value, &measure.relation)?;
         let fix_type = self.whnf(&fix.type_)?;
         let ExprNode::ForallE {
             binder_type: functional_type,
@@ -965,13 +1593,13 @@ impl Context {
             continuation_type.clone(),
             BinderInfo::Default,
         );
-        let continuation = self
+        let mut continuation = self
             .txn
             .lctx
             .find(&continuation_id)
             .expect("inserted well-founded continuation")
             .clone();
-        let mut reference_type = reference;
+        let mut reference_type = reference.clone();
         for local in parameters.iter().rev() {
             self.tick()?;
             reference_type = Expr::forall_e(
@@ -984,12 +1612,33 @@ impl Context {
             );
         }
         let marker = FVarId(self.fresh_name()?);
-        self.txn.lctx.add_param(
-            marker.clone(),
-            Name::anonymous(),
-            reference_type.clone(),
-            BinderInfo::Default,
-        );
+        if let Some(short) = options.local {
+            // A local function's own name is in scope before its parameters, so a
+            // parameter of the same name hides it.
+            let mut lctx = LocalContext::new();
+            for local in self.txn.lctx.decls() {
+                if parameters.first().is_some_and(|first| first.id == local.id) {
+                    lctx.add_param(
+                        marker.clone(),
+                        short.clone(),
+                        reference_type.clone(),
+                        BinderInfo::Default,
+                    );
+                }
+                tactics::eliminate::add_local(&mut lctx, local);
+            }
+            if !lctx.contains(&marker) {
+                return Err(failure(SourceInferenceError::Scope));
+            }
+            self.txn.lctx = lctx;
+        } else {
+            self.txn.lctx.add_param(
+                marker.clone(),
+                Name::anonymous(),
+                reference_type.clone(),
+                BinderInfo::Default,
+            );
+        }
         self.well_founded = Some(State {
             name: name.clone(),
             reference: Typed {
@@ -1008,10 +1657,20 @@ impl Context {
             measure_captures: measure.relation.captures.clone(),
             natural_measure: measure.relation.natural,
             continuation: continuation.clone(),
-            proof_inaccessible: parameters[header_parameters..]
+            proof_inaccessible: parameters[options.header_parameters..]
                 .iter()
                 .map(|parameter| parameter.id.clone())
                 .collect(),
+            enclosing_lets: if options.local.is_some() {
+                saved
+                    .decls()
+                    .iter()
+                    .filter(|local| local.value.is_some())
+                    .map(|local| local.id.clone())
+                    .collect()
+            } else {
+                HashSet::new()
+            },
             proof_hidden: HashSet::new(),
             conditional_hypotheses: HashSet::new(),
             branch_scopes: Vec::new(),
@@ -1021,17 +1680,18 @@ impl Context {
             mutual: None,
         });
         let result = (|| {
+            let mut unfolded = Vec::new();
             let term = self.term(syntax, Some(expected.clone()))?;
             self.resolve_instances_with_defaults()?;
             self.resume_postponed_eliminators(true)?;
             self.flush(true)?;
             self.complete_local_functions()?;
-            let value = self.instantiate(&term.value)?;
+            let mut value = self.instantiate(&term.value)?;
             if self.elimination_reads(&value)?.contains(&marker) {
                 return Err(error(RecursionError::PartialApplication));
             }
             let live = self.txn.mvars.collect_mvars(&value);
-            let obligations: Vec<_> = self
+            let mut obligations: Vec<_> = self
                 .well_founded
                 .as_ref()
                 .expect("active well-founded definition")
@@ -1040,16 +1700,41 @@ impl Context {
                 .filter(|obligation| live.contains(&obligation.transport))
                 .cloned()
                 .collect();
+            if obligations.is_empty() && options.allow_nonrecursive {
+                return Ok(Attempt::NotRecursive);
+            }
             let actual_varying = self.well_founded_varying_parameters(parameters, &obligations)?;
             if actual_varying.is_empty() {
                 return Err(error(RecursionError::WellFoundedArgumentRequired));
             }
-            if actual_varying != varying {
-                return Ok(Attempt::Repack(actual_varying));
+            if actual_varying != varying_indices {
+                if let Some(repacked) = self.try_repack_well_founded_in_place(
+                    parameters,
+                    &varying_indices,
+                    &actual_varying,
+                    &saved,
+                    &reference,
+                    measure,
+                    &continuation,
+                    &marker,
+                    &value,
+                    &obligations,
+                )? {
+                    varying_indices = actual_varying;
+                    varying_parameters = repacked.varying_parameters;
+                    fix = repacked.fix;
+                    current = repacked.current;
+                    continuation = repacked.continuation;
+                    value = repacked.value;
+                    obligations = repacked.obligations;
+                } else {
+                    return Ok(Attempt::Repack(actual_varying));
+                }
             }
+            let varying = varying_indices.as_slice();
             if let Some(index) = hint.inferred {
                 if !varying.contains(&index) {
-                    return Ok(Attempt::FixedCandidate);
+                    return Ok(Attempt::FixedCandidate(varying.to_vec()));
                 }
                 if hint.decreasing.is_some() {
                     // A supplied script can behave differently during single
@@ -1074,6 +1759,13 @@ impl Context {
                 }
             }
             if !obligations.is_empty() {
+                unfolded = self.close_decreasing_goals(
+                    &saved,
+                    parameters,
+                    (&value, &term.type_),
+                    &measure.value.value,
+                    &mut obligations,
+                )?;
                 self.well_founded
                     .as_mut()
                     .expect("active well-founded proof")
@@ -1088,72 +1780,83 @@ impl Context {
                     }
                 };
                 let prepared = self.lower_pattern_matrices(proof)?;
+                // Whether the body's measure is the pin's first: it is not when an earlier
+                // varying parameter has a `sizeOf`, and it is only a trial when it is one.
+                let (direct, leading) = match (&hint.guess, hint.inferred) {
+                    (Guess::Solve(direct), Some(first)) => (
+                        direct.contains(&first),
+                        varying
+                            .iter()
+                            .all(|index| *index >= first || direct.contains(index)),
+                    ),
+                    _ => (true, true),
+                };
                 if let Some(first) = hint.inferred
-                    && !self.single_direct_measure(parameters, varying, &obligations)?
+                    && !(direct && self.single_direct_measure(parameters, varying, &obligations)?)
                 {
                     let (probe, row) =
                         self.check_inferred_measure(&prepared, &goals, hint.decreasing.is_none())?;
-                    match probe {
-                        MeasureProbe::Strict => {}
-                        MeasureProbe::Unusable(problem) => {
-                            // All supported default-tactic candidates can share this body's
-                            // call matrix. Its stable order still tries every direct measure
-                            // before complex ones. Supplied tactics and unsupported SizeOf
-                            // candidates retain their order-sensitive refusal behavior.
-                            let Guess::Solve(candidates) = &hint.guess else {
-                                return Err(problem);
-                            };
-                            if varying.iter().any(|index| !candidates.contains(index)) {
-                                return Err(problem);
-                            }
-                            let solved = self.solve_lexicographic(
-                                &prepared,
-                                (&goals, &obligations),
-                                parameters,
-                                varying,
-                                InitialMeasure::Unusable {
-                                    index: first,
-                                    row: &row,
-                                },
-                            )?;
-                            return match solved {
-                                Some(order) => Ok(Attempt::Lexicographic(MeasureSolution {
-                                    measures: order,
-                                    varying: varying.to_vec(),
-                                })),
-                                None => Ok(Attempt::SelectedFailure(problem)),
-                            };
+                    let (initial, problem) = match probe {
+                        MeasureProbe::Strict if direct && leading => (None, None),
+                        // All default-tactic candidates share this body's call matrix. Its
+                        // stable order tries every simple measure before complex ones.
+                        // Supplied tactics retain their order-sensitive refusal behavior.
+                        MeasureProbe::Unusable(problem)
+                            if !matches!(hint.guess, Guess::Solve(_)) =>
+                        {
+                            return Err(problem);
                         }
-                        MeasureProbe::Lexicographic => {
-                            let Guess::Solve(candidates) = &hint.guess else {
-                                return Ok(Attempt::SelectedFailure(error(
-                                    RecursionError::WellFoundedMeasureOrderUnsupported,
-                                )));
-                            };
-                            if varying.iter().any(|index| !candidates.contains(index)) {
-                                return Ok(Attempt::SelectedFailure(error(
-                                    RecursionError::WellFoundedMeasureOrderUnsupported,
-                                )));
-                            }
-                            let solved = self.solve_lexicographic(
-                                &prepared,
-                                (&goals, &obligations),
-                                parameters,
-                                varying,
-                                InitialMeasure::Prefix {
-                                    index: first,
-                                    row: &row,
-                                },
-                            )?;
-                            return Ok(match solved {
-                                Some(order) => Attempt::Lexicographic(MeasureSolution {
+                        MeasureProbe::Lexicographic if !matches!(hint.guess, Guess::Solve(_)) => {
+                            return Ok(Attempt::SelectedFailure(error(
+                                RecursionError::WellFoundedMeasureOrderUnsupported,
+                            )));
+                        }
+                        MeasureProbe::Lexicographic if direct && leading => (
+                            Some(InitialMeasure::Prefix {
+                                index: first,
+                                row: &row,
+                            }),
+                            Some(error(RecursionError::WellFoundedMeasureSearchFailed)),
+                        ),
+                        MeasureProbe::Lexicographic | MeasureProbe::Strict => (
+                            Some(InitialMeasure::Row {
+                                index: first,
+                                row: &row,
+                            }),
+                            Some(error(RecursionError::WellFoundedMeasureSearchFailed)),
+                        ),
+                        MeasureProbe::Unusable(problem) => (
+                            Some(InitialMeasure::Row {
+                                index: first,
+                                row: &row,
+                            }),
+                            Some(problem),
+                        ),
+                    };
+                    if let (Some(initial), Some(problem), Guess::Solve(direct_measures)) =
+                        (initial, problem, &hint.guess)
+                    {
+                        let solved = self.solve_lexicographic(
+                            &prepared,
+                            (&goals, &obligations),
+                            (parameters, direct_measures),
+                            varying,
+                            initial,
+                        )?;
+                        match solved {
+                            // The search chose the measure this body already has.
+                            Some(order)
+                                if direct
+                                    && matches!(order.as_slice(), [only]
+                                        if only.value == Expr::fvar(parameters[first].id.clone())) =>
+                                {}
+                            Some(order) => {
+                                return Ok(Attempt::Lexicographic(MeasureSolution {
                                     measures: order,
                                     varying: varying.to_vec(),
-                                }),
-                                None => Attempt::SelectedFailure(error(
-                                    RecursionError::WellFoundedMeasureSearchFailed,
-                                )),
-                            });
+                                }));
+                            }
+                            None => return Ok(Attempt::SelectedFailure(problem)),
                         }
                     }
                 }
@@ -1166,25 +1869,31 @@ impl Context {
             }
             let mut value = self.instantiate(&value)?;
             self.require_resolved_terms(std::slice::from_ref(&value))?;
+            let executable_type = self.instantiate(&term.type_)?;
             let executable_value = value.clone();
+            let continuation_type = self.instantiate(&continuation.type_)?;
             value = Expr::lam(
                 continuation.user_name.clone(),
-                self.instantiate(&continuation.type_)?,
+                continuation_type.clone(),
                 value
                     .abstract_fvar(&continuation.id, 0)
                     .map_err(|_| failure(SourceInferenceError::Scope))?,
                 BinderInfo::Default,
             );
-            let type_ = self
-                .known_type(&value)?
-                .ok_or_else(|| failure(SourceInferenceError::ExpectedType))?;
+            let type_ = Expr::forall_e(
+                continuation.user_name.clone(),
+                continuation_type,
+                executable_type
+                    .abstract_fvar(&continuation.id, 0)
+                    .map_err(|_| failure(SourceInferenceError::Scope))?,
+                BinderInfo::Default,
+            );
             let functional =
                 self.uncurry_well_founded_value(&varying_parameters, Typed { value, type_ })?;
             let fixed = self.match_apply(fix, functional)?;
             let result = self.match_apply(fixed, current)?;
             // Preserve the logical lowering's fresh-name allocation order.
             // The compiler factory is a separate effect of that completed body.
-            let executable_type = self.instantiate(&term.type_)?;
             let executable = self.well_founded_executable_factory(
                 name,
                 parameters,
@@ -1195,7 +1904,10 @@ impl Context {
                     type_: executable_type,
                 },
             )?;
-            self.well_founded_executable = Some(executable);
+            self.well_founded_executable = Some(Executable {
+                unfolded,
+                ..executable
+            });
             Ok(Attempt::Complete(result))
         })();
         self.well_founded = None;
@@ -1220,6 +1932,335 @@ impl Context {
             self.well_founded_definition = true;
         }
         result
+    }
+
+    /// Repack a completed well-founded body from the initial full-parameter
+    /// `varying` tuple down to `actual_varying` in place, rewriting every
+    /// lowered `continuation packed (?transport captures...)` call without
+    /// re-elaborating the entire source body. Falls back cleanly (`Ok(None)`)
+    /// to `Attempt::Repack` whenever `old_continuation` appears outside direct
+    /// lowered calls (e.g., nested recursive calls or generalized match motives).
+    #[allow(clippy::too_many_arguments)]
+    fn try_repack_well_founded_in_place(
+        &mut self,
+        parameters: &[LocalDecl],
+        old_varying: &[usize],
+        actual_varying: &[usize],
+        saved: &LocalContext,
+        reference: &Expr,
+        measure: &relation::Measure,
+        old_continuation: &LocalDecl,
+        marker: &FVarId,
+        value: &Expr,
+        obligations: &[Obligation],
+    ) -> Result<Option<RepackedWellFounded>, NatDefinitionElabError> {
+        if obligations.is_empty()
+            || self.deferred_local_functions.len() > self.local_function_lifting.first_deferred
+            || obligations
+                .iter()
+                .any(|ob| ob.mutual_callee.is_some() || ob.arguments.len() != parameters.len())
+        {
+            return Ok(None);
+        }
+        let mut selected_positions = Vec::with_capacity(actual_varying.len());
+        for &idx in actual_varying {
+            let Some(pos) = old_varying.iter().position(|&old_idx| old_idx == idx) else {
+                return Ok(None);
+            };
+            selected_positions.push(pos);
+        }
+        // Rewriting transports preserves the number of proof goals. If the
+        // new cache key restores previously erased arguments, a shared call
+        // may split. Only the original source still contains both calls.
+        let keep_fixed = keeps_fixed_call_arguments(actual_varying, parameters.len());
+        if keep_fixed && old_varying.len() != parameters.len() {
+            return Ok(None);
+        }
+        // Bail out if `old_continuation` is referenced by any recursive call's
+        // arguments (nested recursion), decreasing target, or capture type/value.
+        for ob in obligations {
+            if self
+                .elimination_reads(&ob.goal.target)?
+                .contains(&old_continuation.id)
+            {
+                return Ok(None);
+            }
+            for &idx in actual_varying {
+                if self
+                    .elimination_reads(&ob.arguments[idx])?
+                    .contains(&old_continuation.id)
+                {
+                    return Ok(None);
+                }
+            }
+            for cap in &ob.captures {
+                if cap.id == old_continuation.id {
+                    continue;
+                }
+                if self
+                    .elimination_reads(&cap.type_)?
+                    .contains(&old_continuation.id)
+                {
+                    return Ok(None);
+                }
+                if let Some(val) = &cap.value
+                    && self.elimination_reads(val)?.contains(&old_continuation.id)
+                {
+                    return Ok(None);
+                }
+            }
+        }
+        let lctx_before = self.txn.lctx.clone();
+        let reference_type = self
+            .well_founded
+            .as_ref()
+            .ok_or_else(|| failure(SourceInferenceError::Scope))?
+            .reference
+            .type_
+            .clone();
+        let attempt =
+            (|| -> Result<Option<(RepackedWellFounded, LocalContext)>, NatDefinitionElabError> {
+                self.txn.lctx = saved.clone();
+                let new_varying_parameters: Vec<LocalDecl> = actual_varying
+                    .iter()
+                    .map(|index| parameters[*index].clone())
+                    .collect();
+                let new_domain = self.well_founded_domain(&new_varying_parameters)?;
+                let new_motive =
+                    self.well_founded_motive(&new_varying_parameters, &new_domain, reference)?;
+                let new_measure_fn = self
+                    .uncurry_well_founded_value(&new_varying_parameters, measure.value.clone())?;
+                let current_arguments: Vec<Expr> = new_varying_parameters
+                    .iter()
+                    .map(|parameter| Expr::fvar(parameter.id.clone()))
+                    .collect();
+                let new_current =
+                    self.pack_well_founded_arguments(&new_domain, &current_arguments)?;
+                let new_fix = self.well_founded_fix(
+                    new_domain.clone(),
+                    new_motive,
+                    new_measure_fn.value,
+                    &measure.relation,
+                )?;
+                let fix_type = self.whnf(&new_fix.type_)?;
+                let ExprNode::ForallE {
+                    binder_type: functional_type,
+                    ..
+                } = fix_type.node()
+                else {
+                    return Ok(None);
+                };
+                let functional_type = self.whnf(functional_type)?;
+                let ExprNode::ForallE { body, .. } = functional_type.node() else {
+                    return Ok(None);
+                };
+                let at_major = self.substitute(body, &new_current.value)?;
+                let at_major = self.whnf(&at_major)?;
+                let ExprNode::ForallE {
+                    binder_type: new_continuation_type,
+                    ..
+                } = at_major.node()
+                else {
+                    return Ok(None);
+                };
+                let new_cont_name = self.fresh_name()?;
+                let new_cont_id = FVarId(new_cont_name.clone());
+                self.txn.lctx.add_param(
+                    new_cont_id.clone(),
+                    new_cont_name,
+                    new_continuation_type.clone(),
+                    BinderInfo::Default,
+                );
+                let new_continuation = self
+                    .txn
+                    .lctx
+                    .find(&new_cont_id)
+                    .expect("inserted repacked well-founded continuation")
+                    .clone();
+                self.txn.lctx.add_param(
+                    marker.clone(),
+                    Name::anonymous(),
+                    reference_type,
+                    BinderInfo::Default,
+                );
+                let new_lctx = self.txn.lctx.clone();
+                let new_cont_whnf = self.whnf(&new_continuation.type_)?;
+                let ExprNode::ForallE {
+                    body: cont_body, ..
+                } = new_cont_whnf.node()
+                else {
+                    return Ok(None);
+                };
+                let mut repack_map: HashMap<MVarId, RepackCallTarget> =
+                    HashMap::with_capacity(obligations.len());
+                let mut new_obligations = Vec::with_capacity(obligations.len());
+                let mut projected_calls = HashSet::new();
+                for ob in obligations {
+                    self.tick()?;
+                    let mut new_proof_lctx = LocalContext::new();
+                    for decl in ob.goal.lctx.decls() {
+                        if decl.id == old_continuation.id {
+                            tactics::eliminate::add_local(&mut new_proof_lctx, &new_continuation);
+                        } else {
+                            tactics::eliminate::add_local(&mut new_proof_lctx, decl);
+                        }
+                    }
+                    self.txn.lctx = new_proof_lctx.clone();
+                    let mut next_args = Vec::with_capacity(actual_varying.len());
+                    for &idx in actual_varying {
+                        self.tick()?;
+                        next_args.push(self.instantiate(&ob.arguments[idx])?);
+                    }
+                    // Dropping fixed arguments can also merge calls. Let the
+                    // ordinary cache decide scope visibility and sharing on
+                    // replay rather than guessing from a proof target alone.
+                    if !keep_fixed
+                        && obligations.len() > 1
+                        && !projected_calls.insert(next_args.clone())
+                    {
+                        return Ok(None);
+                    }
+                    let new_next = self
+                        .pack_well_founded_arguments(&new_domain, &next_args)?
+                        .value;
+                    let at_next = self.substitute(cont_body, &new_next)?;
+                    let at_next = self.whnf(&at_next)?;
+                    let ExprNode::ForallE {
+                        binder_type: new_raw_target,
+                        ..
+                    } = at_next.node()
+                    else {
+                        return Ok(None);
+                    };
+                    let new_raw_target = self.instantiate(new_raw_target)?;
+                    let new_target = self.decreasing_target(&new_raw_target)?;
+                    let new_captures: Vec<LocalDecl> = ob
+                        .captures
+                        .iter()
+                        .map(|cap| {
+                            if cap.id == old_continuation.id {
+                                new_continuation.clone()
+                            } else {
+                                cap.clone()
+                            }
+                        })
+                        .collect();
+                    let new_closed_type =
+                        self.close_decreasing_capture(new_target.clone(), &new_captures, false)?;
+                    let new_goal_name = self.fresh_name()?;
+                    let new_goal_id = MVarId(new_goal_name.clone());
+                    self.txn.mvars.declare(
+                        new_goal_id.clone(),
+                        new_goal_name,
+                        new_target.clone(),
+                        new_proof_lctx.clone(),
+                        MetavarKind::SyntheticOpaque,
+                        0,
+                        None,
+                    );
+                    let new_transport_name = self.fresh_name()?;
+                    let new_transport = MVarId(new_transport_name.clone());
+                    self.txn.mvars.declare(
+                        new_transport.clone(),
+                        new_transport_name,
+                        new_closed_type,
+                        LocalContext::new(),
+                        MetavarKind::SyntheticOpaque,
+                        0,
+                        None,
+                    );
+                    let non_let_capture_count = new_captures
+                        .iter()
+                        .filter(|cap| cap.value.is_none())
+                        .count();
+                    repack_map.insert(
+                        ob.transport.clone(),
+                        RepackCallTarget {
+                            new_transport: new_transport.clone(),
+                            non_let_capture_count,
+                        },
+                    );
+                    new_obligations.push(Obligation {
+                        goal: tactics::ProofGoal {
+                            id: new_goal_id,
+                            target: new_target,
+                            lctx: new_proof_lctx,
+                            introduced: Vec::new(),
+                            no_implicit_lambda: false,
+                        },
+                        raw_target: new_raw_target,
+                        transport: new_transport,
+                        captures: new_captures,
+                        arguments: ob.arguments.clone(),
+                        mutual_callee: None,
+                    });
+                }
+                let Some(new_value) = rewrite_well_founded_repack_calls(
+                    self,
+                    value,
+                    &old_continuation.id,
+                    &new_cont_id,
+                    &new_domain,
+                    old_varying.len(),
+                    &selected_positions,
+                    &repack_map,
+                )?
+                else {
+                    return Ok(None);
+                };
+                // Calls were collected in each decreasing goal's local context.
+                // A branch binder may already be abstracted in the enclosing
+                // body. Splicing its original free variable back in would let it
+                // escape. Re-elaborate from the saved telescope in that case.
+                if self.elimination_reads(&new_value)?.iter().any(|id| {
+                    id == marker || id == &old_continuation.id || new_lctx.find(id).is_none()
+                }) {
+                    return Ok(None);
+                }
+                let remaining_mvars = self.txn.mvars.collect_mvars(&new_value);
+                if obligations
+                    .iter()
+                    .any(|ob| remaining_mvars.contains(&ob.transport))
+                {
+                    return Ok(None);
+                }
+                Ok(Some((
+                    RepackedWellFounded {
+                        varying_parameters: new_varying_parameters,
+                        fix: new_fix,
+                        current: new_current,
+                        continuation: new_continuation,
+                        value: new_value,
+                        obligations: new_obligations,
+                    },
+                    new_lctx,
+                )))
+            })();
+        match attempt {
+            Ok(Some((repacked, new_lctx))) => {
+                self.txn.lctx = new_lctx;
+                if let Some(state) = self.well_founded.as_mut() {
+                    state.varying = actual_varying.to_vec();
+                    state.fixed = parameters
+                        .iter()
+                        .enumerate()
+                        .filter(|(index, _)| !actual_varying.contains(index))
+                        .map(|(index, parameter)| (index, parameter.clone()))
+                        .collect();
+                    state.continuation = repacked.continuation.clone();
+                    state.goals = repacked.obligations.clone();
+                }
+                Ok(Some(repacked))
+            }
+            Ok(None) => {
+                self.txn.lctx = lctx_before;
+                Ok(None)
+            }
+            Err(err) => {
+                self.txn.lctx = lctx_before;
+                Err(err)
+            }
+        }
     }
 
     /// Compile the recursion's body rather than its logical accessibility
@@ -1401,6 +2442,7 @@ impl Context {
             name: name.clone(),
             factory,
             captures: Vec::new(),
+            unfolded: Vec::new(),
         })
     }
 
@@ -1578,6 +2620,15 @@ impl Context {
         let Some(executable) = self.well_founded_executable.clone() else {
             return Ok(None);
         };
+        self.close_executable(executable, definition).map(Some)
+    }
+
+    /// The `_unsafe_rec` companion of `definition`, from its own compiler body.
+    pub(in crate::source) fn close_executable(
+        &mut self,
+        executable: Executable,
+        definition: &DefinitionVal,
+    ) -> Result<DefinitionVal, NatDefinitionElabError> {
         if executable.name != definition.base.name {
             return Err(failure(SourceInferenceError::Scope));
         }
@@ -1620,7 +2671,7 @@ impl Context {
         if value.has_fvar() || value.has_loose_bvars() || value.has_expr_mvar() {
             return Err(failure(SourceInferenceError::Scope));
         }
-        Ok(Some(DefinitionVal {
+        Ok(DefinitionVal {
             base: ConstantVal {
                 name: name.clone(),
                 ..definition.base.clone()
@@ -1629,7 +2680,7 @@ impl Context {
             hints: ReducibilityHints::Opaque,
             safety: fln_env::constants::DefinitionSafety::Partial,
             all: vec![name],
-        }))
+        })
     }
 
     /// Try the default lexicographic/arithmetic tactic without running `simp`
@@ -1822,10 +2873,6 @@ impl Context {
             // so privately imported tactics/lemmas (such as `import Init.Omega`)
             // can prove decreasing obligations, and abstracts each proof behind a
             // private auxiliary theorem with a public `Axiom` interface.
-            let mut extra_names = Vec::with_capacity(goals.len().saturating_sub(1));
-            for _ in 1..goals.len() {
-                extra_names.push(self.reserve_private_proof_name()?);
-            }
             let private_state = self.enter_private_proof_tactic(None)?;
             let mut priv_goals = Vec::with_capacity(goals.len());
             for goal in &goals {
@@ -1868,7 +2915,7 @@ impl Context {
                     return Err(problem);
                 }
             };
-            let wrapped = self.finish_private_proof_batch(private_state, extra_names, proofs)?;
+            let wrapped = self.finish_private_proof_batch(private_state, proofs)?;
             for (orig_goal, term) in goals.into_iter().zip(wrapped) {
                 self.txn
                     .mvars
@@ -2112,13 +3159,13 @@ impl Context {
         &mut self,
         proof: &Syntax,
         (goals, obligations): (&[tactics::ProofGoal], &[Obligation]),
-        parameters: &[LocalDecl],
+        (parameters, direct_measures): (&[LocalDecl], &[usize]),
         varying: &[usize],
         initial: InitialMeasure<'_>,
     ) -> Result<Option<Vec<Typed>>, NatDefinitionElabError> {
         let (first, row, selected) = match initial {
             InitialMeasure::Prefix { index, row } => (index, row, true),
-            InitialMeasure::Unusable { index, row } => (index, row, false),
+            InitialMeasure::Row { index, row } => (index, row, false),
         };
         if goals.len() != obligations.len()
             || row.len() > goals.len()
@@ -2158,6 +3205,15 @@ impl Context {
             .filter(|&index| !selected || index != first)
         {
             self.tick()?;
+            let sized = (!direct_measures.contains(&index)).then_some(index);
+            let measure = match sized {
+                None => direct(index),
+                Some(_) => match self.size_measure(&parameters[index])? {
+                    Some(size) => size,
+                    // A `sizeOf` that computes to a literal compares nothing.
+                    None => continue,
+                },
+            };
             let mut calls = std::collections::BTreeMap::new();
             if !selected && index == first {
                 for (call, &relation) in row.iter().enumerate() {
@@ -2171,7 +3227,8 @@ impl Context {
                 }
             }
             unused.push(MatrixMeasure {
-                measure: direct(index),
+                measure,
+                sized,
                 body: None,
                 calls,
             });
@@ -2181,6 +3238,7 @@ impl Context {
                 .into_iter()
                 .map(|measure| MatrixMeasure {
                     measure,
+                    sized: None,
                     body: None,
                     calls: std::collections::BTreeMap::new(),
                 }),
@@ -2234,10 +3292,91 @@ impl Context {
             let Some((slot, decreased)) = chosen else {
                 return Ok(None);
             };
-            order.push(unused.remove(slot).measure);
+            let chosen = unused.remove(slot);
+            order.push(match chosen.sized {
+                Some(index)
+                    if self.may_omit_size_of(&parameters[index], &varying_parameters)? =>
+                {
+                    direct(index)
+                }
+                _ => chosen.measure,
+            });
             remaining.retain(|call| !decreased.contains(call));
         }
         Ok(Some(order))
+    }
+
+    /// GuessLex's `simpleMeasures` at one parameter: `sizeOf x`, or `None` when the selected
+    /// instance computes a literal (a proposition's or a type's does).
+    pub(super) fn size_measure(
+        &mut self,
+        parameter: &LocalDecl,
+    ) -> Result<Option<Typed>, NatDefinitionElabError> {
+        let target = self
+            .well_founded_application(&["SizeOf"], [parameter.type_.clone()])?
+            .value;
+        let dictionary = self
+            .coercion_instance(target)?
+            .ok_or_else(|| failure(SourceInferenceError::InstanceSynthesisRequired(None)))?;
+        let size = self
+            .well_founded_application(
+                &["SizeOf", "sizeOf"],
+                [
+                    parameter.type_.clone(),
+                    dictionary,
+                    Expr::fvar(parameter.id.clone()),
+                ],
+            )?
+            .value;
+        let size = self.instantiate(&size)?;
+        self.require_resolved_terms(std::slice::from_ref(&size))?;
+        // The pin tests whnfD, not syntactic occurrence of the parameter.
+        let reduced = self.reduce_source_head(&size, UnificationTransparency::Default, true)?;
+        Ok(
+            (!matches!(reduced.node(), ExprNode::Lit { .. })).then(|| Typed {
+                value: size,
+                type_: Expr::const_(Name::from_components(["Nat"]), Vec::new()),
+            }),
+        )
+    }
+
+    /// GuessLex's `mayOmitSizeOf`: the relation may be given the parameter itself when its
+    /// type does not depend on the varying ones and its own relation is that of `sizeOf`.
+    fn may_omit_size_of(
+        &mut self,
+        parameter: &LocalDecl,
+        varying: &[LocalDecl],
+    ) -> Result<bool, NatDefinitionElabError> {
+        let reads = self.elimination_reads(&parameter.type_)?;
+        if varying.iter().any(|local| reads.contains(&local.id)) {
+            return Ok(false);
+        }
+        let mut trial = self.clone();
+        let result = (|| {
+            let type_ = parameter.type_.clone();
+            let mut dictionaries = Vec::new();
+            for class in ["WellFoundedRelation", "SizeOf"] {
+                let target = trial
+                    .well_founded_application(&[class], [type_.clone()])?
+                    .value;
+                let Some(dictionary) = trial.coercion_instance(target)? else {
+                    return Ok(false);
+                };
+                dictionaries.push(dictionary);
+            }
+            let size = dictionaries.pop().expect("SizeOf dictionary");
+            let actual = dictionaries.pop().expect("WellFoundedRelation dictionary");
+            let expected = trial
+                .well_founded_application(&["sizeOfWFRel"], [type_, size])?
+                .value;
+            trial.well_founded_default_conversion(&actual, &expected)
+        })();
+        self.txn.budget.heartbeats_consumed = trial.txn.budget.heartbeats_consumed;
+        self.txn.nat_sub_model_cache = trial.txn.nat_sub_model_cache;
+        match result {
+            Err(problem) if tactics::backtrack::recoverable(&problem) => Ok(false),
+            result => result,
+        }
     }
 
     /// The pin's `complexMeasures`: a Nat comparison in a recursive call's original
@@ -2250,7 +3389,24 @@ impl Context {
         parameters: &[LocalDecl],
         varying: &[usize],
     ) -> Result<Vec<Typed>, NatDefinitionElabError> {
-        let original: HashSet<_> = parameters.iter().map(|local| local.id.clone()).collect();
+        let mut original: HashSet<_> = parameters.iter().map(|local| local.id.clone()).collect();
+        // A section variable or captured local is a fixed parameter of the closed function.
+        let markers = self
+            .well_founded
+            .as_ref()
+            .map(State::markers)
+            .unwrap_or_default();
+        for obligation in obligations {
+            for local in obligation.goal.lctx.decls() {
+                self.tick()?;
+                if parameters.first().is_some_and(|first| first.id == local.id) {
+                    break;
+                }
+                if local.value.is_none() && !markers.contains(&local.id) {
+                    original.insert(local.id.clone());
+                }
+            }
+        }
         let varying_ids: HashSet<_> = varying
             .iter()
             .map(|index| parameters[*index].id.clone())
@@ -3026,6 +4182,172 @@ impl Context {
         result
     }
 
+    /// Give the decreasing goals the context of the closed function. The pin proves
+    /// termination after `MutualClosure` has abstracted the function over the section
+    /// variables, and a local one over the locals, that its type and body read. A proof
+    /// sees no others: a hypothesis the body never uses is out of reach of `omega` and of
+    /// `decreasing_by`. A surrounding `let` keeps its value there only when the body is
+    /// ill-typed without it (`mkClosureForAux`); those variables are returned.
+    fn close_decreasing_goals(
+        &mut self,
+        outer: &LocalContext,
+        parameters: &[LocalDecl],
+        (value, type_): (&Expr, &Expr),
+        measure: &Expr,
+        obligations: &mut [Obligation],
+    ) -> Result<Vec<LocalDecl>, NatDefinitionElabError> {
+        let own: HashSet<_> = parameters.iter().map(|local| local.id.clone()).collect();
+        let mut reads = self.reads_outside_transports(value, obligations)?;
+        reads.extend(self.elimination_reads(type_)?);
+        for local in parameters {
+            reads.extend(self.elimination_reads(&local.type_)?);
+        }
+        let mut unfolded = Vec::new();
+        // The variables that become parameters, each tested beside those already decided.
+        let mut opaque = HashSet::new();
+        for local in outer.decls().iter().rev() {
+            self.tick()?;
+            if own.contains(&local.id) || !reads.contains(&local.id) {
+                continue;
+            }
+            reads.extend(self.elimination_reads(&local.type_)?);
+            if let Some(initializer) = &local.value {
+                opaque.insert(local.id.clone());
+                if self.needs_let_values(&opaque, value, type_, obligations)? {
+                    opaque.remove(&local.id);
+                    reads.extend(self.elimination_reads(initializer)?);
+                    unfolded.push(local.clone());
+                }
+            }
+        }
+        let hidden = |id: &FVarId| outer.contains(id) && !own.contains(id) && !reads.contains(id);
+        for id in self.elimination_reads(measure)? {
+            if hidden(&id)
+                && let Some(local) = outer.find(&id)
+            {
+                return Err(failure(SourceInferenceError::UnknownConstantAt {
+                    name: local.user_name.clone(),
+                    offset: None,
+                    note: None,
+                }));
+            }
+        }
+        for obligation in obligations {
+            let mut visible = LocalContext::new();
+            for local in obligation.goal.lctx.decls() {
+                self.tick()?;
+                if hidden(&local.id) {
+                    continue;
+                }
+                let mut local = local.clone();
+                if outer.contains(&local.id)
+                    && !own.contains(&local.id)
+                    && !unfolded.iter().any(|unfolded| unfolded.id == local.id)
+                {
+                    local.value = None;
+                }
+                tactics::eliminate::add_local(&mut visible, &local);
+            }
+            obligation.goal.lctx = visible;
+        }
+        Ok(unfolded)
+    }
+
+    /// The locals `root` reads, not counting what its decreasing proofs are offered: each
+    /// one is still a hole applied to every local in its scope.
+    fn reads_outside_transports(
+        &mut self,
+        root: &Expr,
+        obligations: &[Obligation],
+    ) -> Result<HashSet<FVarId>, NatDefinitionElabError> {
+        let transports: HashSet<_> = obligations
+            .iter()
+            .map(|obligation| &obligation.transport)
+            .collect();
+        let mut found = HashSet::new();
+        let mut visited = HashSet::new();
+        let mut pending = vec![root];
+        while let Some(expr) = pending.pop() {
+            if !expr.has_fvar() || !visited.insert(expr.allocation_identity()) {
+                continue;
+            }
+            self.tick()?;
+            match expr.node() {
+                ExprNode::FVar { id } => {
+                    found.insert(id.clone());
+                }
+                ExprNode::App { f, a } => {
+                    let mut head = f;
+                    while let ExprNode::App { f, .. } = head.node() {
+                        head = f;
+                    }
+                    if !matches!(head.node(), ExprNode::MVar { id } if transports.contains(id)) {
+                        pending.extend([f, a]);
+                    }
+                }
+                ExprNode::Lam {
+                    binder_type, body, ..
+                }
+                | ExprNode::ForallE {
+                    binder_type, body, ..
+                } => pending.extend([binder_type, body]),
+                ExprNode::LetE {
+                    type_, value, body, ..
+                } => pending.extend([type_, value, body]),
+                ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => pending.push(expr),
+                _ => {}
+            }
+        }
+        Ok(found)
+    }
+
+    /// Whether `value : type_` is ill-typed once the `let` variables `opaque` lose their values.
+    /// The pending decreasing proofs stand as axioms in this trial, which is discarded.
+    fn needs_let_values(
+        &mut self,
+        opaque: &HashSet<FVarId>,
+        value: &Expr,
+        type_: &Expr,
+        obligations: &[Obligation],
+    ) -> Result<bool, NatDefinitionElabError> {
+        let sorry_ax = Name::from_components(["sorryAx"]);
+        if !self.txn.env.contains(&sorry_ax) {
+            return Ok(false);
+        }
+        let mut trial = self.clone();
+        for obligation in obligations {
+            let assumed = Expr::app(
+                Expr::app(
+                    Expr::const_(sorry_ax.clone(), vec![Level::zero()]),
+                    obligation.goal.target.clone(),
+                ),
+                Expr::const_(Name::from_components(["Bool", "false"]), Vec::new()),
+            );
+            let assumed = trial.close_decreasing_capture(assumed, &obligation.captures, true)?;
+            trial
+                .txn
+                .mvars
+                .assign(
+                    obligation.transport.clone(),
+                    assumed,
+                    AssignmentJustification::UserGiven,
+                )
+                .map_err(|_| failure(SourceInferenceError::Scope))?;
+        }
+        let mut locals = LocalContext::new();
+        for local in trial.txn.lctx.clone().decls() {
+            let mut local = local.clone();
+            if opaque.contains(&local.id) {
+                local.value = None;
+            }
+            tactics::eliminate::add_local(&mut locals, &local);
+        }
+        trial.txn.lctx = locals;
+        let checked = trial.substitution_motive_is_type_correct(value, type_);
+        self.txn.budget.heartbeats_consumed = trial.txn.budget.heartbeats_consumed;
+        Ok(!checked?)
+    }
+
     /// Clean the surviving proof contexts before running the user's single
     /// script. Cache misses remain distinct call sites: the pin's raw targets
     /// also include `_recAppPos`, so equal bare relations do not justify merging
@@ -3260,6 +4582,7 @@ impl Context {
         let mutual = state.mutual.clone();
         let markers = state.markers();
         let proof_inaccessible = state.proof_inaccessible.clone();
+        let enclosing_lets = state.enclosing_lets.clone();
         arguments.reverse();
         for (index, parameter) in &fixed {
             self.tick()?;
@@ -3276,7 +4599,7 @@ impl Context {
         // varying suffix after fixed parameters. All other encodings remove
         // fixed arguments before the complete-call cache sees the expression.
         // Validate those arguments above before a cache hit can discard them.
-        let call = if varying.len() == 1 && varying[0] + 1 == arity {
+        let call = if keeps_fixed_call_arguments(&varying, arity) {
             self.instantiate(value)?
         } else {
             let mut call = Expr::fvar(marker.clone());
@@ -3396,6 +4719,12 @@ impl Context {
         let captures: Vec<_> = locals
             .into_iter()
             .filter(|local| !markers.contains(&local.id))
+            .map(|mut local| {
+                if enclosing_lets.contains(&local.id) {
+                    local.value = None;
+                }
+                local
+            })
             .collect();
         let closed_type = self.close_decreasing_capture(goal.target.clone(), &captures, false)?;
         let reads = self.elimination_reads(&closed_type)?;

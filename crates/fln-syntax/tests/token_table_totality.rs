@@ -332,11 +332,28 @@ fn deep_token_operations_are_stack_safe() {
                     Some(token.as_str())
                 );
 
-                let cloned = table.clone();
+                let mut cloned = table.clone();
                 assert_eq!(cloned, table);
                 let rendered = format!("{cloned:?}");
                 assert!(rendered.starts_with("TokenTable"));
                 assert!(rendered.len() >= token.len());
+
+                // The first write to a shared trie must detach on this same small stack.
+                let extended = format!("{token}→");
+                cloned.insert(&extended);
+                assert_ne!(cloned, table);
+                assert_eq!(
+                    cloned.tokens(),
+                    ["<", token.as_str(), extended.as_str(), branch.as_str(), "→"]
+                );
+                assert_eq!(cloned.max_token_len(), extended.len());
+                assert_eq!(table.max_token_len(), DEEP_TOKEN_BYTES);
+                let input = SourceText::from_utf8(extended.as_bytes()).expect("valid extension");
+                assert_eq!(
+                    cloned.match_prefix(&input, BytePos(0)),
+                    Some(extended.as_str())
+                );
+                assert_eq!(table.match_prefix(&input, BytePos(0)), Some(token.as_str()));
 
                 let edited_at = token.len() + 1;
                 let edited = ByteSpan::new(BytePos(edited_at), BytePos(edited_at + 1))

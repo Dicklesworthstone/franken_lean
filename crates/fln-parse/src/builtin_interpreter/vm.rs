@@ -126,18 +126,18 @@ enum Frame<'i, 's> {
         msg: String,
     },
     WithCache {
-        key: ParserCacheKey,
+        key: HashedParserKey,
         init_raw_sz: usize,
         old_drop: usize,
     },
     WithResetCache {
         old_drop: usize,
-        saved_cache: HashMap<ParserCacheKey, ParserCacheEntry>,
+        saved_cache: ParserCache,
     },
     WithOpenRestore {
         prev_interp: VmInterp<'i>,
         old_drop: usize,
-        saved_cache: HashMap<ParserCacheKey, ParserCacheEntry>,
+        saved_cache: ParserCache,
         saved_ctx: Option<(
             &'s BuiltinInterpreter,
             &'s crate::extensions::FileGrammar,
@@ -190,7 +190,7 @@ enum Frame<'i, 's> {
         saved_pos_ctx: Option<usize>,
     },
     CategoryFinish {
-        key: ParserCacheKey,
+        key: HashedParserKey,
         init_raw_sz: usize,
         old_drop: usize,
         saved_prec: u32,
@@ -361,13 +361,13 @@ fn start_leading_parser<'i, 's>(
     let mut candidates = cat.leading_unindexed.clone();
     candidates.extend(indexed);
     if candidates.is_empty() {
-        let expected = vec![cat.name.to_display_string()];
+        let expected = TokenExpectation::Category(&cat.name);
         let ini_pos = st.pos;
-        interp.token_fn(&expected, st);
+        interp.token_fn(expected, st);
         if st.has_error() {
             return None;
         }
-        st.mk_unexpected_token_errors(&expected, Some(ini_pos));
+        st.mk_unexpected_token_errors(expected, Some(ini_pos));
         return None;
     }
     frames.push(Frame::PrattLeadingFinish { cat_name, ini_sz });
@@ -421,11 +421,7 @@ fn start_category_parser<'i, 's>(
     } else {
         cat.clone()
     };
-    let key = ParserCacheKey {
-        ctx: st.ctx.clone(),
-        parser_name: canonical_cat.clone(),
-        pos: st.pos,
-    };
+    let key = st.parser_cache_key(&canonical_cat);
     if let Some(entry) = st.parser_cache.get(&key).cloned() {
         st.push(entry.stx);
         st.lhs_prec = entry.lhs_prec;
@@ -621,6 +617,27 @@ fn run_vm<'i, 's>(
             }
 
             let interp = cur_interp.get();
+            // These operations can inspect bytes outside ordinary token
+            // reads, change the lexer, or use a name as a parser/option.
+            // A speculative read matters even if the parser backtracks.
+            if matches!(
+                op.as_ref(),
+                ParserOp::RawCh { .. }
+                    | ParserOp::RawIdent
+                    | ParserOp::HexNum
+                    | ParserOp::FieldIdx
+                    | ParserOp::CommentBody
+                    | ParserOp::VersoCommentBody
+                    | ParserOp::SkipUntil(_)
+                    | ParserOp::WithSetOption(_)
+                    | ParserOp::WithSetOptionValue(_)
+                    | ParserOp::WithOpen(_)
+                    | ParserOp::WithOpenDecl(_)
+                    | ParserOp::ParserOfStack { .. }
+                    | ParserOp::InterpolatedStr(_)
+            ) {
+                st.command_reads.disable();
+            }
             match op.as_ref() {
                 ParserOp::Ref(_)
                 | ParserOp::WithoutInfo(_)
@@ -716,7 +733,7 @@ fn run_vm<'i, 's>(
                     let stack_sz = st.stack_size();
                     let start_pos = st.pos;
                     if start_pos >= st.source.len_bytes() {
-                        st.mk_eoi_error(&[]);
+                        st.mk_eoi_error(TokenExpectation::None);
                     } else if st.source.as_bytes().get(start_pos) != Some(&b'"') {
                         st.mk_error("interpolated string");
                     } else {
@@ -886,11 +903,7 @@ fn run_vm<'i, 's>(
                     next_op = Some(Arc::clone(inner));
                 }
                 ParserOp::WithCache(name, inner) => {
-                    let key = ParserCacheKey {
-                        ctx: st.ctx.clone(),
-                        parser_name: name.clone(),
-                        pos: st.pos,
-                    };
+                    let key = st.parser_cache_key(name);
                     if let Some(entry) = st.parser_cache.get(&key).cloned() {
                         st.push(entry.stx);
                         st.lhs_prec = entry.lhs_prec;
@@ -1460,7 +1473,7 @@ fn run_vm<'i, 's>(
                         if st.pos == ini_pos
                             && let Some(err2) = st.error.take()
                         {
-                            st.error = Some(err1.merge(&err2));
+                            st.error = Some(err1.merge(err2));
                         }
                         next_idx
                     }
@@ -1580,7 +1593,7 @@ fn run_vm<'i, 's>(
                     if st.pos == ini_pos
                         && let Some(err2) = st.error.take()
                     {
-                        st.error = Some(err1.merge(&err2));
+                        st.error = Some(err1.merge(err2));
                     }
                 }
                 OrElseCorePhase::RhsAfterAntiquot(p_back, p_pos) => {
@@ -1616,12 +1629,12 @@ fn run_vm<'i, 's>(
                         .pick_non_none(&interp.null_kind)
                         .is_some_and(check_tail_no_ws)
                     {
-                        interp.satisfy_symbol(|s| s == "%", &["'%'".to_owned()], st);
+                        interp.exec_symbol("%", st);
                         if st.has_error() {
                             st.restore(ini_sz, ini_pos);
                             continue;
                         }
-                        interp.satisfy_symbol(|s| s == "$", &["'$'".to_owned()], st);
+                        interp.exec_symbol("$", st);
                         if st.has_error()
                             || !st
                                 .pick_non_none(&interp.null_kind)
@@ -1809,7 +1822,7 @@ fn run_vm<'i, 's>(
                         && st.pos == ini_pos
                         && let Some(err2) = st.error.take()
                     {
-                        st.error = Some(err1.merge(&err2));
+                        st.error = Some(err1.merge(err2));
                     }
                     // Note: `start_leading_parser` already enters `PrattTrailing` via
                     // `PrattLeadingFinish` when it succeeds; if it failed we are done.
@@ -1878,11 +1891,12 @@ fn run_vm<'i, 's>(
                             }
                             Some(old_err) => {
                                 st.shrink(prev.prev_sz);
-                                if let Some(cur_err) = &st.error
-                                    && *cur_err != old_err
-                                {
-                                    st.error = Some(old_err.merge(cur_err));
-                                }
+                                st.error = match st.error.take() {
+                                    Some(cur_err) if cur_err != old_err => {
+                                        Some(old_err.merge(cur_err))
+                                    }
+                                    current => current,
+                                };
                                 prev.prev_prio = prev.cur_prio;
                             }
                         },
@@ -1891,7 +1905,7 @@ fn run_vm<'i, 's>(
                 if !st.depth_exhausted && !st.budget_exhausted && next_idx < candidates.len() {
                     let (def_id, prio) = candidates[next_idx];
                     let prev_score = (st.pos, u8::from(!st.has_error()), prev.prev_prio);
-                    let prev_err = st.error.clone();
+                    let prev_err = st.error.take();
                     let prev_pos = st.pos;
                     let prev_sz = st.stack_size();
                     let prev_lhs = st.lhs_prec;

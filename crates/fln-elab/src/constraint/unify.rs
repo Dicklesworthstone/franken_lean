@@ -45,7 +45,7 @@ use fln_kernel::verdict::{Budget, Verdict};
 use fln_kernel::{Declaration, check};
 use std::collections::{HashMap, HashSet, VecDeque};
 
-pub(crate) use checked_locals::CheckedLocals;
+pub(crate) use checked_locals::{CheckedLocals, SharedCheckedValues as CheckedValuesCache};
 pub(super) use delayed::DelayedConstraint;
 pub(crate) use local_facts::SharedCache as LocalFactsCache;
 pub use pending::{PendingAnswer, PendingSynthesis};
@@ -852,6 +852,7 @@ struct Engine<'a> {
     meter: Meter<'a>,
     reserved: HashSet<FVarId>,
     reserved_trail: Vec<FVarId>,
+    initial_next_local: u64,
     next_local: u64,
     assigned: Vec<MVarId>,
     assigned_levels: Vec<LMVarId>,
@@ -868,6 +869,7 @@ struct Engine<'a> {
     // freed temporary cannot donate its address to an unrelated expression.
     fact_cache: HashMap<usize, (Expr, Facts)>,
     local_facts: local_facts::SharedCache,
+    checked_values: checked_locals::SharedCheckedValues,
     // Per-generation/policy cache for `eta_neutral_type`, pinning keys and
     // contexts so nested class-projection spines (e.g. `Monad.toApplicative`)
     // are not re-walked across `proof_irrelevance`, `record_eta`, `unit_like_eta`,
@@ -916,6 +918,8 @@ struct Engine<'a> {
     defer_congruence_checks: bool,
     k_proof_irrelevance_depth: u8,
     matcher_guard_depth: u8,
+    matcher_unfold: bool,
+    barrier: fln_core::divergence_barrier::BarrierMonitorV1,
 }
 
 pub(super) struct PatternCandidate {
@@ -1019,6 +1023,23 @@ impl Engine<'_> {
             })
     }
 
+    fn is_cacheable_local(&self, id: &FVarId, locals: &LocalContext) -> bool {
+        if self.work.lctx.contains(id) {
+            return true;
+        }
+        if !locals.find(id).is_some_and(|decl| decl.value.is_none()) {
+            return false;
+        }
+        matches!(
+            id.0.leaf_view(),
+            fln_core::name::LeafView::Str(suffix)
+                if suffix
+                    .parse::<u64>()
+                    .is_ok_and(|n| n >= self.initial_next_local)
+                    && id.0.parent() == Name::from_components(["_fln_unify_local"])
+        )
+    }
+
     fn ground_defeq_key(
         &mut self,
         left: &Expr,
@@ -1036,19 +1057,26 @@ impl Engine<'_> {
             return Ok(None);
         }
         if left.has_fvar() || right.has_fvar() {
-            if !self.locals_matches_work_lctx(locals) {
+            if !self.locals_matches_work_lctx(locals) || !checked_locals::locals_are_closed(locals)
+            {
                 return Ok(None);
             }
             // When `locals` has extra binder parameters beyond `self.work.lctx`,
-            // only cache if every FVar referenced by `left`/`right` belongs to
-            // the immutable base context `self.work.lctx` (never rolled-back fresh locals).
+            // cache if every extra local is a non-let parameter and every FVar
+            // referenced by `left`/`right` is either in the immutable base
+            // context `self.work.lctx` or a monotonic engine-fresh binder local
+            // (never reused across trials).
             if locals != &self.work.lctx {
+                let extra = &locals.decls()[self.work.lctx.len()..];
+                if extra.iter().any(|decl| decl.value.is_some()) {
+                    return Ok(None);
+                }
                 if left.has_fvar()
                     && !self
                         .scan(left)?
                         .fvars
                         .iter()
-                        .all(|id| self.work.lctx.contains(id))
+                        .all(|id| self.is_cacheable_local(id, locals))
                 {
                     return Ok(None);
                 }
@@ -1057,7 +1085,7 @@ impl Engine<'_> {
                         .scan(right)?
                         .fvars
                         .iter()
-                        .all(|id| self.work.lctx.contains(id))
+                        .all(|id| self.is_cacheable_local(id, locals))
                 {
                     return Ok(None);
                 }
@@ -1118,21 +1146,28 @@ impl Engine<'_> {
         lazy_outer_delta: bool,
         lazy_projection_delta: bool,
     ) -> Result<Option<GroundWhnfKey>, UnificationError> {
-        if expr.has_expr_mvar() || expr.has_level_mvar() || expr.has_loose_bvars() {
+        if self.matcher_unfold
+            || expr.has_expr_mvar()
+            || expr.has_level_mvar()
+            || expr.has_loose_bvars()
+        {
             return Ok(None);
         }
         if expr.has_fvar() {
             if !self.locals_matches_work_lctx(locals) {
                 return Ok(None);
             }
-            if locals != &self.work.lctx
-                && !self
-                    .scan(expr)?
-                    .fvars
-                    .iter()
-                    .all(|id| self.work.lctx.contains(id))
-            {
-                return Ok(None);
+            if locals != &self.work.lctx {
+                let extra = &locals.decls()[self.work.lctx.len()..];
+                if extra.iter().any(|decl| decl.value.is_some())
+                    || !self
+                        .scan(expr)?
+                        .fvars
+                        .iter()
+                        .all(|id| self.is_cacheable_local(id, locals))
+                {
+                    return Ok(None);
+                }
             }
         }
         Ok(Some(GroundWhnfKey {
@@ -1223,11 +1258,9 @@ impl Engine<'_> {
             && !right.has_expr_mvar()
             && !left.has_level_mvar()
             && !right.has_level_mvar()
-            && locals.decls().iter().all(|d| {
-                d.value
-                    .as_ref()
-                    .is_none_or(|v| !v.has_expr_mvar() && !v.has_level_mvar())
-            })
+            // Two syntactically ground proof variables can still expose
+            // an index or sort equation through their declared types.
+            && checked_locals::locals_are_closed(locals)
     }
 
     fn instantiate(&mut self, expr: &Expr) -> Result<Expr, UnificationError> {
@@ -1614,7 +1647,9 @@ impl Engine<'_> {
             &candidate.declaration.lctx,
             candidate.declaration.depth,
         )?;
-        if candidate.declaration.instance_typed && !self.instance_assignment_allowed(&candidate)? {
+        if candidate.declaration.instance_typed
+            && !self.instance_assignment_allowed(&candidate, pending)?
+        {
             // Infer a dictionary of the requested type, then replay the
             // original equation at its argument's transparency. A different
             // dictionary must still fail the enclosing trial or batch.
@@ -2755,6 +2790,11 @@ impl Engine<'_> {
             };
             (left, right)
         } else {
+            if self.refuses_higher_order_out_proof(left, right, locals)? {
+                return Err(UnificationError::Deferred(
+                    UnificationDeferred::UnsupportedEquation,
+                ));
+            }
             (
                 self.whnf_for_comparison(left, locals)?,
                 self.whnf_for_comparison(right, locals)?,
@@ -3153,9 +3193,94 @@ impl Engine<'_> {
                 }
                 pending.push_front((x.clone(), y.clone(), locals.clone()));
             }
+            // Upstream `Init/Hints.lean`: `unif_hint (p : Prop) where ⊢ Not p =?= p → False`
+            // ensures `Not p` unifies with an arrow even at `Abbreviations` (`.reducible`)
+            // transparency (e.g., `forall_eq'` matching `∀ a, ¬(b = a)`).
+            (ExprNode::ForallE { .. }, _) if self.unfold_canonical_not(&right).is_some() => {
+                let unfolded = self.unfold_canonical_not(&right).expect("checked");
+                pending.push_front((left, unfolded, locals.clone()));
+            }
+            (_, ExprNode::ForallE { .. }) if self.unfold_canonical_not(&left).is_some() => {
+                let unfolded = self.unfold_canonical_not(&left).expect("checked");
+                pending.push_front((unfolded, right, locals.clone()));
+            }
             _ => return Err(UnificationError::Deferred(reason)),
         }
         Ok(())
+    }
+
+    /// Unfold canonical `Init.Prelude.Not p` (`def Not (a : Prop) : Prop := a → False`)
+    /// to `p → False` when matched against a `ForallE`, implementing upstream
+    /// `Init/Hints.lean`'s `unif_hint (p : Prop) where ⊢ Not p =?= p → False` even at
+    /// `Abbreviations` (`.reducible`) transparency.
+    fn unfold_canonical_not(&self, expr: &Expr) -> Option<Expr> {
+        if self.budget.transparency == UnificationTransparency::None {
+            return None;
+        }
+        let mut cur = expr;
+        while let ExprNode::MData { expr: inner, .. } = cur.node() {
+            cur = inner;
+        }
+        let ExprNode::App { f, a } = cur.node() else {
+            return None;
+        };
+        let mut head = f;
+        while let ExprNode::MData { expr: inner, .. } = head.node() {
+            head = inner;
+        }
+        let ExprNode::Const { name, levels } = head.node() else {
+            return None;
+        };
+        if !levels.is_empty() || *name != Name::from_components(["Not"]) {
+            return None;
+        }
+        let ConstantInfo::Defn(def) = self.work.env.find(name)? else {
+            return None;
+        };
+        if def.safety != DefinitionSafety::Safe || !def.base.level_params.is_empty() {
+            return None;
+        }
+        let mut val = &def.value;
+        while let ExprNode::MData { expr: inner, .. } = val.node() {
+            val = inner;
+        }
+        let ExprNode::Lam {
+            binder_type, body, ..
+        } = val.node()
+        else {
+            return None;
+        };
+        if !matches!(binder_type.node(), ExprNode::Sort { level } if level.is_zero()) {
+            return None;
+        }
+        let mut inner = body;
+        while let ExprNode::MData { expr: next, .. } = inner.node() {
+            inner = next;
+        }
+        let ExprNode::ForallE {
+            binder_type: dom,
+            body: cod,
+            ..
+        } = inner.node()
+        else {
+            return None;
+        };
+        if !matches!(dom.node(), ExprNode::BVar { idx: 0 }) {
+            return None;
+        }
+        let false_name = Name::from_components(["False"]);
+        if !matches!(
+            cod.node(),
+            ExprNode::Const { name, levels } if *name == false_name && levels.is_empty()
+        ) {
+            return None;
+        }
+        Some(Expr::forall_e(
+            Name::anonymous(),
+            a.clone(),
+            Expr::const_(false_name, Vec::new()),
+            fln_core::expr::BinderInfo::Default,
+        ))
     }
 
     /// When two non-proof applications share the same non-unfoldable rigid head
@@ -3672,14 +3797,14 @@ impl Engine<'_> {
         for typing in typings {
             self.meter.node()?;
             let target = ValidationTarget::Constraint(typing.id);
-            let (prepared, _, _) = self.prepare_value_check(
+            let prepared_check = self.prepare_value_check(
                 &target,
                 &typing.expr,
                 &typing.expected_type,
                 &typing.locals,
                 typing.depth,
             )?;
-            self.check_prepared_value(&target, prepared)?;
+            self.check_prepared_value(&target, prepared_check.value)?;
         }
         Ok(())
     }
@@ -3908,6 +4033,7 @@ impl ElabTxn {
             },
             reserved: HashSet::new(),
             reserved_trail: Vec::new(),
+            initial_next_local: self.mvars.unify_locals(),
             next_local: self.mvars.unify_locals(),
             assigned: Vec::new(),
             assigned_levels: Vec::new(),
@@ -3918,6 +4044,7 @@ impl ElabTxn {
             checked_trail: Vec::new(),
             fact_cache: HashMap::new(),
             local_facts: self.local_facts_cache.clone(),
+            checked_values: self.checked_values_cache.clone(),
             eta_type_cache_policy: None,
             eta_type_cache: HashMap::new(),
             ground_refused: HashSet::new(),
@@ -3939,6 +4066,50 @@ impl ElabTxn {
             defer_congruence_checks: false,
             k_proof_irrelevance_depth: 0,
             matcher_guard_depth: 0,
+            matcher_unfold: false,
+            barrier: fln_core::divergence_barrier::BarrierMonitorV1::for_mode(
+                fln_core::mode::Mode::Faithful,
+            ),
+        }
+    }
+
+    /// Run `whnf_with` under an explicit [`fln_core::divergence_barrier::BarrierConfig`].
+    ///
+    /// In [`fln_core::mode::Mode::Faithful`], the barrier is strictly observational (guaranteed
+    /// `G0-6` bit-identical with barrier ON vs OFF). In `Sound`/`Frontier`, a non-decreasing
+    /// unfold cycle returns `Ok(Err(DivergenceWitness))` early instead of waiting for
+    /// `maxHeartbeats`.
+    pub fn whnf_with_barrier(
+        &mut self,
+        expr: &Expr,
+        locals: &LocalContext,
+        budget: UnificationBudget,
+        barrier_config: fln_core::divergence_barrier::BarrierConfig,
+    ) -> Result<Result<Expr, fln_core::divergence_barrier::DivergenceWitness>, UnificationError>
+    {
+        let mut engine = self.engine(budget, &|| false, None);
+        engine.barrier = fln_core::divergence_barrier::BarrierMonitorV1::new(barrier_config);
+        let result = engine.whnf(expr, locals);
+        self.budget.heartbeats_consumed = self
+            .budget
+            .heartbeats_consumed
+            .checked_add(engine.meter.steps)
+            .ok_or(UnificationError::HeartbeatLimit)?;
+        match result {
+            Ok(reduced) => Ok(Ok(reduced)),
+            Err(UnificationError::StepLimit { .. })
+                if barrier_config.mode != fln_core::mode::Mode::Faithful
+                    && barrier_config.enabled =>
+            {
+                if let Some(witness) = engine.barrier.observed_witness() {
+                    Ok(Err(witness))
+                } else {
+                    Err(UnificationError::StepLimit {
+                        limit: budget.max_steps,
+                    })
+                }
+            }
+            Err(err) => Err(err),
         }
     }
 
@@ -4072,6 +4243,12 @@ impl ElabTxn {
             .ok_or(UnificationError::HeartbeatLimit)?;
         // A completely checked immutable model is reusable even when the
         // equation itself fails. No assignments or spent work are restored.
+        if !matches!(result, Err(UnificationError::Cancelled)) {
+            if cancelled() {
+                return Err(UnificationError::Cancelled);
+            }
+            self.adopt_checked_locals(&engine.work);
+        }
         self.nat_sub_model_cache = engine.work.nat_sub_model_cache;
         result?;
         if cancelled() {
