@@ -829,6 +829,41 @@ fn mpz_view_is_zero_copy_normalized_and_excludes_negative_zero() {
 }
 
 #[test]
+fn structural_mpz_naturals_obey_the_scalar_abi_without_changing_the_input() {
+    use crate::handle::{AbiNatBinOp, AbiNatCmp};
+    let _g = lock();
+    for value in [0, 1, 17, tagged::MAX_SMALL_NAT] {
+        let heap = Obj::mk_mpz(&[value as u64, 0], false);
+        let scalar = Obj::mk_nat(value);
+        let zero = Obj::mk_mpz(&[], false);
+        assert!(heap.abi_nat_cmp(AbiNatCmp::Eq, &scalar));
+        assert!(scalar.abi_nat_cmp(AbiNatCmp::Le, &heap));
+        assert!(!scalar.abi_nat_cmp(AbiNatCmp::Lt, &heap));
+        for (left, right) in [(&heap, &zero), (&zero, &scalar), (&scalar, &zero)] {
+            let sum = left.abi_nat_binop(AbiNatBinOp::Add, right);
+            assert!(sum.is_scalar());
+            assert_eq!(sum.unbox(), value);
+        }
+        assert_eq!(heap.abi_nat_binop(AbiNatBinOp::Mul, &zero).unbox(), 0);
+        assert_eq!(heap.abi_nat_binop(AbiNatBinOp::Mod, &zero).unbox(), value);
+        assert_eq!(
+            heap.abi_nat_log2().unbox(),
+            value.checked_ilog2().unwrap_or(0) as usize
+        );
+        assert!(heap.try_mpz_view().is_some());
+    }
+    let max = Obj::mk_mpz(&[tagged::MAX_SMALL_NAT as u64], false);
+    let one = Obj::mk_mpz(&[1], false);
+    let large = max.abi_nat_binop(AbiNatBinOp::Add, &one);
+    assert_eq!(large.mpz_view().2, &[tagged::MAX_SMALL_NAT as u64 + 1]);
+    assert!(max.abi_nat_cmp(AbiNatCmp::Lt, &large));
+    assert_eq!(
+        large.abi_nat_binop(AbiNatBinOp::Sub, &one).unbox(),
+        tagged::MAX_SMALL_NAT
+    );
+}
+
+#[test]
 fn try_mpz_view_refuses_hostile_headers() {
     let _g = lock();
     let well = Obj::mk_mpz(&[7], false);
@@ -6746,6 +6781,137 @@ fn mark_mt_external_foreach_traverses_child_and_balances_rc() {
         events
             .iter()
             .all(|e| e.kind != EventKind::DoubleRelease && e.kind != EventKind::ForeignPointer)
+    );
+    crate::membrane::drain_small_bins_for_test();
+}
+
+#[test]
+fn fbip_ctor_inline_reset_and_reuse_preserve_ownership_shadows_and_heartbeats() {
+    let _guard = lock();
+    crate::membrane::drain_small_bins_for_test();
+    shadow::enable();
+    crate::membrane::set_heartbeats(0);
+
+    // 1. Exclusive reset + reuse keeps exact allocation address, releases prior
+    //    children immediately on reset, updates tag/fields, and charges G0-6
+    //    heartbeat parity.
+    let head = Obj::mk_string("head-alpha");
+    let tail = Obj::mk_string("tail-beta");
+    let mut init_children = [Some(head.clone_ref()), Some(tail.clone_ref())];
+    let cell = Obj::mk_ctor_inline(1, &mut init_children, &[]);
+    assert!(init_children.iter().all(Option::is_none));
+    assert_eq!(head.header().rc, 2);
+    assert_eq!(tail.header().rc, 2);
+    assert_eq!(
+        cell.ctor_checked_field(1, 2, 0).unwrap().string_view().3,
+        b"head-alpha\0"
+    );
+    assert_eq!(
+        cell.ctor_checked_field(1, 2, 1).unwrap().string_view().3,
+        b"tail-beta\0"
+    );
+    assert!(cell.ctor_checked_field(0, 2, 0).is_none());
+    assert!(cell.ctor_checked_field(1, 3, 0).is_none());
+    assert!(cell.ctor_checked_field(1, 2, 2).is_none());
+
+    let orig_token = cell.identity_token();
+    let shell = cell
+        .try_reset_ctor(2, 0)
+        .expect("exclusive matching cell resets");
+    assert_eq!(shell.identity_token(), orig_token);
+    assert_eq!(
+        head.header().rc,
+        1,
+        "reset must drop prior child 0 immediately"
+    );
+    assert_eq!(
+        tail.header().rc,
+        1,
+        "reset must drop prior child 1 immediately"
+    );
+
+    let new_head = Obj::mk_nat(42);
+    let new_tail = Obj::mk_string("tail-gamma");
+    let mut reuse_children = [Some(new_head), Some(new_tail.clone_ref())];
+    let hb_before_reuse = crate::membrane::get_num_heartbeats();
+    let (reused, did_reuse) =
+        Obj::reuse_or_mk_ctor_inline(Some(shell), 2, &mut reuse_children, &[]);
+    assert!(did_reuse, "exclusive reset shell must be reused in place");
+    assert_eq!(
+        reused.identity_token(),
+        orig_token,
+        "in-place reuse preserves address"
+    );
+    assert_eq!(reused.header().tag, 2);
+    assert_eq!(reused.ctor_checked_field(2, 2, 0).unwrap().unbox(), 42);
+    assert_eq!(
+        reused.ctor_checked_field(2, 2, 1).unwrap().string_view().3,
+        b"tail-gamma\0"
+    );
+    assert_eq!(new_tail.header().rc, 2);
+    assert_eq!(
+        crate::membrane::get_num_heartbeats(),
+        hb_before_reuse + 1,
+        "reuse must preserve G0-6 heartbeat accounting"
+    );
+    drop(reused);
+    assert_eq!(new_tail.header().rc, 1);
+
+    // 2. Shared cell (rc == 2) MUST NOT reset; alias remains untouched and
+    //    reuse falls back to fresh allocation.
+    let shared_a = Obj::mk_ctor(1, vec![Obj::mk_nat(7), Obj::mk_nat(8)], &[]);
+    let shared_b = shared_a.clone_ref();
+    assert_eq!(shared_a.header().rc, 2);
+    let none_shell = shared_a.try_reset_ctor(2, 0);
+    assert!(none_shell.is_none(), "shared rc==2 cell must refuse reset");
+    assert_eq!(shared_b.header().rc, 1);
+    assert_eq!(shared_b.ctor_checked_field(1, 2, 0).unwrap().unbox(), 7);
+    assert_eq!(shared_b.ctor_checked_field(1, 2, 1).unwrap().unbox(), 8);
+    let mut fresh_children = [Some(Obj::mk_nat(9)), Some(Obj::mk_nat(10))];
+    let (fresh, did_reuse_shared) =
+        Obj::reuse_or_mk_ctor_inline(none_shell, 1, &mut fresh_children, &[]);
+    assert!(!did_reuse_shared);
+    assert_ne!(fresh.identity_token(), shared_b.identity_token());
+    drop(fresh);
+    drop(shared_b);
+
+    // 3. Unused reset shell dropped without reuse must free cleanly (zero leaks).
+    let abandoned = Obj::mk_ctor(1, vec![head.clone_ref(), tail.clone_ref()], &[]);
+    let abandoned_shell = abandoned
+        .try_reset_ctor(2, 0)
+        .expect("exclusive cell resets");
+    assert_eq!(head.header().rc, 1);
+    assert_eq!(tail.header().rc, 1);
+    drop(abandoned_shell);
+
+    // 4. Geometry mismatch refuses reset and falls back cleanly.
+    let wrong_shape = Obj::mk_ctor(1, vec![Obj::mk_nat(1)], &[]);
+    assert!(wrong_shape.try_reset_ctor(2, 0).is_none());
+
+    // 5. Scalar payload with trailing alignment padding zeroes the pad word on reuse.
+    let padded = Obj::mk_ctor(0, vec![Obj::mk_nat(1)], &[0xAA, 0xBB, 0xCC]);
+    let pad_shell = padded.try_reset_ctor(1, 3).expect("padded ctor resets");
+    let mut pad_children = [Some(Obj::mk_nat(2))];
+    let (pad_reused, did_pad_reuse) =
+        Obj::reuse_or_mk_ctor_inline(Some(pad_shell), 3, &mut pad_children, &[0x11, 0x22, 0x33]);
+    assert!(did_pad_reuse);
+    assert_eq!(pad_reused.ctor_scalar_u64(8), 0x0000_0000_0033_2211);
+    drop(pad_reused);
+
+    drop(new_tail);
+    drop(head);
+    drop(tail);
+
+    let (events, live) = shadow::disable_and_drain();
+    assert_eq!(
+        live, 0,
+        "all FBIP reset/reuse allocations must balance to zero live"
+    );
+    assert!(
+        events
+            .iter()
+            .all(|e| e.kind != EventKind::DoubleRelease && e.kind != EventKind::ForeignPointer),
+        "no ownership shadow faults may occur during FBIP reset/reuse"
     );
     crate::membrane::drain_small_bins_for_test();
 }

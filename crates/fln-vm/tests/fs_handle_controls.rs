@@ -6,12 +6,11 @@ use fln_comp::flbc::{
     Instruction as I, Program, Register, ResultOwnership as R, ValidatedProgram,
 };
 use fln_core::outcome::{InconclusiveCause, Outcome};
+use fln_core::scratch::ScratchRoot;
 use fln_rt::obj::{FileIoError, Obj};
 use fln_vm::interpreter::{ExecutionLimits, VmExit, VmRefusal, execute};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::Path;
 
-static SERIAL: AtomicUsize = AtomicUsize::new(0);
 const REWIND: &str = "extern:IO.FS.Handle.rewind";
 const TRUNCATE: &str = "extern:IO.FS.Handle.truncate";
 const LOCK: &str = "extern:IO.FS.Handle.lock";
@@ -19,12 +18,8 @@ const TRY_LOCK: &str = "extern:IO.FS.Handle.tryLock";
 const UNLOCK: &str = "extern:IO.FS.Handle.unlock";
 const CONTROLS: [&str; 5] = [REWIND, TRUNCATE, LOCK, TRY_LOCK, UNLOCK];
 
-fn path(label: &str) -> PathBuf {
-    std::env::temp_dir().join(format!(
-        "fln-vm-handle-{}-{}-{label}",
-        std::process::id(),
-        SERIAL.fetch_add(1, Ordering::Relaxed)
-    ))
+fn directory() -> ScratchRoot {
+    ScratchRoot::suite("vm-handle").unwrap()
 }
 
 fn r(index: u16) -> Register {
@@ -114,7 +109,8 @@ fn payload(program: &ValidatedProgram) -> Obj {
 
 #[test]
 fn handle_control_rows_replay_cursor_and_lock_effects() {
-    let file = path("live");
+    let root = directory();
+    let file = root.join("live");
     std::fs::write(&file, "preserved").unwrap();
     for row in [REWIND, LOCK, UNLOCK] {
         assert_eq!(payload(&replay(program(row, Some(&file), 1))).unbox(), 0);
@@ -140,7 +136,8 @@ fn handle_control_rows_replay_cursor_and_lock_effects() {
 
 #[test]
 fn handle_controls_refuse_invalid_handles_booleans_and_ownership_before_effects() {
-    let file = path("refusals");
+    let root = directory();
+    let file = root.join("refusals");
     std::fs::write(&file, "preserved").unwrap();
     for row in CONTROLS {
         assert!(matches!(
@@ -204,7 +201,8 @@ fn handle_controls_refuse_invalid_handles_booleans_and_ownership_before_effects(
 
 #[test]
 fn handle_controls_stop_before_effects_and_recover_on_fresh_execution() {
-    let file = path("limits");
+    let root = directory();
+    let file = root.join("limits");
     std::fs::write(&file, "preserved").unwrap();
     for row in CONTROLS {
         let program = replay(program(row, Some(&file), 1));

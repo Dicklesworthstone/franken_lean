@@ -16,6 +16,7 @@ pub mod dispatch;
 pub mod extern_row;
 pub mod extern_table_generated;
 pub mod interpreter;
+pub mod jit_hook;
 pub mod load;
 pub mod macro_native;
 pub mod parity;

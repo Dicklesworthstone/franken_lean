@@ -144,19 +144,12 @@ mod tests {
     use super::*;
     use crate::shadow::{self, EventKind};
     use crate::tests::lock;
+    use fln_core::scratch::ScratchRoot;
     use std::os::unix::fs::{MetadataExt, symlink};
-    use std::path::PathBuf;
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, UNIX_EPOCH};
 
-    fn directory() -> PathBuf {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("fln-metadata-{}-{nonce}-λ", std::process::id()));
-        std::fs::create_dir(&path).unwrap();
-        path
+    fn directory() -> ScratchRoot {
+        ScratchRoot::suite("metadata-λ").unwrap()
     }
 
     fn number(value: &Obj) -> u64 {

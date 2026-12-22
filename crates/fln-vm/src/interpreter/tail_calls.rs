@@ -53,6 +53,93 @@ pub(super) fn replace_frame(
     Ok(())
 }
 
+/// Zero-allocation variant of [`replace_frame`] taking an already-resolved
+/// `callee` and stack-buffered incoming arguments (`&mut [Option<Obj>]`) so
+/// tight tail-recursive loops avoid both `Vec<Obj>` allocation and redundant
+/// `program.function(function)` lookups.
+pub(super) fn replace_frame_inline_with_callee(
+    program: &ValidatedProgram,
+    stack: &mut [Frame],
+    callee: &fln_comp::flbc::Function,
+    function: FunctionId,
+    args: &mut [Option<Obj>],
+) -> Result<(), Stop> {
+    let frame = current_frame_mut(stack)?;
+    let same_function = frame.function == function;
+    if !same_function {
+        let caller = program.function(frame.function).ok_or_else(|| {
+            Stop::InternalFault(InternalFault::new(
+                "FLBC-TAIL-CALLER",
+                "checked tail caller disappeared",
+            ))
+        })?;
+        if caller.result_ownership != callee.result_ownership {
+            return Err(Stop::InternalFault(InternalFault::new(
+                "FLBC-TAIL-CONTRACT",
+                "checked tail call changed arity or the caller's result contract",
+            )));
+        }
+    }
+    if args.len() != usize::from(callee.arity) {
+        return Err(Stop::InternalFault(InternalFault::new(
+            "FLBC-TAIL-CONTRACT",
+            "checked tail call changed arity or the caller's result contract",
+        )));
+    }
+    let register_count = usize::from(callee.register_count);
+    if same_function && frame.registers.len() == register_count {
+        // Every incoming handle is already owned in `args`, so overwriting
+        // parameter slots and clearing trailing locals drops every stale
+        // handle without reallocating the register file.
+        for (slot, incoming) in frame.registers.iter_mut().zip(args.iter_mut()) {
+            *slot = incoming.take();
+        }
+        for slot in &mut frame.registers[args.len()..] {
+            if slot.is_some() {
+                *slot = None;
+            }
+        }
+    } else {
+        for slot in &mut frame.registers {
+            if slot.is_some() {
+                *slot = None;
+            }
+        }
+        if register_count > frame.registers.len() {
+            frame
+                .registers
+                .reserve_exact(register_count - frame.registers.len());
+        }
+        frame.registers.resize_with(register_count, || None);
+        for (slot, incoming) in frame.registers.iter_mut().zip(args.iter_mut()) {
+            *slot = incoming.take();
+        }
+        frame.function = function;
+    }
+    frame.pc = 0;
+    frame.pending_tail_return = None;
+    Ok(())
+}
+
+/// Zero-allocation variant of [`replace_frame`] taking stack-buffered incoming
+/// arguments (`&mut [Option<Obj>]`) so tight tail-recursive loops never
+/// allocate or free a temporary `Vec<Obj>` per iteration.
+#[allow(dead_code)]
+pub(super) fn replace_frame_inline(
+    program: &ValidatedProgram,
+    stack: &mut [Frame],
+    function: FunctionId,
+    args: &mut [Option<Obj>],
+) -> Result<(), Stop> {
+    let callee = program.function(function).ok_or_else(|| {
+        Stop::InternalFault(InternalFault::new(
+            "FLBC-TAIL-TARGET",
+            "checked tail target disappeared",
+        ))
+    })?;
+    replace_frame_inline_with_callee(program, stack, callee, function, args)
+}
+
 pub(super) fn prepare_return(frame: &mut Frame, destination: Register) {
     for slot in &mut frame.registers {
         *slot = None;

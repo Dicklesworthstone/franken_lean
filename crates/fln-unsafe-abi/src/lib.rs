@@ -119,3 +119,5 @@ pub fn trace_message(message: &[u8]) {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod v436_export_tests;

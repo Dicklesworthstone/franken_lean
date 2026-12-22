@@ -448,7 +448,7 @@ fn separated_syntax_preserves_elements_separators_metadata_and_shared_inputs() {
                 check_layout(&built, layout::SYNTAX_NODE).unwrap();
                 assert_eq!(child(&built, 0).unwrap().unbox(), layout::SOURCE_NONE_TAG);
                 assert_eq!(
-                    name(&child(&built, 1).unwrap()).ok().expect("syntax kind"),
+                    name(&child(&built, 1).unwrap()).expect("syntax kind"),
                     Name::from_components(["null"])
                 );
                 child(&built, 2).unwrap()

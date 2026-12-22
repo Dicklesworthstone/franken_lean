@@ -9,24 +9,23 @@
 //! and calls a known function directly. These rewrites do the same to FIR:
 //!
 //! - a saturated `Apply` of a closure built in the same function, directly or
-//!   through partial applications, becomes a direct `Call`;
+//!   through partial applications or projections from known constructors,
+//!   becomes a direct `Call`;
 //! - a call to a small function that is not recursive is replaced by the
 //!   callee's body: in tail position for any callee shape, elsewhere when the
 //!   callee is one block;
 //! - a returned call followed only by unread work that runs no code moves
 //!   after that work, so it becomes a tail call;
-//! - a binding that only allocates and whose value nobody reads is dropped.
+//! - a binding that only allocates and whose value nobody reads is dropped;
+//! - repeated pure recursive calls on the same projected child share a result.
 //!
-//! Nothing here merges or drops a computation: every call, intrinsic and
-//! projection the program as written performs still runs, once per time it
-//! was written to run. Sharing repeated pure work, as the pin's LCNF `cse`
-//! does, or dropping unread pure work, as its `elimDead` does, would change
-//! the engine's evaluation counts, which its tests pin.
+//! Like the pin's LCNF `cse`, the last rewrite avoids duplicating recursion
+//! after specialization. It is confined to closed, effect-free cycles. Other
+//! evaluation counts, including repeated calls to diagnostic code, matter.
 //!
-//! Every operation that can run user code, fail, or touch the world survives
-//! in its original order, so a program answers, refuses and prints exactly as
-//! written; it executes fewer instructions and needs fewer frames, so it can
-//! finish under a step or frame ceiling the unoptimized program exceeds.
+//! A first call and every checked projection stay in their original order.
+//! With fewer instructions and frames a program can finish under a step or
+//! frame ceiling the unoptimized program exceeds.
 //! Merging two values into one is sound only where no operation consumes a
 //! value, so a function is rewritten only when every operand it passes is
 //! borrowed or scalar, and a callee is absorbed only under the same rule.
@@ -66,7 +65,7 @@ pub fn optimize(
     let mut work = program.program.clone();
     // Absorbing copies a body, so it never adds a call-graph edge the original
     // lacked; the cycles found here are all the cycles there will be.
-    let recursive = recursive_functions(&work);
+    let recursive = recursive_components(&work);
     for index in 0..work.functions.len() {
         if !function_is_plain(&work, &work.functions[index]) {
             continue;
@@ -84,6 +83,7 @@ pub fn optimize(
         renumber(&mut function);
         work.functions[index] = function;
     }
+    share_recursive_results(&mut work, &recursive);
     let simplified = validate(work, limits)?;
     Ok(infer_array_ownership(&simplified, limits).unwrap_or(simplified))
 }
@@ -338,7 +338,7 @@ fn binding_count(function: &Function) -> usize {
 }
 
 /// A closure value whose target and leading arguments are known statically:
-/// a `Closure` binding, or a partial application of one.
+/// a `Closure` binding, a projection carrying one, or a partial application.
 #[derive(Clone)]
 struct KnownCallable {
     target: FunctionId,
@@ -347,11 +347,24 @@ struct KnownCallable {
 
 fn known_callables(program: &Program, function: &Function) -> BTreeMap<ValueId, KnownCallable> {
     let mut known = BTreeMap::new();
+    let bindings = || function.blocks.iter().flat_map(|block| &block.bindings);
+    if !bindings().any(|binding| matches!(binding.operation, Operation::Closure { .. })) {
+        return known;
+    }
+    let constructors: BTreeMap<_, _> = bindings()
+        .filter_map(|binding| match &binding.operation {
+            Operation::Ctor {
+                constructor,
+                fields,
+            } => Some((binding.id, (*constructor, fields))),
+            _ => None,
+        })
+        .collect();
     // Bindings may sit in table order after their uses' blocks, so iterate
     // until the map stops growing; each pass adds at least one entry or ends.
     loop {
         let before = known.len();
-        for binding in function.blocks.iter().flat_map(|block| &block.bindings) {
+        for binding in bindings() {
             if known.contains_key(&binding.id) {
                 continue;
             }
@@ -364,6 +377,20 @@ fn known_callables(program: &Program, function: &Function) -> BTreeMap<ValueId, 
                     target: *target,
                     prefix: captures.clone(),
                 }),
+                // A typeclass method is often projected from a dictionary
+                // just built by an inlined instance. Only follow the exact
+                // constructor and slot. The checked projection itself stays.
+                Operation::Project { projection, value }
+                    if matches!(binding.ty, ValueType::Closure(_)) =>
+                {
+                    constructors.get(value).and_then(|(constructor, fields)| {
+                        let slot = program.projections.get(projection.index()?)?;
+                        if slot.constructor != *constructor {
+                            return None;
+                        }
+                        known.get(fields.get(usize::from(slot.field))?).cloned()
+                    })
+                }
                 Operation::Apply { closure, args, .. } => {
                     known.get(closure).and_then(|inner: &KnownCallable| {
                         let arity = function_at(program, inner.target)?.parameters.len();
@@ -453,7 +480,7 @@ fn instantiate(callee: &Function, args: &[ValueId], next_value: &mut u32) -> Vec
 
 /// Functions on a cycle of direct calls and closure constructions. Absorbing
 /// one would unroll its recursion into the caller; it is called instead.
-fn recursive_functions(program: &Program) -> BTreeSet<FunctionId> {
+fn recursive_components(program: &Program) -> BTreeMap<FunctionId, usize> {
     let edges: Vec<Vec<usize>> = program
         .functions
         .iter()
@@ -483,7 +510,7 @@ fn recursive_functions(program: &Program) -> BTreeSet<FunctionId> {
     let mut on_stack = vec![false; count];
     let mut stack = Vec::new();
     let mut next_index = 0usize;
-    let mut recursive = BTreeSet::new();
+    let mut recursive = BTreeMap::new();
     for root in 0..count {
         if index_of[root] != usize::MAX {
             continue;
@@ -526,7 +553,7 @@ fn recursive_functions(program: &Program) -> BTreeSet<FunctionId> {
                 if cyclic {
                     for member in component {
                         if let Ok(raw) = u32::try_from(member) {
-                            recursive.insert(FunctionId::new(raw));
+                            recursive.insert(FunctionId::new(raw), node);
                         }
                     }
                 }
@@ -538,11 +565,11 @@ fn recursive_functions(program: &Program) -> BTreeSet<FunctionId> {
 
 fn absorbable(
     program: &Program,
-    recursive: &BTreeSet<FunctionId>,
+    recursive: &BTreeMap<FunctionId, usize>,
     caller: &Function,
     target: FunctionId,
 ) -> Option<Function> {
-    if target == caller.id || recursive.contains(&target) {
+    if target == caller.id || recursive.contains_key(&target) {
         return None;
     }
     let callee = function_at(program, target)?;
@@ -576,7 +603,7 @@ fn targets_entry(blocks: &[Block]) -> bool {
 /// callee, any other call by a single-block callee ending in `Return`.
 fn inline_calls(
     program: &Program,
-    recursive: &BTreeSet<FunctionId>,
+    recursive: &BTreeMap<FunctionId, usize>,
     function: &mut Function,
 ) -> bool {
     let mut changed = false;
@@ -708,6 +735,73 @@ fn movable(program: &Program, operation: &Operation) -> bool {
                     && MOVABLE_INTRINSICS.contains(&declaration.row.as_str())
             }),
         _ => false,
+    }
+}
+
+/// Specialization can turn two reads of an induction hypothesis into two
+/// recursive calls on separately projected copies of the same child. Check
+/// the entire cycle after inlining, including the match alternatives. A call
+/// outside it, a checkpoint, an unknown intrinsic or an indirect call anywhere
+/// in the cycle disqualifies all its members. A successful first call therefore
+/// determines the result of the second, even if a different input could panic.
+fn share_recursive_results(program: &mut Program, recursive: &BTreeMap<FunctionId, usize>) {
+    let mut excluded = BTreeSet::new();
+    for function in &program.functions {
+        let Some(&component) = recursive.get(&function.id) else {
+            continue;
+        };
+        if !function_is_plain(program, function)
+            || !function
+                .blocks
+                .iter()
+                .flat_map(|block| &block.bindings)
+                .all(|binding| match &binding.operation {
+                    Operation::Call { function, .. } => recursive.get(function) == Some(&component),
+                    Operation::Project { .. } => true,
+                    operation => movable(program, operation),
+                })
+        {
+            excluded.insert(component);
+        }
+    }
+    for function in &mut program.functions {
+        if recursive
+            .get(&function.id)
+            .is_none_or(|id| excluded.contains(id))
+        {
+            continue;
+        }
+        for block in &mut function.blocks {
+            // Only compare values defined earlier in this block. Keep both
+            // checked reads and use an alias so ownership lowering sees both
+            // uses, including heap-allocated natural results.
+            let mut fields = BTreeMap::new();
+            let mut children = BTreeMap::new();
+            let mut results = BTreeMap::new();
+            for binding in &mut block.bindings {
+                match &binding.operation {
+                    Operation::Project { projection, value } => {
+                        let first = *fields.entry((*projection, *value)).or_insert(binding.id);
+                        children.insert(binding.id, first);
+                    }
+                    Operation::Call { function, args }
+                        if matches!(binding.ty, ValueType::Nat | ValueType::Bool)
+                            && args.iter().any(|arg| children.contains_key(arg)) =>
+                    {
+                        let inputs: Vec<_> = args
+                            .iter()
+                            .map(|arg| children.get(arg).unwrap_or(arg))
+                            .copied()
+                            .collect();
+                        let first = *results.entry((*function, inputs)).or_insert(binding.id);
+                        if first != binding.id {
+                            binding.operation = Operation::Alias(first);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 }
 
@@ -993,6 +1087,109 @@ mod tests {
             ValidationLimits::default(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn sharing_requires_the_same_projection_and_arguments_and_a_pure_cycle() {
+        use crate::fir::{ConstructorDecl, ConstructorId, ProjectionDecl, ProjectionId};
+        use ValueType::{Constructor, Nat};
+
+        // A matcher forwards its scrutinee and two accumulators to a branch.
+        // Only the branch has duplicate calls. A checkpoint in the matcher
+        // must still prevent their merger.
+        let call = |id, child, acc| Operation::Call {
+            function: FunctionId::new(id),
+            args: vec![value(child), value(acc), value(2)],
+        };
+        let field = |id| Operation::Project {
+            projection: ProjectionId::new(id),
+            value: value(0),
+        };
+        let worker = |id, body, returned| {
+            let mut f = function(
+                id,
+                vec![Constructor, Nat, Nat],
+                vec![Borrowed; 3],
+                Nat,
+                body,
+                returned,
+            );
+            f.result_ownership = CallableResultOwnership::OwnedOrScalar;
+            f
+        };
+        for (second_field, second_acc, checkpoint, shared) in [
+            (0, 1, false, true),
+            (1, 1, false, false),
+            (0, 2, false, false),
+            (0, 1, true, false),
+        ] {
+            let mut matcher = vec![binding(3, Nat, call(2, 0, 1))];
+            if checkpoint {
+                matcher.push(binding(
+                    4,
+                    ValueType::Unit,
+                    Operation::CheckSystem {
+                        module_name: "Matcher".to_owned(),
+                    },
+                ));
+            }
+            let constructor = ConstructorId::new(0);
+            let program = Program::new(
+                FunctionId::new(0),
+                vec![ConstructorDecl {
+                    id: constructor,
+                    tag: 0,
+                    fields: vec![Constructor, Constructor],
+                    static_scalar_bytes: vec![],
+                }],
+                (0..2)
+                    .map(|field| ProjectionDecl {
+                        id: ProjectionId::new(u32::from(field)),
+                        constructor,
+                        field,
+                    })
+                    .collect(),
+                vec![],
+                vec![
+                    function(
+                        0,
+                        vec![],
+                        vec![],
+                        ValueType::Array,
+                        vec![binding(
+                            0,
+                            ValueType::Array,
+                            Operation::Array { items: vec![] },
+                        )],
+                        0,
+                    ),
+                    worker(1, matcher, 3),
+                    worker(
+                        2,
+                        vec![
+                            binding(3, Constructor, field(0)),
+                            binding(4, Nat, call(1, 3, 1)),
+                            binding(5, Constructor, field(second_field)),
+                            binding(6, Nat, call(1, 5, second_acc)),
+                        ],
+                        6,
+                    ),
+                ],
+            );
+            let limits = ValidationLimits::default();
+            let input = validate(program, limits).unwrap();
+            let output = optimize(&input, limits).unwrap();
+            let bindings = &output.program.functions[2].blocks[0].bindings;
+            assert_eq!(bindings[1].operation, call(1, 3, 1));
+            assert_eq!(
+                bindings[3].operation,
+                if shared {
+                    Operation::Alias(value(4))
+                } else {
+                    call(1, 5, second_acc)
+                }
+            );
+        }
     }
 
     fn direct(shared: bool, repeated: bool) -> ValidatedProgram {

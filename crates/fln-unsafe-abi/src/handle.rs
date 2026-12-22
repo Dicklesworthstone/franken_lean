@@ -17,9 +17,10 @@
 //! `mark_mt` + the atomic lanes (`stress_mt`), mirroring upstream's
 //! discipline exactly.
 
-use crate::contract::TAG_MAX_CTOR_TAG;
+use crate::contract::{MAX_CTOR_NUM_OBJS, MAX_CTOR_SCALARS_SIZE, TAG_MAX_CTOR_TAG};
 use crate::export;
-use crate::layout::LeanObject;
+use crate::layout::{LeanCtorObject, LeanObject};
+use crate::membrane;
 use crate::object;
 use crate::rc::{self, Header};
 use crate::shadow;
@@ -227,6 +228,161 @@ impl Obj {
             );
             Obj(o)
         }
+    }
+
+    /// Constructor object from a stack-buffered slice of owned children,
+    /// avoiding a temporary `Vec<Obj>` allocation on hot VM paths. Every slot
+    /// in `children` must be `Some(_)` and is taken before return.
+    pub fn mk_ctor_inline(tag: u8, children: &mut [Option<Obj>], scalar_bytes: &[u8]) -> Obj {
+        assert!(tag <= TAG_MAX_CTOR_TAG);
+        assert!(
+            children.iter().all(Option::is_some),
+            "mk_ctor_inline requires every child slot to be populated"
+        );
+        // SAFETY: fresh allocation; every slot is validated populated before
+        // allocation and initialized with an owned reference; scalar bytes
+        // stay within the declared scalar area.
+        unsafe {
+            let o = object::alloc_ctor(tag, children.len(), scalar_bytes.len());
+            for (i, slot) in children.iter_mut().enumerate() {
+                let c = slot.take().expect("validated populated slot");
+                object::ctor_set(o, i, c.into_raw());
+            }
+            if !scalar_bytes.is_empty() {
+                core::ptr::copy_nonoverlapping(
+                    scalar_bytes.as_ptr(),
+                    object::ctor_scalar_cptr(o),
+                    scalar_bytes.len(),
+                );
+            }
+            Obj(o)
+        }
+    }
+
+    /// Perceus FBIP `reset`: consume an owned handle and, when it is an
+    /// exclusively owned (`rc == 1`) single-threaded constructor with exact
+    /// `(expected_objs, expected_scalar_bytes)` layout, release its old
+    /// children, reset its object slots to boxed scalar `0` (and clear any
+    /// scalar payload), and return the live reusable shell.
+    ///
+    /// Shared (`rc > 1`), persistent (`rc == 0`), MT (`rc < 0`), scalar, or
+    /// mismatched-layout values are dropped cleanly and return `None`. Because
+    /// the returned `Obj` holds boxed scalar `0` children, dropping it without
+    /// a subsequent reuse releases the block cleanly with zero leaks or double
+    /// decrements.
+    pub fn try_reset_ctor(self, expected_objs: u8, expected_scalar_bytes: u16) -> Option<Obj> {
+        if self.is_scalar()
+            || (expected_objs == 0 && expected_scalar_bytes == 0)
+            || usize::from(expected_objs) > MAX_CTOR_NUM_OBJS
+            || usize::from(expected_scalar_bytes) > MAX_CTOR_SCALARS_SIZE
+        {
+            return None;
+        }
+        let h = self.header();
+        if h.rc != 1 || h.tag > TAG_MAX_CTOR_TAG || h.other != expected_objs {
+            return None;
+        }
+        let req = size_of::<LeanCtorObject>()
+            .checked_add(size_of::<*mut LeanObject>().checked_mul(usize::from(expected_objs))?)?
+            .checked_add(usize::from(expected_scalar_bytes))?;
+        let expected_aligned = membrane::align_obj_size(req);
+        if usize::from(h.cs_sz) != expected_aligned || self.byte_size() != expected_aligned {
+            return None;
+        }
+        // SAFETY: `self` is exclusively owned (`rc == 1`) with verified ctor
+        // tag, slot count, and exact aligned allocation size. Replacing each
+        // slot with boxed scalar `0` before decrementing its prior occupant
+        // keeps the object structurally valid at every intermediate point.
+        unsafe {
+            for i in 0..usize::from(expected_objs) {
+                let old = object::ctor_get(self.0, i);
+                object::ctor_set(self.0, i, tagged::boxi(0));
+                if !tagged::is_scalar(old) {
+                    rc::dec_ref(old);
+                }
+            }
+            if expected_scalar_bytes > 0 {
+                core::ptr::write_bytes(
+                    object::ctor_scalar_cptr(self.0),
+                    0,
+                    usize::from(expected_scalar_bytes),
+                );
+            }
+        }
+        Some(self)
+    }
+
+    /// Perceus FBIP `reuse`: populate `shell` in place when it is an exclusive
+    /// single-threaded constructor matching `(children.len(), scalar_bytes.len())`,
+    /// otherwise allocate freshly via [`Self::mk_ctor_inline`]. Returns the
+    /// resulting constructor together with `true` iff in-place reuse fired.
+    ///
+    /// The in-place arm charges the same small-allocation heartbeat tick as
+    /// fresh allocation to preserve G0-6 fuel parity and zeroes any trailing
+    /// alignment padding word to preserve the sharing-maximizer law.
+    pub fn reuse_or_mk_ctor_inline(
+        shell: Option<Obj>,
+        tag: u8,
+        children: &mut [Option<Obj>],
+        scalar_bytes: &[u8],
+    ) -> (Obj, bool) {
+        assert!(tag <= TAG_MAX_CTOR_TAG);
+        assert!(
+            children.iter().all(Option::is_some),
+            "reuse_or_mk_ctor_inline requires every child slot to be populated"
+        );
+        if let Some(cell) = shell
+            && !cell.is_scalar()
+            && (!children.is_empty() || !scalar_bytes.is_empty())
+            && children.len() <= MAX_CTOR_NUM_OBJS
+            && scalar_bytes.len() <= MAX_CTOR_SCALARS_SIZE
+        {
+            let h = cell.header();
+            let req = size_of::<LeanCtorObject>()
+                + size_of::<*mut LeanObject>() * children.len()
+                + scalar_bytes.len();
+            let expected_aligned = membrane::align_obj_size(req);
+            if h.rc == 1
+                && h.tag <= TAG_MAX_CTOR_TAG
+                && usize::from(h.other) == children.len()
+                && usize::from(h.cs_sz) == expected_aligned
+                && cell.byte_size() == expected_aligned
+            {
+                // SAFETY: `cell` is an exclusively owned (`rc == 1`) ctor with
+                // identical slot count and aligned byte extent. Each slot's
+                // new owned child is installed before releasing any prior
+                // non-scalar occupant; padding word zeroing precedes copying
+                // the salient scalar bytes (never overlapping object slots).
+                unsafe {
+                    object::ctor_set_tag(cell.0, tag);
+                    for (i, slot) in children.iter_mut().enumerate() {
+                        let old = object::ctor_get(cell.0, i);
+                        let next = slot.take().expect("validated populated slot");
+                        object::ctor_set(cell.0, i, next.into_raw());
+                        if !tagged::is_scalar(old) {
+                            rc::dec_ref(old);
+                        }
+                    }
+                    if expected_aligned > req {
+                        cell.0
+                            .cast::<u8>()
+                            .add(expected_aligned - size_of::<usize>())
+                            .cast::<usize>()
+                            .write(0);
+                    }
+                    if !scalar_bytes.is_empty() {
+                        core::ptr::copy_nonoverlapping(
+                            scalar_bytes.as_ptr(),
+                            object::ctor_scalar_cptr(cell.0),
+                            scalar_bytes.len(),
+                        );
+                    }
+                    membrane::charge_small_allocation();
+                }
+                return (cell, true);
+            }
+        }
+        (Obj::mk_ctor_inline(tag, children, scalar_bytes), false)
     }
 
     /// String object (`m_size = bytes + 1` incl. NUL; `m_length` = chars).
@@ -600,18 +756,23 @@ impl Obj {
         Ok(result)
     }
 
-    fn assert_nat_operand(&self) {
+    /// The structural mpz constructor preserves heap representation even for
+    /// zero. Nat primitives assume that every heap operand exceeds the tagged
+    /// range, including in their mixed equality and addition fast paths.
+    /// Borrow large operands unchanged and pass small magnitudes by value.
+    fn nat_operand(&self) -> *mut LeanObject {
         if self.is_scalar() {
-            return;
+            return self.0;
         }
-        assert!(
-            self.obj_tag() == usize::from(crate::contract::TAG_MPZ),
-            "ABI Nat operation requires scalar or mpz object, got tag {}",
-            self.obj_tag()
-        );
-        // SAFETY: tag checked to be `TAG_MPZ` directly above.
-        let (_, size, _, _) = unsafe { object::mpz_fields(self.0) };
+        let (_, size, limbs) = self
+            .try_mpz_view()
+            .expect("ABI Nat operation requires a scalar or valid mpz");
         assert!(size >= 0, "ABI Nat operation requires non-negative mpz");
+        match limbs {
+            [] => tagged::boxi(0),
+            &[value] if value <= tagged::MAX_SMALL_NAT as u64 => tagged::boxi(value as usize),
+            _ => self.0,
+        }
     }
 
     fn assert_int_operand(&self) {
@@ -629,40 +790,37 @@ impl Obj {
     /// exported `lean_nat_*` ABI (bead `franken_lean-z8j.1.24`). Both operands
     /// are borrowed; the result is a fresh normalized owned [`Obj`].
     pub fn abi_nat_binop(&self, op: AbiNatBinOp, other: &Obj) -> Obj {
-        self.assert_nat_operand();
-        other.assert_nat_operand();
+        let (a, b) = (self.nat_operand(), other.nat_operand());
         let raw = match op {
-            AbiNatBinOp::Add => export::nat_add_abi(self.0, other.0),
-            AbiNatBinOp::Sub => export::nat_sub_abi(self.0, other.0),
-            AbiNatBinOp::Mul => export::nat_mul_abi(self.0, other.0),
-            AbiNatBinOp::Div => export::nat_div_abi(self.0, other.0),
-            AbiNatBinOp::Mod => export::nat_mod_abi(self.0, other.0),
-            AbiNatBinOp::Land => export::nat_land_abi(self.0, other.0),
-            AbiNatBinOp::Lor => export::nat_lor_abi(self.0, other.0),
-            AbiNatBinOp::Xor => export::nat_xor_abi(self.0, other.0),
-            AbiNatBinOp::Gcd => export::export_lean_nat_gcd(self.0, other.0),
-            AbiNatBinOp::ShiftLeft => export::export_lean_nat_shiftl(self.0, other.0),
-            AbiNatBinOp::ShiftRight => export::nat_shiftr_abi(self.0, other.0),
-            AbiNatBinOp::Pow => export::export_lean_nat_pow(self.0, other.0),
+            AbiNatBinOp::Add => export::nat_add_abi(a, b),
+            AbiNatBinOp::Sub => export::nat_sub_abi(a, b),
+            AbiNatBinOp::Mul => export::nat_mul_abi(a, b),
+            AbiNatBinOp::Div => export::nat_div_abi(a, b),
+            AbiNatBinOp::Mod => export::nat_mod_abi(a, b),
+            AbiNatBinOp::Land => export::nat_land_abi(a, b),
+            AbiNatBinOp::Lor => export::nat_lor_abi(a, b),
+            AbiNatBinOp::Xor => export::nat_xor_abi(a, b),
+            AbiNatBinOp::Gcd => export::export_lean_nat_gcd(a, b),
+            AbiNatBinOp::ShiftLeft => export::export_lean_nat_shiftl(a, b),
+            AbiNatBinOp::ShiftRight => export::nat_shiftr_abi(a, b),
+            AbiNatBinOp::Pow => export::export_lean_nat_pow(a, b),
         };
         Obj(raw)
     }
 
     /// Compare two `Nat` objects through Marrow's exported `lean_nat_big_*` ABI.
     pub fn abi_nat_cmp(&self, op: AbiNatCmp, other: &Obj) -> bool {
-        self.assert_nat_operand();
-        other.assert_nat_operand();
+        let (a, b) = (self.nat_operand(), other.nat_operand());
         match op {
-            AbiNatCmp::Eq => export::nat_eq_abi(self.0, other.0),
-            AbiNatCmp::Le => export::nat_le_abi(self.0, other.0),
-            AbiNatCmp::Lt => export::nat_lt_abi(self.0, other.0),
+            AbiNatCmp::Eq => export::nat_eq_abi(a, b),
+            AbiNatCmp::Le => export::nat_le_abi(a, b),
+            AbiNatCmp::Lt => export::nat_lt_abi(a, b),
         }
     }
 
     /// Compute `Nat.log2` through Marrow's exported `lean_nat_log2` ABI.
     pub fn abi_nat_log2(&self) -> Obj {
-        self.assert_nat_operand();
-        Obj(export::export_lean_nat_log2(self.0))
+        Obj(export::export_lean_nat_log2(self.nat_operand()))
     }
 
     /// Execute a binary signed `Int` operation through Marrow's exported
@@ -882,6 +1040,37 @@ impl Obj {
             return None;
         }
         Some(self.ctor_child(i))
+    }
+
+    /// Fallible ctor child verifying exact tag, object-slot count, and
+    /// allocation bounds in a single header load before retaining the child.
+    pub fn ctor_checked_field(
+        &self,
+        expected_tag: u8,
+        expected_fields: u16,
+        field: u16,
+    ) -> Option<Obj> {
+        if self.is_scalar() || expected_tag > TAG_MAX_CTOR_TAG || field >= expected_fields {
+            return None;
+        }
+        let h = self.header();
+        if h.tag != expected_tag || u16::from(h.other) != expected_fields {
+            return None;
+        }
+        let slot_end = 8usize.checked_add(8usize.checked_mul(usize::from(field) + 1)?)?;
+        if slot_end > self.byte_size() {
+            return None;
+        }
+        // SAFETY: `self` is a verified live ctor whose `m_other == expected_fields`
+        // and whose allocation covers `slot_end`; the returned child is inc'd
+        // before escaping.
+        unsafe {
+            let c = object::ctor_get(self.0, usize::from(field));
+            if !tagged::is_scalar(c) {
+                rc::inc_ref_n(c, 1);
+            }
+            Some(Obj(c))
+        }
     }
 
     /// Borrow a ctor child as a fresh owned reference.

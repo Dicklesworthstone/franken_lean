@@ -452,8 +452,9 @@ const MPZ_FIXED: usize = 24; // header + _mp_alloc/_mp_size + limb ptr
 struct WalkStep {
     /// Total (unrounded) byte size of the object.
     size: usize,
-    /// Payload-relative offsets of child pointer words.
-    ptr_fields: Vec<usize>,
+    /// Child slots are consecutive words, even when some contain scalars.
+    /// Carry the validated extent through the walk without allocating a list.
+    ptr_fields: std::iter::StepBy<std::ops::Range<usize>>,
     /// Payload-relative offset of the mpz limb pointer, if any.
     limb_ptr: Option<usize>,
 }
@@ -466,7 +467,7 @@ fn walk_step(buf: &[u8], offset: usize) -> RResult<WalkStep> {
     if h.rc != 0 {
         return Err(RegionFault::NonPersistentRc { offset, rc: h.rc });
     }
-    let mut ptr_fields = Vec::new();
+    let mut ptr_fields = 0..0;
     let mut limb_ptr = None;
     let size = if h.tag <= abi::TAG_MAX_CTOR_TAG {
         let size = usize::from(h.cs_sz);
@@ -475,9 +476,7 @@ fn walk_step(buf: &[u8], offset: usize) -> RResult<WalkStep> {
             return Err(RegionFault::BadObjectSize { offset, size });
         }
         need(buf, offset, size)?;
-        for i in 0..usize::from(h.other) {
-            ptr_fields.push(offset + HDR + 8 * i);
-        }
+        ptr_fields = offset + HDR..offset + min;
         size
     } else if h.tag == abi::TAG_ARRAY {
         need(buf, offset, ARRAY_FIXED)?;
@@ -506,9 +505,7 @@ fn walk_step(buf: &[u8], offset: usize) -> RResult<WalkStep> {
             )
             .ok_or(RegionFault::BadObjectSize { offset, size: cap })?;
         need(buf, offset, size)?;
-        for i in 0..n {
-            ptr_fields.push(offset + ARRAY_FIXED + 8 * i);
-        }
+        ptr_fields = offset + ARRAY_FIXED..offset + size;
         size
     } else if h.tag == abi::TAG_SCALAR_ARRAY {
         need(buf, offset, SARRAY_FIXED)?;
@@ -598,19 +595,19 @@ fn walk_step(buf: &[u8], offset: usize) -> RResult<WalkStep> {
     } else if h.tag == abi::TAG_THUNK {
         need(buf, offset, THUNK_SIZE)?;
         // The Reference fixes only m_value (compact.cpp:622-625).
-        ptr_fields.push(offset + 8);
+        ptr_fields = offset + 8..offset + 16;
         THUNK_SIZE
     } else if h.tag == abi::TAG_REF {
         need(buf, offset, REF_SIZE)?;
-        ptr_fields.push(offset + 8);
+        ptr_fields = offset + 8..offset + 16;
         REF_SIZE
     } else if h.tag == abi::TAG_TASK {
         need(buf, offset, TASK_SIZE)?;
-        ptr_fields.push(offset + 8);
+        ptr_fields = offset + 8..offset + 16;
         TASK_SIZE
     } else if h.tag == abi::TAG_PROMISE {
         need(buf, offset, PROMISE_SIZE)?;
-        ptr_fields.push(offset + 8);
+        ptr_fields = offset + 8..offset + 16;
         PROMISE_SIZE
     } else if h.tag == abi::TAG_MPZ {
         need(buf, offset, MPZ_FIXED)?;
@@ -642,7 +639,7 @@ fn walk_step(buf: &[u8], offset: usize) -> RResult<WalkStep> {
     };
     Ok(WalkStep {
         size,
-        ptr_fields,
+        ptr_fields: ptr_fields.step_by(8),
         limb_ptr,
     })
 }
@@ -911,9 +908,55 @@ pub fn audit_with_dependencies(
 pub struct SubgraphCapture<'a> {
     regions: Vec<(&'a [u8], u64)>,
     objects: Vec<CaptureObject>,
-    // Point lookups only: capture order comes from object indices, never from
-    // address order or the hash table's iteration order.
-    addresses: HashMap<u64, usize>,
+    // Store validated (field offset, child index) pairs in walk order.
+    // Most objects have few edges, so allocating a Vec for each costs more
+    // than the edges themselves on full import closures.
+    pointers: Vec<(usize, usize)>,
+    // Sorted by address for lookup. Ordinals still follow dependency order.
+    addresses: Vec<CaptureRegionIndex>,
+}
+
+struct CaptureRegionIndex {
+    base: u64,
+    blocks: Vec<ObjectStarts>,
+}
+
+/// One bit per aligned word, plus the ordinal of the first object in the
+/// block. The input walk visits starts in ascending offset order, so the
+/// number of lower set bits gives the ordinal within the block.
+#[derive(Clone, Copy, Default)]
+struct ObjectStarts {
+    first: usize,
+    bits: u64,
+}
+
+impl CaptureRegionIndex {
+    const WORDS: usize = u64::BITS as usize;
+
+    fn insert(&mut self, offset: usize, index: usize) {
+        let word = offset / 8;
+        let block = &mut self.blocks[word / Self::WORDS];
+        if block.bits == 0 {
+            block.first = index;
+        }
+        block.bits |= 1 << (word % Self::WORDS);
+    }
+
+    fn lookup(regions: &[Self], pointer: u64) -> Option<usize> {
+        if !pointer.is_multiple_of(8) {
+            return None;
+        }
+        let end = regions.partition_point(|r| r.base <= pointer);
+        let region = regions[..end].last()?;
+        let word = usize::try_from((pointer - region.base) / 8).ok()?;
+        let block = region.blocks.get(word / Self::WORDS)?;
+        let bit = 1_u64 << (word % Self::WORDS);
+        // Unvisited objects, gaps and unused bits in the tail remain zero.
+        if block.bits & bit == 0 {
+            return None;
+        }
+        Some(block.first + (block.bits & (bit - 1)).count_ones() as usize)
+    }
 }
 
 struct CaptureObject {
@@ -921,9 +964,8 @@ struct CaptureObject {
     offset: usize,
     /// The validated, word-rounded byte extent.
     size: usize,
-    /// Non-scalar pointer fields and their already validated child indices.
-    /// Retaining the lookup avoids rehashing every edge for each entry root.
-    pointers: Vec<(usize, usize)>,
+    /// This object's non-scalar fields in SubgraphCapture::pointers.
+    pointers: std::ops::Range<usize>,
     limb_ptr: Option<usize>,
 }
 
@@ -981,14 +1023,24 @@ impl<'a> SubgraphCapture<'a> {
             });
         }
         let mut objects = Vec::new();
-        let mut addresses = HashMap::new();
+        let mut pointers = Vec::new();
+        let mut addresses: Vec<_> = ranges
+            .iter()
+            .map(|&(base, _, _)| CaptureRegionIndex {
+                base,
+                blocks: Vec::new(),
+            })
+            .collect();
         for (region, &(bytes, base)) in regions.iter().enumerate() {
             let source = |fault| CaptureRegionFault { region, fault };
+            let slot = addresses.partition_point(|r| r.base < base);
+            let blocks = (bytes.len() / 8).div_ceil(CaptureRegionIndex::WORDS);
+            addresses[slot].blocks = vec![ObjectStarts::default(); blocks];
             let mut offset = 8;
             while offset < bytes.len() {
                 let step = walk_step(bytes, offset).map_err(source)?;
                 need(bytes, offset, round8(step.size)).map_err(source)?;
-                let mut pointers = Vec::new();
+                let first_pointer = pointers.len();
                 for field in step.ptr_fields {
                     let pointer = read_u64(bytes, field);
                     if is_scalar_word(pointer) {
@@ -1000,24 +1052,27 @@ impl<'a> SubgraphCapture<'a> {
                             ptr: pointer,
                         }));
                     }
-                    let child = addresses.get(&pointer).copied().ok_or_else(|| {
-                        source(RegionFault::PtrOutOfBounds {
-                            offset: field,
-                            ptr: pointer,
-                        })
-                    })?;
+                    let child =
+                        CaptureRegionIndex::lookup(&addresses, pointer).ok_or_else(|| {
+                            source(RegionFault::PtrOutOfBounds {
+                                offset: field,
+                                ptr: pointer,
+                            })
+                        })?;
                     pointers.push((field, child));
                 }
                 if let Some(field) = step.limb_ptr {
                     checked_limb_rel(bytes, field, base, offset, step.size).map_err(source)?;
                 }
                 let size = round8(step.size);
-                addresses.insert(base + offset as u64, objects.len());
+                // Publish only after validating all outgoing edges. Self and
+                // forward references must fail just like interior pointers.
+                addresses[slot].insert(offset, objects.len());
                 objects.push(CaptureObject {
                     region,
                     offset,
                     size,
-                    pointers,
+                    pointers: first_pointer..pointers.len(),
                     limb_ptr: step.limb_ptr,
                 });
                 offset += size;
@@ -1026,6 +1081,7 @@ impl<'a> SubgraphCapture<'a> {
         Ok(Self {
             regions: regions.to_vec(),
             objects,
+            pointers,
             addresses,
         })
     }
@@ -1049,7 +1105,7 @@ impl<'a> SubgraphCapture<'a> {
             let bytes = self.regions[object.region].0;
             let new_offset = output.len();
             output.extend_from_slice(&bytes[offset..offset + object.size]);
-            for &(field, child) in &object.pointers {
+            for &(field, child) in &self.pointers[object.pointers.clone()] {
                 // Construction established strict post-order, and reachability
                 // included every child. Still refuse a broken join.
                 let target =
@@ -1071,7 +1127,13 @@ impl<'a> SubgraphCapture<'a> {
             }
             relocated.insert(index, new_offset as u64);
         }
-        write_u64(&mut output, 0, relocated[&self.addresses[&root]]);
+        let root_offset = CaptureRegionIndex::lookup(&self.addresses, root)
+            .and_then(|index| relocated.get(&index))
+            .ok_or(RegionFault::PtrOutOfBounds {
+                offset: 0,
+                ptr: root,
+            })?;
+        write_u64(&mut output, 0, *root_offset);
         Ok(output)
     }
 
@@ -1099,13 +1161,12 @@ impl<'a> SubgraphCapture<'a> {
         if is_scalar_word(root) {
             return Ok((std::collections::BTreeSet::new(), 8));
         }
-        let root_index = *self
-            .addresses
-            .get(&root)
-            .ok_or(RegionFault::PtrOutOfBounds {
+        let root_index = CaptureRegionIndex::lookup(&self.addresses, root).ok_or(
+            RegionFault::PtrOutOfBounds {
                 offset: 0,
                 ptr: root,
-            })?;
+            },
+        )?;
         let mut pending = vec![root_index];
         let mut reachable = std::collections::BTreeSet::new();
         let mut total = 8usize;
@@ -1122,7 +1183,11 @@ impl<'a> SubgraphCapture<'a> {
                 });
             }
             total = required;
-            pending.extend(object.pointers.iter().map(|&(_, child)| child));
+            pending.extend(
+                self.pointers[object.pointers.clone()]
+                    .iter()
+                    .map(|&(_, child)| child),
+            );
         }
         Ok((reachable, total))
     }
@@ -1158,15 +1223,12 @@ pub fn canonical_digest(buf: &[u8], base: u64) -> RResult<u64> {
     let mut offset = 8usize;
     while offset < buf.len() {
         let step = walk_step(buf, offset)?;
-        let mut ptr_set: Vec<usize> = step.ptr_fields.clone();
-        if let Some(l) = step.limb_ptr {
-            ptr_set.push(l);
-        }
-        ptr_set.sort_unstable();
         let mut cursor = offset;
-        for field in &ptr_set {
-            eat(&buf[cursor..*field]);
-            eat(&norm(read_u64(buf, *field)).to_le_bytes());
+        // Child slots are ordered. Only mpz has a limb pointer, and it
+        // has no child slots, so the combined iterator is ordered too.
+        for field in step.ptr_fields.chain(step.limb_ptr) {
+            eat(&buf[cursor..field]);
+            eat(&norm(read_u64(buf, field)).to_le_bytes());
             cursor = field + 8;
         }
         eat(&buf[cursor..offset + step.size]);
@@ -1220,8 +1282,8 @@ pub fn materialize(buf: &[u8], base: u64) -> RResult<Obj> {
         let step = walk_step(buf, off)?;
         let h = read_header(buf, off);
         let mut children: Vec<Obj> = Vec::with_capacity(step.ptr_fields.len());
-        for field in &step.ptr_fields {
-            children.push(child_of(&memo, read_u64(buf, *field), *field, off)?);
+        for field in step.ptr_fields {
+            children.push(child_of(&memo, read_u64(buf, field), field, off)?);
         }
         let built = if h.tag <= abi::TAG_MAX_CTOR_TAG {
             let n = usize::from(h.other);
@@ -1300,6 +1362,31 @@ pub fn materialize(buf: &[u8], base: u64) -> RResult<Obj> {
         })
 }
 
+// Only the compactor's own live object identities enter this table. Fold
+// high bits down so aligned allocations also spread across the low buckets.
+// Full token equality decides sharing. Never iterate this map to emit data.
+#[derive(Default)]
+struct IdentityHasher(u64);
+
+impl std::hash::Hasher for IdentityHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write_usize(&mut self, token: usize) {
+        let word = (self.0 ^ token as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 = word ^ (word >> 32);
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_usize(usize::from(byte));
+        }
+    }
+}
+
+type ObjectOffsets = HashMap<usize, u64, std::hash::BuildHasherDefault<IdentityHasher>>;
+
 /// Compact a live object graph into region bytes against `base` — the
 /// writer half of the shared code path (`object_compactor`): root word
 /// reserved first, objects in post-order (children before parents), sharing
@@ -1311,7 +1398,7 @@ pub fn materialize(buf: &[u8], base: u64) -> RResult<Obj> {
 pub fn compact(root: &Obj, base: u64) -> RResult<Vec<u8>> {
     check_payload_base(base, size_of::<u64>())?;
     let mut out = vec![0u8; 8];
-    let mut memo: HashMap<usize, u64> = HashMap::new();
+    let mut memo = ObjectOffsets::default();
 
     // The Reference's retry loop (`object_compactor::operator()`): an object
     // stays on the stack until every heap child is already compacted, so a
@@ -1320,6 +1407,9 @@ pub fn compact(root: &Obj, base: u64) -> RResult<Vec<u8>> {
     // acyclic (constructors consume their children), each object is emitted
     // once, and a retry only runs after new children enter the memo.
     let mut stack: Vec<Obj> = vec![root.clone_ref()];
+    // One attempt's constructor or array slots, bounded by the widest object.
+    // A retry discards the partial words and reads the slots afresh.
+    let mut child_words = Vec::new();
     while let Some(o) = stack.last() {
         if o.is_scalar() || memo.contains_key(&o.identity_token()) {
             stack.pop();
@@ -1327,7 +1417,22 @@ pub fn compact(root: &Obj, base: u64) -> RResult<Vec<u8>> {
         }
         let o = o.clone_ref();
         let tag = o.header().tag;
-        let mut children: Vec<Obj> = Vec::new();
+        let depth = stack.len();
+        child_words.clear();
+        let mut resolve_slot = |child: Obj| {
+            let word = if child.is_scalar() {
+                ((child.unbox() as u64) << 1) | 1
+            } else if let Some(&offset) = memo.get(&child.identity_token()) {
+                base.wrapping_add(offset)
+            } else {
+                // Push every miss in slot order, including repeated children.
+                // The stack still emits the rightmost pending child first.
+                stack.push(child);
+                return;
+            };
+            child_words.push(word.to_le_bytes());
+        };
+        let mut cell_child = None;
         if tag <= abi::TAG_MAX_CTOR_TAG {
             for i in 0..usize::from(o.header().other) {
                 let Some(child) = o.try_ctor_child(i) else {
@@ -1335,7 +1440,7 @@ pub fn compact(root: &Obj, base: u64) -> RResult<Vec<u8>> {
                         reason: "ctor slot is past the allocated object",
                     });
                 };
-                children.push(child);
+                resolve_slot(child);
             }
         } else if tag == abi::TAG_ARRAY {
             let Some((n, _)) = o.try_array_view() else {
@@ -1344,7 +1449,7 @@ pub fn compact(root: &Obj, base: u64) -> RResult<Vec<u8>> {
                 return Err(RegionFault::ArrayIntegrity { offset: 0 });
             };
             for i in 0..n {
-                children.push(o.array_child(i));
+                resolve_slot(o.array_child(i));
             }
         } else if tag == abi::TAG_STRING || tag == abi::TAG_MPZ || tag == abi::TAG_SCALAR_ARRAY {
             // leaves
@@ -1354,49 +1459,49 @@ pub fn compact(root: &Obj, base: u64) -> RResult<Vec<u8>> {
                     reason: "ref cell is empty",
                 });
             };
-            children.push(child);
+            cell_child = Some(child);
         } else if tag == abi::TAG_THUNK {
             let Some(child) = o.evaluated_thunk_value() else {
                 return Err(RegionFault::BuildShape {
                     reason: "thunk is not evaluated",
                 });
             };
-            children.push(child);
+            cell_child = Some(child);
         } else if tag == abi::TAG_TASK {
             let Some(child) = o.finished_task_value() else {
                 return Err(RegionFault::BuildShape {
                     reason: "task is not finished",
                 });
             };
-            children.push(child);
+            cell_child = Some(child);
         } else if tag == abi::TAG_PROMISE {
             let Some(child) = o.try_promise_result() else {
                 return Err(RegionFault::BuildShape {
                     reason: "promise result is missing",
                 });
             };
-            children.push(child);
+            cell_child = Some(child);
         } else {
             return Err(RegionFault::UnsupportedCategory {
                 tag,
                 operation: "compact",
             });
         }
-        let mut pending = false;
-        for c in children {
-            if !c.is_scalar() && !memo.contains_key(&c.identity_token()) {
-                stack.push(c);
-                pending = true;
-            }
+        // Cell values are read again at emission, never taken from scratch.
+        if let Some(child) = cell_child
+            && !child.is_scalar()
+            && !memo.contains_key(&child.identity_token())
+        {
+            stack.push(child);
         }
-        if pending {
+        if stack.len() != depth {
             continue;
         }
         {
             {
                 let h = o.header();
                 let offset = out.len() as u64;
-                let word_of = |c: &Obj, memo: &HashMap<usize, u64>| -> u64 {
+                let word_of = |c: &Obj, memo: &ObjectOffsets| -> u64 {
                     if c.is_scalar() {
                         ((c.unbox() as u64) << 1) | 1
                     } else {
@@ -1433,15 +1538,8 @@ pub fn compact(root: &Obj, base: u64) -> RResult<Vec<u8>> {
                         });
                     }
                     emit_header(&mut out, heap_size, h.tag, h.other);
-                    for i in 0..n {
-                        let Some(c) = o.try_ctor_child(i) else {
-                            return Err(RegionFault::BuildShape {
-                                reason: "ctor slot is past the allocated object",
-                            });
-                        };
-                        let w = word_of(&c, &memo);
-                        out.extend_from_slice(&w.to_le_bytes());
-                    }
+                    debug_assert_eq!(child_words.len(), n);
+                    out.extend_from_slice(child_words.as_flattened());
                     // Scalar area (incl. the zeroed padding law) via the
                     // word-aligned safe reads.
                     let mut off = 8 * n;
@@ -1458,11 +1556,8 @@ pub fn compact(root: &Obj, base: u64) -> RResult<Vec<u8>> {
                     emit_header(&mut out, ARRAY_FIXED + 8 * n, h.tag, 0);
                     out.extend_from_slice(&(n as u64).to_le_bytes());
                     out.extend_from_slice(&(n as u64).to_le_bytes());
-                    for i in 0..n {
-                        let c = o.array_child(i);
-                        let w = word_of(&c, &memo);
-                        out.extend_from_slice(&w.to_le_bytes());
-                    }
+                    debug_assert_eq!(child_words.len(), n);
+                    out.extend_from_slice(child_words.as_flattened());
                 } else if h.tag == abi::TAG_SCALAR_ARRAY {
                     let Some((elem, n, _, data)) = o.try_sarray_view() else {
                         return Err(RegionFault::BadObjectSize {
@@ -1819,6 +1914,96 @@ where
     }
 }
 
+fn create_exclusive_sibling<E>(
+    path: &std::path::Path,
+    mut allow: impl FnMut(&std::path::Path) -> Result<bool, E>,
+    io: impl Fn(std::io::Error) -> E,
+) -> Result<(std::path::PathBuf, std::fs::File), E> {
+    for _ in 0..NEW_FILE_STAGING_ATTEMPTS {
+        let sequence = NEW_FILE_STAGING_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = new_file_staging_path(path, sequence);
+        if !allow(&candidate)? {
+            continue;
+        }
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(io(error)),
+        }
+    }
+    Err(io(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "no unique staging name remained within the bounded attempt budget",
+    )))
+}
+
+/// A complete sibling write awaiting its file sync. A family publisher can
+/// issue a bounded group of writes before waiting for the first sync, while
+/// retaining the original descriptors for writeback error reporting.
+pub struct StagedReplacement<'a> {
+    file: std::fs::File,
+    pending: SyncedReplacement<'a>,
+}
+
+impl<'a> StagedReplacement<'a> {
+    /// The parent must be a stable, trusted directory. Exclude all other
+    /// requested names, even ones which do not yet exist, via `reserved`.
+    pub fn write(
+        bytes: &[u8],
+        path: &'a std::path::Path,
+        reserved: impl Fn(&std::path::Path) -> bool,
+    ) -> std::io::Result<Self> {
+        // Keep the staging component short even for a NAME_MAX target.
+        let (tmp, file) = create_exclusive_sibling(
+            &path.with_file_name("fln-stage"),
+            |candidate| Ok(candidate != path && !reserved(candidate)),
+            std::convert::identity,
+        )?;
+        let mut staged = Self {
+            file,
+            pending: SyncedReplacement {
+                tmp: Some(tmp),
+                path,
+            },
+        };
+        std::io::Write::write_all(&mut staged.file, bytes)?;
+        Ok(staged)
+    }
+
+    pub fn sync(self) -> std::io::Result<SyncedReplacement<'a>> {
+        self.file.sync_all()?;
+        Ok(self.pending)
+    }
+}
+
+/// Only obtained after a successful file sync. An abandoned staging entry
+/// is cleaned up on drop, including on an error elsewhere in the family.
+pub struct SyncedReplacement<'a> {
+    tmp: Option<std::path::PathBuf>,
+    path: &'a std::path::Path,
+}
+
+impl SyncedReplacement<'_> {
+    /// The caller must sync the parent after the last rename in its group.
+    pub fn rename(mut self) -> std::io::Result<()> {
+        std::fs::rename(self.tmp.as_ref().expect("unpublished sibling"), self.path)?;
+        self.tmp = None;
+        Ok(())
+    }
+}
+
+impl Drop for SyncedReplacement<'_> {
+    fn drop(&mut self) {
+        if let Some(tmp) = &self.tmp {
+            let _ = std::fs::remove_file(tmp);
+        }
+    }
+}
+
 /// Atomically publish a new file without replacing any existing directory entry.
 ///
 /// The bytes are written and synced through a sibling staging file, then linked
@@ -1851,43 +2036,14 @@ where
     C: FnMut(AtomicCreateStep) -> Result<(), E> + ?Sized,
 {
     let dir = parent_or_dot(path);
-    let (tmp, mut file) = {
-        let mut selected = None;
-        for _ in 0..NEW_FILE_STAGING_ATTEMPTS {
+    let (tmp, mut file) = create_exclusive_sibling(
+        path,
+        |_| {
             atomic_create_checkpoint(control, AtomicCreateStep::CreateStaging, false)?;
-            let sequence =
-                NEW_FILE_STAGING_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let candidate = new_file_staging_path(path, sequence);
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&candidate)
-            {
-                Ok(file) => {
-                    selected = Some((candidate, file));
-                    break;
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => {
-                    return Err(atomic_create_io(
-                        AtomicCreateStep::CreateStaging,
-                        false,
-                        error,
-                    ));
-                }
-            }
-        }
-        selected.ok_or_else(|| {
-            atomic_create_io(
-                AtomicCreateStep::CreateStaging,
-                false,
-                std::io::Error::new(
-                    std::io::ErrorKind::AlreadyExists,
-                    "no unique staging name remained within the bounded attempt budget",
-                ),
-            )
-        })?
-    };
+            Ok(true)
+        },
+        |error| atomic_create_io(AtomicCreateStep::CreateStaging, false, error),
+    )?;
     let staged = (|| -> Result<(), AtomicCreateError<E>> {
         let mut offset = 0_u64;
         for chunk in bytes.chunks(ATOMIC_WRITE_CHUNK_BYTES) {

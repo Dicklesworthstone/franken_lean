@@ -105,6 +105,66 @@ fn sharing_is_preserved_not_duplicated() {
 }
 
 #[test]
+fn compact_preserves_reverse_emission_and_forward_slots_across_retries() {
+    let _g = lock();
+    let shared = Obj::mk_ctor(1, vec![], &[]);
+    let twin = Obj::mk_ctor(1, vec![], &[]);
+    let nested = Obj::mk_ctor(
+        2,
+        vec![shared.clone_ref(), Obj::mk_nat(3), twin, shared.clone_ref()],
+        &[0x5a; 3],
+    );
+    let root = Obj::mk_array(vec![
+        Obj::mk_nat(0),
+        nested.clone_ref(),
+        Obj::mk_array(vec![]),
+        nested,
+        shared,
+    ]);
+    // Word 0 is the root pointer. The rightmost sibling is emitted first
+    // (1), then its distinct twin (2) during the nested ctor's retry (3).
+    // The empty array (9) follows the padded ctor, then the root (12).
+    for base in [0, BASE_A] {
+        let bytes = compact(&root, base).unwrap();
+        let (chunks, remainder) = bytes.as_chunks::<8>();
+        assert!(remainder.is_empty());
+        let words: Vec<_> = chunks.iter().copied().map(u64::from_le_bytes).collect();
+        let ptr = |index: u64| base + 8 * index;
+        assert_eq!(words.len(), 20);
+        assert_eq!(words[0], ptr(12));
+        assert_eq!(words[1], words[2]);
+        assert_eq!(&words[4..8], &[ptr(1), 7, ptr(2), ptr(1)]);
+        assert_eq!(words[8], 0x5a5a5a);
+        assert_eq!(&words[10..12], &[0, 0]);
+        assert_eq!(&words[13..], &[5, 5, 1, ptr(3), ptr(9), ptr(3), ptr(1)]);
+        assert_eq!(fln_rt::region::audit(&bytes, base).unwrap().objects, 5);
+    }
+}
+
+#[test]
+fn compact_reports_the_rightmost_pending_child_fault_first() {
+    let _g = lock();
+    let empty = Obj::mk_ref(Obj::mk_nat(1));
+    let _ = empty.ref_take();
+    let closure = Obj::mk_closure(1, vec![]);
+    let array = Obj::mk_array(vec![closure.clone_ref(), Obj::mk_nat(0), empty.clone_ref()]);
+    assert_eq!(
+        compact(&array, BASE_A),
+        Err(RegionFault::BuildShape {
+            reason: "ref cell is empty",
+        })
+    );
+    let ctor = Obj::mk_ctor(0, vec![empty, Obj::mk_nat(0), closure], &[]);
+    assert_eq!(
+        compact(&ctor, BASE_A),
+        Err(RegionFault::UnsupportedCategory {
+            tag: fln_rt::abi::TAG_CLOSURE,
+            operation: "compact",
+        })
+    );
+}
+
+#[test]
 fn scalar_root_region() {
     let _g = lock();
     let bytes = compact(&Obj::mk_nat(77), BASE_A).expect("compact scalar");
@@ -235,8 +295,8 @@ fn opaque_capture_keeps_canonical_bytes_across_fresh_address_indexes() {
         let bytes = compact(&graph, base).unwrap();
         let root = u64::from_le_bytes(bytes[..8].try_into().unwrap());
         for _ in 0..4 {
-            // Each index has a fresh hash seed. Neither relocation nor that
-            // seed may change object order, sharing, padding or byte charges.
+            // Rebuilding the index or relocating the input must preserve
+            // object order, sharing, padding and byte charges.
             let capture = SubgraphCapture::new(&bytes, base).unwrap();
             assert_eq!(capture.capture(root, expected.len()).unwrap(), expected);
             assert_eq!(
@@ -250,6 +310,50 @@ fn opaque_capture_keeps_canonical_bytes_across_fresh_address_indexes() {
                     limit: expected.len() - 1,
                 })
             );
+        }
+    }
+}
+
+#[test]
+fn opaque_capture_accepts_exactly_the_compacted_object_starts() {
+    use fln_rt::region::SubgraphCapture;
+    let _g = lock();
+    // Three-word objects exercise every bit position of a 64-word block.
+    // The string then spans several blocks with no object starts.
+    let mut values: Vec<_> = (0..129)
+        .map(|i| Obj::mk_ctor(2, vec![Obj::mk_nat(i)], &[0xAA; 8]))
+        .collect();
+    values.push(Obj::mk_string(&"λ".repeat(1024)));
+    values.push(Obj::mk_string("after the gap"));
+    let expected: Vec<_> = values.iter().map(|v| compact(v, 0).unwrap()).collect();
+    let graph = Obj::mk_array(values);
+    let canonical = compact(&graph, 0).unwrap();
+    for base in [0, BASE_B + 8, u64::MAX - 7 - canonical.len() as u64] {
+        let bytes = compact(&graph, base).unwrap();
+        let root = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        let index = SubgraphCapture::new(&bytes, base).unwrap();
+        // Read the writer's actual array slots independently of the index.
+        let slots = &bytes[(root - base) as usize + 24..];
+        let mut entries = std::collections::BTreeMap::new();
+        assert_eq!(slots.len(), 8 * expected.len());
+        for (&slot, value) in slots.as_chunks::<8>().0.iter().zip(&expected) {
+            let pointer = u64::from_le_bytes(slot);
+            assert!(entries.insert(pointer, value).is_none());
+        }
+        entries.insert(root, &canonical);
+        for offset in (0..=bytes.len()).step_by(2) {
+            let pointer = base + offset as u64;
+            if let Some(want) = entries.get(&pointer) {
+                assert_eq!(&index.capture(pointer, want.len()).unwrap(), *want);
+                assert_eq!(index.captured_size(pointer, want.len()), Ok(want.len()));
+            } else {
+                let fault = RegionFault::PtrOutOfBounds {
+                    offset: 0,
+                    ptr: pointer,
+                };
+                assert_eq!(index.capture(pointer, bytes.len()), Err(fault.clone()));
+                assert_eq!(index.captured_size(pointer, bytes.len()), Err(fault));
+            }
         }
     }
 }
@@ -299,6 +403,35 @@ fn opaque_capture_keeps_interleaved_scalar_slots_and_shared_child_positions() {
         let scalar = compact(&Obj::mk_nat(13), 0).unwrap();
         let scalar_root = u64::from_le_bytes(scalar[..8].try_into().unwrap());
         assert_eq!(capture.capture(scalar_root, scalar.len()).unwrap(), scalar);
+    }
+}
+
+#[test]
+fn opaque_capture_keeps_each_roots_edges_separate_across_index_growth() {
+    use fln_rt::region::SubgraphCapture;
+    let _g = lock();
+    let mut regions = Vec::new();
+    let mut expected = Vec::new();
+    for width in [1, 0, 129, 3, 0, 1025, 2] {
+        let leaf = Obj::mk_string(&format!("shared leaf {width}"));
+        let value = Obj::mk_array((0..width).map(|_| leaf.clone_ref()).collect());
+        let base = BASE_B - regions.len() as u64 * 0x10000;
+        regions.push((compact(&value, base).unwrap(), base));
+        expected.push(compact(&value, 0).unwrap());
+    }
+    let parts: Vec<_> = regions.iter().map(|(b, a)| (b.as_slice(), *a)).collect();
+    let index = SubgraphCapture::from_regions(&parts).unwrap();
+    for ((bytes, _), want) in parts.iter().zip(expected).rev() {
+        let root = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        assert_eq!(index.captured_size(root, want.len()).unwrap(), want.len());
+        assert_eq!(index.capture(root, want.len()).unwrap(), want);
+        assert_eq!(
+            index.captured_size(root, want.len() - 1),
+            Err(RegionFault::CaptureBudgetExhausted {
+                required: want.len(),
+                limit: want.len() - 1,
+            })
+        );
     }
 }
 

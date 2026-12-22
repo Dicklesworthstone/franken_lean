@@ -71,3 +71,12 @@ pub mod heartbeat {
 pub mod diagnostics {
     pub use fln_unsafe_abi::{report_panic, trace_message};
 }
+
+/// D2-confined child process execution primitives routed exclusively through
+/// `fln-unsafe-abi/src/process.rs` for Golem's `IO.Process.*` intrinsics.
+pub mod process {
+    pub use fln_unsafe_abi::process::{
+        vm_child_kill, vm_child_pid, vm_child_take_stdin, vm_child_try_wait, vm_child_wait,
+        vm_spawn_process,
+    };
+}

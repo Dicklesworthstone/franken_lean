@@ -34,3 +34,4 @@
 pub mod fir;
 pub mod flbc;
 pub mod ingress;
+pub mod tv_cert;

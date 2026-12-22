@@ -61,15 +61,17 @@ use fln_rt::obj::{
     AbiIntBinOp, AbiIntCmp, AbiNatBinOp, AbiNatCmp, FileIoError, FileReadError, NativeApplyError,
     Obj, StdioPutStrError,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 mod array_construction;
 mod arrays;
 mod diagnostics;
 mod expr_native;
 mod expr_traversal;
+mod fast_loop;
 mod float_arrays;
 mod floats;
 mod level_native;
@@ -77,6 +79,7 @@ mod macro_native;
 mod name_native;
 mod nat_pow_mod;
 mod packed_constructors;
+mod runtime_native;
 mod string_fold;
 mod strings;
 mod tail_calls;
@@ -182,6 +185,7 @@ impl HeartbeatLimit {
 pub struct CommandExecutionContext {
     heartbeat_limit: HeartbeatLimit,
     captured_reference_output: bool,
+    initializing: bool,
 }
 
 impl CommandExecutionContext {
@@ -192,6 +196,7 @@ impl CommandExecutionContext {
         Self {
             heartbeat_limit,
             captured_reference_output: false,
+            initializing: false,
         }
     }
 
@@ -221,6 +226,173 @@ impl CommandExecutionContext {
         self.captured_reference_output = true;
         self
     }
+
+    /// Mark this Golem invocation as running inside module `initialize` /
+    /// `builtin_initialize` execution so `IO.initializing` observes `true`
+    /// (`1`) for the exact duration of this run.
+    pub const fn with_initializing(mut self, initializing: bool) -> Self {
+        self.initializing = initializing;
+        self
+    }
+
+    pub const fn is_initializing(self) -> bool {
+        self.initializing
+    }
+}
+
+thread_local! {
+    static GOLEM_INITIALIZING_PHASE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct InitializingPhaseGuard {
+    previous: bool,
+}
+
+impl InitializingPhaseGuard {
+    fn enter(initializing: bool) -> Self {
+        let previous = GOLEM_INITIALIZING_PHASE.with(|cell| cell.replace(initializing));
+        Self { previous }
+    }
+}
+
+impl Drop for InitializingPhaseGuard {
+    fn drop(&mut self) {
+        GOLEM_INITIALIZING_PHASE.with(|cell| cell.set(self.previous));
+    }
+}
+
+/// One module's `initialize` / `builtin_initialize` entry point and its
+/// module-level initialization dependencies (bead `fln-rc1218-bridge-program-gtxv.17`).
+pub struct ModuleInitializerSpec<'a> {
+    pub module: &'a str,
+    pub deps: &'a [&'a str],
+    pub program: &'a ValidatedProgram,
+    pub builtin: bool,
+}
+
+/// Completed receipt for one executed module initializer in topological order.
+#[derive(Debug)]
+pub struct ModuleInitializerReceipt {
+    pub module: String,
+    pub builtin: bool,
+    pub order_index: usize,
+    pub completed: CompletedExecution,
+}
+
+/// Typed refusal / failure returned by [`execute_module_initializers`].
+#[derive(Debug)]
+pub enum InitializerExecutionError {
+    DuplicateModule {
+        module: String,
+    },
+    UnknownDependency {
+        module: String,
+        dependency: String,
+    },
+    CyclicDag {
+        cycle: Vec<String>,
+    },
+    ExecutionFailed {
+        module: String,
+        outcome: Box<Outcome<VmExit>>,
+    },
+}
+
+/// Execute module `initialize` / `builtin_initialize` blocks in deterministic
+/// dependency-first topological order with `IO.initializing` set to `true` for
+/// each initializer and restored automatically on exit or unwind.
+///
+/// Any duplicate module, missing dependency, or cyclic initializer dependency
+/// graph is refused BEFORE executing a single initializer.
+pub fn execute_module_initializers(
+    specs: &[ModuleInitializerSpec<'_>],
+    limits: ExecutionLimits,
+    base_context: CommandExecutionContext,
+    cancellation: Option<&dyn CancellationProbe>,
+) -> Result<Vec<ModuleInitializerReceipt>, InitializerExecutionError> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let mut by_name: BTreeMap<String, &ModuleInitializerSpec<'_>> = BTreeMap::new();
+    for spec in specs {
+        if by_name.insert(spec.module.to_owned(), spec).is_some() {
+            return Err(InitializerExecutionError::DuplicateModule {
+                module: spec.module.to_owned(),
+            });
+        }
+    }
+
+    let mut indegree: BTreeMap<String, usize> = BTreeMap::new();
+    let mut dependents: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (name, spec) in &by_name {
+        indegree.entry(name.clone()).or_insert(0);
+        for &dep in spec.deps {
+            if !by_name.contains_key(dep) {
+                return Err(InitializerExecutionError::UnknownDependency {
+                    module: name.clone(),
+                    dependency: dep.to_owned(),
+                });
+            }
+            if dependents
+                .entry(dep.to_owned())
+                .or_default()
+                .insert(name.clone())
+            {
+                *indegree.entry(name.clone()).or_insert(0) += 1;
+            }
+        }
+    }
+
+    let mut ready: BTreeSet<String> = indegree
+        .iter()
+        .filter(|&(_, &deg)| deg == 0)
+        .map(|(name, _)| name.clone())
+        .collect();
+    let mut order: Vec<String> = Vec::with_capacity(by_name.len());
+
+    while let Some(next) = ready.pop_first() {
+        order.push(next.clone());
+        if let Some(children) = dependents.get(&next) {
+            for child in children {
+                if let Some(deg) = indegree.get_mut(child) {
+                    *deg = deg.saturating_sub(1);
+                    if *deg == 0 {
+                        ready.insert(child.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    if order.len() != by_name.len() {
+        let cycle: Vec<String> = indegree
+            .into_iter()
+            .filter_map(|(name, deg)| (deg > 0).then_some(name))
+            .collect();
+        return Err(InitializerExecutionError::CyclicDag { cycle });
+    }
+
+    let init_ctx = base_context.with_initializing(true);
+    let mut receipts = Vec::with_capacity(order.len());
+    for (order_index, module_name) in order.into_iter().enumerate() {
+        let spec = by_name[&module_name];
+        match execute_with_context(spec.program, limits, init_ctx, cancellation) {
+            Outcome::Complete(VmExit::Returned(completed)) => {
+                receipts.push(ModuleInitializerReceipt {
+                    module: module_name,
+                    builtin: spec.builtin,
+                    order_index,
+                    completed,
+                });
+            }
+            other => {
+                return Err(InitializerExecutionError::ExecutionFailed {
+                    module: module_name,
+                    outcome: Box::new(other),
+                });
+            }
+        }
+    }
+    Ok(receipts)
 }
 
 /// Logical resource use of a terminal, authoritative execution.
@@ -437,12 +609,63 @@ impl InlineCaches {
         argument_ownership: &[ArgumentOwnership],
         result_ownership: ResultOwnership,
     ) -> Option<IntrinsicPlan> {
-        let slot_hash = intrinsic_slot_hash(site, row, argument_ownership, result_ownership);
+        let arg_ownership_hash = ownership_hash(argument_ownership);
+        let slot_hash = intrinsic_slot_hash_with_ownership(
+            site,
+            row,
+            argument_ownership.len(),
+            arg_ownership_hash,
+            result_ownership,
+        );
         let index = self.slot_index(slot_hash)?;
         self.stats.lookups = self.stats.lookups.saturating_add(1);
         match self.slots[index] {
             Some(InlineCacheEntry::Intrinsic { key, plan })
-                if key.matches(site, row, argument_ownership, result_ownership) =>
+                if key.matches_with_hash(
+                    site,
+                    row,
+                    argument_ownership.len(),
+                    arg_ownership_hash,
+                    result_ownership,
+                ) =>
+            {
+                self.stats.hits = self.stats.hits.saturating_add(1);
+                Some(plan)
+            }
+            _ => {
+                self.stats.misses = self.stats.misses.saturating_add(1);
+                None
+            }
+        }
+    }
+
+    #[inline]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the arguments are the parts of the cache key that each lookup compares"
+    )]
+    fn intrinsic_hit_prehashed(
+        &mut self,
+        site: CacheSite,
+        row: &str,
+        row_static: &'static str,
+        argument_count: usize,
+        argument_ownership_hash: u64,
+        result_ownership: ResultOwnership,
+        slot_hash: u64,
+    ) -> Option<IntrinsicPlan> {
+        let index = self.slot_index(slot_hash)?;
+        self.stats.lookups = self.stats.lookups.saturating_add(1);
+        match self.slots[index] {
+            Some(InlineCacheEntry::Intrinsic { key, plan })
+                if key.site == site
+                    && key.slot_hash == slot_hash
+                    && key.argument_count == argument_count
+                    && key.argument_ownership_hash == argument_ownership_hash
+                    && key.result_ownership == result_ownership
+                    && ((std::ptr::eq(key.row.as_ptr(), row_static.as_ptr())
+                        && key.row.len() == row_static.len())
+                        || key.row == row) =>
             {
                 self.stats.hits = self.stats.hits.saturating_add(1);
                 Some(plan)
@@ -464,11 +687,15 @@ impl InlineCaches {
         self.slots[index] = Some(InlineCacheEntry::Intrinsic { key, plan });
     }
 
+    #[inline(always)]
     fn slot_index(&self, slot_hash: u64) -> Option<usize> {
-        if self.slots.is_empty() {
+        let len = self.slots.len();
+        if len == 0 {
             None
+        } else if len.is_power_of_two() {
+            Some((slot_hash as usize) & (len - 1))
         } else {
-            Some((slot_hash as usize) % self.slots.len())
+            Some((slot_hash as usize) % len)
         }
     }
 }
@@ -567,23 +794,49 @@ impl IntrinsicCacheKey {
         }
     }
 
-    fn matches(
+    fn matches_with_hash(
         self,
         site: CacheSite,
         row: &str,
-        argument_ownership: &[ArgumentOwnership],
+        argument_count: usize,
+        argument_ownership_hash: u64,
         result_ownership: ResultOwnership,
     ) -> bool {
         self.site == site
             && self.row == row
-            && self.argument_count == argument_ownership.len()
-            && self.argument_ownership_hash == ownership_hash(argument_ownership)
+            && self.argument_count == argument_count
+            && self.argument_ownership_hash == argument_ownership_hash
             && self.result_ownership == result_ownership
+    }
+
+    fn from_prehashed(
+        site: CacheSite,
+        row: &'static str,
+        argument_count: usize,
+        argument_ownership_hash: u64,
+        result_ownership: ResultOwnership,
+        slot_hash: u64,
+    ) -> Self {
+        Self {
+            site,
+            row,
+            argument_count,
+            argument_ownership_hash,
+            result_ownership,
+            slot_hash,
+        }
     }
 
     fn slot_hash(self) -> u64 {
         self.slot_hash
     }
+}
+
+#[derive(Clone, Copy)]
+struct ResolvedSiteIntrinsic {
+    plan: IntrinsicPlan,
+    argument_ownership_hash: u64,
+    slot_hash: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -877,9 +1130,11 @@ enum IntrinsicImplementation {
     StringPush,
     StringTrim,
     ByteArrayBeq,
+    ByteArrayCompare,
     ByteArrayCopySlice,
     ByteArrayData,
     ByteArrayDecEq,
+    ByteArrayDecLt,
     ByteArrayEmptyWithCapacity,
     ByteArrayGet,
     ByteArrayGetBang,
@@ -905,6 +1160,23 @@ enum IntrinsicImplementation {
     PlatformIsOsx,
     PlatformIsLinux,
     PlatformIsEmscripten,
+    PlatformTarget,
+    PlatformHardwareConcurrency,
+    RuntimeHold,
+    RuntimeForget,
+    RuntimeMarkMultiThreaded,
+    RuntimeMarkPersistent,
+    LeanClosureMaxArgs,
+    LeanMaxSmallNat,
+    LeanInternalIsStage0,
+    LeanInternalHasLlvmBackend,
+    LeanVersionGetMajor,
+    LeanVersionGetMinor,
+    LeanVersionGetPatch,
+    LeanVersionGetIsRelease,
+    LeanVersionGetSpecialDesc,
+    IoProcessGetPid,
+    IoGetTid,
     IoCancel,
     IoCheckCancelled,
     IoInitializing,
@@ -959,6 +1231,7 @@ enum IntrinsicImplementation {
     ArrayConstruction(array_construction::Intrinsic),
     ArrayExtra(arrays::Intrinsic),
     FloatArray(float_arrays::Intrinsic),
+    RuntimeNative(runtime_native::Intrinsic),
     Unsupported,
 }
 
@@ -1003,13 +1276,13 @@ impl IntrinsicImplementation {
             "extern:Nat.sub" => Self::NatSub,
             "extern:Nat.mul" => Self::NatMul,
             "extern:Nat.div" => Self::NatDiv,
-            "extern:Nat.gcd" => Self::NatGcd,
+            "extern:Nat.gcd" | "extern:Nat.gcd._unary" => Self::NatGcd,
             "extern:Nat.land" => Self::NatLand,
             "extern:Nat.log2" => Self::NatLog2,
             "extern:Nat.lor" => Self::NatLor,
             "extern:Nat.mod" => Self::NatMod,
             "extern:Nat.pow" => Self::NatPow,
-            "extern:Nat.powMod" => Self::NatPowMod,
+            "extern:Nat.powMod" | "extern:Nat.powMod._unary" => Self::NatPowMod,
             "extern:Nat.pred" => Self::NatPred,
             "extern:Nat.shiftLeft" => Self::NatShiftLeft,
             "extern:Nat.shiftRight" => Self::NatShiftRight,
@@ -1299,9 +1572,11 @@ impl IntrinsicImplementation {
             "extern:String.push" => Self::StringPush,
             "extern:String.Internal.trim" => Self::StringTrim,
             "extern:ByteArray.beq" => Self::ByteArrayBeq,
+            "extern:ByteArray.compare" => Self::ByteArrayCompare,
             "extern:ByteArray.copySlice" => Self::ByteArrayCopySlice,
             "extern:ByteArray.data" => Self::ByteArrayData,
             "extern:ByteArray.decEq" => Self::ByteArrayDecEq,
+            "extern:ByteArray.decidableLT" => Self::ByteArrayDecLt,
             "extern:ByteArray.emptyWithCapacity" => Self::ByteArrayEmptyWithCapacity,
             "extern:ByteArray.get" => Self::ByteArrayGet,
             "extern:ByteArray.get!" => Self::ByteArrayGetBang,
@@ -1331,6 +1606,25 @@ impl IntrinsicImplementation {
             "extern:System.Platform.getIsOSX" => Self::PlatformIsOsx,
             "extern:System.Platform.getIsLinux" => Self::PlatformIsLinux,
             "extern:System.Platform.getIsEmscripten" => Self::PlatformIsEmscripten,
+            "extern:System.Platform.getTarget" => Self::PlatformTarget,
+            "extern:System.Platform.Internal.getHardwareConcurrency" => {
+                Self::PlatformHardwareConcurrency
+            }
+            "extern:Runtime.hold" => Self::RuntimeHold,
+            "extern:Runtime.forget" => Self::RuntimeForget,
+            "extern:Runtime.markMultiThreaded" => Self::RuntimeMarkMultiThreaded,
+            "extern:Runtime.markPersistent" => Self::RuntimeMarkPersistent,
+            "extern:Lean.closureMaxArgsFn" => Self::LeanClosureMaxArgs,
+            "extern:Lean.maxSmallNatFn" => Self::LeanMaxSmallNat,
+            "extern:Lean.Internal.isStage0" => Self::LeanInternalIsStage0,
+            "extern:Lean.Internal.hasLLVMBackend" => Self::LeanInternalHasLlvmBackend,
+            "extern:_private.Init.Meta.Defs.0.Lean.version.getMajor" => Self::LeanVersionGetMajor,
+            "extern:_private.Init.Meta.Defs.0.Lean.version.getMinor" => Self::LeanVersionGetMinor,
+            "extern:_private.Init.Meta.Defs.0.Lean.version.getPatch" => Self::LeanVersionGetPatch,
+            "extern:Lean.version.getIsRelease" => Self::LeanVersionGetIsRelease,
+            "extern:Lean.version.getSpecialDesc" => Self::LeanVersionGetSpecialDesc,
+            "extern:IO.Process.getPID" => Self::IoProcessGetPid,
+            "extern:IO.getTID" => Self::IoGetTid,
             "extern:IO.cancel" => Self::IoCancel,
             "extern:IO.checkCanceled" => Self::IoCheckCancelled,
             "extern:IO.initializing" => Self::IoInitializing,
@@ -1391,6 +1685,7 @@ impl IntrinsicImplementation {
                 .or_else(|| floats::Intrinsic::for_row(row).map(Self::Float))
                 .or_else(|| strings::Intrinsic::for_row(row).map(Self::StringInternal))
                 .or_else(|| string_fold::Intrinsic::for_row(row).map(Self::StringTraversal))
+                .or_else(|| runtime_native::Intrinsic::for_row(row).map(Self::RuntimeNative))
                 .unwrap_or(Self::Unsupported),
         }
     }
@@ -1438,14 +1733,31 @@ fn intrinsic_slot_hash(
     argument_ownership: &[ArgumentOwnership],
     result_ownership: ResultOwnership,
 ) -> u64 {
+    intrinsic_slot_hash_with_ownership(
+        site,
+        row,
+        argument_ownership.len(),
+        ownership_hash(argument_ownership),
+        result_ownership,
+    )
+}
+
+#[inline]
+fn intrinsic_slot_hash_with_ownership(
+    site: CacheSite,
+    row: &str,
+    argument_count: usize,
+    argument_ownership_hash: u64,
+    result_ownership: ResultOwnership,
+) -> u64 {
     cache_hash(
         3,
         &[
             u64::from(site.function.get()),
             site.pc as u64,
             stable_text_hash(row),
-            argument_ownership.len() as u64,
-            ownership_hash(argument_ownership),
+            argument_count as u64,
+            argument_ownership_hash,
             result_ownership_word(result_ownership),
         ],
     )
@@ -2088,6 +2400,7 @@ struct IntrinsicResult {
     value: Obj,
 }
 
+#[derive(Debug)]
 enum IntrinsicFailure {
     ArrayResource {
         allowed: u64,
@@ -2473,6 +2786,33 @@ fn cache_namespace(
     })
 }
 
+thread_local! {
+    static LAST_RUN_FBIP_REUSES: Cell<u64> = const { Cell::new(0) };
+}
+
+static TOTAL_FBIP_REUSES: AtomicU64 = AtomicU64::new(0);
+
+fn reset_last_run_fbip_reuses() {
+    LAST_RUN_FBIP_REUSES.with(|cell| cell.set(0));
+}
+
+fn record_fbip_reuses(count: u64) {
+    LAST_RUN_FBIP_REUSES.with(|cell| cell.set(cell.get().saturating_add(count)));
+    TOTAL_FBIP_REUSES.fetch_add(count, Ordering::Relaxed);
+}
+
+/// Number of real Perceus FBIP in-place constructor cell reuses performed
+/// during the most recent Golem execution on the current thread.
+pub fn last_run_fbip_reuses() -> u64 {
+    LAST_RUN_FBIP_REUSES.with(Cell::get)
+}
+
+/// Cumulative count of real Perceus FBIP in-place constructor cell reuses
+/// across all Golem executions in the current process.
+pub fn total_fbip_reuses() -> u64 {
+    TOTAL_FBIP_REUSES.load(Ordering::Relaxed)
+}
+
 fn run(
     program: &ValidatedProgram,
     limits: ExecutionLimits,
@@ -2482,6 +2822,8 @@ fn run(
     invocation: Option<(FunctionId, Vec<Obj>)>,
     macro_methods: Option<crate::macro_native::MacroMethods<'_>>,
 ) -> Result<VmExit, Stop> {
+    reset_last_run_fbip_reuses();
+    let _initializing_guard = InitializingPhaseGuard::enter(command_context.initializing);
     let mut stdin = stdin.map(CapturedStdin::new);
     let outputs = command_context.captured_reference_output.then(|| {
         [Obj::stdio_stdout(), Obj::stdio_stderr()].map(|stream| CapturedOutputStream::new(stream?))
@@ -2531,30 +2873,82 @@ fn run(
     }];
     let mut steps = 0u64;
     let mut peak_stack_depth = 1u64;
+    // Run-local direct-indexed cache of validated per-(function, pc) intrinsic
+    // resolution + prehashed cache keys. Immutable for the lifetime of `program`;
+    // preserves exact InlineCacheStats when `inline_caches` is enabled and gives
+    // O(1) resolution when uncached.
+    let mut site_intrinsics: Vec<Vec<Option<ResolvedSiteIntrinsic>>> = Vec::new();
+    // Bounded pool of recycled frame register buffers for non-tail calls so
+    // deep recursive workloads avoid heap allocation per call frame.
+    let mut register_pool: Vec<Vec<Option<Obj>>> = Vec::new();
+    // Cached reference to the active frame's `Function`, avoiding repeated
+    // `program.function(...)` lookups across instructions inside tight loops.
+    let mut cached_func_id = entry.id;
+    let mut cached_func = entry;
+    // Compact 16-byte decoded bytecode + flat register stack + Perceus FBIP
+    // reset/reuse fast loop for uncached, non-cancelled executions (all normal
+    // `#eval` and direct Golem runs). Delegates cleanly on any slow opcode.
+    let fast_program = (inline_caches.is_none() && cancellation.is_none())
+        .then(|| fast_loop::FastProgram::compile(program, limits.max_nat_magnitude_bytes));
+    let mut fast_state = fast_loop::FastState::new();
 
     loop {
+        if let Some(ref fast) = fast_program
+            && let Some(top) = stack.last()
+            && top.pending_tail_return.is_none()
+            && fast.is_fast_op(top.function, top.pc)
+        {
+            match fast_loop::run_fast_segment(
+                fast,
+                &mut fast_state,
+                &mut stack,
+                &mut register_pool,
+                &mut steps,
+                &mut peak_stack_depth,
+                limits,
+            ) {
+                fast_loop::FastOutcome::Returned(value) => {
+                    return Ok(VmExit::Returned(CompletedExecution {
+                        value,
+                        usage: usage(steps, peak_stack_depth),
+                    }));
+                }
+                fast_loop::FastOutcome::Continue => continue,
+                fast_loop::FastOutcome::Stop(stop) => return Err(stop),
+                fast_loop::FastOutcome::FallbackToSlow => {}
+            }
+        }
         let frame = stack.last().ok_or_else(|| {
             Stop::InternalFault(InternalFault::new(
                 "FLBC-FRAME-STACK",
                 "execution stack became empty without an entry return",
             ))
         })?;
-        let function = program.function(frame.function).ok_or_else(|| {
-            Stop::InternalFault(InternalFault::new(
-                "FLBC-VALIDATED-TARGET",
-                format!(
-                    "validated function {} disappeared during execution",
-                    frame.function.get()
-                ),
-            ))
-        })?;
-        let instruction = function.code.get(frame.pc).ok_or_else(|| {
+        let frame_function = frame.function;
+        let frame_pc = frame.pc;
+        let function = if frame_function == cached_func_id {
+            cached_func
+        } else {
+            let resolved = program.function(frame_function).ok_or_else(|| {
+                Stop::InternalFault(InternalFault::new(
+                    "FLBC-VALIDATED-TARGET",
+                    format!(
+                        "validated function {} disappeared during execution",
+                        frame_function.get()
+                    ),
+                ))
+            })?;
+            cached_func_id = frame_function;
+            cached_func = resolved;
+            resolved
+        };
+        let instruction = function.code.get(frame_pc).ok_or_else(|| {
             Stop::InternalFault(InternalFault::new(
                 "FLBC-VALIDATED-PC",
                 format!(
                     "function {} reached invalid pc {}",
-                    frame.function.get(),
-                    frame.pc
+                    frame_function.get(),
+                    frame_pc
                 ),
             ))
         })?;
@@ -2567,15 +2961,19 @@ fn run(
             None => instruction,
         };
         let cache_site = CacheSite {
-            function: frame.function,
-            pc: frame.pc,
+            function: frame_function,
+            pc: frame_pc,
         };
         let location = StepLocation {
-            function: frame.function,
-            pc: frame.pc,
+            function: frame_function,
+            pc: frame_pc,
         };
 
-        let dynamic_check_system_module =
+        let is_check_system = matches!(
+            instruction,
+            Instruction::CheckSystem { .. } | Instruction::CheckSystemValue { .. }
+        );
+        let dynamic_check_system_module = if is_check_system {
             if let Instruction::CheckSystemValue { module_name } = instruction {
                 Some(string_value(
                     register(frame, *module_name)?,
@@ -2584,18 +2982,27 @@ fn run(
                 ))
             } else {
                 None
-            };
-        let check_system_location = match (instruction, &dynamic_check_system_module) {
-            (Instruction::CheckSystem { module_name }, _)
-            | (Instruction::CheckSystemValue { .. }, Some(Ok(module_name))) => {
-                Some(CheckSystemLocation {
-                    step: location,
-                    module_name,
-                })
             }
-            _ => None,
+        } else {
+            None
         };
-        if cancellation.is_some_and(CancellationProbe::is_cancelled) {
+        let check_system_location = if is_check_system {
+            match (instruction, &dynamic_check_system_module) {
+                (Instruction::CheckSystem { module_name }, _)
+                | (Instruction::CheckSystemValue { .. }, Some(Ok(module_name))) => {
+                    Some(CheckSystemLocation {
+                        step: location,
+                        module_name,
+                    })
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(probe) = cancellation
+            && probe.is_cancelled()
+        {
             let poll_location = check_system_location
                 .map(|context| context.to_string())
                 .unwrap_or_else(|| location.to_string());
@@ -2603,7 +3010,8 @@ fn run(
                 Inconclusive::cancelled(&poll_location).with_progress(&poll_location),
             ));
         }
-        if let Some(check_location) = check_system_location
+        if is_check_system
+            && let Some(check_location) = check_system_location
             && let Some((consumed, limit)) = heartbeat_context.exhaustion()
         {
             return Err(heartbeat_exhausted(
@@ -2641,8 +3049,9 @@ fn run(
                         "validated Nat constant does not fit the certified target",
                     ))
                 })?;
-                set_register(current_frame_mut(&mut stack)?, dst, Obj::mk_nat(value))?;
-                advance(current_frame_mut(&mut stack)?)?;
+                let frame = current_frame_mut(&mut stack)?;
+                set_register(frame, dst, Obj::mk_nat(value))?;
+                advance(frame)?;
             }
             Instruction::NatBig { dst, ref limbs_le } => {
                 let observed = u64::try_from(limbs_le.len())
@@ -2660,32 +3069,33 @@ fn run(
                         &location.to_string(),
                     ));
                 }
-                set_register(
-                    current_frame_mut(&mut stack)?,
-                    dst,
-                    Obj::mk_mpz(limbs_le, false),
-                )?;
-                advance(current_frame_mut(&mut stack)?)?;
+                let frame = current_frame_mut(&mut stack)?;
+                set_register(frame, dst, Obj::mk_mpz(limbs_le, false))?;
+                advance(frame)?;
             }
             Instruction::String { dst, ref value } => {
-                set_register(current_frame_mut(&mut stack)?, dst, Obj::mk_string(value))?;
-                advance(current_frame_mut(&mut stack)?)?;
+                let frame = current_frame_mut(&mut stack)?;
+                set_register(frame, dst, Obj::mk_string(value))?;
+                advance(frame)?;
             }
             Instruction::Copy { dst, src } => {
-                let value = clone_register(current_frame(&stack)?, src)?;
-                set_register(current_frame_mut(&mut stack)?, dst, value)?;
-                advance(current_frame_mut(&mut stack)?)?;
+                let frame = current_frame_mut(&mut stack)?;
+                let value = clone_register(frame, src)?;
+                set_register(frame, dst, value)?;
+                advance(frame)?;
             }
             Instruction::Move { dst, src } => {
+                let frame = current_frame_mut(&mut stack)?;
                 if dst != src {
-                    let value = take_register(current_frame_mut(&mut stack)?, src)?;
-                    set_register(current_frame_mut(&mut stack)?, dst, value)?;
+                    let value = take_register(frame, src)?;
+                    set_register(frame, dst, value)?;
                 }
-                advance(current_frame_mut(&mut stack)?)?;
+                advance(frame)?;
             }
             Instruction::Drop { src } => {
-                drop(take_register(current_frame_mut(&mut stack)?, src)?);
-                advance(current_frame_mut(&mut stack)?)?;
+                let frame = current_frame_mut(&mut stack)?;
+                drop(take_register(frame, src)?);
+                advance(frame)?;
             }
             Instruction::Ctor {
                 dst,
@@ -2955,15 +3365,53 @@ fn run(
                 ref argument_ownership,
                 result_ownership,
             } => {
-                let cached_plan = inline_caches.as_deref_mut().and_then(|caches| {
-                    caches.intrinsic_hit(cache_site, row, argument_ownership, result_ownership)
-                });
-                let plan = match cached_plan {
-                    Some(plan) => plan,
-                    None => {
-                        let plan =
-                            match resolve_intrinsic_plan(row, argument_ownership, result_ownership)
-                            {
+                let func_idx = usize::try_from(frame_function.get()).ok();
+                let cached_site = func_idx
+                    .and_then(|idx| site_intrinsics.get(idx))
+                    .and_then(|pcs| pcs.get(frame_pc))
+                    .and_then(|entry| *entry);
+                let plan = if let Some(resolved) = cached_site {
+                    if let Some(caches) = inline_caches.as_deref_mut() {
+                        match caches.intrinsic_hit_prehashed(
+                            cache_site,
+                            row,
+                            resolved.plan.row,
+                            argument_ownership.len(),
+                            resolved.argument_ownership_hash,
+                            result_ownership,
+                            resolved.slot_hash,
+                        ) {
+                            Some(plan) => plan,
+                            None => {
+                                caches.record_intrinsic(
+                                    IntrinsicCacheKey::from_prehashed(
+                                        cache_site,
+                                        resolved.plan.row,
+                                        argument_ownership.len(),
+                                        resolved.argument_ownership_hash,
+                                        result_ownership,
+                                        resolved.slot_hash,
+                                    ),
+                                    resolved.plan,
+                                );
+                                resolved.plan
+                            }
+                        }
+                    } else {
+                        resolved.plan
+                    }
+                } else {
+                    let cached_plan = inline_caches.as_deref_mut().and_then(|caches| {
+                        caches.intrinsic_hit(cache_site, row, argument_ownership, result_ownership)
+                    });
+                    let plan = match cached_plan {
+                        Some(plan) => plan,
+                        None => {
+                            let plan = match resolve_intrinsic_plan(
+                                row,
+                                argument_ownership,
+                                result_ownership,
+                            ) {
                                 Ok(plan) => plan,
                                 Err(refusal) => {
                                     return Ok(VmExit::Refused {
@@ -2972,20 +3420,63 @@ fn run(
                                     });
                                 }
                             };
-                        if let Some(caches) = inline_caches.as_deref_mut() {
-                            caches.record_intrinsic(
-                                IntrinsicCacheKey::new(
-                                    cache_site,
-                                    plan.row,
-                                    argument_ownership,
-                                    result_ownership,
-                                ),
-                                plan,
-                            );
+                            if let Some(caches) = inline_caches.as_deref_mut() {
+                                caches.record_intrinsic(
+                                    IntrinsicCacheKey::new(
+                                        cache_site,
+                                        plan.row,
+                                        argument_ownership,
+                                        result_ownership,
+                                    ),
+                                    plan,
+                                );
+                            }
+                            plan
                         }
-                        plan
+                    };
+                    if let Some(idx) = func_idx {
+                        if site_intrinsics.len() < program.functions().len() {
+                            site_intrinsics.resize_with(program.functions().len(), Vec::new);
+                        }
+                        let pcs = &mut site_intrinsics[idx];
+                        if pcs.len() < function.code.len() {
+                            pcs.resize(function.code.len(), None);
+                        }
+                        let argument_ownership_hash = ownership_hash(argument_ownership);
+                        let slot_hash = intrinsic_slot_hash_with_ownership(
+                            cache_site,
+                            plan.row,
+                            argument_ownership.len(),
+                            argument_ownership_hash,
+                            result_ownership,
+                        );
+                        pcs[frame_pc] = Some(ResolvedSiteIntrinsic {
+                            plan,
+                            argument_ownership_hash,
+                            slot_hash,
+                        });
                     }
+                    plan
                 };
+                // Zero-allocation tagged-scalar fast path for hot Nat arithmetic
+                // and comparison intrinsics. Falls through untouched on any
+                // non-scalar, bignum overflow, magnitude-limit boundary, missing
+                // register, double-consume aliasing, or ownership mismatch.
+                {
+                    let frame = current_frame_mut(&mut stack)?;
+                    if try_fast_scalar_nat_intrinsic(
+                        frame,
+                        dst,
+                        plan.implementation,
+                        args,
+                        argument_ownership,
+                        result_ownership,
+                        limits.max_nat_magnitude_bytes,
+                    ) {
+                        advance(frame)?;
+                        continue;
+                    }
+                }
                 let values = transfer_intrinsic_arguments(
                     current_frame_mut(&mut stack)?,
                     args,
@@ -3559,12 +4050,16 @@ fn run(
                     // Never read or written: an exact tail call has no destination.
                     Register::new(0)
                 };
-                let callee = program.function(function).ok_or_else(|| {
-                    Stop::InternalFault(InternalFault::new(
-                        "FLBC-VALIDATED-TARGET",
-                        format!("validated call target {} disappeared", function.get()),
-                    ))
-                })?;
+                let callee = if function == cached_func_id {
+                    cached_func
+                } else {
+                    program.function(function).ok_or_else(|| {
+                        Stop::InternalFault(InternalFault::new(
+                            "FLBC-VALIDATED-TARGET",
+                            format!("validated call target {} disappeared", function.get()),
+                        ))
+                    })?
+                };
                 if callee.parameter_ownership.as_slice() != argument_ownership.as_slice() {
                     return Err(Stop::InternalFault(InternalFault::new(
                         "FLBC-CALL-OWNERSHIP",
@@ -3583,6 +4078,38 @@ fn run(
                         },
                         usage: usage(steps, peak_stack_depth),
                     });
+                }
+                if args.len() <= 8 {
+                    let mut inline_args: [Option<Obj>; 8] = [const { None }; 8];
+                    let count = transfer_arguments_inline(
+                        current_frame_mut(&mut stack)?,
+                        args,
+                        argument_ownership,
+                        &mut inline_args,
+                    )?;
+                    if tail {
+                        tail_calls::replace_frame_inline_with_callee(
+                            program,
+                            &mut stack,
+                            callee,
+                            function,
+                            &mut inline_args[..count],
+                        )?;
+                        continue;
+                    }
+                    advance(current_frame_mut(&mut stack)?)?;
+                    let next_depth = push_call_inline(
+                        program,
+                        &mut stack,
+                        &mut register_pool,
+                        function,
+                        &mut inline_args[..count],
+                        ReturnTo::Store(dst),
+                        limits.max_stack_depth,
+                        location,
+                    )?;
+                    peak_stack_depth = peak_stack_depth.max(next_depth);
+                    continue;
                 }
                 let values = transfer_call_arguments(
                     current_frame_mut(&mut stack)?,
@@ -3838,13 +4365,15 @@ fn run(
                 zero,
                 nonzero,
             } => {
-                let frame = current_frame(&stack)?;
+                let frame = current_frame_mut(&mut stack)?;
                 let condition = register(frame, cond)?;
                 // FIR BranchZero types the condition as Nat | Bool. Bool is
                 // always a 0/1 scalar; a Nat may be a nonnegative mpz after
                 // the wide-Nat landing. A well-typed 2^64 is nonzero, not
                 // "not a Nat".
-                let is_zero =
+                let is_zero = if condition.is_scalar() {
+                    condition.unbox() == 0
+                } else {
                     match with_nat_view(condition, "jump_if_zero", 0, |view| view.is_zero()) {
                         Ok(is_zero) => is_zero,
                         Err(refusal) => {
@@ -3853,15 +4382,15 @@ fn run(
                                 usage: usage(steps, peak_stack_depth),
                             });
                         }
-                    };
+                    }
+                };
                 let target = if is_zero { zero } else { nonzero };
-                current_frame_mut(&mut stack)?.pc =
-                    usize::try_from(target.get()).map_err(|_| {
-                        Stop::InternalFault(InternalFault::new(
-                            "FLBC-VALIDATED-PC",
-                            "validated branch target does not fit usize",
-                        ))
-                    })?;
+                frame.pc = usize::try_from(target.get()).map_err(|_| {
+                    Stop::InternalFault(InternalFault::new(
+                        "FLBC-VALIDATED-PC",
+                        "validated branch target does not fit usize",
+                    ))
+                })?;
             }
             Instruction::CheckSystem { .. } => {
                 advance(current_frame_mut(&mut stack)?)?;
@@ -3895,13 +4424,15 @@ fn run(
                             });
                         }
                     };
-                let finished = stack.pop().ok_or_else(|| {
+                let mut finished = stack.pop().ok_or_else(|| {
                     Stop::InternalFault(InternalFault::new(
                         "FLBC-FRAME-STACK",
                         "return observed an empty execution stack",
                     ))
                 })?;
-                match finished.return_to {
+                let return_to = finished.return_to.take();
+                recycle_registers(&mut register_pool, finished.registers);
+                match return_to {
                     None => {
                         if !stack.is_empty() {
                             return Err(Stop::InternalFault(InternalFault::new(
@@ -5203,6 +5734,93 @@ fn push_call(
     Ok(next_depth)
 }
 
+const MAX_RECYCLED_REGISTER_BUFFERS: usize = 64;
+
+#[inline]
+fn recycle_registers(pool: &mut Vec<Vec<Option<Obj>>>, mut registers: Vec<Option<Obj>>) {
+    for slot in &mut registers {
+        if slot.is_some() {
+            *slot = None;
+        }
+    }
+    if pool.len() < MAX_RECYCLED_REGISTER_BUFFERS {
+        pool.push(registers);
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the interpreter loop holds the stack, register pool and limits in separate locals"
+)]
+fn push_call_inline(
+    program: &ValidatedProgram,
+    stack: &mut Vec<Frame>,
+    pool: &mut Vec<Vec<Option<Obj>>>,
+    function: FunctionId,
+    args: &mut [Option<Obj>],
+    return_to: ReturnTo,
+    max_stack_depth: u64,
+    location: StepLocation,
+) -> Result<u64, Stop> {
+    let next_len = stack.len().checked_add(1).ok_or_else(|| {
+        Stop::InternalFault(InternalFault::new(
+            "FLBC-RESOURCE-ACCOUNTING",
+            "stack length overflowed",
+        ))
+    })?;
+    let next_depth = u64::try_from(next_len).map_err(|_| {
+        Stop::InternalFault(InternalFault::new(
+            "FLBC-RESOURCE-ACCOUNTING",
+            "stack depth does not fit the resource counter",
+        ))
+    })?;
+    if next_depth > max_stack_depth {
+        return Err(stack_exhausted(
+            max_stack_depth,
+            next_depth,
+            &location.to_string(),
+        ));
+    }
+    let callee = program.function(function).ok_or_else(|| {
+        Stop::InternalFault(InternalFault::new(
+            "FLBC-VALIDATED-TARGET",
+            format!("validated call target {} disappeared", function.get()),
+        ))
+    })?;
+    if args.len() != usize::from(callee.arity) {
+        return Err(Stop::InternalFault(InternalFault::new(
+            "FLBC-VALIDATED-ARITY",
+            format!(
+                "function {} received {} arguments after validation, expected {}",
+                function.get(),
+                args.len(),
+                callee.arity
+            ),
+        )));
+    }
+    let register_count = usize::from(callee.register_count);
+    let mut registers = if let Some(mut recycled) = pool.pop() {
+        if register_count > recycled.len() {
+            recycled.reserve_exact(register_count - recycled.len());
+        }
+        recycled.resize_with(register_count, || None);
+        recycled
+    } else {
+        empty_registers(callee.register_count)
+    };
+    for (slot, value) in registers.iter_mut().zip(args.iter_mut()) {
+        *slot = value.take();
+    }
+    stack.push(Frame {
+        function,
+        pc: 0,
+        registers,
+        return_to: Some(return_to),
+        pending_tail_return: None,
+    });
+    Ok(next_depth)
+}
+
 fn current_frame(stack: &[Frame]) -> Result<&Frame, Stop> {
     stack.last().ok_or_else(|| {
         Stop::InternalFault(InternalFault::new(
@@ -5662,6 +6280,335 @@ fn is_nat_abi(value: &Obj) -> bool {
     matches!(value.try_mpz_view(), Some((_, size, _)) if size >= 0)
 }
 
+const MAX_SMALL_NAT_USIZE: usize = usize::MAX >> 1;
+
+/// Zero-allocation fast path for hot tagged-scalar `Nat` intrinsics.
+///
+/// Returns `true` iff the instruction completed completely in place (including
+/// exact ownership consumption and destination write). Any edge case — non-scalar
+/// operand, bignum overflow past `MAX_SMALL_NAT_USIZE`, low `max_nat_magnitude_bytes`
+/// limit, missing register, double-consume register aliasing, or unexpected
+/// `result_ownership` — returns `false` without mutating `frame`, falling back
+/// to the canonical slow path.
+#[inline]
+fn try_fast_scalar_nat_intrinsic(
+    frame: &mut Frame,
+    dst: Register,
+    implementation: IntrinsicImplementation,
+    args: &[Register],
+    argument_ownership: &[ArgumentOwnership],
+    result_ownership: ResultOwnership,
+    max_nat_magnitude_bytes: u64,
+) -> bool {
+    let dst_idx = dst.index();
+    if dst_idx >= frame.registers.len() {
+        return false;
+    }
+    match args.len() {
+        2 if argument_ownership.len() == 2 => {
+            let r0 = args[0].index();
+            let r1 = args[1].index();
+            let c0 = argument_ownership[0].consumes();
+            let c1 = argument_ownership[1].consumes();
+            if r0 == r1 && c0 && c1 {
+                return false;
+            }
+            let (Some(Some(a)), Some(Some(b))) = (frame.registers.get(r0), frame.registers.get(r1))
+            else {
+                return false;
+            };
+            if !a.is_scalar() || !b.is_scalar() {
+                return false;
+            }
+            let av = a.unbox();
+            let bv = b.unbox();
+            let result = match implementation {
+                IntrinsicImplementation::NatAdd
+                    if result_ownership == ResultOwnership::Owned
+                        && max_nat_magnitude_bytes >= 8 =>
+                {
+                    let sum = av + bv;
+                    if sum > MAX_SMALL_NAT_USIZE {
+                        return false;
+                    }
+                    sum
+                }
+                IntrinsicImplementation::NatSub if result_ownership == ResultOwnership::Owned => {
+                    av.saturating_sub(bv)
+                }
+                IntrinsicImplementation::NatMul
+                    if result_ownership == ResultOwnership::Owned
+                        && max_nat_magnitude_bytes >= 16 =>
+                {
+                    let Some(prod) = av.checked_mul(bv) else {
+                        return false;
+                    };
+                    if prod > MAX_SMALL_NAT_USIZE {
+                        return false;
+                    }
+                    prod
+                }
+                IntrinsicImplementation::NatDiv | IntrinsicImplementation::NatDivExact
+                    if result_ownership == ResultOwnership::Owned =>
+                {
+                    av.checked_div(bv).unwrap_or(0)
+                }
+                IntrinsicImplementation::NatMod | IntrinsicImplementation::NatModCore
+                    if result_ownership == ResultOwnership::Owned =>
+                {
+                    if bv == 0 {
+                        av
+                    } else {
+                        av % bv
+                    }
+                }
+                IntrinsicImplementation::NatLand if result_ownership == ResultOwnership::Owned => {
+                    av & bv
+                }
+                IntrinsicImplementation::NatLor if result_ownership == ResultOwnership::Owned => {
+                    av | bv
+                }
+                IntrinsicImplementation::NatXor if result_ownership == ResultOwnership::Owned => {
+                    av ^ bv
+                }
+                IntrinsicImplementation::NatBeq | IntrinsicImplementation::NatDecEq
+                    if result_ownership == ResultOwnership::Scalar =>
+                {
+                    usize::from(av == bv)
+                }
+                IntrinsicImplementation::NatBle | IntrinsicImplementation::NatDecLe
+                    if result_ownership == ResultOwnership::Scalar =>
+                {
+                    usize::from(av <= bv)
+                }
+                IntrinsicImplementation::NatDecLt
+                    if result_ownership == ResultOwnership::Scalar =>
+                {
+                    usize::from(av < bv)
+                }
+                IntrinsicImplementation::StrictAnd
+                    if result_ownership == ResultOwnership::Scalar && av <= 1 && bv <= 1 =>
+                {
+                    av & bv
+                }
+                IntrinsicImplementation::StrictOr
+                    if result_ownership == ResultOwnership::Scalar && av <= 1 && bv <= 1 =>
+                {
+                    av | bv
+                }
+                IntrinsicImplementation::UInt8Add
+                    if result_ownership == ResultOwnership::Scalar && av <= 0xFF && bv <= 0xFF =>
+                {
+                    usize::from((av as u8).wrapping_add(bv as u8))
+                }
+                IntrinsicImplementation::UInt8Sub
+                    if result_ownership == ResultOwnership::Scalar && av <= 0xFF && bv <= 0xFF =>
+                {
+                    usize::from((av as u8).wrapping_sub(bv as u8))
+                }
+                IntrinsicImplementation::UInt8Mul
+                    if result_ownership == ResultOwnership::Scalar && av <= 0xFF && bv <= 0xFF =>
+                {
+                    usize::from((av as u8).wrapping_mul(bv as u8))
+                }
+                IntrinsicImplementation::UInt8DecEq
+                    if result_ownership == ResultOwnership::Scalar && av <= 0xFF && bv <= 0xFF =>
+                {
+                    usize::from(av == bv)
+                }
+                IntrinsicImplementation::UInt8DecLe
+                    if result_ownership == ResultOwnership::Scalar && av <= 0xFF && bv <= 0xFF =>
+                {
+                    usize::from(av <= bv)
+                }
+                IntrinsicImplementation::UInt8DecLt
+                    if result_ownership == ResultOwnership::Scalar && av <= 0xFF && bv <= 0xFF =>
+                {
+                    usize::from(av < bv)
+                }
+                IntrinsicImplementation::UInt32Add
+                    if result_ownership == ResultOwnership::Scalar
+                        && av <= u32::MAX as usize
+                        && bv <= u32::MAX as usize =>
+                {
+                    (av as u32).wrapping_add(bv as u32) as usize
+                }
+                IntrinsicImplementation::UInt32Sub
+                    if result_ownership == ResultOwnership::Scalar
+                        && av <= u32::MAX as usize
+                        && bv <= u32::MAX as usize =>
+                {
+                    (av as u32).wrapping_sub(bv as u32) as usize
+                }
+                IntrinsicImplementation::UInt32Mul
+                    if result_ownership == ResultOwnership::Scalar
+                        && av <= u32::MAX as usize
+                        && bv <= u32::MAX as usize =>
+                {
+                    (av as u32).wrapping_mul(bv as u32) as usize
+                }
+                IntrinsicImplementation::UInt32DecEq
+                    if result_ownership == ResultOwnership::Scalar
+                        && av <= u32::MAX as usize
+                        && bv <= u32::MAX as usize =>
+                {
+                    usize::from(av == bv)
+                }
+                IntrinsicImplementation::UInt32DecLe
+                    if result_ownership == ResultOwnership::Scalar
+                        && av <= u32::MAX as usize
+                        && bv <= u32::MAX as usize =>
+                {
+                    usize::from(av <= bv)
+                }
+                IntrinsicImplementation::UInt32DecLt
+                    if result_ownership == ResultOwnership::Scalar
+                        && av <= u32::MAX as usize
+                        && bv <= u32::MAX as usize =>
+                {
+                    usize::from(av < bv)
+                }
+                _ => return false,
+            };
+            if c0 {
+                frame.registers[r0] = None;
+            }
+            if c1 {
+                frame.registers[r1] = None;
+            }
+            frame.registers[dst_idx] = Some(Obj::mk_nat(result));
+            true
+        }
+        1 if argument_ownership.len() == 1 => {
+            let r0 = args[0].index();
+            let c0 = argument_ownership[0].consumes();
+            let Some(Some(a)) = frame.registers.get(r0) else {
+                return false;
+            };
+            if !a.is_scalar() {
+                return false;
+            }
+            let av = a.unbox();
+            let result = match implementation {
+                IntrinsicImplementation::NatPred if result_ownership == ResultOwnership::Owned => {
+                    av.saturating_sub(1)
+                }
+                IntrinsicImplementation::NatLog2 if result_ownership == ResultOwnership::Owned => {
+                    if av == 0 {
+                        0
+                    } else {
+                        (usize::BITS - 1 - av.leading_zeros()) as usize
+                    }
+                }
+                _ => return false,
+            };
+            if c0 {
+                frame.registers[r0] = None;
+            }
+            frame.registers[dst_idx] = Some(Obj::mk_nat(result));
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Zero-allocation stack-buffer variant of [`transfer_arguments`] for small
+/// argument counts (`<= N`). Preserves identical validation order and
+/// `consumed_then_borrowed` aliasing semantics.
+#[inline]
+fn transfer_arguments_inline<const N: usize>(
+    frame: &mut Frame,
+    registers: &[Register],
+    ownership: &[ArgumentOwnership],
+    out: &mut [Option<Obj>; N],
+) -> Result<usize, Stop> {
+    let count = registers.len().min(ownership.len());
+    // Unrolled fast paths for the 1-arg and 2-arg call shapes that dominate
+    // tight recursive Lean loops (e.g., `sumTo n acc`, `foldl`, `List.map`).
+    if count == 1 {
+        let r0 = registers[0];
+        out[0] = Some(if ownership[0].consumes() {
+            take_register(frame, r0)?
+        } else {
+            clone_register(frame, r0)?
+        });
+        return Ok(1);
+    }
+    if count == 2 {
+        let r0 = registers[0];
+        let r1 = registers[1];
+        if r0 != r1 {
+            let i0 = r0.index();
+            let i1 = r1.index();
+            if i0 < frame.registers.len()
+                && i1 < frame.registers.len()
+                && frame.registers[i0].is_some()
+                && frame.registers[i1].is_some()
+            {
+                out[0] = if ownership[0].consumes() {
+                    frame.registers[i0].take()
+                } else {
+                    frame.registers[i0].as_ref().map(Obj::clone_ref)
+                };
+                out[1] = if ownership[1].consumes() {
+                    frame.registers[i1].take()
+                } else {
+                    frame.registers[i1].as_ref().map(Obj::clone_ref)
+                };
+                return Ok(2);
+            }
+        }
+    }
+    let mut consumed_then_borrowed = false;
+    for later in 1..count {
+        if !ownership[later].consumes() {
+            let reg = registers[later];
+            for earlier in 0..later {
+                if registers[earlier] == reg && ownership[earlier].consumes() {
+                    consumed_then_borrowed = true;
+                    break;
+                }
+            }
+            if consumed_then_borrowed {
+                break;
+            }
+        }
+    }
+    if !consumed_then_borrowed {
+        for pass_consumes in [false, true] {
+            for i in 0..count {
+                if ownership[i].consumes() == pass_consumes {
+                    register(frame, registers[i])?;
+                }
+            }
+        }
+        for i in 0..count {
+            out[i] = Some(if ownership[i].consumes() {
+                take_register(frame, registers[i])?
+            } else {
+                clone_register(frame, registers[i])?
+            });
+        }
+        return Ok(count);
+    }
+    for i in 0..count {
+        if !ownership[i].consumes() {
+            out[i] = Some(clone_register(frame, registers[i])?);
+        }
+    }
+    for i in 0..count {
+        if ownership[i].consumes() {
+            register(frame, registers[i])?;
+        }
+    }
+    for i in 0..count {
+        if ownership[i].consumes() {
+            out[i] = Some(take_register(frame, registers[i])?);
+        }
+    }
+    Ok(count)
+}
+
 fn transfer_intrinsic_arguments(
     frame: &mut Frame,
     registers: &[Register],
@@ -6014,6 +6961,7 @@ fn dispatch_intrinsic(
         IntrinsicImplementation::NameNative(intrinsic) => intrinsic.invoke(row, args),
         IntrinsicImplementation::PanicCore => diagnostics::panic(row, args),
         IntrinsicImplementation::ArrayConstruction(intrinsic) => intrinsic.invoke(row, args),
+        IntrinsicImplementation::RuntimeNative(intrinsic) => intrinsic.invoke(row, args),
         IntrinsicImplementation::ArrayExtra(_)
         | IntrinsicImplementation::FloatArray(_)
         | IntrinsicImplementation::StringAppend
@@ -6068,6 +7016,12 @@ fn dispatch_intrinsic(
         // the ABI primitive so resource exhaustion stays typed `Inconclusive`.
         IntrinsicImplementation::NatAdd => {
             expect_arity(row, args, 2)?;
+            if max_nat_magnitude_bytes >= 8 && args[0].is_scalar() && args[1].is_scalar() {
+                let sum = args[0].unbox() + args[1].unbox();
+                if sum <= MAX_SMALL_NAT_USIZE {
+                    return Ok(IntrinsicResult::owned(Obj::mk_nat(sum)));
+                }
+            }
             with_nat_views(
                 &args[0],
                 &args[1],
@@ -6088,12 +7042,22 @@ fn dispatch_intrinsic(
         }
         IntrinsicImplementation::NatBeq => {
             expect_arity(row, args, 2)?;
+            if args[0].is_scalar() && args[1].is_scalar() {
+                return Ok(IntrinsicResult::scalar(Obj::mk_nat(usize::from(
+                    args[0].unbox() == args[1].unbox(),
+                ))));
+            }
             with_nat_views(&args[0], &args[1], "Nat.beq", |_, _| ())?;
             let equal = args[0].abi_nat_cmp(AbiNatCmp::Eq, &args[1]);
             Ok(IntrinsicResult::scalar(Obj::mk_nat(usize::from(equal))))
         }
         IntrinsicImplementation::NatBle => {
             expect_arity(row, args, 2)?;
+            if args[0].is_scalar() && args[1].is_scalar() {
+                return Ok(IntrinsicResult::scalar(Obj::mk_nat(usize::from(
+                    args[0].unbox() <= args[1].unbox(),
+                ))));
+            }
             with_nat_views(&args[0], &args[1], "Nat.ble", |_, _| ())?;
             let less_or_equal = args[0].abi_nat_cmp(AbiNatCmp::Le, &args[1]);
             Ok(IntrinsicResult::scalar(Obj::mk_nat(usize::from(
@@ -6102,6 +7066,11 @@ fn dispatch_intrinsic(
         }
         IntrinsicImplementation::NatSub => {
             expect_arity(row, args, 2)?;
+            if args[0].is_scalar() && args[1].is_scalar() {
+                return Ok(IntrinsicResult::owned(Obj::mk_nat(
+                    args[0].unbox().saturating_sub(args[1].unbox()),
+                )));
+            }
             with_nat_views(
                 &args[0],
                 &args[1],
@@ -6117,6 +7086,14 @@ fn dispatch_intrinsic(
         }
         IntrinsicImplementation::NatMul => {
             expect_arity(row, args, 2)?;
+            if max_nat_magnitude_bytes >= 16
+                && args[0].is_scalar()
+                && args[1].is_scalar()
+                && let Some(prod) = args[0].unbox().checked_mul(args[1].unbox())
+                && prod <= MAX_SMALL_NAT_USIZE
+            {
+                return Ok(IntrinsicResult::owned(Obj::mk_nat(prod)));
+            }
             with_nat_views(
                 &args[0],
                 &args[1],
@@ -6140,6 +7117,11 @@ fn dispatch_intrinsic(
         // (Init/Data/Nat/Div/Basic.lean:110).
         IntrinsicImplementation::NatDiv | IntrinsicImplementation::NatDivExact => {
             expect_arity(row, args, 2)?;
+            if args[0].is_scalar() && args[1].is_scalar() {
+                let bv = args[1].unbox();
+                let q = args[0].unbox().checked_div(bv).unwrap_or(0);
+                return Ok(IntrinsicResult::owned(Obj::mk_nat(q)));
+            }
             with_nat_views(
                 &args[0],
                 &args[1],
@@ -8196,6 +9178,14 @@ fn dispatch_intrinsic(
         | IntrinsicImplementation::NatDecLe
         | IntrinsicImplementation::NatDecLt => {
             expect_arity(row, args, 2)?;
+            if args[0].is_scalar() && args[1].is_scalar() {
+                let ordering = match implementation {
+                    IntrinsicImplementation::NatDecEq => args[0].unbox() == args[1].unbox(),
+                    IntrinsicImplementation::NatDecLe => args[0].unbox() <= args[1].unbox(),
+                    _ => args[0].unbox() < args[1].unbox(),
+                };
+                return Ok(IntrinsicResult::scalar(Obj::mk_nat(usize::from(ordering))));
+            }
             let (operation, op) = match implementation {
                 IntrinsicImplementation::NatDecEq => ("Nat.decEq", AbiNatCmp::Eq),
                 IntrinsicImplementation::NatDecLe => ("Nat.decLe", AbiNatCmp::Le),
@@ -8286,6 +9276,25 @@ fn dispatch_intrinsic(
             let equal = left == right;
             Ok(IntrinsicResult::scalar(Obj::mk_nat(usize::from(equal))))
         }
+        IntrinsicImplementation::ByteArrayCompare => {
+            expect_arity(row, args, 2)?;
+            let left = byte_array_bytes(&args[0], "ByteArray.compare", 0)?;
+            let right = byte_array_bytes(&args[1], "ByteArray.compare", 1)?;
+            let ord = match left.cmp(right) {
+                std::cmp::Ordering::Less => 0usize,
+                std::cmp::Ordering::Equal => 1usize,
+                std::cmp::Ordering::Greater => 2usize,
+            };
+            Ok(IntrinsicResult::scalar(Obj::mk_nat(ord)))
+        }
+        IntrinsicImplementation::ByteArrayDecLt => {
+            expect_arity(row, args, 2)?;
+            let left = byte_array_bytes(&args[0], "ByteArray.decidableLT", 0)?;
+            let right = byte_array_bytes(&args[1], "ByteArray.decidableLT", 1)?;
+            Ok(IntrinsicResult::scalar(Obj::mk_nat(usize::from(
+                left < right,
+            ))))
+        }
         IntrinsicImplementation::ByteArrayHash => {
             expect_arity(row, args, 1)?;
             let bytes = byte_array_bytes(&args[0], "ByteArray.hash", 0)?;
@@ -8333,6 +9342,96 @@ fn dispatch_intrinsic(
                 target_os = "emscripten"
             )))))
         }
+        IntrinsicImplementation::PlatformTarget => {
+            expect_arity(row, args, 1)?;
+            let target = if cfg!(all(target_arch = "x86_64", target_os = "linux")) {
+                "x86_64-unknown-linux-gnu"
+            } else if cfg!(all(target_arch = "aarch64", target_os = "linux")) {
+                "aarch64-unknown-linux-gnu"
+            } else if cfg!(all(target_arch = "aarch64", target_os = "macos")) {
+                "aarch64-apple-darwin"
+            } else if cfg!(all(target_arch = "x86_64", target_os = "windows")) {
+                "x86_64-pc-windows-msvc"
+            } else {
+                "unknown"
+            };
+            Ok(IntrinsicResult::owned(Obj::mk_string(target)))
+        }
+        IntrinsicImplementation::PlatformHardwareConcurrency => {
+            expect_arity(row, args, 1)?;
+            let cpus = std::thread::available_parallelism()
+                .map(|n| u32::try_from(n.get()).unwrap_or(u32::MAX))
+                .unwrap_or(0);
+            Ok(IntrinsicResult::owned(Obj::mk_nat(cpus as usize)))
+        }
+        IntrinsicImplementation::RuntimeHold | IntrinsicImplementation::RuntimeForget => {
+            expect_arity(row, args, 1)?;
+            Ok(IntrinsicResult::owned(Obj::mk_nat(0)))
+        }
+        IntrinsicImplementation::RuntimeMarkMultiThreaded => {
+            expect_arity(row, args, 1)?;
+            args[0].make_mt();
+            Ok(IntrinsicResult::owned(args[0].clone_ref()))
+        }
+        IntrinsicImplementation::RuntimeMarkPersistent => {
+            expect_arity(row, args, 1)?;
+            args[0].make_persistent();
+            Ok(IntrinsicResult::owned(args[0].clone_ref()))
+        }
+        IntrinsicImplementation::LeanClosureMaxArgs => {
+            expect_arity(row, args, 1)?;
+            Ok(IntrinsicResult::owned(Obj::mk_nat(16)))
+        }
+        IntrinsicImplementation::LeanMaxSmallNat => {
+            expect_arity(row, args, 1)?;
+            Ok(IntrinsicResult::owned(Obj::mk_nat(usize::MAX >> 1)))
+        }
+        IntrinsicImplementation::LeanInternalIsStage0 => {
+            expect_arity(row, args, 1)?;
+            Ok(IntrinsicResult::scalar(Obj::mk_nat(0)))
+        }
+        IntrinsicImplementation::LeanInternalHasLlvmBackend => {
+            expect_arity(row, args, 1)?;
+            Ok(IntrinsicResult::owned(Obj::mk_nat(0)))
+        }
+        IntrinsicImplementation::LeanVersionGetMajor => {
+            expect_arity(row, args, 1)?;
+            Ok(IntrinsicResult::owned(Obj::mk_nat(4)))
+        }
+        IntrinsicImplementation::LeanVersionGetMinor => {
+            expect_arity(row, args, 1)?;
+            Ok(IntrinsicResult::owned(Obj::mk_nat(36)))
+        }
+        IntrinsicImplementation::LeanVersionGetPatch => {
+            expect_arity(row, args, 1)?;
+            Ok(IntrinsicResult::owned(Obj::mk_nat(0)))
+        }
+        IntrinsicImplementation::LeanVersionGetIsRelease => {
+            expect_arity(row, args, 1)?;
+            Ok(IntrinsicResult::scalar(Obj::mk_nat(1)))
+        }
+        IntrinsicImplementation::LeanVersionGetSpecialDesc => {
+            expect_arity(row, args, 1)?;
+            Ok(IntrinsicResult::owned(Obj::mk_string("")))
+        }
+        IntrinsicImplementation::IoProcessGetPid => {
+            expect_arity(row, args, 0)?;
+            Ok(IntrinsicResult::owned(Obj::mk_nat(
+                std::process::id() as usize
+            )))
+        }
+        IntrinsicImplementation::IoGetTid => {
+            expect_arity(row, args, 0)?;
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            std::thread::current().id().hash(&mut hasher);
+            let tid = hasher.finish().max(1);
+            Ok(IntrinsicResult::owned(Obj::mk_ctor(
+                0,
+                Vec::new(),
+                &tid.to_ne_bytes(),
+            )))
+        }
         IntrinsicImplementation::IoCancel => {
             expect_arity(row, args, 1)?;
             expect_value_kind(&args[0], "IO.cancel", 0, "Task", ValueKind::Task)?;
@@ -8351,11 +9450,11 @@ fn dispatch_intrinsic(
         }
         IntrinsicImplementation::IoInitializing => {
             expect_arity(row, args, 0)?;
-            // The only Golem entry point currently executes an admitted
-            // definition after environment construction. It does not execute
-            // module `initialize` blocks, so this is the complete reachable
-            // phase observation rather than a process-global approximation.
-            Ok(IntrinsicResult::owned(Obj::mk_nat(0)))
+            // Observes the scoped thread-local Golem initialization phase set
+            // by `CommandExecutionContext::with_initializing(true)` during
+            // `execute_module_initializers` (1 while initializing, 0 afterward).
+            let active = GOLEM_INITIALIZING_PHASE.with(std::cell::Cell::get);
+            Ok(IntrinsicResult::owned(Obj::mk_nat(usize::from(active))))
         }
         IntrinsicImplementation::IoGetStdout => {
             expect_arity(row, args, 0)?;
@@ -9174,9 +10273,11 @@ fn closure_intrinsic_application(
         | IntrinsicImplementation::ISizeToInt
         | IntrinsicImplementation::ISizeToWidth
         | IntrinsicImplementation::ByteArrayBeq
+        | IntrinsicImplementation::ByteArrayCompare
         | IntrinsicImplementation::ByteArrayCopySlice
         | IntrinsicImplementation::ByteArrayData
         | IntrinsicImplementation::ByteArrayDecEq
+        | IntrinsicImplementation::ByteArrayDecLt
         | IntrinsicImplementation::ByteArrayEmptyWithCapacity
         | IntrinsicImplementation::ByteArrayGet
         | IntrinsicImplementation::ByteArrayGetBang
@@ -9208,6 +10309,23 @@ fn closure_intrinsic_application(
         | IntrinsicImplementation::PlatformIsOsx
         | IntrinsicImplementation::PlatformIsLinux
         | IntrinsicImplementation::PlatformIsEmscripten
+        | IntrinsicImplementation::PlatformTarget
+        | IntrinsicImplementation::PlatformHardwareConcurrency
+        | IntrinsicImplementation::RuntimeHold
+        | IntrinsicImplementation::RuntimeForget
+        | IntrinsicImplementation::RuntimeMarkMultiThreaded
+        | IntrinsicImplementation::RuntimeMarkPersistent
+        | IntrinsicImplementation::LeanClosureMaxArgs
+        | IntrinsicImplementation::LeanMaxSmallNat
+        | IntrinsicImplementation::LeanInternalIsStage0
+        | IntrinsicImplementation::LeanInternalHasLlvmBackend
+        | IntrinsicImplementation::LeanVersionGetMajor
+        | IntrinsicImplementation::LeanVersionGetMinor
+        | IntrinsicImplementation::LeanVersionGetPatch
+        | IntrinsicImplementation::LeanVersionGetIsRelease
+        | IntrinsicImplementation::LeanVersionGetSpecialDesc
+        | IntrinsicImplementation::IoProcessGetPid
+        | IntrinsicImplementation::IoGetTid
         | IntrinsicImplementation::IoCancel
         | IntrinsicImplementation::IoCheckCancelled
         | IntrinsicImplementation::IoInitializing
@@ -9260,6 +10378,7 @@ fn closure_intrinsic_application(
         | IntrinsicImplementation::ArrayExtra(_)
         | IntrinsicImplementation::FloatArray(_)
         | IntrinsicImplementation::Float(_)
+        | IntrinsicImplementation::RuntimeNative(_)
         | IntrinsicImplementation::StringInternal(_)
         | IntrinsicImplementation::MacroNative(_)
         | IntrinsicImplementation::ExprNative(_)
@@ -10481,7 +11600,6 @@ mod tests {
                 row,
                 ResultOwnership::Owned,
                 invoke_intrinsic(implementation, row, vec![s("aλ😀z")], CEILING)
-                    .ok()
                     .expect("the intrinsic answers"),
             )
             .expect("owned result");
@@ -10497,7 +11615,6 @@ mod tests {
                 row,
                 ResultOwnership::Owned,
                 invoke_intrinsic(implementation, row, vec![s("")], CEILING)
-                    .ok()
                     .expect("the intrinsic answers"),
             )
             .expect("owned empty result");
@@ -12194,5 +13311,1058 @@ mod tests {
             );
             assert!(!IntrinsicImplementation::for_row(row).is_managerless_task());
         }
+    }
+
+    fn io_initializing_probe_program() -> ValidatedProgram {
+        use fln_comp::flbc::{Function, Program};
+
+        fln_comp::flbc::validate(Program::new(
+            FunctionId::new(0),
+            vec![Function {
+                id: FunctionId::new(0),
+                arity: 0,
+                parameter_ownership: vec![],
+                result_ownership: CallableResultOwnership::Scalar,
+                register_count: 1,
+                code: vec![
+                    Instruction::Intrinsic {
+                        dst: Register::new(0),
+                        row: "extern:IO.initializing".to_owned(),
+                        args: vec![],
+                        argument_ownership: vec![],
+                        result_ownership: ResultOwnership::Owned,
+                    },
+                    Instruction::Return {
+                        src: Register::new(0),
+                    },
+                ],
+            }],
+        ))
+        .expect("valid IO.initializing probe program")
+    }
+
+    #[test]
+    fn module_initializers_observe_io_initializing_true_in_dag_order_and_false_outside() {
+        let probe = io_initializing_probe_program();
+
+        // Ordinary post-init execution observes IO.initializing == 0 (false).
+        match execute(&probe, ExecutionLimits::default(), None) {
+            Outcome::Complete(VmExit::Returned(done)) => {
+                assert!(done.value.is_scalar());
+                assert_eq!(done.value.unbox(), 0);
+            }
+            other => panic!("expected scalar 0 outside initializers, got {other:?}"),
+        }
+
+        // Acyclic diamond module DAG executes in deterministic topological order with
+        // IO.initializing == 1 (true) for every initializer.
+        let specs = [
+            ModuleInitializerSpec {
+                module: "App.Main",
+                deps: &["Std.B", "Std.A"],
+                program: &probe,
+                builtin: false,
+            },
+            ModuleInitializerSpec {
+                module: "Std.B",
+                deps: &["Init.Core"],
+                program: &probe,
+                builtin: false,
+            },
+            ModuleInitializerSpec {
+                module: "Std.A",
+                deps: &["Init.Core"],
+                program: &probe,
+                builtin: false,
+            },
+            ModuleInitializerSpec {
+                module: "Init.Core",
+                deps: &[],
+                program: &probe,
+                builtin: true,
+            },
+        ];
+        let receipts = execute_module_initializers(
+            &specs,
+            ExecutionLimits::default(),
+            CommandExecutionContext::UNLIMITED,
+            None,
+        )
+        .expect("acyclic initializer DAG executes cleanly");
+
+        let names: Vec<&str> = receipts.iter().map(|r| r.module.as_str()).collect();
+        assert_eq!(names, vec!["Init.Core", "Std.A", "Std.B", "App.Main"]);
+        assert!(receipts[0].builtin);
+        assert!(!receipts[3].builtin);
+        for rec in &receipts {
+            assert!(rec.completed.value.is_scalar());
+            assert_eq!(
+                rec.completed.value.unbox(),
+                1,
+                "IO.initializing must be 1 during module initializer {}",
+                rec.module
+            );
+        }
+
+        // After execute_module_initializers completes, IO.initializing is restored to 0!
+        match execute(&probe, ExecutionLimits::default(), None) {
+            Outcome::Complete(VmExit::Returned(done)) => {
+                assert_eq!(done.value.unbox(), 0);
+            }
+            other => panic!("expected scalar 0 after initializers, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cyclic_module_initializer_dag_refuses_before_executing_any_initializer() {
+        let probe = io_initializing_probe_program();
+        let specs = [
+            ModuleInitializerSpec {
+                module: "Mod.A",
+                deps: &["Mod.C"],
+                program: &probe,
+                builtin: false,
+            },
+            ModuleInitializerSpec {
+                module: "Mod.B",
+                deps: &["Mod.A"],
+                program: &probe,
+                builtin: false,
+            },
+            ModuleInitializerSpec {
+                module: "Mod.C",
+                deps: &["Mod.B"],
+                program: &probe,
+                builtin: false,
+            },
+        ];
+        match execute_module_initializers(
+            &specs,
+            ExecutionLimits::default(),
+            CommandExecutionContext::UNLIMITED,
+            None,
+        ) {
+            Err(InitializerExecutionError::CyclicDag { cycle }) => {
+                assert_eq!(cycle, vec!["Mod.A", "Mod.B", "Mod.C"]);
+            }
+            other => panic!("expected CyclicDag refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn v436_float_runtime_platform_and_bytearray_externs_resolve_and_execute() {
+        let new_rows = [
+            "extern:Float.minimum",
+            "extern:Float.minimumNumber",
+            "extern:Float.maximum",
+            "extern:Float.maximumNumber",
+            "extern:Float.fma",
+            "extern:Float32.minimum",
+            "extern:Float32.minimumNumber",
+            "extern:Float32.maximum",
+            "extern:Float32.maximumNumber",
+            "extern:Float32.fma",
+            "extern:ByteArray.compare",
+            "extern:ByteArray.decidableLT",
+            "extern:System.Platform.getTarget",
+            "extern:System.Platform.Internal.getHardwareConcurrency",
+            "extern:Runtime.hold",
+            "extern:Runtime.forget",
+            "extern:Runtime.markMultiThreaded",
+            "extern:Runtime.markPersistent",
+            "extern:Lean.closureMaxArgsFn",
+            "extern:Lean.maxSmallNatFn",
+            "extern:Lean.Internal.isStage0",
+            "extern:Lean.Internal.hasLLVMBackend",
+            "extern:_private.Init.Meta.Defs.0.Lean.version.getMajor",
+            "extern:_private.Init.Meta.Defs.0.Lean.version.getMinor",
+            "extern:_private.Init.Meta.Defs.0.Lean.version.getPatch",
+            "extern:Lean.version.getIsRelease",
+            "extern:Lean.version.getSpecialDesc",
+            "extern:IO.Process.getPID",
+            "extern:IO.getTID",
+        ];
+        let program = io_initializing_probe_program();
+        for row in new_rows {
+            let implementation = IntrinsicImplementation::for_row(row);
+            assert_ne!(
+                implementation,
+                IntrinsicImplementation::Unsupported,
+                "{row} must resolve natively"
+            );
+            // Ordinary externs must never request a callback frame.
+            assert!(!implementation.is_managerless_task(), "{row}");
+            assert!(matches!(
+                closure_intrinsic_application(&program, implementation, row, vec![]),
+                Err(VmRefusal::UnsupportedIntrinsic { row: refused }) if refused == row
+            ));
+        }
+
+        // Execute ByteArray.compare & ByteArray.decidableLT directly via dispatch_intrinsic.
+        let a = mk_byte_array(b"abc");
+        let b = mk_byte_array(b"abd");
+        let cmp = dispatch_intrinsic(
+            IntrinsicImplementation::ByteArrayCompare,
+            "extern:ByteArray.compare",
+            &[a.clone_ref(), b.clone_ref()],
+            u64::MAX,
+        )
+        .expect("ByteArray.compare")
+        .into_object();
+        assert_eq!(cmp.unbox(), 0, "abc < abd must return Ordering.lt (0)");
+        let lt = dispatch_intrinsic(
+            IntrinsicImplementation::ByteArrayDecLt,
+            "extern:ByteArray.decidableLT",
+            &[a, b],
+            u64::MAX,
+        )
+        .expect("ByteArray.decidableLT")
+        .into_object();
+        assert_eq!(lt.unbox(), 1, "abc < abd must return Bool.true (1)");
+
+        // Execute Lean.version.getMajor / Minor / Patch -> 4.36.0
+        let maj = dispatch_intrinsic(
+            IntrinsicImplementation::LeanVersionGetMajor,
+            "extern:_private.Init.Meta.Defs.0.Lean.version.getMajor",
+            &[Obj::mk_nat(0)],
+            u64::MAX,
+        )
+        .unwrap()
+        .into_object();
+        let min = dispatch_intrinsic(
+            IntrinsicImplementation::LeanVersionGetMinor,
+            "extern:_private.Init.Meta.Defs.0.Lean.version.getMinor",
+            &[Obj::mk_nat(0)],
+            u64::MAX,
+        )
+        .unwrap()
+        .into_object();
+        assert_eq!((maj.unbox(), min.unbox()), (4, 36));
+    }
+
+    #[test]
+    fn v436_runtime_native_batch_resolves_and_executes() {
+        let rows = [
+            "extern:Float.ofModel",
+            "extern:Float32.ofModel",
+            "extern:Nat.gcd._unary",
+            "extern:Nat.powMod._unary",
+            "extern:Array.markLinear",
+            "extern:Array.propagateMark",
+            "extern:ByteArray.markLinear",
+            "extern:ByteArray.propagateMark",
+            "extern:FloatArray.markLinear",
+            "extern:FloatArray.propagateMark",
+            "extern:String.markLinear",
+            "extern:String.propagateMark",
+            "extern:ByteSlice.beq",
+            "extern:String.Internal.ugetUTF8Byte",
+            "extern:Lean.BinderInfo.toUInt64",
+            "extern:Lean.getMaxCtorNumObjs",
+            "extern:Lean.getMaxCtorScalarsSize",
+            "extern:Lean.getMaxCtorTag",
+            "extern:Lean.getUSizeSize",
+            "extern:Lean.getGithash",
+            "extern:Lean.libUVVersionFn",
+            "extern:Lean.openSSLVersionFn",
+            "extern:Lean.getNumBuiltinAttributes",
+            "extern:Lean.displayCumulativeProfilingTimes",
+            "extern:Lean.hasCompileError",
+            "extern:getObjTagNat",
+            "extern:ptrAddrUnsafe",
+            "extern:dbgTraceIfShared",
+            "extern:ShareCommon.Object.eq",
+            "extern:ShareCommon.Object.hash",
+            "extern:ShareCommon.shareCommon'",
+            "extern:ShareCommon.State.shareCommon",
+            "extern:Std.Net.IPv4Addr.ofString",
+            "extern:Std.Net.IPv4Addr.toString",
+            "extern:Std.Net.IPv6Addr.ofString",
+            "extern:Std.Net.IPv6Addr.toString",
+            "extern:Std.Time.Timestamp.now",
+            "extern:IO.appPath",
+            "extern:IO.getRandomBytes",
+            "extern:IO.Prim.setAccessRights",
+            "extern:IO.FS.createTempDir",
+            "extern:IO.FS.createTempFile",
+            "extern:Std.Time.Database.Windows.getLocalTimeZoneIdentifierAt",
+            "extern:Std.Time.Database.Windows.getNextTransition",
+            "extern:IO.Process.getCurrentDir",
+            "extern:IO.Process.setCurrentDir",
+            "extern:IO.Process.spawn",
+            "extern:IO.Process.Child.pid",
+            "extern:IO.Process.Child.wait",
+            "extern:IO.Process.Child.tryWait",
+            "extern:IO.Process.Child.kill",
+            "extern:IO.Process.Child.takeStdin",
+            "extern:sorryAx",
+            "extern:IO.Promise.new",
+            "extern:IO.Promise.resolve",
+            "extern:IO.Promise.result?",
+            "extern:_private.Init.System.Promise.0.IO.Option.getOrBlock!",
+            "extern:Std.BaseMutex.new",
+            "extern:Std.BaseMutex.lock",
+            "extern:Std.BaseMutex.tryLock",
+            "extern:Std.BaseMutex.unlock",
+            "extern:Std.BaseRecursiveMutex.new",
+            "extern:Std.BaseRecursiveMutex.lock",
+            "extern:Std.BaseRecursiveMutex.tryLock",
+            "extern:Std.BaseRecursiveMutex.unlock",
+            "extern:Std.BaseSharedMutex.new",
+            "extern:Std.BaseSharedMutex.read",
+            "extern:Std.BaseSharedMutex.tryRead",
+            "extern:Std.BaseSharedMutex.unlockRead",
+            "extern:Std.BaseSharedMutex.write",
+            "extern:Std.BaseSharedMutex.tryWrite",
+            "extern:Std.BaseSharedMutex.unlockWrite",
+            "extern:Std.Condvar.new",
+            "extern:Std.Condvar.wait",
+            "extern:Std.Condvar.notifyOne",
+            "extern:Std.Condvar.notifyAll",
+        ];
+        for row in rows {
+            assert_ne!(
+                IntrinsicImplementation::for_row(row),
+                IntrinsicImplementation::Unsupported,
+                "{row} must resolve natively"
+            );
+        }
+
+        let call = |row: &str, args: &[Obj]| -> Obj {
+            dispatch_intrinsic(IntrinsicImplementation::for_row(row), row, args, u64::MAX)
+                .unwrap_or_else(|err| panic!("{row} failed: {err:?}"))
+                .into_object()
+        };
+
+        // 1. ByteSlice.beq compares slices accurately.
+        let ba = mk_byte_array(b"xxhello_yy");
+        let s1 = Obj::mk_ctor(0, vec![ba.clone_ref(), Obj::mk_nat(2), Obj::mk_nat(7)], &[]);
+        let ba2 = mk_byte_array(b"hello");
+        let s2 = Obj::mk_ctor(0, vec![ba2, Obj::mk_nat(0), Obj::mk_nat(5)], &[]);
+        assert_eq!(call("extern:ByteSlice.beq", &[s1, s2]).unbox(), 1);
+
+        // 1. Object introspection (isScalarObj / isExclusiveUnsafe) + ShareCommon.
+        assert_eq!(call("extern:isScalarObj", &[Obj::mk_nat(42)]).unbox(), 1);
+        assert_eq!(
+            call("extern:isScalarObj", &[Obj::mk_string("heap")]).unbox(),
+            0
+        );
+        let uniq = Obj::mk_string("unique");
+        assert_eq!(
+            call("extern:isExclusiveUnsafe", &[uniq.clone_ref()]).unbox(),
+            0,
+            "cloned is shared"
+        );
+        drop(uniq);
+        assert_eq!(
+            call("extern:isExclusiveUnsafe", &[Obj::mk_nat(7)]).unbox(),
+            0,
+            "scalar not exclusive"
+        );
+        assert_eq!(
+            call("extern:isExclusiveUnsafe", &[Obj::mk_string("solo")]).unbox(),
+            1,
+            "sole handle is exclusive"
+        );
+
+        // 2. Std.Net IPv4 & IPv6 round-trip.
+        let ip4_opt = call(
+            "extern:Std.Net.IPv4Addr.ofString",
+            &[Obj::mk_string("192.168.1.42")],
+        );
+        assert_eq!(ip4_opt.header().tag, 1, "Option.some");
+        let ip4_str = call("extern:Std.Net.IPv4Addr.toString", &[ip4_opt.ctor_child(0)]);
+        assert_eq!(string_value(&ip4_str, "test", 0).unwrap(), "192.168.1.42");
+
+        let ip6_opt = call(
+            "extern:Std.Net.IPv6Addr.ofString",
+            &[Obj::mk_string("2001:db8::1")],
+        );
+        assert_eq!(ip6_opt.header().tag, 1, "Option.some");
+        let ip6_str = call("extern:Std.Net.IPv6Addr.toString", &[ip6_opt.ctor_child(0)]);
+        assert_eq!(string_value(&ip6_str, "test", 0).unwrap(), "2001:db8::1");
+
+        // 3. IO.Promise first-write-wins + Option.getOrBlock!.
+        let p = call("extern:IO.Promise.new", &[]);
+        let _ = call(
+            "extern:IO.Promise.resolve",
+            &[Obj::mk_nat(77), p.clone_ref()],
+        );
+        let _ = call(
+            "extern:IO.Promise.resolve",
+            &[Obj::mk_nat(99), p.clone_ref()],
+        );
+        let task = call("extern:IO.Promise.result?", &[p]);
+        let opt = task.finished_task_value().expect("finished task");
+        let val = call(
+            "extern:_private.Init.System.Promise.0.IO.Option.getOrBlock!",
+            &[opt],
+        );
+        assert_eq!(val.unbox(), 77, "first-write-wins");
+
+        // 4. BaseMutex, RecursiveMutex, SharedMutex tryLock/unlock cycle.
+        let bm = call("extern:Std.BaseMutex.new", &[]);
+        assert_eq!(
+            call("extern:Std.BaseMutex.tryLock", &[bm.clone_ref()]).unbox(),
+            1
+        );
+        assert_eq!(
+            call("extern:Std.BaseMutex.tryLock", &[bm.clone_ref()]).unbox(),
+            0
+        );
+        let _ = call("extern:Std.BaseMutex.unlock", &[bm.clone_ref()]);
+        assert_eq!(
+            call("extern:Std.BaseMutex.tryLock", &[bm.clone_ref()]).unbox(),
+            1
+        );
+        let _ = call("extern:Std.BaseMutex.unlock", &[bm]);
+
+        let rm = call("extern:Std.BaseRecursiveMutex.new", &[]);
+        assert_eq!(
+            call("extern:Std.BaseRecursiveMutex.tryLock", &[rm.clone_ref()]).unbox(),
+            1
+        );
+        assert_eq!(
+            call("extern:Std.BaseRecursiveMutex.tryLock", &[rm.clone_ref()]).unbox(),
+            1
+        );
+        let _ = call("extern:Std.BaseRecursiveMutex.unlock", &[rm.clone_ref()]);
+        let _ = call("extern:Std.BaseRecursiveMutex.unlock", &[rm]);
+
+        let sm = call("extern:Std.BaseSharedMutex.new", &[]);
+        assert_eq!(
+            call("extern:Std.BaseSharedMutex.tryRead", &[sm.clone_ref()]).unbox(),
+            1
+        );
+        assert_eq!(
+            call("extern:Std.BaseSharedMutex.tryWrite", &[sm.clone_ref()]).unbox(),
+            0
+        );
+        let _ = call("extern:Std.BaseSharedMutex.unlockRead", &[sm.clone_ref()]);
+        assert_eq!(
+            call("extern:Std.BaseSharedMutex.tryWrite", &[sm.clone_ref()]).unbox(),
+            1
+        );
+        let _ = call("extern:Std.BaseSharedMutex.unlockWrite", &[sm]);
+
+        // 5. Std.Time.Timestamp.now + IO.getRandomBytes.
+        let ts_io = call("extern:Std.Time.Timestamp.now", &[]);
+        assert_eq!(ts_io.header().tag, 0, "IO.Result.ok");
+        let rnd_io = call(
+            "extern:IO.getRandomBytes",
+            &[Obj::mk_ctor(0, Vec::new(), &16usize.to_ne_bytes())],
+        );
+        assert_eq!(rnd_io.header().tag, 0, "IO.Result.ok");
+        assert_eq!(
+            byte_array_bytes(&rnd_io.ctor_child(0), "test", 0)
+                .unwrap()
+                .len(),
+            16
+        );
+
+        // 6. Live IO.Process.getCurrentDir + IO.Process.spawn/pid/wait against /bin/sh.
+        let cwd_io = call("extern:IO.Process.getCurrentDir", &[]);
+        assert_eq!(cwd_io.header().tag, 0, "IO.Process.getCurrentDir ok");
+        let stdio_null = Obj::mk_ctor(0, Vec::new(), &[2u8, 2u8, 2u8]);
+        let spawn_args = Obj::mk_ctor(
+            0,
+            vec![
+                stdio_null,
+                Obj::mk_string("/bin/sh"),
+                Obj::mk_array(vec![Obj::mk_string("-c"), Obj::mk_string("exit 7")]),
+                Obj::mk_nat(0),
+                Obj::mk_array(Vec::new()),
+            ],
+            &[1u8, 0u8],
+        );
+        let child_io = call("extern:IO.Process.spawn", &[spawn_args]);
+        assert_eq!(child_io.header().tag, 0, "IO.Process.spawn ok");
+        let child = child_io.ctor_child(0);
+        let pid = call("extern:IO.Process.Child.pid", &[child.clone_ref()]);
+        assert!(pid.unbox() > 0, "spawned child pid must be > 0");
+        let exit_io = call("extern:IO.Process.Child.wait", &[child]);
+        assert_eq!(exit_io.header().tag, 0, "IO.Process.Child.wait ok");
+        assert_eq!(
+            exit_io.ctor_child(0).unbox(),
+            7,
+            "exit code must match /bin/sh exit 7"
+        );
+    }
+
+    #[test]
+    fn golem_hot_loop_fast_paths_preserve_exact_semantics_and_cache_stats() {
+        use fln_comp::flbc::{self, Function, Pc, Program};
+
+        let r = Register::new;
+        let f = FunctionId::new;
+
+        // Build sumTo(n, acc) = if n == 0 then acc else sumTo(n - 1, acc + n)
+        // using Nat.sub, Nat.add, JumpIfZero, and self-TailCall.
+        let sum_program = flbc::validate(Program::new(
+            f(0),
+            vec![
+                Function {
+                    id: f(0),
+                    arity: 0,
+                    parameter_ownership: Vec::new(),
+                    result_ownership: CallableResultOwnership::OwnedOrScalar,
+                    register_count: 3,
+                    code: vec![
+                        Instruction::Nat {
+                            dst: r(0),
+                            value: 10_000,
+                        },
+                        Instruction::Nat {
+                            dst: r(1),
+                            value: 0,
+                        },
+                        Instruction::TailCall {
+                            function: f(1),
+                            args: vec![r(0), r(1)],
+                            argument_ownership: vec![
+                                ArgumentOwnership::Owned,
+                                ArgumentOwnership::Owned,
+                            ],
+                            result_ownership: CallableResultOwnership::OwnedOrScalar,
+                        },
+                    ],
+                },
+                Function {
+                    id: f(1),
+                    arity: 2,
+                    parameter_ownership: vec![ArgumentOwnership::Owned, ArgumentOwnership::Owned],
+                    result_ownership: CallableResultOwnership::OwnedOrScalar,
+                    register_count: 5,
+                    code: vec![
+                        Instruction::JumpIfZero {
+                            cond: r(0),
+                            zero: Pc::new(1),
+                            nonzero: Pc::new(2),
+                        },
+                        Instruction::Return { src: r(1) },
+                        Instruction::Intrinsic {
+                            dst: r(2),
+                            row: "extern:Nat.add".to_string(),
+                            args: vec![r(1), r(0)],
+                            argument_ownership: vec![
+                                ArgumentOwnership::Borrowed,
+                                ArgumentOwnership::Borrowed,
+                            ],
+                            result_ownership: ResultOwnership::Owned,
+                        },
+                        Instruction::Nat {
+                            dst: r(3),
+                            value: 1,
+                        },
+                        Instruction::Intrinsic {
+                            dst: r(4),
+                            row: "extern:Nat.sub".to_string(),
+                            args: vec![r(0), r(3)],
+                            argument_ownership: vec![
+                                ArgumentOwnership::Borrowed,
+                                ArgumentOwnership::Borrowed,
+                            ],
+                            result_ownership: ResultOwnership::Owned,
+                        },
+                        Instruction::TailCall {
+                            function: f(1),
+                            args: vec![r(4), r(2)],
+                            argument_ownership: vec![
+                                ArgumentOwnership::Owned,
+                                ArgumentOwnership::Owned,
+                            ],
+                            result_ownership: CallableResultOwnership::OwnedOrScalar,
+                        },
+                    ],
+                },
+            ],
+        ))
+        .expect("valid sumTo FLBC program");
+
+        let limits = ExecutionLimits {
+            max_steps: 200_000,
+            ..ExecutionLimits::default()
+        };
+        let uncached = execute(&sum_program, limits, None)
+            .into_complete()
+            .expect("uncached completes");
+        let VmExit::Returned(uncached_done) = uncached else {
+            panic!("expected Returned from uncached sumTo");
+        };
+        assert_eq!(uncached_done.value.unbox(), 50_005_000);
+
+        // 1. Power-of-two inline cache (4096 slots): 2 misses (Nat.add, Nat.sub), 19,998 hits.
+        let ctx = ExecutionCacheContext::new(
+            ContentRoot::new([0u8; 32]),
+            BuildProfileId::new(0),
+            Mode::Sound,
+        );
+        let mut caches = InlineCaches::try_new(4096).unwrap();
+        let cached = execute_cached(&sum_program, limits, None, ctx, &mut caches)
+            .into_complete()
+            .expect("cached completes");
+        let VmExit::Returned(cached_done) = cached else {
+            panic!("expected Returned from cached sumTo");
+        };
+        assert_eq!(cached_done.value.unbox(), 50_005_000);
+        assert_eq!(cached_done.usage.steps, uncached_done.usage.steps);
+        assert_eq!(caches.stats().lookups, 20_000);
+        assert_eq!(caches.stats().misses, 2);
+        assert_eq!(caches.stats().hits, 19_998);
+
+        // 2. 1-slot thrashing cache: Nat.add and Nat.sub evict each other on EVERY step,
+        // proving prehashed site caching preserves exact InlineCacheStats even on collisions.
+        let mut tiny_caches = InlineCaches::try_new(1).unwrap();
+        let thrash = execute_cached(&sum_program, limits, None, ctx, &mut tiny_caches)
+            .into_complete()
+            .expect("1-slot thrash completes");
+        let VmExit::Returned(thrash_done) = thrash else {
+            panic!("expected Returned from 1-slot thrash");
+        };
+        assert_eq!(thrash_done.value.unbox(), 50_005_000);
+        assert_eq!(tiny_caches.stats().lookups, 20_000);
+        assert_eq!(tiny_caches.stats().misses, 20_000);
+        assert_eq!(tiny_caches.stats().hits, 0);
+        assert_eq!(tiny_caches.stats().replacements, 19_999);
+
+        // 3. Overflow past MAX_SMALL_NAT falls through cleanly to Mpz bignum.
+        let overflow_prog = flbc::validate(Program::new(
+            f(0),
+            vec![Function {
+                id: f(0),
+                arity: 0,
+                parameter_ownership: Vec::new(),
+                result_ownership: CallableResultOwnership::OwnedOrScalar,
+                register_count: 3,
+                code: vec![
+                    Instruction::Nat {
+                        dst: r(0),
+                        value: MAX_SMALL_NAT_USIZE as u64,
+                    },
+                    Instruction::Nat {
+                        dst: r(1),
+                        value: 1,
+                    },
+                    Instruction::Intrinsic {
+                        dst: r(2),
+                        row: "extern:Nat.add".to_string(),
+                        args: vec![r(0), r(1)],
+                        argument_ownership: vec![
+                            ArgumentOwnership::Borrowed,
+                            ArgumentOwnership::Borrowed,
+                        ],
+                        result_ownership: ResultOwnership::Owned,
+                    },
+                    Instruction::Return { src: r(2) },
+                ],
+            }],
+        ))
+        .expect("valid overflow program");
+        let overflow_exit = execute(&overflow_prog, ExecutionLimits::default(), None)
+            .into_complete()
+            .expect("overflow completes");
+        let VmExit::Returned(overflow_done) = overflow_exit else {
+            panic!("expected Returned from overflow");
+        };
+        assert!(
+            !overflow_done.value.is_scalar(),
+            "MAX_SMALL_NAT + 1 must promote to Mpz"
+        );
+        let (_, sign, limbs) = overflow_done.value.try_mpz_view().expect("mpz view");
+        assert!(sign > 0);
+        assert_eq!(limbs, &[MAX_SMALL_NAT_USIZE as u64 + 1]);
+
+        // 4. Tight max_nat_magnitude_bytes = 0 boundary falls through to exact Inconclusive.
+        let tight_limits = ExecutionLimits {
+            max_nat_magnitude_bytes: 0,
+            ..ExecutionLimits::default()
+        };
+        assert!(
+            matches!(
+                execute(&overflow_prog, tight_limits, None),
+                Outcome::Inconclusive(_)
+            ),
+            "max_nat_magnitude_bytes = 0 must still stop with Inconclusive on 64-bit estimate"
+        );
+    }
+
+    #[test]
+    fn fast_loop_matches_canonical_slow_loop_and_executes_real_fbip_list_map_reuse() {
+        use fln_comp::flbc::{self, Function, Pc, Program};
+
+        let f = FunctionId::new;
+        let r = Register::new;
+        let limits = ExecutionLimits::default();
+
+        // Build `mkList` (f1), `mapInc` (f2), `sumList` (f3), and `main` (f0):
+        //   mkList n acc  = if n == 0 then acc else mkList (n - 1) (cons n acc)
+        //   mapInc xs     = match xs | nil => nil | cons h t => cons (h + 1) (mapInc t)
+        //   sumList xs a  = match xs | nil => a   | cons h t => sumList t (a + h)
+        // Notice `mapInc` drops `r0` right after projecting `h` and `t` and BEFORE
+        // recursing on `t`, so Perceus FBIP resets `r0` -> rc(t) drops 2 -> 1 ->
+        // every single cons cell in the spine is reused in place!
+        let mk_list = Function {
+            id: f(1),
+            arity: 2,
+            parameter_ownership: vec![ArgumentOwnership::Owned, ArgumentOwnership::Owned],
+            result_ownership: CallableResultOwnership::Erased,
+            register_count: 6,
+            code: vec![
+                // 0: if n == 0 -> return acc (pc 7), else cons (pc 1)
+                Instruction::JumpIfZero {
+                    cond: r(0),
+                    zero: Pc::new(7),
+                    nonzero: Pc::new(1),
+                },
+                // 1: r2 = 1
+                Instruction::Nat {
+                    dst: r(2),
+                    value: 1,
+                },
+                // 2: r3 = n - 1
+                Instruction::Intrinsic {
+                    dst: r(3),
+                    row: "extern:Nat.sub".to_string(),
+                    args: vec![r(0), r(2)],
+                    argument_ownership: vec![
+                        ArgumentOwnership::Borrowed,
+                        ArgumentOwnership::Borrowed,
+                    ],
+                    result_ownership: ResultOwnership::Owned,
+                },
+                // 3: r4 = cons(n, acc)
+                Instruction::Ctor {
+                    dst: r(4),
+                    tag: 1,
+                    fields: vec![r(0), r(1)],
+                    scalar_bytes: Vec::new(),
+                },
+                // 4: drop r0, r1, r2
+                Instruction::Drop { src: r(0) },
+                Instruction::Drop { src: r(1) },
+                // 6: tailcall mkList(r3, r4)
+                Instruction::TailCall {
+                    function: f(1),
+                    args: vec![r(3), r(4)],
+                    argument_ownership: vec![ArgumentOwnership::Owned, ArgumentOwnership::Owned],
+                    result_ownership: CallableResultOwnership::Erased,
+                },
+                // 7: return acc
+                Instruction::Return { src: r(1) },
+            ],
+        };
+
+        let map_inc = Function {
+            id: f(2),
+            arity: 1,
+            parameter_ownership: vec![ArgumentOwnership::Owned],
+            result_ownership: CallableResultOwnership::Erased,
+            register_count: 8,
+            code: vec![
+                // 0: r1 = is_scalar(r0) == 0 (nil)
+                Instruction::ScalarTagTest {
+                    dst: r(1),
+                    src: r(0),
+                    expected_tag: 0,
+                },
+                // 1: if is_nil == 0 -> cons (pc 2), else nil (pc 12)
+                Instruction::JumpIfZero {
+                    cond: r(1),
+                    zero: Pc::new(2),
+                    nonzero: Pc::new(12),
+                },
+                // 2: r2 = head (field 0)
+                Instruction::CtorField {
+                    dst: r(2),
+                    src: r(0),
+                    expected_tag: 1,
+                    expected_fields: 2,
+                    field: 0,
+                },
+                // 3: r3 = tail (field 1)
+                Instruction::CtorField {
+                    dst: r(3),
+                    src: r(0),
+                    expected_tag: 1,
+                    expected_fields: 2,
+                    field: 1,
+                },
+                // 4: drop r0 BEFORE recursing -> FastOp::ResetCtor!
+                Instruction::Drop { src: r(0) },
+                // 5: r4 = 1
+                Instruction::Nat {
+                    dst: r(4),
+                    value: 1,
+                },
+                // 6: r5 = head + 1
+                Instruction::Intrinsic {
+                    dst: r(5),
+                    row: "extern:Nat.add".to_string(),
+                    args: vec![r(2), r(4)],
+                    argument_ownership: vec![
+                        ArgumentOwnership::Borrowed,
+                        ArgumentOwnership::Borrowed,
+                    ],
+                    result_ownership: ResultOwnership::Owned,
+                },
+                // 7: r6 = mapInc(tail)
+                Instruction::Call {
+                    dst: r(6),
+                    function: f(2),
+                    args: vec![r(3)],
+                    argument_ownership: vec![ArgumentOwnership::Owned],
+                    result_ownership: CallableResultOwnership::Erased,
+                },
+                // 8: r7 = cons(r5, r6) -> FastOp::ReuseCtorSmall!
+                Instruction::Ctor {
+                    dst: r(7),
+                    tag: 1,
+                    fields: vec![r(5), r(6)],
+                    scalar_bytes: Vec::new(),
+                },
+                // 9: drop r2, r5, r6
+                Instruction::Drop { src: r(2) },
+                Instruction::Drop { src: r(6) },
+                // 11: return r7
+                Instruction::Return { src: r(7) },
+                // 12: return nil (r0)
+                Instruction::Return { src: r(0) },
+            ],
+        };
+
+        let sum_list = Function {
+            id: f(3),
+            arity: 2,
+            parameter_ownership: vec![ArgumentOwnership::Owned, ArgumentOwnership::Owned],
+            result_ownership: CallableResultOwnership::OwnedOrScalar,
+            register_count: 6,
+            code: vec![
+                Instruction::ScalarTagTest {
+                    dst: r(2),
+                    src: r(0),
+                    expected_tag: 0,
+                },
+                Instruction::JumpIfZero {
+                    cond: r(2),
+                    zero: Pc::new(2),
+                    nonzero: Pc::new(8),
+                },
+                Instruction::CtorField {
+                    dst: r(3),
+                    src: r(0),
+                    expected_tag: 1,
+                    expected_fields: 2,
+                    field: 0,
+                },
+                Instruction::CtorField {
+                    dst: r(4),
+                    src: r(0),
+                    expected_tag: 1,
+                    expected_fields: 2,
+                    field: 1,
+                },
+                Instruction::Drop { src: r(0) },
+                Instruction::Intrinsic {
+                    dst: r(5),
+                    row: "extern:Nat.add".to_string(),
+                    args: vec![r(1), r(3)],
+                    argument_ownership: vec![
+                        ArgumentOwnership::Borrowed,
+                        ArgumentOwnership::Borrowed,
+                    ],
+                    result_ownership: ResultOwnership::Owned,
+                },
+                Instruction::Drop { src: r(1) },
+                Instruction::TailCall {
+                    function: f(3),
+                    args: vec![r(4), r(5)],
+                    argument_ownership: vec![ArgumentOwnership::Owned, ArgumentOwnership::Owned],
+                    result_ownership: CallableResultOwnership::OwnedOrScalar,
+                },
+                Instruction::Return { src: r(1) },
+            ],
+        };
+
+        // Exclusive list: n = 64 -> sum_{i=1..64} (i + 1) = 64*65/2 + 64 = 2144,
+        // and ALL 64 cons cells must be reused in place!
+        let main_exclusive = Function {
+            id: f(0),
+            arity: 0,
+            parameter_ownership: Vec::new(),
+            result_ownership: CallableResultOwnership::OwnedOrScalar,
+            register_count: 6,
+            code: vec![
+                Instruction::Nat {
+                    dst: r(0),
+                    value: 64,
+                },
+                Instruction::Nat {
+                    dst: r(1),
+                    value: 0,
+                },
+                Instruction::Call {
+                    dst: r(2),
+                    function: f(1),
+                    args: vec![r(0), r(1)],
+                    argument_ownership: vec![ArgumentOwnership::Owned, ArgumentOwnership::Owned],
+                    result_ownership: CallableResultOwnership::Erased,
+                },
+                Instruction::Call {
+                    dst: r(3),
+                    function: f(2),
+                    args: vec![r(2)],
+                    argument_ownership: vec![ArgumentOwnership::Owned],
+                    result_ownership: CallableResultOwnership::Erased,
+                },
+                Instruction::Nat {
+                    dst: r(4),
+                    value: 0,
+                },
+                Instruction::Call {
+                    dst: r(5),
+                    function: f(3),
+                    args: vec![r(3), r(4)],
+                    argument_ownership: vec![ArgumentOwnership::Owned, ArgumentOwnership::Owned],
+                    result_ownership: CallableResultOwnership::OwnedOrScalar,
+                },
+                Instruction::Return { src: r(5) },
+            ],
+        };
+
+        let exclusive_prog = flbc::validate(Program::new(
+            f(0),
+            vec![
+                main_exclusive,
+                mk_list.clone(),
+                map_inc.clone(),
+                sum_list.clone(),
+            ],
+        ))
+        .expect("valid exclusive list-map program");
+
+        // Run through FastOp path (`execute`) and canonical slow path (`execute_cached`
+        // with inline caches enabled) and assert 100% bit-identical output, steps,
+        // system_polls, and peak_stack_depth, plus exact 64/64 FBIP reuses on FastOp!
+        let fast_exit = execute(&exclusive_prog, limits, None)
+            .into_complete()
+            .expect("fast loop completes");
+        let reuses_exclusive = last_run_fbip_reuses();
+
+        let mut caches = InlineCaches::try_new(64).expect("inline caches");
+        let ctx = ExecutionCacheContext::new(
+            ContentRoot::new([1u8; 32]),
+            BuildProfileId::new(1),
+            Mode::Sound,
+        );
+        let slow_exit = execute_cached(&exclusive_prog, limits, None, ctx, &mut caches)
+            .into_complete()
+            .expect("slow loop completes");
+
+        let (VmExit::Returned(fast_done), VmExit::Returned(slow_done)) = (fast_exit, slow_exit)
+        else {
+            panic!("expected Returned from both fast and slow loops");
+        };
+        assert_eq!(fast_done.value.unbox(), 2144);
+        assert_eq!(slow_done.value.unbox(), 2144);
+        assert_eq!(
+            fast_done.usage, slow_done.usage,
+            "FastOp loop must preserve exact steps, system_polls, and peak_stack_depth"
+        );
+        assert_eq!(
+            reuses_exclusive, 64,
+            "exclusive 64-element mapInc must reuse all 64 cons cells in place"
+        );
+
+        // Shared list: retain a live alias of `r2` across `mapInc(copy r2)` ->
+        // every cell in the spine has rc == 2 (head has rc == 2, then tail still
+        // held by live original list), so ZERO cells are reused and the retained
+        // original list keeps its exact unmodified sum (2080) while mapped list = 2144!
+        let main_shared = Function {
+            id: f(0),
+            arity: 0,
+            parameter_ownership: Vec::new(),
+            result_ownership: CallableResultOwnership::OwnedOrScalar,
+            register_count: 9,
+            code: vec![
+                Instruction::Nat {
+                    dst: r(0),
+                    value: 64,
+                },
+                Instruction::Nat {
+                    dst: r(1),
+                    value: 0,
+                },
+                Instruction::Call {
+                    dst: r(2),
+                    function: f(1),
+                    args: vec![r(0), r(1)],
+                    argument_ownership: vec![ArgumentOwnership::Owned, ArgumentOwnership::Owned],
+                    result_ownership: CallableResultOwnership::Erased,
+                },
+                // Clone r2 -> r3 so original list stays live at rc == 2!
+                Instruction::Copy {
+                    dst: r(3),
+                    src: r(2),
+                },
+                Instruction::Call {
+                    dst: r(4),
+                    function: f(2),
+                    args: vec![r(3)],
+                    argument_ownership: vec![ArgumentOwnership::Owned],
+                    result_ownership: CallableResultOwnership::Erased,
+                },
+                Instruction::Nat {
+                    dst: r(5),
+                    value: 0,
+                },
+                Instruction::Call {
+                    dst: r(6),
+                    function: f(3),
+                    args: vec![r(4), r(5)],
+                    argument_ownership: vec![ArgumentOwnership::Owned, ArgumentOwnership::Owned],
+                    result_ownership: CallableResultOwnership::OwnedOrScalar,
+                },
+                Instruction::Nat {
+                    dst: r(5),
+                    value: 0,
+                },
+                Instruction::Call {
+                    dst: r(7),
+                    function: f(3),
+                    args: vec![r(2), r(5)],
+                    argument_ownership: vec![ArgumentOwnership::Owned, ArgumentOwnership::Owned],
+                    result_ownership: CallableResultOwnership::OwnedOrScalar,
+                },
+                Instruction::Intrinsic {
+                    dst: r(8),
+                    row: "extern:Nat.add".to_string(),
+                    args: vec![r(6), r(7)],
+                    argument_ownership: vec![
+                        ArgumentOwnership::Borrowed,
+                        ArgumentOwnership::Borrowed,
+                    ],
+                    result_ownership: ResultOwnership::Owned,
+                },
+                Instruction::Return { src: r(8) },
+            ],
+        };
+        let shared_prog = flbc::validate(Program::new(
+            f(0),
+            vec![main_shared, mk_list, map_inc, sum_list],
+        ))
+        .expect("valid shared list-map program");
+        let shared_exit = execute(&shared_prog, limits, None)
+            .into_complete()
+            .expect("shared list-map completes");
+        let reuses_shared = last_run_fbip_reuses();
+        let VmExit::Returned(shared_done) = shared_exit else {
+            panic!("expected Returned from shared list-map");
+        };
+        // 2144 (mapped) + 2080 (unmodified original) = 4224
+        assert_eq!(shared_done.value.unbox(), 4224);
+        assert_eq!(
+            reuses_shared, 0,
+            "shared list with live alias must NOT reuse cells in place (rc == 2)"
+        );
     }
 }

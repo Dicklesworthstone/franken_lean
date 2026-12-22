@@ -1935,6 +1935,41 @@ pub(crate) extern "C" fn export_lean_nat_log2(a: *mut LeanObject) -> *mut LeanOb
     crate::tagged::boxi(log2 as usize)
 }
 
+/// `lean_nat_powmod` (`object.cpp:1629-1641`): `(b ^ e) mod m`, delegating to
+/// `lean_nat_pow` when `m == 0` per Lean's `_ % 0 = _` convention.
+// UNSAFE-LEDGER: FLN-UL-0699
+#[allow(unsafe_code)]
+#[unsafe(export_name = "lean_nat_powmod")]
+pub(crate) extern "C" fn export_lean_nat_powmod(
+    b: *mut LeanObject,
+    e: *mut LeanObject,
+    m: *mut LeanObject,
+) -> *mut LeanObject {
+    // SAFETY: borrowed live Nat operands; result is fresh and normalized.
+    unsafe {
+        if is_scalar(m) && crate::tagged::unbox(m) == 0 {
+            return export_lean_nat_pow(b, e);
+        }
+        let r = with_nat_view(b, |nb| {
+            with_nat_view(e, |ne| with_nat_view(m, |nm| nb.powmod(ne, nm)))
+        });
+        nat_obj_from_bignat(&r)
+    }
+}
+
+/// `lean_nat_size_in_bytes` (`object.cpp:1671-1675`): one machine word for a
+/// scalar Nat, backing limb bytes (`limbs * size_of::<u64>()`) for a heap mpz.
+// UNSAFE-LEDGER: FLN-UL-0700
+#[allow(unsafe_code)]
+#[unsafe(export_name = "lean_nat_size_in_bytes")]
+pub(crate) extern "C" fn export_lean_nat_size_in_bytes(a: *mut LeanObject) -> usize {
+    if is_scalar(a) {
+        return core::mem::size_of::<usize>();
+    }
+    // SAFETY: borrowed live heap mpz Nat operand.
+    unsafe { with_nat_view(a, |n| n.size_in_bytes()) }
+}
+
 /// `lean_cstr_to_nat` (`object.cpp:1359-1361`): decimal literal (generated
 /// code emits digits only) → normalized Nat.
 // UNSAFE-LEDGER: FLN-UL-0148
@@ -3954,6 +3989,103 @@ pub(crate) extern "C" fn export_lean_io_process_get_pid() -> u32 {
     unsafe { crate::fs::prim_get_pid() }
 }
 
+/// `lean_io_process_get_current_dir` (`process.cpp:318-325`; extern census
+/// `IO.Process.getCurrentDir`; bead `fln-rc1218-bridge-program-gtxv.17`).
+// UNSAFE-LEDGER: FLN-UL-0719
+#[allow(unsafe_code)]
+#[unsafe(export_name = "lean_io_process_get_current_dir")]
+pub(crate) extern "C" fn export_lean_io_process_get_current_dir() -> *mut LeanObject {
+    // SAFETY: no arguments; prim owns every object it builds.
+    unsafe { crate::process::prim_process_get_current_dir() }
+}
+
+/// `lean_io_process_set_current_dir` (`process.cpp:327-333`; extern census
+/// `IO.Process.setCurrentDir`; bead `fln-rc1218-bridge-program-gtxv.17`).
+// UNSAFE-LEDGER: FLN-UL-0720
+#[allow(unsafe_code)]
+#[unsafe(export_name = "lean_io_process_set_current_dir")]
+pub(crate) extern "C" fn export_lean_io_process_set_current_dir(
+    path: *mut LeanObject,
+) -> *mut LeanObject {
+    // SAFETY: `path` is a borrowed live Lean String per the extern contract.
+    unsafe { crate::process::prim_process_set_current_dir(path) }
+}
+
+/// `lean_io_process_spawn` (`process.cpp:563-591`; extern census
+/// `IO.Process.spawn`; bead `fln-rc1218-bridge-program-gtxv.17`).
+// UNSAFE-LEDGER: FLN-UL-0721
+#[allow(unsafe_code)]
+#[unsafe(export_name = "lean_io_process_spawn")]
+pub(crate) extern "C" fn export_lean_io_process_spawn(args: *mut LeanObject) -> *mut LeanObject {
+    // SAFETY: `args` is an owned live `IO.Process.SpawnArgs` object consumed by the prim.
+    unsafe { crate::process::prim_process_spawn(args) }
+}
+
+/// `lean_io_process_child_wait` (`process.cpp:354-368`; extern census
+/// `IO.Process.Child.wait`; bead `fln-rc1218-bridge-program-gtxv.17`).
+// UNSAFE-LEDGER: FLN-UL-0722
+#[allow(unsafe_code)]
+#[unsafe(export_name = "lean_io_process_child_wait")]
+pub(crate) extern "C" fn export_lean_io_process_child_wait(
+    cfg: *mut LeanObject,
+    child: *mut LeanObject,
+) -> *mut LeanObject {
+    // SAFETY: `cfg` and `child` are borrowed live objects per the extern contract.
+    unsafe { crate::process::prim_process_child_wait(cfg, child) }
+}
+
+/// `lean_io_process_child_try_wait` (`process.cpp:370-390`; extern census
+/// `IO.Process.Child.tryWait`; bead `fln-rc1218-bridge-program-gtxv.17`).
+// UNSAFE-LEDGER: FLN-UL-0723
+#[allow(unsafe_code)]
+#[unsafe(export_name = "lean_io_process_child_try_wait")]
+pub(crate) extern "C" fn export_lean_io_process_child_try_wait(
+    cfg: *mut LeanObject,
+    child: *mut LeanObject,
+) -> *mut LeanObject {
+    // SAFETY: `cfg` and `child` are borrowed live objects per the extern contract.
+    unsafe { crate::process::prim_process_child_try_wait(cfg, child) }
+}
+
+/// `lean_io_process_child_kill` (`process.cpp:392-399`; extern census
+/// `IO.Process.Child.kill`; bead `fln-rc1218-bridge-program-gtxv.17`).
+// UNSAFE-LEDGER: FLN-UL-0724
+#[allow(unsafe_code)]
+#[unsafe(export_name = "lean_io_process_child_kill")]
+pub(crate) extern "C" fn export_lean_io_process_child_kill(
+    cfg: *mut LeanObject,
+    child: *mut LeanObject,
+) -> *mut LeanObject {
+    // SAFETY: `cfg` and `child` are borrowed live objects per the extern contract.
+    unsafe { crate::process::prim_process_child_kill(cfg, child) }
+}
+
+/// `lean_io_process_child_pid` (`process.cpp:401-405`; extern census
+/// `IO.Process.Child.pid`; bead `fln-rc1218-bridge-program-gtxv.17`).
+// UNSAFE-LEDGER: FLN-UL-0725
+#[allow(unsafe_code)]
+#[unsafe(export_name = "lean_io_process_child_pid")]
+pub(crate) extern "C" fn export_lean_io_process_child_pid(
+    cfg: *mut LeanObject,
+    child: *mut LeanObject,
+) -> u32 {
+    // SAFETY: `cfg` and `child` are borrowed live objects per the extern contract.
+    unsafe { crate::process::prim_process_child_pid(cfg, child) }
+}
+
+/// `lean_io_process_child_take_stdin` (`process.cpp:549-555`; extern census
+/// `IO.Process.Child.takeStdin`; bead `fln-rc1218-bridge-program-gtxv.17`).
+// UNSAFE-LEDGER: FLN-UL-0726
+#[allow(unsafe_code)]
+#[unsafe(export_name = "lean_io_process_child_take_stdin")]
+pub(crate) extern "C" fn export_lean_io_process_child_take_stdin(
+    cfg: *mut LeanObject,
+    child: *mut LeanObject,
+) -> *mut LeanObject {
+    // SAFETY: `cfg` is borrowed and `child` is owned per the extern contract.
+    unsafe { crate::process::prim_process_child_take_stdin(cfg, child) }
+}
+
 /// `lean_io_app_path` (`io.cpp:1354-1407`, the Linux arm; extern census
 /// `IO.appPath`): readlink of `/proc/<pid>/exe`; failure the pin's bare
 /// userError.
@@ -4784,6 +4916,117 @@ pub(crate) extern "C" fn export_lean_copy_byte_array(a: *mut LeanObject) -> *mut
         let (_, _, cap, _) = object::sarray_fields(a);
         copy_sarray(a, cap)
     }
+}
+
+/// `lean_byte_array_compare` (`object.cpp:2223-2231`): lexicographic Ordering
+/// (`lt = 0, eq = 1, gt = 2`) over borrowed ByteArray scalar arrays.
+// UNSAFE-LEDGER: FLN-UL-0701
+#[allow(unsafe_code)]
+#[unsafe(export_name = "lean_byte_array_compare")]
+pub(crate) extern "C" fn export_lean_byte_array_compare(
+    a1: *mut LeanObject,
+    a2: *mut LeanObject,
+) -> u8 {
+    // SAFETY: borrowed live byte-sized sarrays; empty slices avoid forming
+    // invalid references over zero-length payloads.
+    unsafe {
+        let (_, sz1, _, d1) = object::sarray_fields(a1);
+        let (_, sz2, _, d2) = object::sarray_fields(a2);
+        let s1 = if sz1 == 0 {
+            &[][..]
+        } else {
+            core::slice::from_raw_parts(d1, sz1)
+        };
+        let s2 = if sz2 == 0 {
+            &[][..]
+        } else {
+            core::slice::from_raw_parts(d2, sz2)
+        };
+        match s1.cmp(s2) {
+            core::cmp::Ordering::Less => 0,
+            core::cmp::Ordering::Equal => 1,
+            core::cmp::Ordering::Greater => 2,
+        }
+    }
+}
+
+/// `lean_byte_array_lt` (`object.cpp:2204-2209`): strict lexicographic `<`
+/// over borrowed ByteArray scalar arrays.
+// UNSAFE-LEDGER: FLN-UL-0702
+#[allow(unsafe_code)]
+#[unsafe(export_name = "lean_byte_array_lt")]
+pub(crate) extern "C" fn export_lean_byte_array_lt(
+    a1: *mut LeanObject,
+    a2: *mut LeanObject,
+) -> bool {
+    export_lean_byte_array_compare(a1, a2) == 0
+}
+
+/// `lean_copy_sarray` (`object.cpp:2596-2607`): copy owned scalar array into
+/// fresh allocation of capacity `cap >= size` and settle `a`.
+// UNSAFE-LEDGER: FLN-UL-0703
+#[allow(unsafe_code)]
+#[unsafe(export_name = "lean_copy_sarray")]
+pub(crate) extern "C" fn export_lean_copy_sarray(
+    a: *mut LeanObject,
+    cap: usize,
+) -> *mut LeanObject {
+    // SAFETY: owned sarray; `cap >= sz` asserted per upstream `lean_assert`;
+    // `copy_sarray` copies `esz * sz` bytes and releases `a`.
+    unsafe {
+        let (_, sz, _, _) = object::sarray_fields(a);
+        assert!(cap >= sz, "lean_copy_sarray: cap ({cap}) < size ({sz})");
+        copy_sarray(a, cap)
+    }
+}
+
+/// `lean_copy_sarray_nonlinear` (`object.cpp:2610-2615`): noinline profiler
+/// gadget forwarding to `lean_copy_sarray`.
+// UNSAFE-LEDGER: FLN-UL-0704
+#[allow(unsafe_code)]
+#[inline(never)]
+#[unsafe(export_name = "lean_copy_sarray_nonlinear")]
+pub(crate) extern "C" fn export_lean_copy_sarray_nonlinear(
+    a: *mut LeanObject,
+    cap: usize,
+) -> *mut LeanObject {
+    export_lean_copy_sarray(a, cap)
+}
+
+/// `lean_copy_string` (`object.cpp:2140-2148`): copy owned string into a fresh
+/// string of capacity `cap >= m_size` (including trailing NUL) and settle `s`.
+// UNSAFE-LEDGER: FLN-UL-0705
+#[allow(unsafe_code)]
+#[unsafe(export_name = "lean_copy_string")]
+pub(crate) extern "C" fn export_lean_copy_string(
+    s: *mut LeanObject,
+    cap: usize,
+) -> *mut LeanObject {
+    // SAFETY: owned live string; `cap >= sz` asserted per upstream `lean_assert`;
+    // `alloc_string_cap` allocates `cap` payload bytes, we write all `sz` bytes
+    // including the NUL terminator, then release `s`.
+    unsafe {
+        let (sz, _, len, bytes) = object::string_fields(s);
+        assert!(cap >= sz, "lean_copy_string: cap ({cap}) < size ({sz})");
+        let r = object::alloc_string_cap(sz, cap, len);
+        let dst = (&raw mut (*r.cast::<LeanStringObject>()).m_data).cast::<u8>();
+        core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, sz);
+        rc::dec_ref(s);
+        r
+    }
+}
+
+/// `lean_copy_string_nonlinear` (`object.cpp:2151-2154`): noinline profiler
+/// gadget forwarding to `lean_copy_string`.
+// UNSAFE-LEDGER: FLN-UL-0706
+#[allow(unsafe_code)]
+#[inline(never)]
+#[unsafe(export_name = "lean_copy_string_nonlinear")]
+pub(crate) extern "C" fn export_lean_copy_string_nonlinear(
+    s: *mut LeanObject,
+    cap: usize,
+) -> *mut LeanObject {
+    export_lean_copy_string(s, cap)
 }
 
 /// `lean_copy_float_array` (`object.cpp:2608-2610`): the f64 twin of the

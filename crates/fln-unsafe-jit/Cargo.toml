@@ -1,3 +1,4 @@
+# fln-mode-provenance: neutral
 [package]
 name = "fln-unsafe-jit"
 version = "0.0.0"
@@ -5,7 +6,6 @@ edition = "2024"
 license = "LicenseRef-MIT-OpenAI-Anthropic-Rider"
 publish = false
 
-[features]
-iron = []
-
 [dependencies]
+fln-comp = { path = "../fln-comp" }
+fln-core = { path = "../fln-core" }

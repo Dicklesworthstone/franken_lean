@@ -146,6 +146,11 @@ enum Operation {
     Pow,
     // The pin declares `Float.atan2 (y x : Float)`: the first argument is y.
     Atan2,
+    Minimum,
+    MinimumNumber,
+    Maximum,
+    MaximumNumber,
+    Fma,
     ScaleB,
     FrExp,
 }
@@ -161,7 +166,8 @@ pub(super) struct Intrinsic {
 macro_rules! evaluate {
     ($this:ident, $row:ident, $args:ident, $type:ty, $argument:ident, $result:ident,
      $bits_result:path, $converted:ident, $nan_bits:ident, $unary:ident, $pow:ident,
-     $atan2:ident, $frexp:path, $scalbn:path) => {{
+     $atan2:ident, $frexp:path, $scalbn:path, $min:path, $min_num:path, $max:path,
+     $max_num:path, $fma:path) => {{
         let operation = $this.operation;
         if let Operation::FromInteger(integer) = operation {
             let value = &$args[0];
@@ -247,6 +253,15 @@ macro_rules! evaluate {
             Operation::Pow => $result($pow(value, $argument(&$args[1], 1)?)),
             // `value` is the pin's first argument, y; the second is x.
             Operation::Atan2 => $result($atan2(value, $argument(&$args[1], 1)?)),
+            Operation::Minimum => $result($min(value, $argument(&$args[1], 1)?)),
+            Operation::MinimumNumber => $result($min_num(value, $argument(&$args[1], 1)?)),
+            Operation::Maximum => $result($max(value, $argument(&$args[1], 1)?)),
+            Operation::MaximumNumber => $result($max_num(value, $argument(&$args[1], 1)?)),
+            Operation::Fma => $result($fma(
+                value,
+                $argument(&$args[1], 1)?,
+                $argument(&$args[2], 2)?,
+            )),
             Operation::FrExp => {
                 let (fraction, exponent) = $frexp(value);
                 // object.cpp's lean_float{32}_frexp returns Prod tag 0,
@@ -317,13 +332,18 @@ impl Intrinsic {
             "isNaN" => Operation::IsNaN,
             "isFinite" => Operation::IsFinite,
             "isInf" => Operation::IsInf,
-            "ofBits" => Operation::OfBits,
+            "ofBits" | "ofModel" => Operation::OfBits,
             "toBits" => Operation::ToBits,
             "toString" => Operation::ToString,
             "toFloat32" if width == Width::Binary64 => Operation::ConvertWidth,
             "toFloat" if width == Width::Binary32 => Operation::ConvertWidth,
             "pow" => Operation::Pow,
             "atan2" => Operation::Atan2,
+            "minimum" => Operation::Minimum,
+            "minimumNumber" => Operation::MinimumNumber,
+            "maximum" => Operation::Maximum,
+            "maximumNumber" => Operation::MaximumNumber,
+            "fma" => Operation::Fma,
             "scaleB" => Operation::ScaleB,
             "frExp" => Operation::FrExp,
             _ => match UnaryMath::from_method(method) {
@@ -339,7 +359,9 @@ impl Intrinsic {
         row: &str,
         args: &[Obj],
     ) -> Result<IntrinsicResult, IntrinsicFailure> {
-        let arity = if matches!(
+        let arity = if self.operation == Operation::Fma {
+            3
+        } else if matches!(
             self.operation,
             Operation::Add
                 | Operation::Sub
@@ -350,6 +372,10 @@ impl Intrinsic {
                 | Operation::Lt
                 | Operation::Pow
                 | Operation::Atan2
+                | Operation::Minimum
+                | Operation::MinimumNumber
+                | Operation::Maximum
+                | Operation::MaximumNumber
                 | Operation::ScaleB
         ) {
             2
@@ -373,7 +399,12 @@ impl Intrinsic {
                     pow64,
                     atan2_64,
                     fln_libm::frexp,
-                    fln_libm::scalbn
+                    fln_libm::scalbn,
+                    fln_libm::minimum,
+                    fln_libm::minimum_number,
+                    fln_libm::maximum,
+                    fln_libm::maximum_number,
+                    fln_libm::fma
                 )
             }
             Width::Binary32 => {
@@ -391,7 +422,12 @@ impl Intrinsic {
                     pow32,
                     atan2_32,
                     fln_libm::f32::frexp,
-                    fln_libm::f32::scalbn
+                    fln_libm::f32::scalbn,
+                    fln_libm::f32::minimum,
+                    fln_libm::f32::minimum_number,
+                    fln_libm::f32::maximum,
+                    fln_libm::f32::maximum_number,
+                    fln_libm::f32::fma
                 )
             }
         }
@@ -634,7 +670,6 @@ mod tests {
             let intrinsic = Intrinsic::for_row(row).expect("frExp row");
             let pair = intrinsic
                 .invoke(row, &[input.clone_ref()])
-                .ok()
                 .expect("frExp invocation")
                 .into_object();
             assert!(

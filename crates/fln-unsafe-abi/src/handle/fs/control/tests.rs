@@ -1,17 +1,11 @@
 use super::{FileIoError, Obj, control_result_transport};
 use crate::shadow::{self, EventKind};
 use crate::tests::lock;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use fln_core::scratch::ScratchRoot;
+use std::path::Path;
 
-static SERIAL: AtomicUsize = AtomicUsize::new(0);
-
-fn path(label: &str) -> PathBuf {
-    std::env::temp_dir().join(format!(
-        "fln-file-controls-{}-{}-{label}",
-        std::process::id(),
-        SERIAL.fetch_add(1, Ordering::Relaxed)
-    ))
+fn directory() -> ScratchRoot {
+    ScratchRoot::suite("file-controls").unwrap()
 }
 
 fn field(packet: &Obj, index: usize) -> Obj {
@@ -52,7 +46,8 @@ fn no_leaks() {
 #[test]
 fn file_controls_keep_native_cursor_and_truncation_semantics() {
     let _guard = lock();
-    let path = path("cursor-λ");
+    let root = directory();
+    let path = root.join("cursor-λ");
     std::fs::write(&path, "original suffix").unwrap();
     shadow::enable();
     {
@@ -81,7 +76,8 @@ fn file_controls_keep_native_cursor_and_truncation_semantics() {
 #[test]
 fn file_controls_reject_inputs_before_effects_and_preserve_read_only_errors() {
     let _guard = lock();
-    let path = path("preconditions");
+    let root = directory();
+    let path = root.join("preconditions");
     shadow::enable();
     {
         let world = Obj::mk_nat(0);
@@ -127,7 +123,8 @@ fn file_controls_reject_inputs_before_effects_and_preserve_read_only_errors() {
 #[test]
 fn file_locks_preserve_shared_exclusive_contention_and_aliases() {
     let _guard = lock();
-    let path = path("locks");
+    let root = directory();
+    let path = root.join("locks");
     std::fs::write(&path, "lock target").unwrap();
     shadow::enable();
     {
@@ -155,7 +152,8 @@ fn file_locks_preserve_shared_exclusive_contention_and_aliases() {
 #[test]
 fn file_locks_are_visible_to_independent_processes_and_release_on_last_drop() {
     let _guard = lock();
-    let path = path("process-lock");
+    let root = directory();
+    let path = root.join("process-lock");
     std::fs::write(&path, "unchanged").unwrap();
     let probe = |blocked: bool| {
         let result = std::process::Command::new(std::env::current_exe().unwrap())

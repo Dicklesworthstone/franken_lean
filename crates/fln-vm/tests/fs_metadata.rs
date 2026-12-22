@@ -6,25 +6,18 @@ use fln_comp::flbc::{
     Instruction as I, Program, Register, ResultOwnership as R, ValidatedProgram,
 };
 use fln_core::outcome::{InconclusiveCause, Outcome};
+use fln_core::scratch::ScratchRoot;
 use fln_rt::obj::{FileIoError, Obj};
 use fln_vm::interpreter::{ExecutionLimits, VmExit, VmRefusal, execute};
 use std::os::unix::fs::{MetadataExt, symlink};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::Path;
 
-static SERIAL: AtomicUsize = AtomicUsize::new(0);
 const METADATA: &str = "extern:System.FilePath.metadata";
 const SYMLINK: &str = "extern:System.FilePath.symlinkMetadata";
 const IS_TTY: &str = "extern:IO.FS.Handle.isTty";
 
-fn directory() -> PathBuf {
-    let path = std::env::temp_dir().join(format!(
-        "fln-vm-metadata-{}-{}-λ",
-        std::process::id(),
-        SERIAL.fetch_add(1, Ordering::Relaxed),
-    ));
-    std::fs::create_dir(&path).unwrap();
-    path
+fn directory() -> ScratchRoot {
+    ScratchRoot::suite("vm-metadata-λ").unwrap()
 }
 
 fn r(index: u16) -> Register {

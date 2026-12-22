@@ -820,6 +820,10 @@ dependencies = [
 [[package]]
 name = "fln-unsafe-jit"
 version = "0.0.0"
+dependencies = [
+ "fln-comp",
+ "fln-core",
+]
 
 [[package]]
 name = "fln-unsafe-region"

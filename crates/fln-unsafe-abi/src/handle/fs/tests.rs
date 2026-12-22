@@ -716,6 +716,27 @@ unsafe extern "C" {
 #[test]
 fn file_io_failed_fdopen_closes_the_owned_descriptor_and_preserves_errno() {
     use std::os::fd::IntoRawFd;
+    // The second close below must meet a free descriptor number. In a process
+    // shared with other tests, one of them may have just been given it, and
+    // the close would take their file away. So run alone in a child.
+    const NAME: &str =
+        "handle::fs::tests::file_io_failed_fdopen_closes_the_owned_descriptor_and_preserves_errno";
+    if std::env::var_os("FLN_FILE_FDOPEN_CHILD").is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture", "--test-threads=1"])
+            .env("FLN_FILE_FDOPEN_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child status {:?}\n{}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    }
     let _guard = lock();
     let path = path("fdopen-failure");
     let descriptor = std::fs::File::create(&path).unwrap().into_raw_fd();
