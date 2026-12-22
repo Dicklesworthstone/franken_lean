@@ -126,15 +126,17 @@ pub(super) fn reconstruct(solver: &mut Solver<'_, '_>) -> Attempt<Point> {
             solver.meter.tick(1)?;
             let row = &solver.rows[id].constraint;
             let mut remaining = Rational::integer(&row.bound, solver.meter)?;
-            for (variable, coefficient) in row.coeffs.iter().enumerate() {
+            let mut elim_coeff = None;
+            for &(variable, ref coefficient) in &row.terms {
                 solver.meter.tick(1)?;
-                if variable == elimination.variable || coefficient.is_zero() {
+                if variable == elimination.variable {
+                    elim_coeff = Some(coefficient);
                     continue;
                 }
                 let term = values[variable].mul_integer(coefficient, solver.meter)?;
                 remaining = remaining.add_sub(&term, true, solver.meter)?;
             }
-            let coefficient = &row.coeffs[elimination.variable];
+            let coefficient = elim_coeff.expect("eliminated variable present in bound");
             let bound = remaining.div_integer(coefficient, solver.meter)?;
             let slot = if coefficient.is_negative() {
                 &mut lower

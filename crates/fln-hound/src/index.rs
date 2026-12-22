@@ -364,6 +364,8 @@ pub struct BloodhoundIndex {
     pub(crate) const_inverted: BTreeMap<Name, BTreeSet<Name>>,
     pub(crate) simp_set: BTreeSet<Name>,
     pub(crate) instance_set: BTreeSet<Name>,
+    /// Live worst-case optimal Leapfrog Triejoin structural index (Veldhuizen 2014).
+    pub(crate) leapfrog: crate::leapfrog::LoogleLeapfrogIndex,
     pub(crate) index_logical_root: [u8; 32],
 }
 
@@ -394,6 +396,11 @@ impl BloodhoundIndex {
 
     pub fn fingerprint(&self, name: &Name) -> Option<&TypeShapeFingerprint> {
         self.entries.get(name).map(|e| &e.fingerprint)
+    }
+
+    /// Borrow the live worst-case optimal Loogle Leapfrog Triejoin index.
+    pub fn leapfrog_index(&self) -> &crate::leapfrog::LoogleLeapfrogIndex {
+        &self.leapfrog
     }
 
     /// Incrementally insert or update a single declaration at Ledger commit.
@@ -447,6 +454,7 @@ impl BloodhoundIndex {
         if decl.is_instance {
             self.instance_set.insert(decl.name.clone());
         }
+        self.leapfrog.insert(decl.name.clone(), &decl.statement);
 
         self.index_logical_root = decl.logical_root;
         let key = decl.name.clone();
@@ -481,6 +489,7 @@ impl BloodhoundIndex {
         }
         self.simp_set.remove(name);
         self.instance_set.remove(name);
+        self.leapfrog.remove(name);
         true
     }
 }

@@ -1018,7 +1018,7 @@ fn url_redaction_and_production_spawn_site_confinement() {
         "plain-flag-without-url"
     );
 
-    let lake_src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    let lake_src = fln_core::checked_manifest_dir!().join("src");
     let mut spawn_files = Vec::new();
     for entry in fs::read_dir(&lake_src).expect("read fln-lake/src") {
         let path = entry.expect("dir entry").path();
@@ -1042,7 +1042,7 @@ fn url_redaction_and_production_spawn_site_confinement() {
     );
 
     // Also verify `crates/fln-cli/src/lib.rs` no longer spawns `cc` directly.
-    let cli_lib = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../fln-cli/src/lib.rs");
+    let cli_lib = fln_core::checked_manifest_dir!().join("../fln-cli/src/lib.rs");
     let cli_src = fs::read_to_string(&cli_lib).expect("read fln-cli/src/lib.rs");
     assert!(
         !cli_src.contains("Command::new"),

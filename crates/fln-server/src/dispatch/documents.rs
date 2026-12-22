@@ -38,6 +38,14 @@ pub(super) trait CheckSource {
     fn diagnostics(&self, _: &str, _: i64) -> Result<&json::rpc::diagnostics::Batch, &'static str> {
         Err("current native diagnostics are unavailable")
     }
+    /// Panel widgets registered at `(uri, byte_offset)` (for `Lean.Widget.getWidgets`).
+    fn widgets(&self, _uri: &str, _offset: usize) -> Vec<super::rpc::WidgetModule> {
+        Vec::new()
+    }
+    /// JavaScript module source for a registered widget hash (`Lean.Widget.getWidgetSource`).
+    fn widget_source(&self, _hash: u64) -> Option<String> {
+        None
+    }
 
     fn tracks_dependencies(&self) -> bool {
         false

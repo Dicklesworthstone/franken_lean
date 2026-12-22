@@ -35,8 +35,8 @@ found while producing this census is tracked separately by open bug
   one.
 
 Aliases that share one implementation join are grouped in one row. The
-certificate-accepting join count in this boundary is exactly **nine**.
-Certificate-accepting path cardinality: `9`.
+certificate-accepting join count in this boundary is exactly **ten**.
+Certificate-accepting path cardinality: `10`.
 
 The seventh row was added only after the executable census derived the new
 production call at `solve_with_unsat_certificate`: one producer decode, one
@@ -60,6 +60,7 @@ would bind the claim to its scaffolding rather than to the production consumer.
 | 7 | `solve_with_unsat_certificate` accepts an untrusted cached/foreign `UnsatCertificateCandidate`, rebinds it to the caller's exact CNF and current schemas, bounds both retained streams, producer-decodes the proof, and independently checks those exact bytes. `UnsatCertificateCandidate::from_checked` is a projection into that untrusted envelope, not a separate accepting join. | Envelope, declared CNF, declared proof, producer-decoder, independent-CNF-checker, and independent-proof-checker version refusals map to distinct `UnsatCertificateVersionBoundary` values. The full `u16` model permits exactly one current value and returns 65,535 typed `UnsupportedVersion` outcomes at each producer/checker stream boundary. | Every refusal branch calls authoritative `solve(cnf, limits)` on the exact caller-owned CNF. Exact facts record one attempt, refusal, and recomputation; successful recomputation records one recheck/returned artifact, while `Inconclusive`/`InternalFault` records one nonpublication and no artifact. | **No.** A refused attempt has no receipt/artifact field; a nonanswer has no `CheckedSolverArtifact`; the terminal value is never environment authority. Theorem publication still requires rows 5–6 and Crucible's opaque exact-theorem capability. | **PRODUCTION-SITE CENSUS:** the guard binds the decoder call to this function and excludes test/document decoys. **BOUNDED MODEL:** `production_certificate_wrapper_covers_every_reachable_refusal_branch` activates the real join, every reachable refusal class, exact recomputation, input substitution, nonpublication, and the accept/skip/reuse/version/input/nonanswer mutants. `certificate_version_policy_exhausts_the_u16_domain` enumerates all 65,536 values at both producer and independent-checker stream boundaries. Unit tests bind unreachable version mapping arms and both nonanswer packaging arms. |
 | 8 | `decode_unsat_proof_with_cancellation` accepts a framed proof stream and an exact caller-owned canonical CNF, checks the proof schema, feature bits, CNF root, framing, bounds, and canonical records, then forms a structural `UnsatProof`. `decode_unsat_proof` is its no-cancellation alias. | Unknown proof schema/version, extension bits, record opcode, noncanonical encoding, truncation, trailing bytes, CNF-root drift, and cancellation are typed `VerdictCodecError` values. | `Err` contains no proof. Structural decoding never produces `CheckedUnsat`; semantic authority still requires row 3. | **No.** The result is only `UnsatProof`, which cannot construct the sealed `CheckedUnsat` required by reflection or an environment-publication route. | **PRODUCTION-SITE CENSUS:** the guard binds this function's one `UnsatProof::new` construction and its no-cancellation alias. **READING** establishes the structural-only result boundary. |
 | 9 | `encode_unsat_proof` consumes an already structurally validated `UnsatProof` and writes its versioned canonical framed bytes. | It accepts no untrusted bytes or version field; the output always uses the current proof schema and feature set. | It cannot return a partial certificate because it returns only bytes from an already-constructed proof. | **No.** It neither constructs `CheckedUnsat` nor exposes an environment mutation route; later semantic authority still requires row 3. | **TYPE ARGUMENT** over the closed input/output surface. **PRODUCTION-SITE CENSUS:** the marker binds the serializer as a certificate-consuming production route. |
+| 10 | `bv_decide_expr_with_hook` reifies a Lean goal, bitblasts and solves its negation, and lets a caller-supplied hook rewrite the raw proof bytes before anything reads them. `bv_decide_expr`, the one the tactic uses, passes no hook. | The rewritten bytes go to row 3, which refuses any version, opcode, or framing it does not know. | Refusal, exhaustion, and faults are `Refused` or `Inconclusive`, with no proof term. It does not recompute. | **No.** A `Proved` answer carries counts and, for Boolean goals, a term that row 6 has already had the kernel check. The tactic closes its goal with that term, `Eq.refl`, or `decide`, each of which still crosses K1 and `fln-checker` at admission. | **PLANTED MUTANT:** the tampered-bytes case of `rat_and_41ops_reify`; dropping the row 3 call is a census mutant. **TYPE ARGUMENT** over the outcome. |
 
 ## Aliases and adjacent non-certificate outputs
 
@@ -181,15 +182,15 @@ Not established:
 - a universal proof that checker work is lower than recomputation for every
   input;
 - FL-INV-06 enforcement for future `fln-anvil` `simp`, e-graph, `norm_num`,
-  `grind`, index, or portfolio implementations beyond the 6 `omega` linear and
-  branch certificate boundaries audited in
+  `grind`, index, or portfolio implementations beyond the certificate
+  boundaries audited in
   `crates/fln-anvil/FL_INV_06_CERTIFICATE_CENSUS.md`;
 - that the self-matching publication source guard detects removal of the
   production capability join.
 
-The separate `fln-anvil` census (`crates/fln-anvil/FL_INV_06_CERTIFICATE_CENSUS.md`,
-cardinality `6`) tracks `fln-anvil`'s own certificate boundaries and `fln`
-consumer path independently of Verdict's 9 boundaries.
+The separate `fln-anvil` census (`crates/fln-anvil/FL_INV_06_CERTIFICATE_CENSUS.md`)
+tracks `fln-anvil`'s own certificate boundaries and `fln` consumer path
+independently of Verdict's.
 
 ## Upgrade triggers
 

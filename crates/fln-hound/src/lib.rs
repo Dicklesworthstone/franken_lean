@@ -15,7 +15,9 @@
 #![forbid(unsafe_code)]
 
 pub mod index;
+pub mod leapfrog;
 pub mod search;
+pub mod submodular;
 
 use std::fmt;
 
@@ -26,11 +28,19 @@ pub use index::{
     BloodhoundIndex, HoundError, HoundInconclusive, HoundLimits, IndexedDeclaration,
     ParsedTypePattern, TypeShapeFingerprint,
 };
+pub use leapfrog::{
+    LeapfrogBudget, LeapfrogError, LoogleLeapfrogIndex, TypeFeature, extract_type_features,
+    leapfrog_intersect, rrf_fuse,
+};
 pub use search::{
     CandidateVerification, CounterfactualReport, DetailedSearchReport, MinimizationReport,
     ObjectiveWeights, ProofObjectiveMetrics, RefinementScore, RerankerIdentity,
     SynthesizedCandidate, VerifiedProofCandidate, minimize_verified_proofs, propose_proof_repairs,
     run_counterfactual_analysis, search_with_pipeline, synthesize_candidates,
+};
+pub use submodular::{
+    SubmodularCandidate, SubmodularSelectionCertificate, evaluate_submodular_objective,
+    select_diverse_minoux_lazy_greedy,
 };
 
 // ---------------------------------------------------------------------------

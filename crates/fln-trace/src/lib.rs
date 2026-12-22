@@ -33,16 +33,30 @@ use fln_core::name::Name;
 use fln_core::pos::Position;
 
 pub mod diff_merge;
+pub mod forensics;
 pub mod graph;
+pub mod hindsight_bundle;
 pub mod journal;
+pub mod ring;
+pub mod sql;
 
 pub use diff_merge::{
     DeclDiffEntry, DeclSemanticSnapshot, SemanticConflictKind, SemanticDiffReport,
     SemanticMergeOutcome, semantic_diff, semantic_merge,
 };
+pub use forensics::{
+    CausalEditEffect, CausalEditSpec, InterventionMeasurement, InterventionalBlameReport,
+    SynodFailureReason, SynodWhyNotTree, UnifierAssignmentStep, UnifierDisagreementDiff,
+    UnifierTransparency, compute_interventional_blame, compute_minimal_disagreement,
+};
 pub use graph::{
     AuthoritativeCompleteness, AuthoritativeEdge, AuthoritativeGraphView, CausalProofGraph,
     ConservativePotentialCone, RichGraphEdge,
+};
+pub use hindsight_bundle::{
+    HINDSIGHT_BUNDLE_MAGIC, HINDSIGHT_BUNDLE_VERSION, HindsightBundle, HindsightReplayReport,
+    VerifiedHindsightBundle, decode_hindsight_bundle, encode_hindsight_bundle,
+    replay_hindsight_bundle,
 };
 pub use journal::{
     EdgeMetadata, EdgeSpan, JournalEvent, JournalEventPayload, REPLAY_BUNDLE_MAGIC,
@@ -50,6 +64,11 @@ pub use journal::{
     TraceLimits, TracePhase, TraceRingBuffer, decode_events, decode_replay_bundle, encode_events,
     encode_replay_bundle, journal_digest, pack_replay_bundle, redact_events, unpack_replay_bundle,
 };
+pub use ring::{
+    decode_records_ndjson, encode_records_ndjson, pack_ifc_repro_bundle, project_records_to_graph,
+    project_records_to_journal,
+};
+pub use sql::{PalimpsestSqlDb, SHIPPED_VIEWS, SqlError, SqlQueryResult, SqlValue};
 
 // ---------------------------------------------------------------------------
 // §15.1 — causal proof graph: node and edge vocabulary

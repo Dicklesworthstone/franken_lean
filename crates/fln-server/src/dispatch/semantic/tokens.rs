@@ -2,23 +2,90 @@
 use std::fmt::Write;
 use std::ops::Range;
 
-/// Indices are the exact order of Lean.Data.Lsp.LanguageFeatures at the pin.
+/// Indices are the exact order of Lean.Data.Lsp.LanguageFeatures at the pin
+/// (all 24 advertised token types, 0..=23).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SemanticTokenKind {
     Keyword,
     Variable,
     Property,
     Function,
+    Namespace,
+    Type,
+    Class,
+    Enum,
+    Interface,
+    Struct,
+    TypeParameter,
+    Parameter,
+    EnumMember,
+    Event,
+    Method,
+    Macro,
+    Modifier,
+    Comment,
+    String,
+    Number,
+    Regexp,
+    Operator,
+    Decorator,
     SorryLike,
 }
 
 impl SemanticTokenKind {
-    fn index(self) -> u32 {
+    /// Complete ordered list of all 24 Lean 4 LSP semantic token kinds.
+    pub const ALL: [Self; 24] = [
+        Self::Keyword,
+        Self::Variable,
+        Self::Property,
+        Self::Function,
+        Self::Namespace,
+        Self::Type,
+        Self::Class,
+        Self::Enum,
+        Self::Interface,
+        Self::Struct,
+        Self::TypeParameter,
+        Self::Parameter,
+        Self::EnumMember,
+        Self::Event,
+        Self::Method,
+        Self::Macro,
+        Self::Modifier,
+        Self::Comment,
+        Self::String,
+        Self::Number,
+        Self::Regexp,
+        Self::Operator,
+        Self::Decorator,
+        Self::SorryLike,
+    ];
+
+    pub const fn index(self) -> u32 {
         match self {
             Self::Keyword => 0,
             Self::Variable => 1,
             Self::Property => 2,
             Self::Function => 3,
+            Self::Namespace => 4,
+            Self::Type => 5,
+            Self::Class => 6,
+            Self::Enum => 7,
+            Self::Interface => 8,
+            Self::Struct => 9,
+            Self::TypeParameter => 10,
+            Self::Parameter => 11,
+            Self::EnumMember => 12,
+            Self::Event => 13,
+            Self::Method => 14,
+            Self::Macro => 15,
+            Self::Modifier => 16,
+            Self::Comment => 17,
+            Self::String => 18,
+            Self::Number => 19,
+            Self::Regexp => 20,
+            Self::Operator => 21,
+            Self::Decorator => 22,
             Self::SorryLike => 23,
         }
     }

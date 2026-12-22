@@ -133,6 +133,27 @@ impl BvDecideInputAssignment {
     }
 }
 
+pub(crate) fn make_input_assignment(
+    symbol: BitblastSymbol,
+    value: BvDecideInputValue,
+) -> BvDecideInputAssignment {
+    BvDecideInputAssignment { symbol, value }
+}
+
+pub(crate) fn make_counterexample(
+    cnf_bytes: Box<[u8]>,
+    model_bytes: Box<[u8]>,
+    inputs: Box<[BvDecideInputAssignment]>,
+    telemetry: BvDecideTelemetry,
+) -> BvDecideCounterexample {
+    BvDecideCounterexample {
+        cnf_bytes,
+        model_bytes,
+        inputs,
+        telemetry,
+    }
+}
+
 /// A SAT model for the negated proposition, independently decoded and checked.
 ///
 /// This is a completed negative determination, not an inconclusive result and not

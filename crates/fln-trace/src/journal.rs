@@ -1173,8 +1173,8 @@ impl<'a> ByteReader<'a> {
     }
 }
 
-/// Self-contained FIPS 180-4 SHA-256 (zero external crate dependencies).
-pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
+/// FIPS 180-4 SHA-256 of the exact bytes, shared by the journal and replay CLI.
+pub fn sha256(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a_2f98,
         0x7137_4491,

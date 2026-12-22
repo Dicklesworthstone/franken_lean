@@ -1301,6 +1301,8 @@ fn checker_work_is_strictly_below_recomputation_on_unsat_corpus() {
         let mut rup_assumptions = 0_u64;
         let mut rup_dependencies = 0_u64;
         let mut rup_steps = 0_u64;
+        let mut rat_steps = 0_u64;
+        let mut rat_structural_work = 0_u64;
         let mut resolution_work = 0_u64;
         let mut resolution_steps = 0_u64;
         for step in artifact.proof().steps() {
@@ -1312,6 +1314,19 @@ fn checker_work_is_strictly_below_recomputation_on_unsat_corpus() {
                         rup_steps += 1;
                         rup_assumptions += literals;
                         rup_dependencies += antecedents.len() as u64;
+                    }
+                    ProofRule::Rat {
+                        rup_antecedents,
+                        resolution_witnesses,
+                        ..
+                    } => {
+                        rat_steps += 1;
+                        // Seed the negated clause and read the shared dependencies.
+                        rat_structural_work += literals + rup_antecedents.len() as u64;
+                        for witness in resolution_witnesses {
+                            // Each candidate is read once and checked for the negated pivot.
+                            rat_structural_work += 2 + witness.antecedents.len() as u64;
+                        }
                     }
                     ProofRule::Resolution { .. } => {
                         resolution_steps += 1;
@@ -1326,22 +1341,28 @@ fn checker_work_is_strictly_below_recomputation_on_unsat_corpus() {
             + derived_literals
             + rup_dependencies
             + rup_assumptions
+            + rat_structural_work
             + resolution_work;
-        let rup_scan_work = receipt
+        let scan_work = receipt
             .work_units
             .checked_sub(structural_work)
             .expect("checker work accounting must conserve registered units");
+        let scan_label = if rat_steps == 0 {
+            "rup_scan_work"
+        } else {
+            "rup_rat_scan_work"
+        };
         println!(
             "verdict-cost-evidence family={family} size={size} variables={} clauses={} \
              proof_steps={} resolution_steps={resolution_steps} rup_steps={rup_steps} \
-             dependencies={} structural_work={} rup_scan_work={} \
+             dependencies={} structural_work={} {scan_label}={} \
              checker_work={} solver_work={}",
             cnf.variable_count(),
             cnf.facts().clauses,
             receipt.proof_steps,
             receipt.dependencies,
             structural_work,
-            rup_scan_work,
+            scan_work,
             receipt.work_units,
             statistics.work_units
         );
@@ -1372,7 +1393,8 @@ const CERTIFICATE_BOUNDARY_MARKER: &str = "FLN-FL-INV-06-CERTIFICATE-BOUNDARY:";
 const CERTIFICATE_ALIAS_MARKER: &str = "FLN-FL-INV-06-CERTIFICATE-ALIAS:";
 const ANVIL_CENSUS: &str = "crates/fln-anvil/FL_INV_06_CERTIFICATE_CENSUS.md";
 const VERDICT_CENSUS: &str = "crates/fln-verdict/FL_INV_06_CERTIFICATE_CENSUS.md";
-const SENSITIVE_CERTIFICATE_CALLS: [&str; 4] = [
+const SENSITIVE_CERTIFICATE_CALLS: [&str; 5] = [
+    "check_unsat_streams(",
     "check_unsat_streams_with_cancel(",
     "UnsatProof::new(",
     "UnsatProof::from_canonical_bytes(",
@@ -1673,12 +1695,13 @@ fn anvil_inventory(tree: &CensusTree) -> AnvilInventory {
             if let Some(kind) = auto_target_kind(path) {
                 auto_targets.insert(format!("{kind}:{path}"));
             }
-            for (line_number, line) in production_prefix(contents).lines().enumerate() {
-                if rust_item_line(line) {
-                    rust_items.insert(format!("{path}:{}", line_number + 1));
-                }
-            }
+            // Integration tests ship nothing; their files and targets are held by name.
             if path.starts_with("crates/fln-anvil/src/") {
+                for (line_number, line) in production_prefix(contents).lines().enumerate() {
+                    if rust_item_line(line) {
+                        rust_items.insert(format!("{path}:{}", line_number + 1));
+                    }
+                }
                 for site in function_sites(path, contents) {
                     match &site.marker {
                         Some((true, id)) => {
@@ -1705,13 +1728,17 @@ fn anvil_inventory(tree: &CensusTree) -> AnvilInventory {
                         "OmegaBranchCertificate",
                         "NormNumCertificate",
                         "EGraphCertificate",
+                        "RingNormalizationCertV1",
+                        "ColoredEqualityProof",
                     ]
                     .iter()
                     .any(|needle| site.header.contains(needle));
                     let allowed_producer = (site.path == "crates/fln-anvil/src/omega.rs"
                         && matches!(site.name.as_str(), "certificate" | "run"))
                         || (site.path == "crates/fln-anvil/src/egraph.rs"
-                            && site.name == "extract_certificate");
+                            && site.name == "extract_certificate")
+                        || (site.path == "crates/fln-anvil/src/egraph/slotted_colored.rs"
+                            && site.name == "extract_colored_proof");
                     let allowed_shape_helper = (site.path
                         == "crates/fln-anvil/src/omega/branch/certificate.rs"
                         && site.name == "shape")
@@ -1869,14 +1896,16 @@ struct ExpectedCall {
     count: usize,
 }
 
-const EXPECTED_ANVIL_RUST_ITEMS: usize = 660;
+const EXPECTED_ANVIL_RUST_ITEMS: usize = 936;
 const EXPECTED_ANVIL_DEPENDENCY_ROWS: usize = 4;
 
-const EXPECTED_ANVIL_EXTRA_RUST_SOURCES: [&str; 18] = [
+const EXPECTED_ANVIL_EXTRA_RUST_SOURCES: [&str; 25] = [
+    "crates/fln-anvil/src/adaptive_portfolio.rs",
     "crates/fln-anvil/src/dtree.rs",
     "crates/fln-anvil/src/egraph.rs",
     "crates/fln-anvil/src/egraph/certificate.rs",
     "crates/fln-anvil/src/egraph/proof.rs",
+    "crates/fln-anvil/src/egraph/slotted_colored.rs",
     "crates/fln-anvil/src/egraph/tests.rs",
     "crates/fln-anvil/src/grind.rs",
     "crates/fln-anvil/src/norm_num.rs",
@@ -1889,14 +1918,41 @@ const EXPECTED_ANVIL_EXTRA_RUST_SOURCES: [&str; 18] = [
     "crates/fln-anvil/src/omega/branch/tests.rs",
     "crates/fln-anvil/src/omega/certificate.rs",
     "crates/fln-anvil/src/omega/tests.rs",
+    "crates/fln-anvil/src/poly_fingerprint.rs",
     "crates/fln-anvil/src/portfolio.rs",
+    "crates/fln-anvil/src/ring_cert.rs",
+    "crates/fln-anvil/src/roaring_leapfrog.rs",
     "crates/fln-anvil/src/simp.rs",
+    "crates/fln-anvil/tests/leapfrog_slotted_exp3_cegis.rs",
+    "crates/fln-anvil/tests/poly_fingerprint_unit.rs",
 ];
 
-const EXPECTED_ANVIL_WORKSPACE_CONSUMERS: [&str; 2] =
-    ["crates/fln/Cargo.toml", "crates/fln/src/lib.rs"];
+/// Integration tests are the only targets Cargo may discover here: they ship nothing.
+const EXPECTED_ANVIL_AUTO_TARGETS: [&str; 2] = [
+    "tests:crates/fln-anvil/tests/leapfrog_slotted_exp3_cegis.rs",
+    "tests:crates/fln-anvil/tests/poly_fingerprint_unit.rs",
+];
 
-const EXPECTED_ANVIL_BOUNDARIES: [ExpectedBoundary; 13] = [
+const EXPECTED_ANVIL_WORKSPACE_CONSUMERS: [&str; 6] = [
+    "crates/fln-conformance/Cargo.toml",
+    "crates/fln-conformance/src/bin/anvil-verdict-verify.rs",
+    "crates/fln-conformance/src/controller_interference.rs",
+    "crates/fln/Cargo.toml",
+    "crates/fln/src/lib.rs",
+    "crates/fln/src/solver_bridges.rs",
+];
+
+const EXPECTED_ANVIL_BOUNDARIES: [ExpectedBoundary; 15] = [
+    ExpectedBoundary {
+        id: "ring-normalization-certificate-check",
+        path: "crates/fln-anvil/src/ring_cert.rs",
+        function: "verify_ring_cert_v1",
+    },
+    ExpectedBoundary {
+        id: "colored-egraph-proof-check",
+        path: "crates/fln-anvil/src/egraph/slotted_colored.rs",
+        function: "verify_colored_proof",
+    },
     ExpectedBoundary {
         id: "egraph-certificate-check",
         path: "crates/fln-anvil/src/egraph/certificate.rs",
@@ -2032,7 +2088,12 @@ const EXPECTED_ANVIL_ALIASES: [ExpectedBoundary; 13] = [
     },
 ];
 
-const EXPECTED_VERDICT_BOUNDARIES: [ExpectedBoundary; 9] = [
+const EXPECTED_VERDICT_BOUNDARIES: [ExpectedBoundary; 10] = [
+    ExpectedBoundary {
+        id: "reified-goal-bv-decide",
+        path: "crates/fln-verdict/src/reify.rs",
+        function: "bv_decide_expr_with_hook",
+    },
     ExpectedBoundary {
         id: "structured-proof-construction",
         path: "crates/fln-verdict/src/lib.rs",
@@ -2093,7 +2154,25 @@ const EXPECTED_VERDICT_ALIASES: [ExpectedBoundary; 2] = [
     },
 ];
 
-const EXPECTED_VERDICT_CALLS: [ExpectedCall; 7] = [
+const EXPECTED_VERDICT_CALLS: [ExpectedCall; 10] = [
+    ExpectedCall {
+        needle: "check_unsat_streams(",
+        path: "crates/fln-verdict/src/solver.rs",
+        function: "solve_with_unsat_certificate",
+        count: 1,
+    },
+    ExpectedCall {
+        needle: "check_unsat_streams(",
+        path: "crates/fln-verdict/src/reify.rs",
+        function: "bv_decide_expr_with_hook",
+        count: 1,
+    },
+    ExpectedCall {
+        needle: "ReflectedTheoremArtifact::from_bitblast_unsat(",
+        path: "crates/fln-verdict/src/reify.rs",
+        function: "bv_decide_expr_with_hook",
+        count: 1,
+    },
     ExpectedCall {
         needle: "check_unsat_streams_with_cancel(",
         path: "crates/fln-verdict/src/checker.rs",
@@ -2329,7 +2408,11 @@ fn census_findings(tree: &CensusTree) -> Vec<String> {
             anvil.rust_items.len()
         ));
     }
-    if !anvil.auto_targets.is_empty() {
+    let expected_auto_targets: BTreeSet<String> = EXPECTED_ANVIL_AUTO_TARGETS
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    if anvil.auto_targets != expected_auto_targets {
         findings.push(format!(
             "anvil-footprint: Cargo auto-discovery targets {:?}",
             anvil.auto_targets
@@ -2564,6 +2647,21 @@ fn fl_inv_06_census_mutants_change_the_referent_and_die() {
     );
     assert_mutant_finding(&decoder_call_removed, "verdict-calls");
 
+    let mut reified_check_removed = baseline.clone();
+    reified_check_removed.edit("crates/fln-verdict/src/reify.rs", |source| {
+        source.replacen(
+            "match check_unsat_streams(",
+            "match assume_unsat_streams(",
+            1,
+        )
+    });
+    assert_ne!(
+        verdict_inventory(&reified_check_removed).sensitive_call_sites,
+        base_verdict.sensitive_call_sites,
+        "dropping bv_decide's own proof check did not change the site-scoped referent"
+    );
+    assert_mutant_finding(&reified_check_removed, "verdict-calls");
+
     let mut nonproduction_decoys = baseline.clone();
     nonproduction_decoys.edit("crates/fln-verdict/src/solver.rs", |source| {
         format!(
@@ -2656,11 +2754,35 @@ fn fl_inv_06_census_mutants_change_the_referent_and_die() {
     );
     assert_mutant_finding(&egraph_unmarked, "anvil-unmarked");
 
+    for (path, certificate) in [
+        (
+            "crates/fln-anvil/src/ring_cert.rs",
+            "RingNormalizationCertV1",
+        ),
+        (
+            "crates/fln-anvil/src/egraph/slotted_colored.rs",
+            "ColoredEqualityProof",
+        ),
+    ] {
+        let mut unmarked = baseline.clone();
+        unmarked.edit(path, |source| {
+            format!("{source}\npub fn accept_unreviewed(_: &{certificate}) {{}}\n")
+        });
+        assert_eq!(
+            anvil_inventory(&unmarked)
+                .unmarked_sensitive_functions
+                .len(),
+            base_anvil.unmarked_sensitive_functions.len() + 1,
+            "unmarked {certificate} consumer did not enter unmarked_sensitive_functions"
+        );
+        assert_mutant_finding(&unmarked, "anvil-unmarked");
+    }
+
     let mut anvil_count = baseline.clone();
     anvil_count.edit(ANVIL_CENSUS, |document| {
         document.replacen(
-            "Certificate-accepting path cardinality: `13`.",
-            "Certificate-accepting path cardinality: `12`.",
+            "Certificate-accepting path cardinality: `15`.",
+            "Certificate-accepting path cardinality: `14`.",
             1,
         )
     });
@@ -2669,8 +2791,8 @@ fn fl_inv_06_census_mutants_change_the_referent_and_die() {
     let mut verdict_count = baseline;
     verdict_count.edit(VERDICT_CENSUS, |document| {
         document.replacen(
+            "Certificate-accepting path cardinality: `10`.",
             "Certificate-accepting path cardinality: `9`.",
-            "Certificate-accepting path cardinality: `8`.",
             1,
         )
     });

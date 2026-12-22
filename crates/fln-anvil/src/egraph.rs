@@ -25,6 +25,7 @@ use fln_core::name::Name;
 
 pub mod certificate;
 pub mod proof;
+pub mod slotted_colored;
 
 #[cfg(test)]
 mod tests;
@@ -36,6 +37,10 @@ pub use certificate::{
 };
 pub use proof::{
     EGraphProofError, SymbolSignature, SynthesizedEGraphProof, TypedExpr, synthesize_proof,
+};
+pub use slotted_colored::{
+    AppliedClass, ColorId, ColoredEqualityProof, ColoredProofError, ColoredProofStep, SlotId,
+    SlottedClassId, SlottedColoredEGraph, SlottedENode, canonicalize_slotted_node,
 };
 
 /// An opaque e-class identifier within an e-graph.

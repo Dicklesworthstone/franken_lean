@@ -12,10 +12,14 @@ use fln_core::options::KVMap;
 use fln_hash::domain::Digest;
 use fln_hash::root::{LogicalRoot, LogicalRootBuilder};
 
+use crate::dbsp::ZSet;
 use crate::record::{
     DeclDepEdge, DeclRecordInput, DependencyEdgeKind, LedgerError, LedgerInconclusive, LedgerLimits,
 };
 use crate::{BodyClass, BuildExplain, CacheOutcome, ChangeClass, InvalidationCone, LedgerRecord};
+
+/// Content digest of an inserted record plus the reverse-reference delta it produced.
+type InsertedDelta = (Digest, ZSet<(Name, Name, DependencyEdgeKind)>);
 
 /// One committed entry inside a [`LedgerGraph`], retaining the separated
 /// statement/value hashes, typed dependency edges, read options, and optional
@@ -68,6 +72,9 @@ pub struct LedgerGraph {
     /// Active reverse edges keyed by upstream declaration `Name` so early-cutoff
     /// skipped dependents remain reachable after upstream digest updates.
     active_reverse_by_name: BTreeMap<Name, BTreeSet<(Name, DependencyEdgeKind)>>,
+    /// DBSP signed Z-set view of active `(upstream, dependent, kind)` reverse
+    /// reference edges, maintained incrementally in `O(|ΔD|)` on every commit.
+    reverse_ref_zset: ZSet<(Name, Name, DependencyEdgeKind)>,
 }
 
 impl LedgerGraph {
@@ -99,6 +106,12 @@ impl LedgerGraph {
             .filter_map(|d| self.entries.get(d))
     }
 
+    /// Current DBSP Z-set of active `(upstream, dependent, kind)` reverse
+    /// reference edges, isomorphic to `active_reverse_by_name`.
+    pub fn reverse_ref_zset(&self) -> &ZSet<(Name, Name, DependencyEdgeKind)> {
+        &self.reverse_ref_zset
+    }
+
     /// Insert a declaration record into the Merkle DAG, verifying every direct
     /// dependency exists in the graph (no dangling Merkle edges).
     pub fn insert_input(
@@ -106,6 +119,18 @@ impl LedgerGraph {
         input: DeclRecordInput,
         module_name: Option<Name>,
     ) -> Result<Digest, LedgerError> {
+        self.insert_input_with_delta(input, module_name)
+            .map(|(digest, _)| digest)
+    }
+
+    /// Insert a declaration record into the Merkle DAG and return both its
+    /// content digest and the exact signed DBSP reverse-reference Z-set delta
+    /// `ΔR ∈ Z[(upstream, dependent, kind)]` produced by this commit.
+    pub fn insert_input_with_delta(
+        &mut self,
+        input: DeclRecordInput,
+        module_name: Option<Name>,
+    ) -> Result<InsertedDelta, LedgerError> {
         let (record, dep_edges, value_hash, read_options) = input.into_record();
         let mut upstream_names: Vec<(Name, DependencyEdgeKind)> =
             Vec::with_capacity(dep_edges.len());
@@ -116,16 +141,25 @@ impl LedgerGraph {
             upstream_names.push((up.record.name.clone(), edge.kind));
         }
         let digest = record.hash;
-        if let Some(prev_digest) = self.active_by_name.get(&record.name).copied()
-            && prev_digest != digest
-        {
-            self.unlink_active_reverse_edges(&record.name, prev_digest);
-        }
-        for (up_name, kind) in upstream_names {
-            self.active_reverse_by_name
-                .entry(up_name)
-                .or_default()
-                .insert((record.name.clone(), kind));
+        let prev_digest = self.active_by_name.get(&record.name).copied();
+        let mut delta: ZSet<(Name, Name, DependencyEdgeKind)> = ZSet::zero();
+        if prev_digest != Some(digest) {
+            if let Some(old_digest) = prev_digest {
+                for (up_name, kind) in self.unlink_active_reverse_edges(&record.name, old_digest) {
+                    delta.add_weight((up_name, record.name.clone(), kind), -1);
+                }
+            }
+            let mut inserted_edges: BTreeSet<(Name, DependencyEdgeKind)> = BTreeSet::new();
+            for (up_name, kind) in upstream_names {
+                if inserted_edges.insert((up_name.clone(), kind)) {
+                    self.active_reverse_by_name
+                        .entry(up_name.clone())
+                        .or_default()
+                        .insert((record.name.clone(), kind));
+                    delta.add_weight((up_name, record.name.clone(), kind), 1);
+                }
+            }
+            self.reverse_ref_zset.integrate_in_place(&delta);
         }
         self.active_by_name.insert(record.name.clone(), digest);
         self.entries.insert(
@@ -138,10 +172,14 @@ impl LedgerGraph {
                 module_name,
             },
         );
-        Ok(digest)
+        Ok((digest, delta))
     }
 
-    fn unlink_active_reverse_edges(&mut self, dependent_name: &Name, old_digest: Digest) {
+    fn unlink_active_reverse_edges(
+        &mut self,
+        dependent_name: &Name,
+        old_digest: Digest,
+    ) -> Vec<(Name, DependencyEdgeKind)> {
         let old_upstreams: Vec<(Name, DependencyEdgeKind)> = self
             .entries
             .get(&old_digest)
@@ -157,11 +195,15 @@ impl LedgerGraph {
                     .collect()
             })
             .unwrap_or_default();
+        let mut removed = Vec::new();
         for (up_name, kind) in old_upstreams {
-            if let Some(set) = self.active_reverse_by_name.get_mut(&up_name) {
-                set.remove(&(dependent_name.clone(), kind));
+            if let Some(set) = self.active_reverse_by_name.get_mut(&up_name)
+                && set.remove(&(dependent_name.clone(), kind))
+            {
+                removed.push((up_name, kind));
             }
         }
+        removed
     }
 
     /// Compute the canonical Merkle [`LogicalRoot`] of all currently active

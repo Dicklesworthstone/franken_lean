@@ -34,6 +34,16 @@ pub trait WorkspaceChecker {
         Ok(None)
     }
 
+    /// Panel widgets registered at `(uri, byte_offset)` for `Lean.Widget.getWidgets`.
+    fn widgets(&self, _uri: &str, _offset: usize) -> Vec<super::rpc::WidgetModule> {
+        Vec::new()
+    }
+
+    /// JavaScript source text for a registered widget hash (`Lean.Widget.getWidgetSource`).
+    fn widget_source(&self, _hash: u64) -> Option<String> {
+        None
+    }
+
     /// The revision covers the entire accepted editor world, including import
     /// invalidations and saves whose client version is unchanged. Cache-aware
     /// providers may use `semantic::index::SemanticIndex`; existing native query
@@ -92,6 +102,12 @@ impl CheckSource for Adapter<'_> {
         version: i64,
     ) -> Result<&json::rpc::diagnostics::Batch, &'static str> {
         self.2.get(uri, version)
+    }
+    fn widgets(&self, uri: &str, offset: usize) -> Vec<super::rpc::WidgetModule> {
+        self.0.widgets(uri, offset)
+    }
+    fn widget_source(&self, hash: u64) -> Option<String> {
+        self.0.widget_source(hash)
     }
 
     fn check(

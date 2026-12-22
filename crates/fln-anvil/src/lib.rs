@@ -29,18 +29,30 @@
 
 use fln_core::expr::Expr;
 
+pub mod adaptive_portfolio;
 pub mod dtree;
 pub mod egraph;
 pub mod grind;
 pub mod norm_num;
 pub mod omega;
+pub mod poly_fingerprint;
 pub mod portfolio;
+pub mod ring_cert;
+pub mod roaring_leapfrog;
 pub mod simp;
+pub use adaptive_portfolio::{
+    CegisCounterexampleArchive, CegisPromotionVerdict, ConformalBudgetController,
+    Exp3PortfolioAllocator,
+};
 pub use dtree::{
     CompiledDTree, DTREE_AUTOMATON_VERSION, DTree, DTreeCodecError, DTreeInconclusive, DTreeKey,
     DTreeLimits, DTreeLiteral, DiscriminationTree, flatten,
 };
-pub use egraph::{EClassId, EGraphConfig, EGraphOutcome, ENode, RewriteJustification};
+pub use egraph::{
+    AppliedClass, ColorId, ColoredEqualityProof, ColoredProofError, ColoredProofStep, EClassId,
+    EGraphConfig, EGraphOutcome, ENode, RewriteJustification, SlotId, SlottedClassId,
+    SlottedColoredEGraph, SlottedENode,
+};
 pub use grind::{
     GrindConfig, GrindEngine, GrindGoal, GrindHypothesis, GrindOutcome, GrindRewriteRule,
     GrindTheoryHook, NormNumTheoryHook, OmegaLinearHook, TheoryHookId, TheoryHookResult,
@@ -50,6 +62,10 @@ pub use omega::{LinearConstraint, OmegaOutcome};
 pub use portfolio::{
     PortfolioConfig, PortfolioLaneOutcome, PortfolioLaneStatus, PortfolioOutcome, PortfolioReport,
     RacingPolicy, expr_ast_size, race, race_with_report,
+};
+pub use roaring_leapfrog::{
+    IndexedRuleEntry, LeapfrogDTreeIndex, RoaringBitmap, RoaringContainer, UnionCursor,
+    leapfrog_intersect_bitmaps, leapfrog_intersect_cursors,
 };
 pub use simp::{
     HeadSignature, SimpCompileError, SimpConfig, SimpContext, SimpEngine, SimpOutcome, SimpRule,

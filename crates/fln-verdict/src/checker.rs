@@ -204,6 +204,21 @@ pub enum ProofRefusal {
     RupDidNotConflict {
         step: u64,
     },
+    InvalidRatPivot {
+        step: u64,
+    },
+    RatCandidateMissingNegatedPivot {
+        step: u64,
+        candidate: u64,
+    },
+    MissingRatResolutionWitness {
+        step: u64,
+        candidate: u64,
+    },
+    RatResolventDidNotConflict {
+        step: u64,
+        candidate: u64,
+    },
     ConclusionNotFinal {
         step_index: u64,
     },
@@ -733,6 +748,155 @@ where
                         }
                         check_rup(&state, id, &clause, &antecedents, &mut work, cancelled)?;
                     }
+                    3 => {
+                        let pivot_var_at = proof_reader.position();
+                        let pivot_var =
+                            read_variable(&mut proof_reader, pivot_var_at, variable_count)?;
+                        let pivot_pol_at = proof_reader.position();
+                        let pivot_pos = match proof_reader.u8()? {
+                            0 => false,
+                            1 => true,
+                            found => {
+                                return Err(Stop::Refused(ProofRefusal::UnknownPolarity {
+                                    stream: proof_reader.stream,
+                                    at: pivot_pol_at,
+                                    found,
+                                }));
+                            }
+                        };
+                        let pivot = CheckLiteral {
+                            variable: pivot_var,
+                            positive: pivot_pos,
+                        };
+                        let rup_count = proof_reader.u64()?;
+                        dependencies = checked_add_resource(
+                            dependencies,
+                            rup_count,
+                            ProofCheckResource::Dependencies,
+                            limits.max_dependencies,
+                        )?;
+                        let rup_cap = bounded_capacity::<u64>(
+                            rup_count,
+                            ProofCheckResource::Dependencies,
+                            limits.max_dependencies,
+                        )?;
+                        let mut rup_antecedents =
+                            Vec::with_capacity(rup_cap.min(MAX_PREALLOC_ITEMS));
+                        let mut prev_rup = None;
+                        for _ in 0..rup_count {
+                            work.spend(1)?;
+                            let dep_at = proof_reader.position();
+                            let dep = read_clause_id(&mut proof_reader, dep_at)?;
+                            if let Some(prev_id) = prev_rup {
+                                if dep == prev_id {
+                                    return Err(Stop::Refused(ProofRefusal::DuplicateDependency {
+                                        step: id,
+                                        dependency: dep,
+                                    }));
+                                }
+                                if dep < prev_id {
+                                    return Err(Stop::Refused(
+                                        ProofRefusal::NonCanonicalDependencyOrder {
+                                            step: id,
+                                            previous: prev_id,
+                                            current: dep,
+                                        },
+                                    ));
+                                }
+                            }
+                            require_live(&state, id, dep)?;
+                            prev_rup = Some(dep);
+                            rup_antecedents.push(dep);
+                        }
+
+                        let witness_count = proof_reader.u64()?;
+                        dependencies = checked_add_resource(
+                            dependencies,
+                            witness_count,
+                            ProofCheckResource::Dependencies,
+                            limits.max_dependencies,
+                        )?;
+                        let mut witnesses: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+                        let mut prev_candidate = None;
+                        for _ in 0..witness_count {
+                            work.spend(1)?;
+                            let cand_at = proof_reader.position();
+                            let candidate = read_clause_id(&mut proof_reader, cand_at)?;
+                            if let Some(prev_c) = prev_candidate {
+                                if candidate == prev_c {
+                                    return Err(Stop::Refused(ProofRefusal::DuplicateDependency {
+                                        step: id,
+                                        dependency: candidate,
+                                    }));
+                                }
+                                if candidate < prev_c {
+                                    return Err(Stop::Refused(
+                                        ProofRefusal::NonCanonicalDependencyOrder {
+                                            step: id,
+                                            previous: prev_c,
+                                            current: candidate,
+                                        },
+                                    ));
+                                }
+                            }
+                            require_live(&state, id, candidate)?;
+                            prev_candidate = Some(candidate);
+
+                            let ant_count = proof_reader.u64()?;
+                            dependencies = checked_add_resource(
+                                dependencies,
+                                ant_count,
+                                ProofCheckResource::Dependencies,
+                                limits.max_dependencies,
+                            )?;
+                            let ant_cap = bounded_capacity::<u64>(
+                                ant_count,
+                                ProofCheckResource::Dependencies,
+                                limits.max_dependencies,
+                            )?;
+                            let mut ants = Vec::with_capacity(ant_cap.min(MAX_PREALLOC_ITEMS));
+                            let mut prev_ant = None;
+                            for _ in 0..ant_count {
+                                work.spend(1)?;
+                                let dep_at = proof_reader.position();
+                                let dep = read_clause_id(&mut proof_reader, dep_at)?;
+                                if let Some(prev_id) = prev_ant {
+                                    if dep == prev_id {
+                                        return Err(Stop::Refused(
+                                            ProofRefusal::DuplicateDependency {
+                                                step: id,
+                                                dependency: dep,
+                                            },
+                                        ));
+                                    }
+                                    if dep < prev_id {
+                                        return Err(Stop::Refused(
+                                            ProofRefusal::NonCanonicalDependencyOrder {
+                                                step: id,
+                                                previous: prev_id,
+                                                current: dep,
+                                            },
+                                        ));
+                                    }
+                                }
+                                require_live(&state, id, dep)?;
+                                prev_ant = Some(dep);
+                                ants.push(dep);
+                            }
+                            witnesses.insert(candidate, ants);
+                        }
+
+                        check_rat(
+                            &state,
+                            id,
+                            &clause,
+                            pivot,
+                            &rup_antecedents,
+                            &witnesses,
+                            &mut work,
+                            cancelled,
+                        )?;
+                    }
                     opcode => {
                         return Err(Stop::Refused(ProofRefusal::UnknownOpcode {
                             class: ProofOpcodeClass::Rule,
@@ -1111,6 +1275,174 @@ where
             return Err(Stop::Refused(ProofRefusal::RupDidNotConflict { step }));
         }
     }
+}
+
+/// Propagate `antecedents` under `assignments` to fixpoint. Returns `Ok(true)` if
+/// a conflict (all-falsified antecedent clause) is reached, `Ok(false)` otherwise.
+fn propagate_to_fixpoint<F>(
+    state: &CheckState,
+    step: u64,
+    antecedents: &[u64],
+    assignments: &mut BTreeMap<u32, bool>,
+    work: &mut WorkMeter,
+    cancelled: &mut F,
+) -> CheckResult<bool>
+where
+    F: FnMut() -> bool,
+{
+    loop {
+        observe_cancellation(cancelled)?;
+        let mut progressed = false;
+        for antecedent in antecedents {
+            work.spend(1)?;
+            let clause = require_live(state, step, *antecedent)?;
+            let mut satisfied = false;
+            let mut unassigned = None;
+            let mut multiple_unassigned = false;
+            for literal in clause {
+                work.spend(1)?;
+                match assignments.get(&literal.variable) {
+                    Some(value) if *value == literal.positive => {
+                        satisfied = true;
+                        break;
+                    }
+                    Some(_) => {}
+                    None if unassigned.is_none() => unassigned = Some(*literal),
+                    None => multiple_unassigned = true,
+                }
+            }
+            if satisfied {
+                continue;
+            }
+            if unassigned.is_none() {
+                return Ok(true);
+            }
+            if !multiple_unassigned {
+                let Some(unit) = unassigned else {
+                    return Err(Stop::InternalFault(ProofCheckInternalFault::StateInvariant));
+                };
+                assignments.insert(unit.variable, unit.positive);
+                progressed = true;
+            }
+        }
+        if !progressed {
+            return Ok(false);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_rat<F>(
+    state: &CheckState,
+    step: u64,
+    derived: &[CheckLiteral],
+    pivot: CheckLiteral,
+    rup_antecedents: &[u64],
+    witnesses: &BTreeMap<u64, Vec<u64>>,
+    work: &mut WorkMeter,
+    cancelled: &mut F,
+) -> CheckResult<()>
+where
+    F: FnMut() -> bool,
+{
+    if derived.is_empty() || derived.binary_search(&pivot).is_err() {
+        return Err(Stop::Refused(ProofRefusal::InvalidRatPivot { step }));
+    }
+
+    let negated_pivot = CheckLiteral {
+        variable: pivot.variable,
+        positive: !pivot.positive,
+    };
+
+    // Every supplied witness candidate must actually contain `~pivot`.
+    for &candidate in witnesses.keys() {
+        work.spend(1)?;
+        let cand_clause = require_live(state, step, candidate)?;
+        if cand_clause.binary_search(&negated_pivot).is_err() {
+            return Err(Stop::Refused(
+                ProofRefusal::RatCandidateMissingNegatedPivot { step, candidate },
+            ));
+        }
+    }
+
+    // Seed base assignment from `¬derived` and propagate shared `rup_antecedents`.
+    let mut base_assignments = BTreeMap::<u32, bool>::new();
+    for literal in derived {
+        work.spend(1)?;
+        base_assignments.insert(literal.variable, !literal.positive);
+    }
+    if !rup_antecedents.is_empty()
+        && propagate_to_fixpoint(
+            state,
+            step,
+            rup_antecedents,
+            &mut base_assignments,
+            work,
+            cancelled,
+        )?
+    {
+        // Shared RUP already derived conflict — clause is RUP (hence also RAT).
+        return Ok(());
+    }
+
+    // For EVERY live clause `D` containing `~pivot`, prove the resolvent
+    // `(derived \ {pivot}) ∪ (D \ {~pivot})` is tautological/blocked or RUP
+    // under `base_assignments` + `witness.antecedents`.
+    for (&candidate_id, candidate_clause) in &state.live {
+        observe_cancellation(cancelled)?;
+        work.spend(1)?;
+        if candidate_clause.binary_search(&negated_pivot).is_err() {
+            continue;
+        }
+        let Some(witness_ants) = witnesses.get(&candidate_id) else {
+            return Err(Stop::Refused(ProofRefusal::MissingRatResolutionWitness {
+                step,
+                candidate: candidate_id,
+            }));
+        };
+
+        let mut local_assignments = base_assignments.clone();
+        let mut tautological_or_blocked = false;
+        for literal in candidate_clause {
+            work.spend(1)?;
+            if *literal == negated_pivot {
+                continue;
+            }
+            match local_assignments.get(&literal.variable) {
+                Some(&val) if val == literal.positive => {
+                    tautological_or_blocked = true;
+                    break;
+                }
+                Some(_) => {}
+                None => {
+                    local_assignments.insert(literal.variable, !literal.positive);
+                }
+            }
+        }
+        if tautological_or_blocked {
+            continue;
+        }
+
+        // Propagate `witness_ants` (and `rup_antecedents` if needed) to conflict.
+        let mut combined = Vec::with_capacity(witness_ants.len() + rup_antecedents.len());
+        combined.extend_from_slice(witness_ants);
+        combined.extend_from_slice(rup_antecedents);
+        if !propagate_to_fixpoint(
+            state,
+            step,
+            &combined,
+            &mut local_assignments,
+            work,
+            cancelled,
+        )? {
+            return Err(Stop::Refused(ProofRefusal::RatResolventDidNotConflict {
+                step,
+                candidate: candidate_id,
+            }));
+        }
+    }
+
+    Ok(())
 }
 
 fn require_live(state: &CheckState, step: u64, dependency: u64) -> CheckResult<&[CheckLiteral]> {

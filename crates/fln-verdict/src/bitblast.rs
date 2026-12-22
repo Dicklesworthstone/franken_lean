@@ -264,73 +264,53 @@ pub const BITBLAST_MANIFEST_ROWS: &[BitblastManifestRow] = &[
     },
     BitblastManifestRow {
         construct: BitblastConstruct::RotateLeft,
-        support: BitblastSupport::Refused {
-            code: "FLN-BITBLAST-REFUSED-ROTATE-LEFT",
-        },
-        semantics: "not in the v1 encoding surface",
+        support: SUPPORTED,
+        semantics: "modular left barrel rotation by unsigned amount modulo width (Lean BitVec.rotateLeft)",
     },
     BitblastManifestRow {
         construct: BitblastConstruct::RotateRight,
-        support: BitblastSupport::Refused {
-            code: "FLN-BITBLAST-REFUSED-ROTATE-RIGHT",
-        },
-        semantics: "not in the v1 encoding surface",
+        support: SUPPORTED,
+        semantics: "modular right barrel rotation by unsigned amount modulo width (Lean BitVec.rotateRight)",
     },
     BitblastManifestRow {
         construct: BitblastConstruct::UnsignedDivision,
-        support: BitblastSupport::Refused {
-            code: "FLN-BITBLAST-REFUSED-UNSIGNED-DIVISION",
-        },
-        semantics: "not in the v1 encoding surface",
+        support: SUPPORTED,
+        semantics: "unsigned restoring binary division with total zero divisor semantics x / 0 = 0 (Lean BitVec.udiv)",
     },
     BitblastManifestRow {
         construct: BitblastConstruct::UnsignedRemainder,
-        support: BitblastSupport::Refused {
-            code: "FLN-BITBLAST-REFUSED-UNSIGNED-REMAINDER",
-        },
-        semantics: "not in the v1 encoding surface",
+        support: SUPPORTED,
+        semantics: "unsigned binary remainder with total zero divisor semantics x % 0 = x (Lean BitVec.umod)",
     },
     BitblastManifestRow {
         construct: BitblastConstruct::SignedDivision,
-        support: BitblastSupport::Refused {
-            code: "FLN-BITBLAST-REFUSED-SIGNED-DIVISION",
-        },
-        semantics: "not in the v1 encoding surface",
+        support: SUPPORTED,
+        semantics: "two's-complement truncated-toward-zero signed division with x / 0 = 0 and INT_MIN / -1 = INT_MIN (Lean BitVec.sdiv)",
     },
     BitblastManifestRow {
         construct: BitblastConstruct::SignedRemainder,
-        support: BitblastSupport::Refused {
-            code: "FLN-BITBLAST-REFUSED-SIGNED-REMAINDER",
-        },
-        semantics: "not in the v1 encoding surface",
+        support: SUPPORTED,
+        semantics: "two's-complement truncated-toward-zero signed remainder matching dividend sign with x % 0 = x (Lean BitVec.srem)",
     },
     BitblastManifestRow {
         construct: BitblastConstruct::Concatenation,
-        support: BitblastSupport::Refused {
-            code: "FLN-BITBLAST-REFUSED-CONCATENATION",
-        },
-        semantics: "not in the v1 encoding surface",
+        support: SUPPORTED,
+        semantics: "MSB-left concatenation high ++ low of total width w_high + w_low (Lean BitVec.append)",
     },
     BitblastManifestRow {
         construct: BitblastConstruct::Extraction,
-        support: BitblastSupport::Refused {
-            code: "FLN-BITBLAST-REFUSED-EXTRACTION",
-        },
-        semantics: "not in the v1 encoding surface",
+        support: SUPPORTED,
+        semantics: "LSB-indexed bit-slice extractLsb' start len with zero-fill past operand width (Lean BitVec.extractLsb')",
     },
     BitblastManifestRow {
         construct: BitblastConstruct::ZeroExtension,
-        support: BitblastSupport::Refused {
-            code: "FLN-BITBLAST-REFUSED-ZERO-EXTENSION",
-        },
-        semantics: "not in the v1 encoding surface",
+        support: SUPPORTED,
+        semantics: "width resize truncating MSBs or zero-extending MSBs (Lean BitVec.setWidth)",
     },
     BitblastManifestRow {
         construct: BitblastConstruct::SignExtension,
-        support: BitblastSupport::Refused {
-            code: "FLN-BITBLAST-REFUSED-SIGN-EXTENSION",
-        },
-        semantics: "not in the v1 encoding surface",
+        support: SUPPORTED,
+        semantics: "width resize truncating MSBs or sign-extending MSB (zero-fill on width 0; Lean BitVec.signExtend)",
     },
 ];
 
@@ -423,6 +403,10 @@ pub enum BvBinaryOp {
     Add,
     Subtract,
     Multiply,
+    UnsignedDivision,
+    UnsignedRemainder,
+    SignedDivision,
+    SignedRemainder,
 }
 
 impl BvBinaryOp {
@@ -434,6 +418,10 @@ impl BvBinaryOp {
             Self::Add => BitblastConstruct::WrappingAddition,
             Self::Subtract => BitblastConstruct::WrappingSubtraction,
             Self::Multiply => BitblastConstruct::WrappingMultiplication,
+            Self::UnsignedDivision => BitblastConstruct::UnsignedDivision,
+            Self::UnsignedRemainder => BitblastConstruct::UnsignedRemainder,
+            Self::SignedDivision => BitblastConstruct::SignedDivision,
+            Self::SignedRemainder => BitblastConstruct::SignedRemainder,
         }
     }
 }
@@ -443,6 +431,8 @@ pub enum BvShiftOp {
     Left,
     LogicalRight,
     ArithmeticRight,
+    RotateLeft,
+    RotateRight,
 }
 
 impl BvShiftOp {
@@ -451,6 +441,8 @@ impl BvShiftOp {
             Self::Left => BitblastConstruct::ShiftLeft,
             Self::LogicalRight => BitblastConstruct::LogicalShiftRight,
             Self::ArithmeticRight => BitblastConstruct::ArithmeticShiftRight,
+            Self::RotateLeft => BitblastConstruct::RotateLeft,
+            Self::RotateRight => BitblastConstruct::RotateRight,
         }
     }
 }
@@ -528,6 +520,21 @@ impl UnsupportedBvOp {
             Self::SignExtension => BitblastConstruct::SignExtension,
         }
     }
+
+    pub const fn legacy_refusal_code(self) -> &'static str {
+        match self {
+            Self::RotateLeft => "FLN-BITBLAST-REFUSED-ROTATE-LEFT",
+            Self::RotateRight => "FLN-BITBLAST-REFUSED-ROTATE-RIGHT",
+            Self::UnsignedDivision => "FLN-BITBLAST-REFUSED-UNSIGNED-DIVISION",
+            Self::UnsignedRemainder => "FLN-BITBLAST-REFUSED-UNSIGNED-REMAINDER",
+            Self::SignedDivision => "FLN-BITBLAST-REFUSED-SIGNED-DIVISION",
+            Self::SignedRemainder => "FLN-BITBLAST-REFUSED-SIGNED-REMAINDER",
+            Self::Concatenation => "FLN-BITBLAST-REFUSED-CONCATENATION",
+            Self::Extraction => "FLN-BITBLAST-REFUSED-EXTRACTION",
+            Self::ZeroExtension => "FLN-BITBLAST-REFUSED-ZERO-EXTENSION",
+            Self::SignExtension => "FLN-BITBLAST-REFUSED-SIGN-EXTENSION",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -553,6 +560,28 @@ pub enum BvExpr {
         value: Box<Self>,
         amount: Box<Self>,
     },
+    /// MSB-left concatenation `high ++ low` (output width `w_high + w_low`).
+    Concat {
+        high: Box<Self>,
+        low: Box<Self>,
+    },
+    /// LSB-indexed bit-slice `extractLsb' start len` (zero-fills past operand width).
+    Extract {
+        value: Box<Self>,
+        start: u32,
+        len: u32,
+    },
+    /// Zero-extending / truncating resize to `new_width` (`BitVec.setWidth`).
+    ZeroExtend {
+        value: Box<Self>,
+        new_width: u32,
+    },
+    /// Sign-extending / truncating resize to `new_width` (`BitVec.signExtend`).
+    SignExtend {
+        value: Box<Self>,
+        new_width: u32,
+    },
+    /// Explicit refusal sentinel retained for fail-closed mutation-matrix drills.
     Unsupported {
         op: UnsupportedBvOp,
         width: u32,
@@ -590,6 +619,35 @@ impl BvExpr {
             op,
             value: Box::new(value),
             amount: Box::new(amount),
+        }
+    }
+
+    pub fn concat(high: Self, low: Self) -> Self {
+        Self::Concat {
+            high: Box::new(high),
+            low: Box::new(low),
+        }
+    }
+
+    pub fn extract(value: Self, start: u32, len: u32) -> Self {
+        Self::Extract {
+            value: Box::new(value),
+            start,
+            len,
+        }
+    }
+
+    pub fn zero_extend(value: Self, new_width: u32) -> Self {
+        Self::ZeroExtend {
+            value: Box::new(value),
+            new_width,
+        }
+    }
+
+    pub fn sign_extend(value: Self, new_width: u32) -> Self {
+        Self::SignExtend {
+            value: Box::new(value),
+            new_width,
         }
     }
 
@@ -1024,9 +1082,35 @@ where
                 let _amount_width = self.bv_expr(amount, child_depth)?;
                 Ok(width)
             }
-            BvExpr::Unsupported { op, width } => {
-                self.enter(depth, op.construct())?;
-                self.width(u64::from(*width))
+            BvExpr::Concat { high, low } => {
+                self.enter(depth, BitblastConstruct::Concatenation)?;
+                let child_depth = next_depth(depth)?;
+                let high_width = self.bv_expr(high, child_depth)?;
+                let low_width = self.bv_expr(low, child_depth)?;
+                self.width(u64::from(high_width) + u64::from(low_width))
+            }
+            BvExpr::Extract { value, len, .. } => {
+                self.enter(depth, BitblastConstruct::Extraction)?;
+                let _ = self.bv_expr(value, next_depth(depth)?)?;
+                self.width(u64::from(*len))
+            }
+            BvExpr::ZeroExtend { value, new_width } => {
+                self.enter(depth, BitblastConstruct::ZeroExtension)?;
+                let _ = self.bv_expr(value, next_depth(depth)?)?;
+                self.width(u64::from(*new_width))
+            }
+            BvExpr::SignExtend { value, new_width } => {
+                self.enter(depth, BitblastConstruct::SignExtension)?;
+                let _ = self.bv_expr(value, next_depth(depth)?)?;
+                self.width(u64::from(*new_width))
+            }
+            BvExpr::Unsupported { op, .. } => {
+                let construct = op.construct();
+                self.enter(depth, construct)?;
+                Err(Stop::Refused(BitblastRefusal::UnsupportedConstruct {
+                    construct,
+                    reason_code: op.legacy_refusal_code(),
+                }))
             }
         }
     }
@@ -1457,6 +1541,10 @@ where
                     BvBinaryOp::Add => self.add_vectors(&left, &right, Wire::Constant(false)),
                     BvBinaryOp::Subtract => self.subtract_vectors(&left, &right),
                     BvBinaryOp::Multiply => self.multiply_vectors(&left, &right),
+                    BvBinaryOp::UnsignedDivision => Ok(self.udivmod_vectors(&left, &right)?.0),
+                    BvBinaryOp::UnsignedRemainder => Ok(self.udivmod_vectors(&left, &right)?.1),
+                    BvBinaryOp::SignedDivision => self.sdiv_vectors(&left, &right),
+                    BvBinaryOp::SignedRemainder => self.srem_vectors(&left, &right),
                 }
             }
             BvExpr::Shift { op, value, amount } => {
@@ -1464,19 +1552,66 @@ where
                 let amount = self.bv_expr(amount)?;
                 self.shift_vector(*op, value, &amount)
             }
+            BvExpr::Concat { high, low } => {
+                let high = self.bv_expr(high)?;
+                let low = self.bv_expr(low)?;
+                let mut out = fallible_vec(low.len() + high.len(), BitblastResource::Variables)?;
+                out.extend_from_slice(&low);
+                out.extend_from_slice(&high);
+                Ok(out)
+            }
+            BvExpr::Extract { value, start, len } => {
+                let value = self.bv_expr(value)?;
+                let len_usize = usize::try_from(*len).map_err(|_| {
+                    Stop::Inconclusive(BitblastInconclusive::AllocationRefused {
+                        resource: BitblastResource::AddressSpace,
+                        requested: u64::from(*len),
+                    })
+                })?;
+                let mut out = fallible_vec(len_usize, BitblastResource::Variables)?;
+                for i in 0..len_usize {
+                    let wire = (*start as usize)
+                        .checked_add(i)
+                        .and_then(|idx| value.get(idx).copied())
+                        .unwrap_or(Wire::Constant(false));
+                    out.push(wire);
+                }
+                Ok(out)
+            }
+            BvExpr::ZeroExtend { value, new_width } => {
+                let value = self.bv_expr(value)?;
+                let target = usize::try_from(*new_width).map_err(|_| {
+                    Stop::Inconclusive(BitblastInconclusive::AllocationRefused {
+                        resource: BitblastResource::AddressSpace,
+                        requested: u64::from(*new_width),
+                    })
+                })?;
+                let mut out = fallible_vec(target, BitblastResource::Variables)?;
+                for i in 0..target {
+                    out.push(value.get(i).copied().unwrap_or(Wire::Constant(false)));
+                }
+                Ok(out)
+            }
+            BvExpr::SignExtend { value, new_width } => {
+                let value = self.bv_expr(value)?;
+                let target = usize::try_from(*new_width).map_err(|_| {
+                    Stop::Inconclusive(BitblastInconclusive::AllocationRefused {
+                        resource: BitblastResource::AddressSpace,
+                        requested: u64::from(*new_width),
+                    })
+                })?;
+                let sign = value.last().copied().unwrap_or(Wire::Constant(false));
+                let mut out = fallible_vec(target, BitblastResource::Variables)?;
+                for i in 0..target {
+                    out.push(value.get(i).copied().unwrap_or(sign));
+                }
+                Ok(out)
+            }
             BvExpr::Unsupported { op, .. } => {
                 let construct = op.construct();
-                let row = BITBLAST_MANIFEST.row(construct).ok_or(Stop::InternalFault(
-                    BitblastInternalFault::MissingManifestRow { construct },
-                ))?;
-                let BitblastSupport::Refused { code } = row.support else {
-                    return Err(Stop::InternalFault(
-                        BitblastInternalFault::MissingManifestRow { construct },
-                    ));
-                };
                 Err(Stop::Refused(BitblastRefusal::UnsupportedConstruct {
                     construct,
-                    reason_code: code,
+                    reason_code: op.legacy_refusal_code(),
                 }))
             }
         }
@@ -1552,6 +1687,118 @@ where
         Ok(result)
     }
 
+    fn udivmod_vectors(
+        &mut self,
+        dividend: &[Wire],
+        divisor: &[Wire],
+    ) -> BlastResult<(Vec<Wire>, Vec<Wire>)> {
+        if dividend.len() != divisor.len() {
+            return Err(Stop::InternalFault(
+                BitblastInternalFault::ArithmeticOverflow {
+                    field: "preflight division width agreement",
+                },
+            ));
+        }
+        let width = dividend.len();
+        if width == 0 {
+            return Ok((Vec::new(), Vec::new()));
+        }
+
+        let zeros = constant_wires(width, false)?;
+        let mut divisor_ext = fallible_vec(width + 1, BitblastResource::Variables)?;
+        divisor_ext.extend_from_slice(divisor);
+        divisor_ext.push(Wire::Constant(false));
+
+        let mut rem = constant_wires(width, false)?;
+        let mut quot = constant_wires(width, false)?;
+
+        for bit_idx in (0..width).rev() {
+            self.check_cancelled()?;
+            let mut shifted_rem = fallible_vec(width + 1, BitblastResource::Variables)?;
+            shifted_rem.push(dividend[bit_idx]);
+            shifted_rem.extend_from_slice(&rem);
+
+            let lt = self.unsigned_less(&shifted_rem, &divisor_ext)?;
+            let ge = lt.negate();
+            let diff = self.subtract_vectors(&shifted_rem, &divisor_ext)?;
+            quot[bit_idx] = ge;
+            for j in 0..width {
+                rem[j] = self.mux(ge, diff[j], shifted_rem[j])?;
+            }
+        }
+
+        // Exact Lean v4.36.0 total semantics: udiv(x, 0) = 0, umod(x, 0) = x.
+        let divisor_is_zero = self.equal_vectors(divisor, &zeros)?;
+        let mut final_quot = fallible_vec(width, BitblastResource::Variables)?;
+        let mut final_rem = fallible_vec(width, BitblastResource::Variables)?;
+        for j in 0..width {
+            final_quot.push(self.mux(divisor_is_zero, Wire::Constant(false), quot[j])?);
+            final_rem.push(self.mux(divisor_is_zero, dividend[j], rem[j])?);
+        }
+        Ok((final_quot, final_rem))
+    }
+
+    fn abs_twos_complement(&mut self, value: &[Wire]) -> BlastResult<(Wire, Vec<Wire>)> {
+        let width = value.len();
+        let sign = value.last().copied().unwrap_or(Wire::Constant(false));
+        let zeros = constant_wires(width, false)?;
+        let negated = self.subtract_vectors(&zeros, value)?;
+        let mut abs = fallible_vec(width, BitblastResource::Variables)?;
+        for j in 0..width {
+            abs.push(self.mux(sign, negated[j], value[j])?);
+        }
+        Ok((sign, abs))
+    }
+
+    fn sdiv_vectors(&mut self, left: &[Wire], right: &[Wire]) -> BlastResult<Vec<Wire>> {
+        if left.len() != right.len() {
+            return Err(Stop::InternalFault(
+                BitblastInternalFault::ArithmeticOverflow {
+                    field: "preflight signed division width agreement",
+                },
+            ));
+        }
+        let width = left.len();
+        if width == 0 {
+            return Ok(Vec::new());
+        }
+        let (sign_a, abs_a) = self.abs_twos_complement(left)?;
+        let (sign_b, abs_b) = self.abs_twos_complement(right)?;
+        let (uq, _) = self.udivmod_vectors(&abs_a, &abs_b)?;
+        let negate_quot = self.xor(sign_a, sign_b)?;
+        let zeros = constant_wires(width, false)?;
+        let neg_uq = self.subtract_vectors(&zeros, &uq)?;
+        let mut sq = fallible_vec(width, BitblastResource::Variables)?;
+        for j in 0..width {
+            sq.push(self.mux(negate_quot, neg_uq[j], uq[j])?);
+        }
+        Ok(sq)
+    }
+
+    fn srem_vectors(&mut self, left: &[Wire], right: &[Wire]) -> BlastResult<Vec<Wire>> {
+        if left.len() != right.len() {
+            return Err(Stop::InternalFault(
+                BitblastInternalFault::ArithmeticOverflow {
+                    field: "preflight signed remainder width agreement",
+                },
+            ));
+        }
+        let width = left.len();
+        if width == 0 {
+            return Ok(Vec::new());
+        }
+        let (sign_a, abs_a) = self.abs_twos_complement(left)?;
+        let (_, abs_b) = self.abs_twos_complement(right)?;
+        let (_, ur) = self.udivmod_vectors(&abs_a, &abs_b)?;
+        let zeros = constant_wires(width, false)?;
+        let neg_ur = self.subtract_vectors(&zeros, &ur)?;
+        let mut sr = fallible_vec(width, BitblastResource::Variables)?;
+        for j in 0..width {
+            sr.push(self.mux(sign_a, neg_ur[j], ur[j])?);
+        }
+        Ok(sr)
+    }
+
     fn shift_vector(
         &mut self,
         op: BvShiftOp,
@@ -1559,6 +1806,33 @@ where
         amount: &[Wire],
     ) -> BlastResult<Vec<Wire>> {
         let width = value.len();
+        if matches!(op, BvShiftOp::RotateLeft | BvShiftOp::RotateRight) {
+            if width <= 1 {
+                return Ok(value);
+            }
+            let mut step_mod = 1usize % width;
+            for condition in amount.iter().copied() {
+                if step_mod != 0 {
+                    let mut rotated = fallible_vec(width, BitblastResource::Variables)?;
+                    for index in 0..width {
+                        let source = match op {
+                            BvShiftOp::RotateLeft => (index + width - step_mod) % width,
+                            BvShiftOp::RotateRight => (index + step_mod) % width,
+                            _ => index,
+                        };
+                        rotated.push(value[source]);
+                    }
+                    let mut selected = fallible_vec(width, BitblastResource::Variables)?;
+                    for (rot_bit, orig_bit) in rotated.into_iter().zip(value) {
+                        selected.push(self.mux(condition, rot_bit, orig_bit)?);
+                    }
+                    value = selected;
+                }
+                step_mod = (step_mod.wrapping_mul(2)) % width;
+            }
+            return Ok(value);
+        }
+
         for (stage, condition) in amount.iter().copied().enumerate() {
             let distance = if stage >= u32::BITS as usize {
                 None
@@ -1581,6 +1855,7 @@ where
                         .and_then(|distance| index.checked_add(distance))
                         .and_then(|source| value.get(source).copied())
                         .unwrap_or(sign),
+                    BvShiftOp::RotateLeft | BvShiftOp::RotateRight => unreachable!(),
                 };
                 shifted.push(source);
             }

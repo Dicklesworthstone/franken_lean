@@ -29,11 +29,32 @@ use fln_core::mode::Mode;
 use fln_core::name::Name;
 use fln_hash::domain::Digest;
 
+pub mod atp_por;
+pub mod coherence;
+pub mod dbsp;
+pub mod decision_contracts;
 pub mod invalidation;
+pub mod provenance_semiring;
 pub mod record;
 pub mod store;
 
+pub use coherence::{
+    CechObstruction, CoherenceBudget, CoherenceOutcome, DescentClassification,
+    DescentTransportBundle, ExtensionPlane, LocalSection, RemediationAction, SheafCoherenceVerdict,
+    TransitionCocycle, TripleCocycleObstruction, TripleCocycleVerdict, apply_remediation,
+    check_sheaf_coherence, check_sheaf_coherence_budgeted, check_triple_cocycle_coherence,
+    classify_cross_epoch_descent, compute_descent_transport_bundle,
+};
+pub use dbsp::{
+    DbspApplyPath, DbspBudget, DbspCommitReport, DbspViewDigests, DeclViewRecord,
+    IncrementalEquiJoin, LedgerGeneration, UnifiedDbspViews, ZSet, zset_equijoin,
+};
 pub use invalidation::{DualRebuildDecision, EarlyCutoffReport, LedgerGraph, LedgerGraphEntry};
+pub use provenance_semiring::{
+    DeclEffectSummary, EffectAtom, PerturbationVerdict, ProvenancePoly, SpeculativeWave,
+    build_ledger_graph_from_summaries, execute_waves_deterministic, plan_speculative_waves,
+    validate_by_perturbation,
+};
 pub use record::{
     DeclDepEdge, DeclRecordInput, DemandNodeInput, DependencyEdgeKind, LEDGER_CODEC_VERSION,
     LEDGER_WIRE_MAGIC, LedgerError, LedgerInconclusive, LedgerLimits, LedgerPlane, RetentionTier,

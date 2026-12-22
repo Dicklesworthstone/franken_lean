@@ -24,6 +24,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod admission_control;
 pub mod dispatch;
 pub mod transport;
 

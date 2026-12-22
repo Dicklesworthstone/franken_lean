@@ -9,3 +9,6 @@ publish = false
 [dependencies]
 fln-core = { path = "../fln-core" }
 fln-hash = { path = "../fln-hash" }
+franken-decision = { path = "../../../franken_lean-suite/asupersync/franken_decision" }
+franken-evidence = { path = "../../../franken_lean-suite/asupersync/franken_evidence" }
+franken-kernel = { path = "../../../franken_lean-suite/asupersync/franken_kernel" }

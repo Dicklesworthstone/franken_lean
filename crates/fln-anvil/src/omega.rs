@@ -20,6 +20,7 @@ pub use fln_elab::arithmetic::{
     OmegaBranchCertificate, OmegaBranchNode, OmegaCertificate, OmegaInconclusive, OmegaLimits,
     OmegaOutcome, OmegaResource, OmegaStep,
 };
+use std::collections::BTreeMap;
 
 mod branch;
 pub use branch::{check_branch_certificate, decode_branch_certificate, encode_branch_certificate};
@@ -164,9 +165,40 @@ impl Meter<'_> {
     }
 
     fn div(&mut self, a: &BigInt, b: &BigInt) -> Attempt<BigInt> {
+        if a.is_zero() {
+            self.tick(1)?;
+            return Ok(BigInt::zero());
+        }
         let aw = a.magnitude().limbs_le().len();
         let bw = b.magnitude().limbs_le().len();
         self.width(aw.max(bw))?;
+        if b.magnitude() == &BigNat::from_u64(1) {
+            self.tick(aw as u64 + 1)?;
+            return Ok(if b.is_negative() {
+                BigInt::from_sign_magnitude(!a.is_negative(), a.magnitude().clone())
+            } else {
+                a.clone()
+            });
+        }
+        if let ([al], [bl]) = (a.magnitude().limbs_le(), b.magnitude().limbs_le()) {
+            // Single-limb machine-word Euclidean division (exact match to
+            // `BigInt::ediv`, avoiding multi-limb allocation). Since `bl >= 2`,
+            // `al / bl + 1` cannot overflow `u64`.
+            self.tick(4)?;
+            let a_neg = a.is_negative();
+            let b_neg = b.is_negative();
+            let q = al / bl;
+            let rem = al % bl;
+            let (q_neg, q_mag) = if a_neg && rem != 0 {
+                (!b_neg, q + 1)
+            } else {
+                (a_neg != b_neg && q != 0, q)
+            };
+            return Ok(BigInt::from_sign_magnitude(
+                q_neg && q_mag != 0,
+                BigNat::from_u64(q_mag),
+            ));
+        }
         self.tick(
             (aw as u64 + 1)
                 .saturating_mul(bw as u64 + 1)
@@ -178,6 +210,25 @@ impl Meter<'_> {
     fn gcd(&mut self, a: &BigNat, b: &BigNat) -> Attempt<BigNat> {
         let width = a.limbs_le().len().max(b.limbs_le().len());
         self.width(width)?;
+        if a.is_zero() {
+            self.tick(1)?;
+            return Ok(b.clone());
+        }
+        if b.is_zero() {
+            self.tick(1)?;
+            return Ok(a.clone());
+        }
+        if let (&[mut x], &[mut y]) = (a.limbs_le(), b.limbs_le()) {
+            let mut steps = 1u64;
+            while y != 0 {
+                let r = x % y;
+                x = y;
+                y = r;
+                steps += 1;
+            }
+            self.tick(steps)?;
+            return Ok(BigNat::from_u64(x));
+        }
         self.tick((width as u64 + 1).saturating_pow(2).saturating_mul(128))?;
         Ok(a.gcd(b))
     }
@@ -223,10 +274,47 @@ impl Meter<'_> {
             bound: self.copy_int(&row.bound)?,
         })
     }
+    fn copy_sparse_row(
+        &mut self,
+        row: &LinearConstraint,
+        dimensions: usize,
+    ) -> Attempt<SparseConstraint> {
+        let mut terms = Vec::new();
+        for (variable, coefficient) in row.coeffs.iter().enumerate() {
+            if variable >= dimensions {
+                break;
+            }
+            if coefficient.is_zero() {
+                self.tick(1)?;
+            } else {
+                self.reserve(&mut terms, 1)?;
+                terms.push((variable, self.copy_int(coefficient)?));
+            }
+        }
+        Ok(SparseConstraint {
+            terms,
+            bound: self.copy_int(&row.bound)?,
+        })
+    }
+}
+
+struct SparseConstraint {
+    /// Sorted strictly ascending by variable index; every coefficient is nonzero.
+    terms: Vec<(usize, BigInt)>,
+    bound: BigInt,
+}
+
+impl SparseConstraint {
+    fn coeff(&self, variable: usize) -> Option<&BigInt> {
+        self.terms
+            .binary_search_by_key(&variable, |&(v, _)| v)
+            .ok()
+            .map(|idx| &self.terms[idx].1)
+    }
 }
 
 struct Row {
-    constraint: LinearConstraint,
+    constraint: SparseConstraint,
     justification: OmegaStep,
 }
 
@@ -247,11 +335,24 @@ struct Solver<'a, 'b> {
     dimensions: usize,
     rows: Vec<Row>,
     active: Vec<usize>,
+    active_index: BTreeMap<Vec<(usize, BigInt)>, usize>,
     eliminations: Vec<Elimination>,
 }
 
+fn negate_terms(terms: &[(usize, BigInt)]) -> Vec<(usize, BigInt)> {
+    terms
+        .iter()
+        .map(|(v, c)| {
+            (
+                *v,
+                BigInt::from_sign_magnitude(!c.is_negative(), c.magnitude().clone()),
+            )
+        })
+        .collect()
+}
+
 impl Solver<'_, '_> {
-    fn record(&mut self, constraint: LinearConstraint, justification: OmegaStep) -> Attempt<usize> {
+    fn record(&mut self, constraint: SparseConstraint, justification: OmegaStep) -> Attempt<usize> {
         let id = self.rows.len();
         if id >= self.meter.limits.max_rows || id >= u32::MAX as usize {
             return Err(Meter::limit(
@@ -260,14 +361,18 @@ impl Solver<'_, '_> {
                 id.saturating_add(1),
             ));
         }
-        for n in constraint
-            .coeffs
-            .iter()
-            .chain(std::iter::once(&constraint.bound))
-        {
+        for (_, n) in &constraint.terms {
             self.meter
                 .storage(n.magnitude().limbs_le().len().saturating_mul(8))?;
         }
+        self.meter.storage(
+            constraint
+                .bound
+                .magnitude()
+                .limbs_le()
+                .len()
+                .saturating_mul(8),
+        )?;
         self.meter.reserve(&mut self.rows, 1)?;
         self.rows.push(Row {
             constraint,
@@ -278,18 +383,22 @@ impl Solver<'_, '_> {
 
     fn normalize(&mut self, id: usize) -> Attempt<usize> {
         let row = &self.rows[id].constraint;
-        let mut divisor = BigNat::zero();
-        for coefficient in &row.coeffs {
+        let one = BigNat::from_u64(1);
+        for (_, coefficient) in &row.terms {
             self.meter.tick(1)?;
-            if coefficient.is_zero() {
-                continue;
+            if coefficient.magnitude() == &one {
+                return Ok(id);
             }
+        }
+        let mut divisor = BigNat::zero();
+        for (_, coefficient) in &row.terms {
+            self.meter.tick(1)?;
             divisor = if divisor.is_zero() {
                 coefficient.magnitude().clone()
             } else {
                 self.meter.gcd(&divisor, coefficient.magnitude())?
             };
-            if divisor == BigNat::from_u64(1) {
+            if divisor == one {
                 return Ok(id);
             }
         }
@@ -297,77 +406,68 @@ impl Solver<'_, '_> {
             return Ok(id);
         }
         let divisor = BigInt::from_sign_magnitude(false, divisor);
-        let mut coeffs = Vec::new();
-        self.meter.reserve(&mut coeffs, self.dimensions)?;
-        for coefficient in &row.coeffs {
-            coeffs.push(self.meter.div(coefficient, &divisor)?);
+        let mut terms = Vec::new();
+        self.meter.reserve(&mut terms, row.terms.len())?;
+        for (variable, coefficient) in &row.terms {
+            terms.push((*variable, self.meter.div(coefficient, &divisor)?));
         }
         let bound = self.meter.div(&row.bound, &divisor)?;
         self.record(
-            LinearConstraint { coeffs, bound },
+            SparseConstraint { terms, bound },
             OmegaStep::DivideGcd { source: id as u32 },
         )
     }
 
-    fn insert(&mut self, id: usize, active: &mut Vec<usize>) -> Attempt<Option<usize>> {
+    fn insert(
+        &mut self,
+        id: usize,
+        active: &mut Vec<usize>,
+        active_index: &mut BTreeMap<Vec<(usize, BigInt)>, usize>,
+    ) -> Attempt<Option<usize>> {
         let row = &self.rows[id].constraint;
-        self.meter.tick(self.dimensions as u64 + 1)?;
-        if row.coeffs.iter().all(BigInt::is_zero) {
+        self.meter.tick(row.terms.len() as u64 + 1)?;
+        if row.terms.is_empty() {
             return Ok(row.bound.is_negative().then_some(id));
         }
-        for old in active.iter_mut() {
-            // Ordered dominance elimination: a weaker bound on the exact same
-            // coefficient vector contributes no information.
-            let earlier = &self.rows[*old].constraint;
-            let mut same_coefficients = true;
-            for (a, b) in earlier.coeffs.iter().zip(&row.coeffs) {
-                self.meter.tick(
-                    a.magnitude()
-                        .limbs_le()
-                        .len()
-                        .max(b.magnitude().limbs_le().len()) as u64
-                        + 1,
-                )?;
-                if a != b {
-                    same_coefficients = false;
-                    break;
-                }
+        if let Some(&slot) = active_index.get(&row.terms) {
+            let earlier = &self.rows[active[slot]].constraint;
+            self.meter.tick(
+                row.bound
+                    .magnitude()
+                    .limbs_le()
+                    .len()
+                    .max(earlier.bound.magnitude().limbs_le().len()) as u64
+                    + 1,
+            )?;
+            if row.bound < earlier.bound {
+                active[slot] = id;
             }
-            if same_coefficients {
-                self.meter.tick(
-                    row.bound
-                        .magnitude()
-                        .limbs_le()
-                        .len()
-                        .max(earlier.bound.magnitude().limbs_le().len()) as u64
-                        + 1,
-                )?;
-                if row.bound < earlier.bound {
-                    *old = id;
-                }
-                return Ok(None);
+            return Ok(None);
+        }
+        let negated = negate_terms(&row.terms);
+        if let Some(&neg_slot) = active_index.get(&negated) {
+            let other_id = active[neg_slot];
+            let sum = self
+                .meter
+                .add(&row.bound, &self.rows[other_id].constraint.bound)?;
+            if sum.is_negative() {
+                let (variable, first_coeff) = &self.rows[id].constraint.terms[0];
+                let variable = *variable;
+                let (left, right) = if first_coeff.is_negative() {
+                    (other_id, id)
+                } else {
+                    (id, other_id)
+                };
+                let contra = self.combine(left, right, variable)?;
+                return Ok(Some(contra));
             }
         }
+        let terms_key = self.rows[id].constraint.terms.clone();
         self.meter.reserve(active, 1)?;
+        let slot = active.len();
         active.push(id);
+        active_index.insert(terms_key, slot);
         Ok(None)
-    }
-
-    fn is_negation(a: &BigInt, b: &BigInt) -> bool {
-        (a.is_zero() && b.is_zero())
-            || (a.is_negative() != b.is_negative() && a.magnitude() == b.magnitude())
-    }
-
-    fn rows_opposite_coeffs(&mut self, left: usize, right: usize) -> Attempt<bool> {
-        let a = &self.rows[left].constraint.coeffs;
-        let b = &self.rows[right].constraint.coeffs;
-        for (x, y) in a.iter().zip(b) {
-            self.meter.tick(1)?;
-            if !Self::is_negation(x, y) {
-                return Ok(false);
-            }
-        }
-        Ok(true)
     }
 
     /// Detect a unit equality pair (`+1·v + R ≤ b` and `-1·v - R ≤ -b`), or an
@@ -376,32 +476,33 @@ impl Solver<'_, '_> {
     fn find_unit_equality(
         &mut self,
         positive: &[usize],
-        negative: &[usize],
         variable: usize,
     ) -> Attempt<UnitEqualitySearch> {
         let one = BigNat::from_u64(1);
         let mut equality = None;
         for &pos in positive {
-            if self.rows[pos].constraint.coeffs[variable].magnitude() != &one {
+            if self.rows[pos]
+                .constraint
+                .coeff(variable)
+                .is_none_or(|c| c.magnitude() != &one)
+            {
                 continue;
             }
-            for &neg in negative {
-                if self.rows[neg].constraint.coeffs[variable].magnitude() != &one {
-                    continue;
-                }
-                if !self.rows_opposite_coeffs(pos, neg)? {
-                    continue;
-                }
-                let sum = self.meter.add(
-                    &self.rows[pos].constraint.bound,
-                    &self.rows[neg].constraint.bound,
-                )?;
-                if sum.is_negative() {
-                    return Ok(UnitEqualitySearch::Contradiction(pos, neg));
-                }
-                if sum.is_zero() && equality.is_none() {
-                    equality = Some((pos, neg));
-                }
+            self.meter.tick(1)?;
+            let negated = negate_terms(&self.rows[pos].constraint.terms);
+            let Some(&slot) = self.active_index.get(&negated) else {
+                continue;
+            };
+            let neg = self.active[slot];
+            let sum = self.meter.add(
+                &self.rows[pos].constraint.bound,
+                &self.rows[neg].constraint.bound,
+            )?;
+            if sum.is_negative() {
+                return Ok(UnitEqualitySearch::Contradiction(pos, neg));
+            }
+            if sum.is_zero() && equality.is_none() {
+                equality = Some((pos, neg));
             }
         }
         Ok(match equality {
@@ -411,55 +512,83 @@ impl Solver<'_, '_> {
     }
 
     fn select(&mut self) -> Attempt<Option<usize>> {
-        let mut selected = None;
+        let mut positive = vec![0usize; self.dimensions];
+        let mut negative = vec![0usize; self.dimensions];
+        let mut positive_unit = vec![true; self.dimensions];
+        let mut negative_unit = vec![true; self.dimensions];
+        let mut unit_pos: Vec<Vec<usize>> = vec![Vec::new(); self.dimensions];
+        let mut unit_neg: Vec<Vec<usize>> = vec![Vec::new(); self.dimensions];
         let one = BigNat::from_u64(1);
-        for variable in 0..self.dimensions {
-            let (mut positive, mut negative) = (0usize, 0usize);
-            let (mut positive_unit, mut negative_unit) = (true, true);
-            let (mut unit_pos, mut unit_neg) = (Vec::new(), Vec::new());
-            for &id in &self.active {
+        for &id in &self.active {
+            for &(variable, ref coefficient) in &self.rows[id].constraint.terms {
                 self.meter.tick(1)?;
-                let coefficient = &self.rows[id].constraint.coeffs[variable];
-                if coefficient.is_zero() {
-                    continue;
-                }
                 let unit = coefficient.magnitude() == &one;
                 if coefficient.is_negative() {
-                    negative += 1;
-                    negative_unit &= unit;
-                    if unit && unit_neg.len() < 16 {
-                        unit_neg.push(id);
+                    negative[variable] += 1;
+                    negative_unit[variable] &= unit;
+                    if unit {
+                        unit_neg[variable].push(id);
                     }
                 } else {
-                    positive += 1;
-                    positive_unit &= unit;
-                    if unit && unit_pos.len() < 16 {
-                        unit_pos.push(id);
+                    positive[variable] += 1;
+                    positive_unit[variable] &= unit;
+                    if unit {
+                        unit_pos[variable].push(id);
                     }
                 }
             }
-            if positive == 0 && negative == 0 {
+        }
+        let mut selected = None;
+        for variable in 0..self.dimensions {
+            let pos = positive[variable];
+            let neg = negative[variable];
+            if pos == 0 && neg == 0 {
                 continue;
             }
-            let pairs = positive.saturating_mul(negative);
-            let has_unit_equality = if !unit_pos.is_empty()
-                && !unit_neg.is_empty()
-                && unit_pos.len().saturating_mul(unit_neg.len()) <= 64
-            {
-                !matches!(
-                    self.find_unit_equality(&unit_pos, &unit_neg, variable)?,
-                    UnitEqualitySearch::None
-                )
-            } else {
-                false
-            };
-            let work = if has_unit_equality {
-                positive.saturating_add(negative)
+            if pos == 0 || neg == 0 {
+                return Ok(Some(variable));
+            }
+            let pairs = pos.saturating_mul(neg);
+            let has_unit_equality =
+                if !unit_pos[variable].is_empty() && !unit_neg[variable].is_empty() {
+                    let probe = if unit_pos[variable].len() <= unit_neg[variable].len() {
+                        &unit_pos[variable]
+                    } else {
+                        &unit_neg[variable]
+                    };
+                    let mut found = false;
+                    for &id in probe {
+                        self.meter.tick(1)?;
+                        let negated = negate_terms(&self.rows[id].constraint.terms);
+                        if let Some(&slot) = self.active_index.get(&negated) {
+                            let other = self.active[slot];
+                            let sum = self.meter.add(
+                                &self.rows[id].constraint.bound,
+                                &self.rows[other].constraint.bound,
+                            )?;
+                            if sum.is_zero() || sum.is_negative() {
+                                found = true;
+                                break;
+                            }
+                        }
+                    }
+                    found
+                } else {
+                    false
+                };
+            let eq_shrinks = has_unit_equality && pos.saturating_add(neg) < pairs;
+            let work = if eq_shrinks {
+                pos.saturating_sub(1).saturating_add(neg.saturating_sub(1))
             } else {
                 pairs
             };
-            let unit_elim = positive_unit || negative_unit || (has_unit_equality && work < pairs);
-            let score = (pairs != 0, !unit_elim, work, variable);
+            let unit_elim = positive_unit[variable] || negative_unit[variable] || eq_shrinks;
+            // Eliminate unit equalities that strictly beat Fourier-Motzkin
+            // (`p + n < p * n`) first: Gaussian substitution always shrinks
+            // `active.len()` by 2 and stays exact over `ℤ`, preventing
+            // intermediate row blowup on large systems while preserving
+            // canonical branch selection on small systems.
+            let score = (!eq_shrinks, !unit_elim, work, variable);
             if selected.as_ref().is_none_or(|(best, _)| score < *best) {
                 selected = Some((score, variable));
             }
@@ -468,33 +597,123 @@ impl Solver<'_, '_> {
     }
 
     fn combine(&mut self, left: usize, right: usize, variable: usize) -> Attempt<usize> {
+        let a_mag = self.rows[left]
+            .constraint
+            .coeff(variable)
+            .expect("positive term present")
+            .magnitude()
+            .clone();
+        let b_mag = self.rows[right]
+            .constraint
+            .coeff(variable)
+            .expect("negative term present")
+            .magnitude()
+            .clone();
+        let one = BigNat::from_u64(1);
+        let (left_scale, right_scale) = if a_mag == b_mag {
+            self.meter.tick(1)?;
+            (BigInt::from_i64(1), BigInt::from_i64(1))
+        } else if a_mag == one {
+            self.meter.tick(1)?;
+            (
+                BigInt::from_sign_magnitude(false, b_mag),
+                BigInt::from_i64(1),
+            )
+        } else if b_mag == one {
+            self.meter.tick(1)?;
+            (
+                BigInt::from_i64(1),
+                BigInt::from_sign_magnitude(false, a_mag),
+            )
+        } else {
+            let common = self.meter.gcd(&a_mag, &b_mag)?;
+            let common = BigInt::from_sign_magnitude(false, common);
+            let positive_a = BigInt::from_sign_magnitude(false, a_mag);
+            let positive_b = BigInt::from_sign_magnitude(false, b_mag);
+            (
+                self.meter.div(&positive_b, &common)?,
+                self.meter.div(&positive_a, &common)?,
+            )
+        };
+        let left_is_one = left_scale.magnitude() == &one && !left_scale.is_negative();
+        let right_is_one = right_scale.magnitude() == &one && !right_scale.is_negative();
         let a = &self.rows[left].constraint;
         let b = &self.rows[right].constraint;
-        let common = self.meter.gcd(
-            a.coeffs[variable].magnitude(),
-            b.coeffs[variable].magnitude(),
-        )?;
-        let common = BigInt::from_sign_magnitude(false, common);
-        let positive_a = BigInt::from_sign_magnitude(false, a.coeffs[variable].magnitude().clone());
-        let positive_b = BigInt::from_sign_magnitude(false, b.coeffs[variable].magnitude().clone());
-        let left_scale = self.meter.div(&positive_b, &common)?;
-        let right_scale = self.meter.div(&positive_a, &common)?;
-        let mut coeffs = Vec::new();
-        self.meter.reserve(&mut coeffs, self.dimensions)?;
-        for (x, y) in a.coeffs.iter().zip(&b.coeffs) {
-            let x = self.meter.mul(x, &left_scale)?;
-            let y = self.meter.mul(y, &right_scale)?;
-            coeffs.push(self.meter.add(&x, &y)?);
+        let mut terms = Vec::new();
+        self.meter
+            .reserve(&mut terms, a.terms.len().saturating_add(b.terms.len()))?;
+        let (mut i, mut j) = (0usize, 0usize);
+        while i < a.terms.len() || j < b.terms.len() {
+            match (a.terms.get(i), b.terms.get(j)) {
+                (Some((va, xa)), Some((vb, yb))) if va == vb => {
+                    i += 1;
+                    j += 1;
+                    if *va == variable {
+                        self.meter.tick(1)?;
+                        continue;
+                    }
+                    let sx = if left_is_one {
+                        self.meter.copy_int(xa)?
+                    } else {
+                        self.meter.mul(xa, &left_scale)?
+                    };
+                    let sy = if right_is_one {
+                        self.meter.copy_int(yb)?
+                    } else {
+                        self.meter.mul(yb, &right_scale)?
+                    };
+                    let sum = self.meter.add(&sx, &sy)?;
+                    if !sum.is_zero() {
+                        terms.push((*va, sum));
+                    }
+                }
+                (Some((va, xa)), Some((vb, _))) if va < vb => {
+                    i += 1;
+                    let sx = if left_is_one {
+                        self.meter.copy_int(xa)?
+                    } else {
+                        self.meter.mul(xa, &left_scale)?
+                    };
+                    terms.push((*va, sx));
+                }
+                (Some((va, xa)), None) => {
+                    i += 1;
+                    let sx = if left_is_one {
+                        self.meter.copy_int(xa)?
+                    } else {
+                        self.meter.mul(xa, &left_scale)?
+                    };
+                    terms.push((*va, sx));
+                }
+                (_, Some((vb, yb))) => {
+                    j += 1;
+                    let sy = if right_is_one {
+                        self.meter.copy_int(yb)?
+                    } else {
+                        self.meter.mul(yb, &right_scale)?
+                    };
+                    terms.push((*vb, sy));
+                }
+                (None, None) => break,
+            }
         }
-        let left_bound = self.meter.mul(&a.bound, &left_scale)?;
-        let right_bound = self.meter.mul(&b.bound, &right_scale)?;
+        let left_bound = if left_is_one {
+            self.meter.copy_int(&a.bound)?
+        } else {
+            self.meter.mul(&a.bound, &left_scale)?
+        };
+        let right_bound = if right_is_one {
+            self.meter.copy_int(&b.bound)?
+        } else {
+            self.meter.mul(&b.bound, &right_scale)?
+        };
         let bound = self.meter.add(&left_bound, &right_bound)?;
         // The retained justification can be large even when cancellation
         // produces a tiny row, so charge its magnitudes before cloning them.
         let left_scale = self.meter.copy_nat(left_scale.magnitude())?;
         let right_scale = self.meter.copy_nat(right_scale.magnitude())?;
         self.record(
-            LinearConstraint { coeffs, bound },
+            SparseConstraint { terms, bound },
             OmegaStep::Combine {
                 left: left as u32,
                 right: right as u32,
@@ -506,18 +725,25 @@ impl Solver<'_, '_> {
 
     fn eliminate(&mut self, variable: usize) -> Attempt<Option<usize>> {
         let (mut positive, mut negative, mut next) = (Vec::new(), Vec::new(), Vec::new());
+        let mut next_index = BTreeMap::new();
         for &id in &self.active {
             self.meter.tick(1)?;
-            let coefficient = &self.rows[id].constraint.coeffs[variable];
-            let destination = if coefficient.is_zero() {
-                &mut next
-            } else if coefficient.is_negative() {
-                &mut negative
-            } else {
-                &mut positive
-            };
-            self.meter.reserve(destination, 1)?;
-            destination.push(id);
+            match self.rows[id].constraint.coeff(variable) {
+                None => {
+                    self.meter.reserve(&mut next, 1)?;
+                    let slot = next.len();
+                    next.push(id);
+                    next_index.insert(self.rows[id].constraint.terms.clone(), slot);
+                }
+                Some(coefficient) if coefficient.is_negative() => {
+                    self.meter.reserve(&mut negative, 1)?;
+                    negative.push(id);
+                }
+                Some(_) => {
+                    self.meter.reserve(&mut positive, 1)?;
+                    positive.push(id);
+                }
+            }
         }
         let mut bounds = Vec::new();
         self.meter
@@ -530,12 +756,12 @@ impl Solver<'_, '_> {
         // and `eq_neg` (`-v - R ≤ -b`) hold simultaneously, `v = b - R ∈ ℤ`
         // uniquely, so combining only against `(eq_pos, eq_neg)` is exact over ℤ
         // in `O(p + n)` instead of `O(p * n)` Fourier-Motzkin cross-products.
-        match self.find_unit_equality(&positive, &negative, variable)? {
+        match self.find_unit_equality(&positive, variable)? {
             UnitEqualitySearch::Contradiction(left, right) => {
                 self.meter.tick(1)?;
                 let id = self.combine(left, right, variable)?;
                 let id = self.normalize(id)?;
-                if let Some(contradiction) = self.insert(id, &mut next)? {
+                if let Some(contradiction) = self.insert(id, &mut next, &mut next_index)? {
                     return Ok(Some(contradiction));
                 }
             }
@@ -547,7 +773,7 @@ impl Solver<'_, '_> {
                     self.meter.tick(1)?;
                     let id = self.combine(left, eq_neg, variable)?;
                     let id = self.normalize(id)?;
-                    if let Some(contradiction) = self.insert(id, &mut next)? {
+                    if let Some(contradiction) = self.insert(id, &mut next, &mut next_index)? {
                         return Ok(Some(contradiction));
                     }
                 }
@@ -558,7 +784,7 @@ impl Solver<'_, '_> {
                     self.meter.tick(1)?;
                     let id = self.combine(eq_pos, right, variable)?;
                     let id = self.normalize(id)?;
-                    if let Some(contradiction) = self.insert(id, &mut next)? {
+                    if let Some(contradiction) = self.insert(id, &mut next, &mut next_index)? {
                         return Ok(Some(contradiction));
                     }
                 }
@@ -569,7 +795,7 @@ impl Solver<'_, '_> {
                         self.meter.tick(1)?;
                         let id = self.combine(left, right, variable)?;
                         let id = self.normalize(id)?;
-                        if let Some(contradiction) = self.insert(id, &mut next)? {
+                        if let Some(contradiction) = self.insert(id, &mut next, &mut next_index)? {
                             return Ok(Some(contradiction));
                         }
                     }
@@ -577,6 +803,7 @@ impl Solver<'_, '_> {
             }
         }
         self.active = next;
+        self.active_index = next_index;
         Ok(None)
     }
 
@@ -653,16 +880,21 @@ impl Solver<'_, '_> {
             for &id in &elimination.bounds {
                 let row = &self.rows[id].constraint;
                 let mut remaining = self.meter.copy_int(&row.bound)?;
-                for (variable, (coefficient, value)) in row.coeffs.iter().zip(&witness).enumerate()
-                {
+                let mut elim_coeff = None;
+                for &(variable, ref coefficient) in &row.terms {
                     self.meter.tick(1)?;
-                    if variable == elimination.variable || coefficient.is_zero() {
+                    if variable == elimination.variable {
+                        elim_coeff = Some(coefficient);
+                        continue;
+                    }
+                    let value = &witness[variable];
+                    if value.is_zero() {
                         continue;
                     }
                     let term = self.meter.mul(coefficient, value)?;
                     remaining = self.meter.sub(&remaining, &term)?;
                 }
-                let coefficient = &row.coeffs[elimination.variable];
+                let coefficient = elim_coeff.expect("eliminated variable present in bound");
                 // Euclidean division is floor for a positive divisor, ceiling
                 // for a negative divisor: the exact integer bounds on a*x<=b.
                 let value = self.meter.div(&remaining, coefficient)?;
@@ -693,8 +925,11 @@ impl Solver<'_, '_> {
 
     fn run(&mut self) -> Attempt<Result<OmegaCertificate, Vec<BigInt>>> {
         let mut active = Vec::new();
+        let mut active_index = BTreeMap::new();
         for index in 0..self.inputs.len() {
-            let constraint = self.meter.copy_row(&self.inputs[index], self.dimensions)?;
+            let constraint = self
+                .meter
+                .copy_sparse_row(&self.inputs[index], self.dimensions)?;
             let id = self.record(
                 constraint,
                 OmegaStep::Input {
@@ -702,11 +937,12 @@ impl Solver<'_, '_> {
                 },
             )?;
             let id = self.normalize(id)?;
-            if let Some(contradiction) = self.insert(id, &mut active)? {
+            if let Some(contradiction) = self.insert(id, &mut active, &mut active_index)? {
                 return self.certificate(contradiction).map(Ok);
             }
         }
         self.active = active;
+        self.active_index = active_index;
         while let Some(variable) = self.select()? {
             if let Some(contradiction) = self.eliminate(variable)? {
                 return self.certificate(contradiction).map(Ok);
@@ -731,6 +967,10 @@ fn satisfies(
     for row in inputs {
         let mut total = BigInt::zero();
         for (coefficient, value) in row.coeffs.iter().zip(witness) {
+            if coefficient.is_zero() || value.is_zero() {
+                meter.tick(1)?;
+                continue;
+            }
             let term = meter.mul(coefficient, value)?;
             total = meter.add(&total, &term)?;
         }
@@ -815,6 +1055,7 @@ fn solve_internal(
                 dimensions,
                 rows: Vec::new(),
                 active: Vec::new(),
+                active_index: BTreeMap::new(),
                 eliminations: Vec::new(),
             }
             .run()

@@ -27,6 +27,7 @@ pub use documents::{
 };
 mod json;
 mod rpc;
+pub use rpc::WidgetModule;
 mod session;
 mod wait;
 mod wire;

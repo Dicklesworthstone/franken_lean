@@ -738,6 +738,9 @@ version = "0.0.0"
 dependencies = [
  "fln-core",
  "fln-hash",
+ "franken-decision",
+ "franken-evidence",
+ "franken-kernel",
 ]
 
 [[package]]

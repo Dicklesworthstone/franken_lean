@@ -31,6 +31,7 @@ fn solve_node(
         dimensions,
         rows: Vec::new(),
         active: Vec::new(),
+        active_index: BTreeMap::new(),
         eliminations: Vec::new(),
     };
     match solver.run() {

@@ -383,6 +383,28 @@ where
         }
         SearchQueryKind::TypePattern(raw_pattern) => {
             let parsed = ParsedTypePattern::parse(raw_pattern)?;
+            let leapfrog_features =
+                crate::leapfrog::LoogleLeapfrogIndex::features_for_pattern(&parsed);
+            // Use worst-case optimal Leapfrog Triejoin whenever structural features exist
+            // and we are not already narrowed to the smaller simp/instance membership set.
+            let leapfrog_names: Option<Vec<Name>> = if !parsed.require_simp
+                && !parsed.require_instance
+                && !leapfrog_features.is_empty()
+            {
+                let budget = crate::leapfrog::LeapfrogBudget {
+                    max_seek_steps: usize::try_from(limits.max_steps).unwrap_or(usize::MAX),
+                    max_results: limits.max_declarations.max(4_096),
+                };
+                match index.leapfrog.query(&leapfrog_features, budget) {
+                    Ok((names, _steps)) => Some(names),
+                    Err(crate::leapfrog::LeapfrogError::BudgetExhausted { .. }) => {
+                        return Err(HoundInconclusive::StepLimit.into());
+                    }
+                }
+            } else {
+                None
+            };
+
             let candidate_entries: Box<dyn Iterator<Item = &IndexEntry> + '_> =
                 if parsed.require_simp {
                     Box::new(
@@ -398,6 +420,8 @@ where
                             .iter()
                             .filter_map(|name| index.entries.get(name)),
                     )
+                } else if let Some(ref names) = leapfrog_names {
+                    Box::new(names.iter().filter_map(|name| index.entries.get(name)))
                 } else {
                     Box::new(index.entries.values())
                 };
@@ -1224,5 +1248,91 @@ mod tests {
         .expect("search");
         assert_eq!(report.outcome.candidates.len(), 1);
         assert!(report.outcome.candidates[0].score.is_finite());
+    }
+
+    #[test]
+    fn multi_clause_type_pattern_uses_leapfrog_triejoin_under_tight_step_budget() {
+        let mut idx = BloodhoundIndex::new();
+        let build_limits = HoundLimits::default();
+        let nat = Expr::const_(dotted("Nat"), Vec::new());
+        let list_nat = Expr::app(Expr::const_(dotted("List"), Vec::new()), nat.clone());
+        let eq_nat = Expr::app(
+            Expr::app(Expr::const_(dotted("Eq"), Vec::new()), nat.clone()),
+            nat.clone(),
+        );
+        // 200 noise declarations (half mentioning List, half ending in Eq, none with both).
+        for i in 0..100 {
+            let ty_list = Expr::forall_e(
+                dotted("xs"),
+                list_nat.clone(),
+                nat.clone(),
+                BinderInfo::Default,
+            );
+            idx.upsert(
+                mk_decl(&format!("Noise.list_{i}"), ty_list, false, false),
+                build_limits,
+            )
+            .expect("upsert noise list");
+            let ty_eq = Expr::forall_e(
+                dotted("n"),
+                nat.clone(),
+                eq_nat.clone(),
+                BinderInfo::Default,
+            );
+            idx.upsert(
+                mk_decl(&format!("Noise.eq_{i}"), ty_eq, false, false),
+                build_limits,
+            )
+            .expect("upsert noise eq");
+        }
+        // 1 target declaration: `List Nat -> Eq Nat Nat`.
+        let target_ty = Expr::forall_e(
+            dotted("xs"),
+            list_nat.clone(),
+            eq_nat.clone(),
+            BinderInfo::Default,
+        );
+        idx.upsert(
+            mk_decl("List.reverse_involutive", target_ty.clone(), false, false),
+            build_limits,
+        )
+        .expect("upsert target");
+        // Overwrite + remove another matching decl to prove live tombstone consistency.
+        idx.upsert(
+            mk_decl("List.deleted_lemma", target_ty, false, false),
+            build_limits,
+        )
+        .expect("upsert deleted");
+        assert!(idx.remove(&dotted("List.deleted_lemma")));
+
+        // Tight step budget of 40 would fail on a 201-entry linear scan, but passes
+        // effortlessly via worst-case optimal Leapfrog Triejoin (only 1 hit verified!).
+        let tight = HoundLimits {
+            max_steps: 40,
+            ..HoundLimits::default()
+        };
+        let query = SearchQuery {
+            kind: SearchQueryKind::TypePattern("List -> Eq".to_owned()),
+            limit: 10,
+            min_grade: CandidateGrade::Initial,
+            verify: false,
+        };
+        let report = search_with_pipeline::<NoRefiner, NoVerifier>(
+            &idx,
+            &query,
+            &[],
+            None,
+            None,
+            tight,
+            &mut || false,
+            None,
+            None,
+        )
+        .expect("leapfrog narrowing must stay under tight step budget");
+        assert_eq!(report.outcome.candidates.len(), 1);
+        assert_eq!(
+            report.outcome.candidates[0].name,
+            dotted("List.reverse_involutive")
+        );
     }
 }

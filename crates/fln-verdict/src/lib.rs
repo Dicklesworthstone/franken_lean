@@ -29,6 +29,7 @@ mod bitblast;
 mod bv_decide;
 mod checker;
 mod reflection;
+mod reify;
 mod solver;
 
 pub use bitblast::{
@@ -56,6 +57,11 @@ pub use reflection::{
     ReflectedTheoremCandidate, ReflectedTheoremCheckpoint, ReflectedTheoremInconclusive,
     ReflectedTheoremInternalFault, ReflectedTheoremLimits, ReflectedTheoremOutcome,
     ReflectedTheoremProvenance, ReflectedTheoremRefusal, check_reflected_theorem,
+};
+pub use reify::{
+    BvDecideExprOutcome, MAX_DIRECT_BOOL_CASE_VARS, MAX_REIFIED_BV_WIDTH, ProofBytesHook,
+    ReifiedGoal, ReifiedInput, ReifiedInputKind, ReifyError, bv_decide_expr,
+    bv_decide_expr_with_hook, reify_lean_goal, synthesize_kernel_proof,
 };
 pub use solver::{
     CdclDeterminismPolicy, CheckedSat, CheckedSolverArtifact, CheckedUnsat,
@@ -831,6 +837,27 @@ impl SatModel {
     }
 }
 
+/// One per-clause resolution witness inside an LRAT [`ProofRule::Rat`] step.
+///
+/// Names a live clause `candidate` containing `~pivot` together with the
+/// canonical ascending RUP antecedent ids proving the resolvent
+/// `(C \ {pivot}) ∪ (candidate \ {~pivot})` (empty when tautological or
+/// already blocked under the shared RUP assignment).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RatResolutionWitness {
+    pub candidate: ClauseId,
+    pub antecedents: Box<[ClauseId]>,
+}
+
+impl RatResolutionWitness {
+    pub fn new(candidate: ClauseId, antecedents: Vec<ClauseId>) -> Self {
+        Self {
+            candidate,
+            antecedents: antecedents.into_boxed_slice(),
+        }
+    }
+}
+
 /// Solver-produced rule vocabulary. The independent checker assigns semantics to
 /// these rows; this crate only freezes their shape and dependency discipline.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -843,12 +870,30 @@ pub enum ProofRule {
     Rup {
         antecedents: Box<[ClauseId]>,
     },
+    /// LRAT Resolution Asymmetric Tautology (RAT) step on `pivot ∈ clause`.
+    Rat {
+        pivot: Literal,
+        rup_antecedents: Box<[ClauseId]>,
+        resolution_witnesses: Box<[RatResolutionWitness]>,
+    },
 }
 
 impl ProofRule {
     pub fn rup(antecedents: Vec<ClauseId>) -> Self {
         Self::Rup {
             antecedents: antecedents.into_boxed_slice(),
+        }
+    }
+
+    pub fn rat(
+        pivot: Literal,
+        rup_antecedents: Vec<ClauseId>,
+        resolution_witnesses: Vec<RatResolutionWitness>,
+    ) -> Self {
+        Self::Rat {
+            pivot,
+            rup_antecedents: rup_antecedents.into_boxed_slice(),
+            resolution_witnesses: resolution_witnesses.into_boxed_slice(),
         }
     }
 }
@@ -946,6 +991,27 @@ impl UnsatProof {
                                 writer.u64(antecedent.get());
                             }
                         }
+                        ProofRule::Rat {
+                            pivot,
+                            rup_antecedents,
+                            resolution_witnesses,
+                        } => {
+                            writer.u8(3);
+                            writer.u32(pivot.variable().get());
+                            writer.u8(pivot.polarity() as u8);
+                            writer.u64(rup_antecedents.len() as u64);
+                            for antecedent in rup_antecedents.iter() {
+                                writer.u64(antecedent.get());
+                            }
+                            writer.u64(resolution_witnesses.len() as u64);
+                            for witness in resolution_witnesses.iter() {
+                                writer.u64(witness.candidate.get());
+                                writer.u64(witness.antecedents.len() as u64);
+                                for antecedent in witness.antecedents.iter() {
+                                    writer.u64(antecedent.get());
+                                }
+                            }
+                        }
                     }
                 }
                 ProofStep::Delete { clauses } => {
@@ -999,6 +1065,52 @@ impl UnsatProof {
                             )?
                             .into_boxed_slice(),
                         },
+                        3 => {
+                            let pivot_var = VariableId::new(reader.u32()?)?;
+                            let pol_at = reader.position();
+                            let pivot_pol = match reader.u8()? {
+                                0 => Polarity::Negative,
+                                1 => Polarity::Positive,
+                                _ => {
+                                    return Err(SchemaError::MalformedEncoding {
+                                        at: pol_at,
+                                        what: "unknown RAT pivot polarity",
+                                    });
+                                }
+                            };
+                            let rup_antecedents = read_clause_ids(
+                                &mut reader,
+                                ResourceKind::Dependencies,
+                                limits.max_dependencies,
+                            )?
+                            .into_boxed_slice();
+                            let witness_count = reader
+                                .count(ResourceKind::Dependencies, limits.max_dependencies)?;
+                            reader.require_minimum_rows(
+                                witness_count,
+                                16,
+                                "RAT resolution witnesses exceed remaining bytes",
+                            )?;
+                            let mut witnesses = Vec::with_capacity(witness_count.min(4096));
+                            for _ in 0..witness_count {
+                                let candidate = ClauseId::new(reader.u64()?)?;
+                                let antecedents = read_clause_ids(
+                                    &mut reader,
+                                    ResourceKind::Dependencies,
+                                    limits.max_dependencies,
+                                )?
+                                .into_boxed_slice();
+                                witnesses.push(RatResolutionWitness {
+                                    candidate,
+                                    antecedents,
+                                });
+                            }
+                            ProofRule::Rat {
+                                pivot: Literal::new(pivot_var, pivot_pol),
+                                rup_antecedents,
+                                resolution_witnesses: witnesses.into_boxed_slice(),
+                            }
+                        }
                         other => {
                             return Err(SchemaError::UnknownOpcode {
                                 schema: UNSAT_PROOF_SCHEMA,
@@ -1105,6 +1217,48 @@ fn normalize_proof_steps(steps: &mut [ProofStep]) -> Result<(), SchemaError> {
                     }
                     *antecedents = canonical.into_boxed_slice();
                 }
+                ProofRule::Rat {
+                    rup_antecedents,
+                    resolution_witnesses,
+                    ..
+                } => {
+                    let mut canonical_rup = rup_antecedents.to_vec();
+                    canonical_rup.sort_unstable();
+                    for pair in canonical_rup.windows(2) {
+                        if pair[0] == pair[1] {
+                            return Err(SchemaError::DuplicateDependency {
+                                step: *id,
+                                dependency: pair[0],
+                            });
+                        }
+                    }
+                    *rup_antecedents = canonical_rup.into_boxed_slice();
+
+                    let mut canonical_witnesses = resolution_witnesses.to_vec();
+                    canonical_witnesses.sort_by_key(|w| w.candidate);
+                    for pair in canonical_witnesses.windows(2) {
+                        if pair[0].candidate == pair[1].candidate {
+                            return Err(SchemaError::DuplicateDependency {
+                                step: *id,
+                                dependency: pair[0].candidate,
+                            });
+                        }
+                    }
+                    for witness in &mut canonical_witnesses {
+                        let mut ants = witness.antecedents.to_vec();
+                        ants.sort_unstable();
+                        for pair in ants.windows(2) {
+                            if pair[0] == pair[1] {
+                                return Err(SchemaError::DuplicateDependency {
+                                    step: *id,
+                                    dependency: pair[0],
+                                });
+                            }
+                        }
+                        witness.antecedents = ants.into_boxed_slice();
+                    }
+                    *resolution_witnesses = canonical_witnesses.into_boxed_slice();
+                }
             },
             ProofStep::Delete { clauses } => {
                 if clauses.is_empty() {
@@ -1199,6 +1353,40 @@ fn validate_dependencies(
                             usize_as_u64(antecedents.len(), "proof dependency count")?,
                             "proof dependency count",
                         )?;
+                    }
+                    ProofRule::Rat {
+                        pivot,
+                        rup_antecedents,
+                        resolution_witnesses,
+                    } => {
+                        if pivot.variable().get() > cnf.variable_count {
+                            return Err(SchemaError::VariableOutOfRange {
+                                variable: pivot.variable(),
+                                declared: cnf.variable_count,
+                            });
+                        }
+                        for dependency in rup_antecedents.iter().copied() {
+                            require_dependency(&live, *id, dependency)?;
+                        }
+                        let mut rat_deps =
+                            usize_as_u64(rup_antecedents.len(), "RAT RUP dependency count")?;
+                        for witness in resolution_witnesses.iter() {
+                            require_dependency(&live, *id, witness.candidate)?;
+                            rat_deps = checked_add(rat_deps, 1, "RAT witness candidate count")?;
+                            for dependency in witness.antecedents.iter().copied() {
+                                require_dependency(&live, *id, dependency)?;
+                            }
+                            rat_deps = checked_add(
+                                rat_deps,
+                                usize_as_u64(
+                                    witness.antecedents.len(),
+                                    "RAT witness antecedent count",
+                                )?,
+                                "RAT witness antecedent count",
+                            )?;
+                        }
+                        facts.dependencies =
+                            checked_add(facts.dependencies, rat_deps, "proof dependency count")?;
                     }
                 }
                 live.insert(*id, clause.is_empty());

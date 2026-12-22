@@ -94,6 +94,7 @@ fn signed(width: u32, value: u64) -> i128 {
 
 fn direct_binary(op: BvBinaryOp, width: u32, left: u64, right: u64) -> u64 {
     let width_mask = mask(width);
+    let (left, right) = (left & width_mask, right & width_mask);
     match op {
         BvBinaryOp::And => left & right & width_mask,
         BvBinaryOp::Or => (left | right) & width_mask,
@@ -101,6 +102,21 @@ fn direct_binary(op: BvBinaryOp, width: u32, left: u64, right: u64) -> u64 {
         BvBinaryOp::Add => left.wrapping_add(right) & width_mask,
         BvBinaryOp::Subtract => left.wrapping_sub(right) & width_mask,
         BvBinaryOp::Multiply => left.wrapping_mul(right) & width_mask,
+        BvBinaryOp::UnsignedDivision => left.checked_div(right).unwrap_or(0),
+        BvBinaryOp::UnsignedRemainder => left.checked_rem(right).unwrap_or(left),
+        // Widen before dividing so min / -1 wraps only at the bitvector width.
+        BvBinaryOp::SignedDivision => {
+            signed(width, left)
+                .checked_div(signed(width, right))
+                .unwrap_or(0) as u64
+                & width_mask
+        }
+        BvBinaryOp::SignedRemainder => {
+            signed(width, left)
+                .checked_rem(signed(width, right))
+                .unwrap_or(i128::from(left)) as u64
+                & width_mask
+        }
     }
 }
 
@@ -117,25 +133,25 @@ fn direct_shift(op: BvShiftOp, width: u32, value: u64, amount: u64) -> u64 {
     if width == 0 {
         return 0;
     }
-    if amount >= u64::from(width) {
-        return match op {
-            BvShiftOp::Left | BvShiftOp::LogicalRight => 0,
-            BvShiftOp::ArithmeticRight => {
-                if value & (1_u64 << (width - 1)) == 0 {
-                    0
-                } else {
-                    width_mask
-                }
-            }
-        };
-    }
-    let amount = u32::try_from(amount).expect("amount below width fits u32");
+    // Shifting by the width saturates. Rotations instead wrap modulo the width.
+    let shift = amount.min(u64::from(width)) as u32;
     match op {
-        BvShiftOp::Left => value.checked_shl(amount).unwrap_or(0) & width_mask,
-        BvShiftOp::LogicalRight => (value & width_mask).checked_shr(amount).unwrap_or(0),
+        BvShiftOp::Left => value.checked_shl(shift).unwrap_or(0) & width_mask,
+        BvShiftOp::LogicalRight => (value & width_mask).checked_shr(shift).unwrap_or(0),
         BvShiftOp::ArithmeticRight => {
-            let shifted = signed(width, value) >> amount;
+            let shifted = signed(width, value) >> shift;
             (shifted as u64) & width_mask
+        }
+        BvShiftOp::RotateLeft | BvShiftOp::RotateRight => {
+            let rotation = (amount % u64::from(width)) as u32;
+            let value = u128::from(value & width_mask);
+            let doubled = (value << width) | value;
+            let start = if op == BvShiftOp::RotateLeft {
+                width - rotation
+            } else {
+                rotation
+            };
+            (doubled >> start) as u64 & width_mask
         }
     }
 }
@@ -398,6 +414,48 @@ fn generated_arithmetic_bitwise_and_shift_semantics_match_independent_model() {
                 constant(width, expected ^ 1),
             );
             assert_matches_direct_model(seed ^ 0xffff_ffff_0000_0000, &wrong, &values, false);
+        }
+    }
+}
+
+#[test]
+fn division_and_rotation_boundaries_match_independent_model() {
+    let x = symbol(11);
+    let y = symbol(12);
+    for width in [0_u32, 3, 4] {
+        let min = (mask(width) >> 1) + 1;
+        for (left, right) in [(min, 0), (min, mask(width)), (min + 1, 2), (1, 5)] {
+            let left = left & mask(width);
+            let values = InputValues::default()
+                .bitvector(x, left)
+                .bitvector(y, right);
+            let check = |expr: BvExpr, expected: u64| {
+                for delta in 0..=u64::from(width != 0) {
+                    let claim = BoolExpr::compare(
+                        BvComparison::Equal,
+                        expr.clone(),
+                        constant(width, expected ^ delta),
+                    );
+                    assert_matches_direct_model(left << 8 | right, &claim, &values, delta == 0);
+                }
+            };
+            for op in [
+                BvBinaryOp::UnsignedDivision,
+                BvBinaryOp::UnsignedRemainder,
+                BvBinaryOp::SignedDivision,
+                BvBinaryOp::SignedRemainder,
+            ] {
+                check(
+                    BvExpr::binary(op, BvExpr::input(x, width), BvExpr::input(y, width)),
+                    direct_binary(op, width, left, right),
+                );
+            }
+            for op in [BvShiftOp::RotateLeft, BvShiftOp::RotateRight] {
+                check(
+                    BvExpr::shift(op, BvExpr::input(x, width), BvExpr::input(y, 4)),
+                    direct_shift(op, width, left, right),
+                );
+            }
         }
     }
 }

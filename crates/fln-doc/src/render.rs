@@ -1165,13 +1165,7 @@ mod tests {
 
     #[test]
     fn occupied_temporary_path_leaves_both_existing_files_alone() {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("fln-folio-occupied-{}-{stamp}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
+        let dir = fln_core::scratch::ScratchRoot::suite("folio-occupied").unwrap();
         let dest = dir.join("index.html");
         let tmp = dir.join("occupied.tmp");
         fs::write(&dest, "published").unwrap();

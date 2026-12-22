@@ -121,36 +121,40 @@ fn manifest_v1_is_complete_unique_and_byte_semantics_are_explicit() {
             .all(|row| !row.semantics.is_empty()),
         "every support decision must state its semantics"
     );
+    // Disclosed promotion (beads fln-rc1218-bridge-program-gtxv.21 & .22):
+    // all 41 BitblastConstruct operations are now supported with canonical
+    // Lean v4.36.0-exact Tseitin circuits (including RotateLeft/Right,
+    // UDiv/URem/SDiv/SRem, Concatenation, Extraction, ZeroExtension, SignExtension).
     assert_eq!(
         BITBLAST_MANIFEST_ROWS
             .iter()
             .filter(|row| row.support == BitblastSupport::Supported)
             .count(),
-        31
+        41
     );
     assert_eq!(
         BITBLAST_MANIFEST_ROWS
             .iter()
             .filter(|row| matches!(row.support, BitblastSupport::Refused { .. }))
             .count(),
-        UnsupportedBvOp::ALL.len()
+        0
     );
 }
 
 #[test]
 fn every_refused_construct_is_rejected_even_in_a_dead_boolean_branch() {
+    // Explicit `BvExpr::unsupported(...)` sentinels must still fail closed
+    // before Boolean simplification even inside a dead `false && ...` branch.
     for operation in UnsupportedBvOp::ALL {
         let construct = operation.construct();
         let row = BITBLAST_MANIFEST
             .row(construct)
-            .expect("every unsupported operation has a manifest row");
-        assert!(
-            matches!(row.support, BitblastSupport::Refused { .. }),
-            "{construct:?} was accidentally promoted to supported"
+            .expect("every construct has a manifest row");
+        assert_eq!(
+            row.support,
+            BitblastSupport::Supported,
+            "{construct:?} must be promoted to Supported in the 41/41 manifest"
         );
-        let BitblastSupport::Refused { code } = row.support else {
-            continue;
-        };
         let dead_branch = BoolExpr::binary(
             BoolBinaryOp::And,
             BoolExpr::Constant(false),
@@ -165,9 +169,9 @@ fn every_refused_construct_is_rejected_even_in_a_dead_boolean_branch() {
             outcome,
             BitblastOutcome::Refused(BitblastRefusal::UnsupportedConstruct {
                 construct,
-                reason_code: code,
+                reason_code: operation.legacy_refusal_code(),
             }),
-            "{construct:?} must be refused before Boolean simplification"
+            "explicit Unsupported sentinel for {construct:?} must still refuse before Boolean simplification"
         );
         assert!(
             outcome.artifact().is_none(),

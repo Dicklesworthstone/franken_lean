@@ -3,6 +3,7 @@
 //! The retained objects are immutable native presentations. They are not proof
 //! certificates or executable Meta contexts; unimplemented procedures refuse.
 use super::*;
+use crate::json_string;
 use json::rpc::{self as params, WireFormat};
 use semantic::{Answer, Code, ExpressionInfo, Query, QueryKind};
 use std::collections::hash_map::RandomState;
@@ -12,6 +13,18 @@ use std::time::{Duration, Instant};
 
 #[cfg(test)]
 mod tests;
+/// A registered Lean 4 panel widget module (`@[widget_module]` / `savePanelWidgetInfo`)
+/// served by `Lean.Widget.getWidgets` and `Lean.Widget.getWidgetSource` for `vscode-lean4`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WidgetModule {
+    pub id: String,
+    pub name: String,
+    pub javascript_hash: u64,
+    pub props_json: String,
+    pub range_start: Option<usize>,
+    pub range_end: Option<usize>,
+}
+
 const KEEP_ALIVE: Duration = Duration::from_secs(30);
 const MAX_SESSIONS: usize = 32;
 const MAX_REFERENCES: usize = 4096;
@@ -467,22 +480,56 @@ impl Sessions {
         if call.method == "Lean.Widget.getWidgets" {
             // Pinned contract (`Lean/Widget/UserWidget.lean:283-315`): `getWidgets`
             // decodes a bare `Lean.Lsp.Position` and returns `GetWidgetsResponse`
-            // (`{"widgets":[]}` when no panel widgets are registered at that
-            // position). Validate the UTF-16 position against the current source
-            // without fabricating widgets or expression references.
+            // (`{"widgets":[...]}` — `[]` when no panel widgets are registered at that
+            // position). Validate UTF-16 position against current source first.
             let position = params::widget_position(call.params).map_err(invalid)?;
-            json::byte_offset(text, position).map_err(invalid)?;
+            let offset = json::byte_offset(text, position).map_err(invalid)?;
             self.session(call.session, &call.uri, Instant::now())?;
-            return Ok("{\"widgets\":[]}".to_owned());
+            let widgets = checker.widgets(&call.uri, offset);
+            if widgets.is_empty() {
+                return Ok("{\"widgets\":[]}".to_owned());
+            }
+            let mut items = Vec::with_capacity(widgets.len());
+            for w in &widgets {
+                let range_json = match (w.range_start, w.range_end) {
+                    (Some(s), Some(e)) => {
+                        let ps = semantic::position(text, s).ok();
+                        let pe = semantic::position(text, e).ok();
+                        match (ps, pe) {
+                            (Some(sp), Some(ep)) => format!(
+                                ",\"range\":{{\"start\":{{\"line\":{},\"character\":{}}},\"end\":{{\"line\":{},\"character\":{}}}}}",
+                                sp.line, sp.character, ep.line, ep.character
+                            ),
+                            _ => String::new(),
+                        }
+                    }
+                    _ => String::new(),
+                };
+                items.push(format!(
+                    "{{\"id\":{},\"name\":{},\"javascriptHash\":\"{}\",\"props\":{}{}}}",
+                    json_string(&w.id),
+                    json_string(&w.name),
+                    w.javascript_hash,
+                    w.props_json,
+                    range_json,
+                ));
+            }
+            return Ok(format!("{{\"widgets\":[{}]}}", items.join(",")));
         }
         if call.method == "Lean.Widget.getWidgetSource" {
             // Pinned contract (`Lean/Widget/UserWidget.lean:95-124`): `getWidgetSource`
             // decodes `{ hash : UInt64, pos : Lean.Lsp.Position }`, validates `pos`
-            // against the open document, and refuses unregistered hashes with `-32602`
-            // (`"No widget module with hash <hash> registered"`).
+            // against the open document, returns `{"sourcetext": <js>}` for registered
+            // widget modules, and refuses unregistered hashes with `-32602`.
             let (hash, position) = params::widget_source(call.params).map_err(invalid)?;
             json::byte_offset(text, position).map_err(invalid)?;
             self.session(call.session, &call.uri, Instant::now())?;
+            if let Some(source_js) = checker.widget_source(hash) {
+                if source_js.len() > MAX_RESPONSE_BYTES {
+                    return Err(failed("widget JS module exceeds wire budget"));
+                }
+                return Ok(format!("{{\"sourcetext\":{}}}", json_string(&source_js)));
+            }
             return Err(invalid(&format!(
                 "No widget module with hash {hash} registered"
             )));

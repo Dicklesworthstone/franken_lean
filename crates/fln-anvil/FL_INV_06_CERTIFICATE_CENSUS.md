@@ -20,88 +20,94 @@ Tracking: open W7 owner `fln-h1k`; census reconciliation and out-of-line
 
 ## Measurement boundary
 
-- Workspace anchor: `2000f9b5a3b923add46617ccc5519da2c6844bfb` (+ marker/test-boundary edits in this commit).
-- `crates/fln-anvil/Cargo.toml` SHA-256:
-  `8af4c7d388445542384b95cbc68e2be10a14231de8249ad60c0fd5f15f7c0bca`
-  (4 dependencies: `fln-bignum`, `fln-core`, `fln-elab`, `fln-env`; zero
-  dependencies on `fln-kernel`, `fln-checker`, or `fln-admission`).
-- Production Rust sources (654 items/modules across 15 files; 4 test-only files
-  under `#![cfg(test)]`):
+- `crates/fln-anvil/Cargo.toml` has 4 dependencies (`fln-bignum`, `fln-core`,
+  `fln-elab`, `fln-env`) and none on `fln-kernel`, `fln-checker`, or
+  `fln-admission`.
+- Production Rust sources (20 files; 4 test-only files under `#![cfg(test)]` and 2
+  integration tests). `crates/fln-verdict/tests/input_validation.rs` holds the
+  exact file list and item count:
   - `crates/fln-anvil/src/lib.rs`:
-    `03a0e0cfbacdf0e028fb0198db91543929d887ea3f443c12ad08c4ba35c91c2a`
     (module roots + re-exports for all seven §12 subsystems: `dtree`, `egraph`,
     `grind`, `norm_num`, `omega`, `portfolio`, `simp`; zero certificate joins).
   - `crates/fln-anvil/src/dtree.rs`:
-    `9d2d9eebb2078adcaea65068d4839b023780961db2db7d9187ca604b748c0d83`
     (first-order `DTree` lookup + canonical `FLNDTREE` V1 SHA-256 compiled CAS
     automaton codec + reusable `CompiledDTree` direct matcher under cumulative
     step budgets; zero proof or admission authority).
   - `crates/fln-anvil/src/simp.rs`:
-    `deca7249626da7fcb0641a4f6f3bd0ad98456971b999e72beb196147b1957eb1`
     (native bottom-up `CompiledDTree`-indexed `simp` rewrite core with zero-
     recompile `from_loaded_index` CAS fast path emitting ordinary untrusted
     pure-`Init.Prelude` `Expr` proofs; zero certificate joins or admission
     authority).
   - `crates/fln-anvil/src/grind.rs`:
-    `4a2476e0d57c86d0132e53c965e2dbc6a9d573c59919ca22cdba7034ffd9fcca`
     (unified §12.6 `GrindEngine` composing `simp` preprocessing, deterministic
     `TheoryHookId`-ordered hooks including `NormNumTheoryHook` and
     `OmegaLinearHook`, and `egraph` congruence closure + e-matching; delegates
     certificate checking to audited rows 1 and 13 and emits ordinary untrusted
     `Expr` proofs only).
   - `crates/fln-anvil/src/portfolio.rs`:
-    `fd3b30ac4d9ca67d663c4e9ebdbfcff3dda900bdd76ac091b5eb74c0d3973781`
     (deterministic §12.7 speculative tactic portfolio racing under
     `FirstSuccess` and `ShortestProof` with FL-INV-01 sequential/parallel report
     parity and panic-safe FL-INV-07 degradation; emits untrusted `Expr` proofs
     only).
   - `crates/fln-anvil/src/egraph.rs`:
-    `95afbc796711eb30832c1549f3cd417a08374821d55333ae5d34dfa6d77f6621`
     (deterministic congruence-closure & equality-saturation engine +
     Nieuwenhuis–Oliveras proof-forest `extract_certificate` producer).
   - `crates/fln-anvil/src/egraph/certificate.rs`:
-    `9095aa3686e82cd3888d4c4c14e7ef946d92baa87be71233f7811527b21f91ab`
     (`egraph` linear DAG replay checker + canonical V1 `FLNEGRPH` codec).
   - `crates/fln-anvil/src/egraph/proof.rs`:
-    `86a699e07b84b9073962fcbb8c3f695ef65b80fe741a06383a2690695e90ce7c`
     (verified `EGraphCertificate` -> pure `Init.Prelude` Lean `Expr` proof-term
     synthesizer using `Eq.refl`/`Eq.symm`/`Eq.trans`/`congrArg`/`congr`;
     emits untrusted `Expr` data only).
   - `crates/fln-anvil/src/norm_num.rs`:
-    `dfc4fe7bee490a1656a62465286caaf740a68d2ce5036c2551b7dcd3baa09102`
     (metered arbitrary-precision `Nat`/`Int`/`Rat`/`Bool`/`Prop` normalizer +
     canonical `Expr` recognizer + `Init.Prelude` proof candidate synthesizer;
     producer only).
   - `crates/fln-anvil/src/norm_num/certificate.rs`:
-    `6b15a7c72ee87257b8401291c82b8c0a875afdb4f804a73623d8fe125bc21349`
     (`norm_num` linear DAG replay checker + canonical V1 `FLNNORMN` codec).
   - `crates/fln-anvil/src/omega.rs`:
-    `e1a474237df2b1a5f95bd3ecee85ece793c3ee7cb2a48439478f82a059c65d4b`
     (Fourier–Motzkin elimination + `Solver::certificate` producer + `check_witness`
     + `solve`/`solve_with_cancel`/`solve_with_integer_search`/
     `solve_with_integer_search_and_cancel`).
   - `crates/fln-anvil/src/omega/certificate.rs`:
-    `80215a9a102ba1acff6fb1e21ec7de00633d05c89d5e7abb055ebfec0a69c89f`
     (linear certificate replay checker + canonical V1 `FLNOMEGA` codec).
   - `crates/fln-anvil/src/omega/branch.rs`:
-    `7e82c441ea114c47a2dda72bec4207c6bcf183f0087f5898677319fb75bac72c`
     (iterative integer branch search producing `OmegaBranchCertificate`).
   - `crates/fln-anvil/src/omega/branch/certificate.rs`:
-    `4c40cf56715f674d69eea0b13709ac52aca94c8c701c4fde0e7af45d8d33d5ea`
     (scoped flat-tree branch checker + canonical `FLNOMBRN` codec).
   - `crates/fln-anvil/src/omega/branch/rational.rs`:
-    `c2e7c2e2f1e865ab0ccf64d9583be75fc81201c38740430f1a588a742c7e1453`
     (exact rational point reconstruction for search; never enters certificates).
-- Production workspace consumers (`crates/fln/Cargo.toml` + `crates/fln/src/lib.rs`):
-  `Engine::base_source_scope` (`crates/fln/src/lib.rs:1780-1786`) wires
-  `fln_anvil::omega::solve` (Faithful/Sound) and
-  `fln_anvil::omega::solve_with_integer_search` (Frontier) into
-  `fln_elab::arithmetic::ArithmeticProvider`.
+  - `crates/fln-anvil/src/ring_cert.rs`:
+    (canonical polynomial normal form, `RingNormalizationCertV1` and its checker,
+    and a proof-term synthesizer over `Eq` lemmas and ring axioms; emits untrusted
+    `Expr` data only. No tactic calls it yet: its consumers are tests).
+  - `crates/fln-anvil/src/poly_fingerprint.rs`:
+    (modular fingerprint that can only prune unequal polynomials; equality is
+    always decided exactly by `ring_cert.rs`).
+  - `crates/fln-anvil/src/egraph/slotted_colored.rs`:
+    (e-graph with assumption colors and its rule-chain checker; answers rule names,
+    never a proof term).
+  - `crates/fln-anvil/src/roaring_leapfrog.rs`:
+    (candidate index over `DTree` keys; answers rule names only).
+  - `crates/fln-anvil/src/adaptive_portfolio.rs`:
+    (portfolio arm selection, budget control, and a counterexample archive; touches
+    no proof).
+- Production workspace consumers:
+  - `crates/fln/src/lib.rs`, `Engine::base_source_scope`, wires `omega::solve`
+    (Faithful/Sound) or `omega::solve_with_integer_search` (Frontier) into
+    `fln_elab::arithmetic::ArithmeticProvider`, and the bridges below into the
+    solver ports.
+  - `crates/fln/src/solver_bridges.rs` checks a `norm_num` certificate (row 7) or a
+    colored chain (row 15) before it answers. `norm_num` then closes a goal only by
+    `Eq.refl` or `decide`, which K1 and `fln-checker` check. The `grind` bridge
+    returns rule names, and no tactic reads that port yet.
+  - `crates/fln-conformance/src/bin/anvil-verdict-verify.rs` and
+    `crates/fln-conformance/src/controller_interference.rs` measure and report;
+    neither reaches an environment.
 
 Aliased entry points that delegate directly to one implementation join share
 that row. The certificate-accepting / certificate-serializing path count in
-this boundary is exactly **thirteen**.
-Certificate-accepting path cardinality: `13`.
+this boundary is exactly **fifteen**.
+Certificate-accepting path cardinality: `15`.
 
 ## Census
 
@@ -120,6 +126,8 @@ Certificate-accepting path cardinality: `13`.
 | 11 | `egraph-certificate-encode`: `egraph::certificate::encode` (public alias `egraph::encode_certificate`) serializes an `EGraphCertificate` into canonical bounded V1 `FLNEGRPH` bytes after validating term acyclicity and step parent bounds. | `certificate.version != EGRAPH_CERTIFICATE_VERSION` returns `Err(EGraphCertificateError::UnsupportedVersion(version))`. | Returns `Err(EGraphCertificateError)` on unsupported version, term cycle, invalid step parent/term ref, byte/term/step/arity overflow, or cancellation; emits raw `Vec<u8>` data only. | **No.** Produces `Vec<u8>` data only; carries zero proof or admission authority. | **TYPE ARGUMENT** over `Result<Vec<u8>, EGraphCertificateError>`. **PLANTED MUTANTS:** `certificate_checker_and_codec_kill_all_tampering_and_framing_mutants`. |
 | 12 | `egraph-certificate-decode`: `egraph::certificate::decode` (public alias `egraph::decode_certificate`) decodes bounded V1 `FLNEGRPH` bytes into a structural `EGraphCertificate`, rejecting bad magic, drifted versions, term cycles, forward parent refs, unknown step tags, truncation, and trailing bytes before allocation/replay. | Non-`FLNEGRPH` magic is `Encoding("certificate magic")`; `version != EGRAPH_CERTIFICATE_VERSION` returns `Err(EGraphCertificateError::UnsupportedVersion(version))`. | Returns `Err(EGraphCertificateError)` (or `Inconclusive` on byte/term/step/arity/string/cancellation caps before allocation). Structural decoding never validates equational soundness; semantic replay requires row 10. | **No.** `EGraphCertificate` is an unsealed plain struct accepted by no environment admission API. | **PLANTED MUTANTS:** `certificate_checker_and_codec_kill_all_tampering_and_framing_mutants` and `resource_and_cancellation_stops_yield_typed_inconclusive_and_recover`. |
 | 13 | `egraph-certificate-proof-synthesize`: `egraph::proof::synthesize_proof` replays an untrusted `EGraphCertificate` via `replay_internal` (enforcing row 10 invariants), validates closed symbol signatures and argument/endpoint types, and lowers every step into pure `Init.Prelude` Lean `Expr` proof terms (`Eq.refl`, `Eq.symm`, `Eq.trans`, `congrArg`, `congr`). | `replay_internal` rejects `certificate.version != EGRAPH_CERTIFICATE_VERSION` with `Err(EGraphProofError::Certificate(EGraphCertificateError::UnsupportedVersion(version)))` before lifting any term. | Returns `Err(EGraphProofError)` on certificate error, missing/open signature, type/arity mismatch, missing rule `proof_head`, or resource/cancellation stop. Never mutates an environment or produces an admission token. | **No.** Returns plain `SynthesizedEGraphProof` containing ordinary untrusted `fln_core::expr::Expr` terms that must pass Crucible K1 and `fln-checker` (`crates/fln/tests/source_egraph.rs`). | **TYPE ARGUMENT** over return type and `ci/WORKSPACE_GRAPH.txt`. **PLANTED MUTANTS:** `proof_synthesis_rejects_missing_rule_proof_and_open_signatures` and `fln::source_egraph` live K1+`fln-checker` forged-claim rejections. |
+| 14 | `ring-normalization-certificate-check`: `ring_cert::verify_ring_cert_v1` normalizes both sides and the Horner witness of a `RingNormalizationCertV1` and requires all three to equal its recorded normal form. The fingerprint and the candidate proof term it carries are not read. | `cert.version != RING_CERT_VERSION` returns `Err(RingCertError::UnsupportedVersion(version))` before normalizing. | Returns `Err(RingCertError)`; a node, term, or degree bound is `RingCertError::Limits`, distinct from a mismatch. There is no cancellation. It recomputes the normal forms, so it is as costly as the search. | **No.** Returns `Result<(), _>`. The synthesized `Expr` term crosses `fln::Engine::admit_declaration` like any other. | **TYPE ARGUMENT** over the return type. **PLANTED MUTANTS:** the forged version and coefficient cases of `poly_fingerprint_unit` and `fln::ring_cert_admission_e2e`. |
+| 15 | `colored-egraph-proof-check`: `egraph::SlottedColoredEGraph::verify_colored_proof` requires a `ColoredEqualityProof` to be a contiguous chain between its endpoints whose steps are edges of that same graph in an allowed color. | No version exists: the chain is in memory and never serialized. | Returns `Err(ColoredProofError)` naming the first broken, foreign, or unknown step. | **No.** Returns `Result<(), _>`, and its one consumer answers `Option<Vec<Name>>`. The graph vouches for its own edges, so this is a consistency check on a hint, not a proof of the equality. | **TYPE ARGUMENT** over both return types. **PLANTED MUTANT:** the leaked-color chain of `leapfrog_slotted_exp3_cegis`. |
 
 ## Adjacent producers and workspace consumer path
 
@@ -133,15 +141,10 @@ Certificate-accepting path cardinality: `13`.
   rewrite-index transparency queries, `crates/fln-anvil/src/**` contains zero
   imports or references to `fln_env`, `fln_kernel`, `fln_checker`, or
   `fln_admission`.
-- Across the entire workspace, the sole production consumer is `fln`
-  (`crates/fln/Cargo.toml` + `crates/fln/src/lib.rs:1780-1786`), which passes
-  `fln_anvil::omega::solve` (Faithful/Sound) or
-  `fln_anvil::omega::solve_with_integer_search` (Frontier) into
-  `fln_elab::arithmetic::ArithmeticProvider`. Inside `fln-elab`, the `omega`
-  tactic replays the returned certificate to synthesize an ordinary Lean `Expr`
-  proof term, and `Engine::admit_declaration` still checks every resulting
-  declaration through Crucible K1 (`fln_kernel::check::plan_add_decl`) and the
-  independent checker (`fln-checker`). As verified in
+- Inside `fln-elab`, the `omega` tactic replays the returned certificate to
+  synthesize an ordinary Lean `Expr` proof term, and `Engine::admit_declaration`
+  still checks every resulting declaration through Crucible K1 and the independent
+  checker (`fln-checker`). As verified in
   `crates/fln/tests/source_omega.rs` (`assert_provider_boundary`), a malformed
   certificate is rejected as `"native arithmetic returned an invalid
   certificate"`, cancellation and resource exhaustion propagate as typed
@@ -152,9 +155,9 @@ Certificate-accepting path cardinality: `13`.
 
 Established:
 
-- all 13 implemented `fln-anvil` certificate checker/codec/synthesis boundaries
-  reject unknown versions with `UnsupportedVersion` and separate
-  resource/cancellation stops (`Inconclusive`) from malformed certificates;
+- the 14 versioned certificate checker/codec/synthesis boundaries reject unknown
+  versions with `UnsupportedVersion`, and all but row 15, which has no bounds of
+  its own, separate resource stops from malformed certificates;
 - `fln-anvil` cannot directly mutate an `Environment` or forge a checked
   declaration capability;
 - workspace consumers (`fln` -> `ArithmeticProvider`, `source_norm_num`,
@@ -162,9 +165,9 @@ Established:
   `omega`, `norm_num`, `egraph`, `simp`, `grind`, and `portfolio` outputs into
   ordinary Lean proof terms that still cross K1 + `fln-checker`;
 - `crates/fln-verdict/tests/input_validation.rs` binds `fln-anvil`'s exact
-  13 boundaries, 13 wrapper aliases, 18 extra source paths, 654 production Rust
-  items, 4 manifest dependencies, and 2 workspace consumer files (including
-  files with early out-of-line `#[cfg(test)] mod ...;` declarations).
+  boundaries, wrapper aliases, source paths, integration tests, production Rust
+  items, manifest dependencies, and workspace consumer files (including files with
+  early out-of-line `#[cfg(test)] mod ...;` declarations).
 
 Not established:
 
