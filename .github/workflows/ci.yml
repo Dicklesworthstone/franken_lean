@@ -125,6 +125,20 @@ jobs:
           persist-credentials: false
           fetch-depth: 2
 
+      - name: provision locked FrankenSuite dependencies
+        shell: bash
+        run: bash scripts/ci/checkout_asupersync.sh
+
+      - name: refuse skip-ci directives on main/PR commits
+        if: github.event_name == 'push' || github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          msg="$(git log -1 --pretty=%B HEAD)"
+          if printf '%s' "$msg" | grep -Eiq '\[(skip ci|ci skip|no ci)\]'; then
+            echo "ci.yml: commit message contains forbidden skip-ci directive" >&2
+            exit 1
+          fi
+
       # The publisher's existing host-wide lock is persistent across its fixture
       # processes. A fresh hosted runner has no development-host /data/tmp.
       - name: prepare the ownership publisher lock directory

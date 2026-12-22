@@ -236,6 +236,7 @@ jobs:
         run: |
           cargo build --locked --target wasm32-wasip1 -p fln-wasm --bin fln-wasm-judge
           cargo test --locked -p fln-wasm --test verify_capsule wasm32_wasip1_judge_matches_native_bit_for_bit_in_node_wasi -- --ignored --exact --nocapture
+          cargo test --locked -p fln-wasm --test offline_capsule_qualification wasm32_wasip1_qualify_parity_and_zero_fs_net_import_audit -- --ignored --exact --nocapture
 
   test-core:
     runs-on: ubuntu-24.04

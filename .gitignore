@@ -21,6 +21,8 @@ a.out
 !/tribunal/fixtures/mathlib/*.olean
 # The tag import regression decodes the actual generated Prelude input offline.
 !/crates/fln-conformance/fixtures/tag_attributes/prelude.olean
+# One module compiled by the pin, with the pin's own export of it beside it.
+!/crates/fln-cli/tests/fixtures/export/ExportBasics.olean
 *.ilean
 *.olean-next
 
@@ -167,6 +169,12 @@ __pycache__/
 
 # br doctor per-run artifacts
 .doctor/
+
+# br's working copies of a damaged WAL index
+.beads/.br-wal-index-*/
+
+# `fln doc` output
+/.fln-docs/
 
 # RCH worker scratch (artifact-publication trees, cargo caches).
 .rch-tmp/

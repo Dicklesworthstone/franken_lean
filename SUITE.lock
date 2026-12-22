@@ -46,9 +46,9 @@ suite frankentorch     commit=dc6a5f3d5bfd5c3249274d871c653b721cbb83c8 path=/dp/
 # ---- allowed suite packages, mapped to their pinned repos ------------------------------
 crate asupersync       repo=asupersync
 crate asupersync-macros repo=asupersync path=asupersync-macros
-crate franken-decision repo=asupersync
-crate franken-evidence repo=asupersync
-crate franken-kernel   repo=asupersync
+crate franken-decision repo=asupersync path=franken_decision
+crate franken-evidence repo=asupersync path=franken_evidence
+crate franken-kernel   repo=asupersync path=franken_kernel
 crate fsqlite          repo=frankensqlite
 crate franken_networkx repo=franken_networkx
 crate frankensearch    repo=frankensearch

@@ -28,6 +28,10 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: provision locked FrankenSuite dependencies
+        shell: bash
+        run: bash scripts/ci/checkout_asupersync.sh
+
       - name: checkout pinned lean4export source
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -365,7 +369,7 @@ jobs:
           # Measuring with a ratchet, not gating on a score: one line per upstream
           # test file and the per-directory, per-stratum and first-refusal summary.
           # It fails only on a false accept, a regressed identical row, pin drift
-          # or a broken scan. Release, because the pin side elaborates 3,379 files.
+          # or a broken scan. Release, because the pin side elaborates 3,819 files.
           FLN_REQUIRE_REFERENCE=1 cargo test --locked --release -p fln-cli \
             --test upstream_suite_scoreboard --no-fail-fast -- --ignored --nocapture \
             upstream_suite_scoreboard_measures
@@ -764,6 +768,10 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+
+      - name: provision locked FrankenSuite dependencies
+        shell: bash
+        run: bash scripts/ci/checkout_asupersync.sh
 
       - name: install pinned elan
         shell: bash

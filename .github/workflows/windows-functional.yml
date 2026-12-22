@@ -59,6 +59,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: provision locked FrankenSuite dependencies
+        run: bash scripts/ci/checkout_asupersync.sh
+
       - name: install the SUITE.lock-pinned Rust toolchain
         run: |
           channel="$(python3 -I - <<'PY'

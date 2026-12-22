@@ -1,3 +1,4 @@
+#!/usr/bin/env -S python3 -I -S
 """Test-only witness for the host fln-cli build. Run with python3 -I -S.
 
 The graph can establish a selected dependency and the presence of its
@@ -16,13 +17,19 @@ REQUIRED = {
     "fastmcp-protocol": set(),
     "fastmcp-server": {"legacy-2024-11-05"},
     "fastmcp-transport": set(),
+    "franken-decision": set(),
+    "franken-evidence": set(),
+    "franken-kernel": set(),
 }
-MCP_CALLS = {
-    "asupersync": "RuntimeBuilder::current_thread()",
-    "fastmcp-core": "ctx: &McpContext",
-    "fastmcp-protocol": ".protocol_policy(ProtocolPolicy::Auto)",
-    "fastmcp-server": 'Server::new("fln-envoy"',
-    "fastmcp-transport": "NativePipeReader::from_stdin(",
+CONSUMER_CALLS = {
+    "asupersync": ("src/mcp_server.rs", "RuntimeBuilder::current_thread()"),
+    "fastmcp-core": ("src/mcp_server.rs", "ctx: &McpContext"),
+    "fastmcp-protocol": ("src/mcp_server.rs", ".protocol_policy(ProtocolPolicy::Auto)"),
+    "fastmcp-server": ("src/mcp_server.rs", 'Server::new("fln-envoy"'),
+    "fastmcp-transport": ("src/mcp_server.rs", "NativePipeReader::from_stdin("),
+    "franken-decision": ("src/cache_cli.rs", "franken_decision::Posterior::new("),
+    "franken-evidence": ("src/cache_cli.rs", "franken_evidence::EvidenceLedger"),
+    "franken-kernel": ("src/cache_cli.rs", "franken_kernel::DecisionId::from_raw("),
 }
 
 
@@ -56,7 +63,7 @@ def classify(name, declaration, active, revision, expected, source):
         return "wrong revision"
     if not REQUIRED[name] <= set(declaration["features"]) & active:
         return "feature disabled"
-    if MCP_CALLS[name] not in source:
+    if CONSUMER_CALLS[name][1] not in source:
         return "linked without consumer"
     return "linked with consumer"
 
@@ -73,7 +80,7 @@ def check_controls(edge, features, revision, mcp):
         "disabled optional": observed(declaration=dict(edge, optional=True), active=None),
         "feature disabled": observed(active=features - {"full-runtime"}),
         "wrong revision": observed(actual=("1" if revision[0] == "0" else "0") + revision[1:]),
-        "linked without consumer": observed(source=mcp.replace(MCP_CALLS["asupersync"], "")),
+        "linked without consumer": observed(source=mcp.replace(CONSUMER_CALLS["asupersync"][1], "")),
     }
     for expected, result in cases.items():
         require(expected == result, f"expected {expected}, observed {result}")
@@ -159,7 +166,11 @@ def inspect():
             "stale unlinked repository list in README.md")
 
     # These anchors identify the consumers, not evidence that a call ran.
-    mcp = (CLI / "src/mcp_server.rs").read_text()
+    consumer_sources = {
+        rel: (CLI / rel).read_text()
+        for rel in sorted({rel for rel, _ in CONSUMER_CALLS.values()})
+    }
+    mcp = consumer_sources["src/mcp_server.rs"]
     for path, anchor in [
         ("lake_build.rs", ".open_child_region(asupersync::cx::ChildRegionSpec::inherit())"),
         ("source_check/lsp.rs", "root_cx.open_child_region(ChildRegionSpec::inherit())"),
@@ -170,8 +181,9 @@ def inspect():
         edge, = [dep for dep in cli["dependencies"] if dep["name"] == name and dep["kind"] is None]
         declarations[name] = edge
         owner = crates[name]["repo"]
+        src_rel, _ = CONSUMER_CALLS[name]
         result = classify(name, edge, features[name], revisions[owner],
-                          pins[owner]["commit"], mcp)
+                          pins[owner]["commit"], consumer_sources[src_rel])
         require(result == "linked with consumer", f"{name}: {result}")
     controls = check_controls(declarations["asupersync"], features["asupersync"],
                               revisions["asupersync"], mcp)

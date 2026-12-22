@@ -77,7 +77,14 @@ jobs:
       TSAN_TRIPLE: x86_64-unknown-linux-gnu
 
     steps:
-      - uses: actions/checkout@v4
+      - name: checkout FrankenLean
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
+      - name: provision locked FrankenSuite dependencies
+        shell: bash
+        run: bash scripts/ci/checkout_asupersync.sh
 
       - name: Install the pinned toolchain with miri and rust-src
         run: |

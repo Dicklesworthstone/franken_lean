@@ -47,6 +47,10 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: provision locked FrankenSuite dependencies
+        shell: bash
+        run: bash scripts/ci/checkout_asupersync.sh
+
       - name: record the commit the campaign is measured at
         shell: bash
         run: |
