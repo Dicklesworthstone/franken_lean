@@ -387,7 +387,7 @@ impl std::fmt::Display for CanonError {
 /// bytes to a domain hasher in [`HASH_CHUNK`] pieces, the second only counts
 /// them. A tree encoding of a heavily shared expression can run to gigabytes;
 /// its digest and its length then cost a bounded buffer, not the encoding.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct CanonWriter {
     buf: Vec<u8>,
     limit: usize,
@@ -397,7 +397,7 @@ pub struct CanonWriter {
     sink: Sink,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum Sink {
     Store,
     Hash(Box<crate::domain::DomainHasher>),
@@ -556,7 +556,7 @@ impl CanonWriter {
 /// A canonical writer whose encoding is hashed as it is written: its digest is
 /// `hash(domain, bytes)` of the whole encoding, while it holds at most about
 /// [`HASH_CHUNK`] bytes. Write through it as through a [`CanonWriter`].
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct CanonHasher {
     writer: CanonWriter,
     domain: crate::domain::Domain,
@@ -570,6 +570,14 @@ impl CanonHasher {
                 ..CanonWriter::default()
             },
             domain,
+        }
+    }
+
+    /// Flush a reusable prefix so forks copy only the streaming hash state.
+    /// Release the staging buffer too, since a snapshot can outlive its writer.
+    pub(crate) fn compact(&mut self) {
+        if let Sink::Hash(hasher) = &mut self.writer.sink {
+            hasher.update(&std::mem::take(&mut self.writer.buf));
         }
     }
 

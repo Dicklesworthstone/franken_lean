@@ -1,0 +1,3 @@
+
+# U5 PMap Merkle incremental logical root domain; new evidence, no historical multi-host claim.
+LogicalRootPmapMerkle|fln 2026 domain logical-root-pmap-merkle/1|5df92c90acd98655b7e67fa1f43130e81b23381061cd48c2d2114ad7c81da7e5|7670343a39c6a70c8716a628f22ca53ff94d74f3e669334175a8b7ff058b5c26|db0cf15aa86dc373d10dcdb9df7b97a4d351fbc3fe144cc5fdbc40c77a653b0f|f4bb491927bb1ddc3bad5fdc8f45d546a07b5fbe460e86158a8cedd67ff8c977

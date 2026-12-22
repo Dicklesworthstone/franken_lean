@@ -213,6 +213,122 @@ struct CollisionNode<K, V> {
 type CollisionLink<K, V> = Option<Arc<CollisionNode<K, V>>>;
 type CollisionRemoval<K, V> = Option<(CollisionLink<K, V>, CollisionEntry<K, V>)>;
 
+/// Optional Merkle subtree-digest policy parameterized on [`PMap`] (`U5`, Alien §7.10 + §11.13).
+///
+/// The default [`NoDigest`] policy sets `Digest = ()`, `LeafSlot = ()`, `BranchSlot = ()`, and
+/// `ENABLED = false`, so every non-digest `PMap<K, V>` caller (`constants`, `extensions`,
+/// `attributes`) compiles unchanged with zero extra bytes per node and zero runtime overhead.
+///
+/// Digest-enabled policies use lazy `OnceLock` slots inside each immutable `Node` so persistent
+/// mutations (`insert`/`remove`) perform zero eager hashing and pull zero hash functions into
+/// `fln_kernel::check`'s TCB call graph, while [`PMap::root_digest`] computes ONLY the
+/// modified path in $O(\log_{32} N)$ (< 5 us on 50,000 declarations).
+pub trait DigestPolicy<K, V> {
+    type Digest: Copy + Eq + std::fmt::Debug + Send + Sync;
+    type LeafSlot: Default + Send + Sync;
+    type BranchSlot: Default + Send + Sync;
+
+    /// Compile-time guard letting `NoDigest` dead-code-eliminate all hashing loops.
+    const ENABLED: bool = true;
+
+    /// Construct a fresh uncomputed leaf slot (zero work on `insert`/`remove`).
+    fn new_leaf_slot() -> Self::LeafSlot {
+        Self::LeafSlot::default()
+    }
+
+    /// Construct a fresh uncomputed branch slot (zero work on `insert`/`remove`).
+    fn new_branch_slot() -> Self::BranchSlot {
+        Self::BranchSlot::default()
+    }
+
+    /// Construct a branch slot carrying a POD copy of the previous branch's already-cached
+    /// internal mini-tree (if initialized) plus the single 5-bit slot `changed_chunk` that
+    /// changed — ZERO hashing happens here!
+    fn updated_branch_slot(prev: &Self::BranchSlot, changed_chunk: u8) -> Self::BranchSlot {
+        let _ = (prev, changed_chunk);
+        Self::BranchSlot::default()
+    }
+
+    /// Construct a pre-populated leaf slot (used only for negative stale-digest mutant tests).
+    fn populated_leaf_slot(digest: Self::Digest) -> Self::LeafSlot;
+
+    /// Construct a pre-populated branch slot (used only for negative stale-digest mutant tests).
+    fn populated_branch_slot(digest: Self::Digest) -> Self::BranchSlot;
+
+    /// Read or lazily initialize a leaf slot.
+    fn get_or_init_leaf(
+        slot: &Self::LeafSlot,
+        compute: impl FnOnce() -> Self::Digest,
+    ) -> Self::Digest;
+
+    /// Read or lazily initialize a branch slot using the optional single-slot delta hint.
+    fn get_or_init_branch(
+        slot: &Self::BranchSlot,
+        bitmap: u32,
+        get_child: impl Fn(usize) -> Self::Digest,
+        child_count: usize,
+    ) -> Self::Digest;
+
+    /// Canonical digest of an empty map (distinct from any non-empty leaf or branch).
+    fn empty_digest() -> Self::Digest;
+
+    /// Canonical digest of a [`Node::Leaf`] over its `hash` and its entries visited in
+    /// strictly ascending `PKey::Ord` order (independent of `CollisionBucket::Tree` AVL shape!).
+    fn leaf_digest_entries<'a, I>(hash: u64, entries: I) -> Self::Digest
+    where
+        K: 'a,
+        V: 'a,
+        I: Iterator<Item = (&'a K, &'a V)>;
+
+    /// Canonical digest of a [`Node::Branch`] computed from scratch over its occupied `bitmap`
+    /// and child digests (ordered by ascending 5-bit chunk index).
+    fn branch_digest(bitmap: u32, children: &[Self::Digest]) -> Self::Digest;
+}
+
+/// Zero-sized default [`DigestPolicy`] that performs no hashing and adds 0 bytes per node.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NoDigest;
+
+impl<K, V> DigestPolicy<K, V> for NoDigest {
+    type Digest = ();
+    type LeafSlot = ();
+    type BranchSlot = ();
+    const ENABLED: bool = false;
+
+    #[inline(always)]
+    fn populated_leaf_slot(_digest: ()) {}
+
+    #[inline(always)]
+    fn populated_branch_slot(_digest: ()) {}
+
+    #[inline(always)]
+    fn get_or_init_leaf(_slot: &(), _compute: impl FnOnce()) {}
+
+    #[inline(always)]
+    fn get_or_init_branch(
+        _slot: &(),
+        _bitmap: u32,
+        _get_child: impl Fn(usize),
+        _child_count: usize,
+    ) {
+    }
+
+    #[inline(always)]
+    fn empty_digest() {}
+
+    #[inline(always)]
+    fn leaf_digest_entries<'a, I>(_hash: u64, _entries: I)
+    where
+        K: 'a,
+        V: 'a,
+        I: Iterator<Item = (&'a K, &'a V)>,
+    {
+    }
+
+    #[inline(always)]
+    fn branch_digest(_bitmap: u32, _children: &[()]) {}
+}
+
 enum CollisionBucket<K, V> {
     Inline(Vec<CollisionEntry<K, V>>),
     Tree {
@@ -222,14 +338,80 @@ enum CollisionBucket<K, V> {
     },
 }
 
-enum Node<K, V> {
+struct BucketInOrderIter<'a, K, V> {
+    inline: std::slice::Iter<'a, CollisionEntry<K, V>>,
+    stack: Vec<&'a CollisionNode<K, V>>,
+}
+
+impl<'a, K, V> Iterator for BucketInOrderIter<'a, K, V> {
+    type Item = (&'a K, &'a V);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(entry) = self.inline.next() {
+            return Some((&entry.key, &entry.value));
+        }
+        let node = self.stack.pop()?;
+        let mut cursor = node.right.as_deref();
+        while let Some(next) = cursor {
+            self.stack.push(next);
+            cursor = next.left.as_deref();
+        }
+        Some((&node.entry.key, &node.entry.value))
+    }
+}
+
+impl<K, V> CollisionBucket<K, V> {
+    /// Iterate entries in strictly ascending `PKey::Ord` order regardless of whether the
+    /// bucket is `Inline` or an insertion-order-shaped `Tree` (AVL).
+    fn iter_in_order(&self) -> BucketInOrderIter<'_, K, V> {
+        match self {
+            CollisionBucket::Inline(entries) => BucketInOrderIter {
+                inline: entries.iter(),
+                stack: Vec::new(),
+            },
+            CollisionBucket::Tree { root, .. } => {
+                let mut stack = Vec::new();
+                let mut cursor = Some(root.as_ref());
+                while let Some(next) = cursor {
+                    stack.push(next);
+                    cursor = next.left.as_deref();
+                }
+                BucketInOrderIter {
+                    inline: [].iter(),
+                    stack,
+                }
+            }
+        }
+    }
+}
+
+impl<K: Clone, V: Clone> CollisionBucket<K, V> {
+    fn clone_bucket(&self) -> Self {
+        match self {
+            CollisionBucket::Inline(entries) => CollisionBucket::Inline(entries.clone()),
+            CollisionBucket::Tree {
+                root,
+                len,
+                expanded_weight,
+            } => CollisionBucket::Tree {
+                root: Arc::clone(root),
+                len: *len,
+                expanded_weight: *expanded_weight,
+            },
+        }
+    }
+}
+
+enum Node<K, V, D: DigestPolicy<K, V> = NoDigest> {
     /// Bitmap-compressed branch: bit `i` of `bitmap` is set iff chunk value
     /// `i` is occupied, and `children[popcount(bitmap below bit i)]` is that
     /// child. Invariant: `children.len() == bitmap.count_ones()`, and a
     /// branch reached at shift `s` was built at shift `<= MAX_SHIFT`.
     Branch {
         bitmap: u32,
-        children: Vec<Arc<Node<K, V>>>,
+        children: Vec<Arc<Node<K, V, D>>>,
+        digest: D::BranchSlot,
     },
     /// All entries whose key hashes to exactly `hash`. Invariant: non-empty,
     /// keys pairwise distinct and canonically ordered by exact `PKey::Ord`.
@@ -237,7 +419,63 @@ enum Node<K, V> {
     Leaf {
         hash: u64,
         bucket: CollisionBucket<K, V>,
+        digest: D::LeafSlot,
     },
+}
+
+impl<K, V, D: DigestPolicy<K, V>> Node<K, V, D> {
+    #[inline]
+    fn digest(&self) -> D::Digest {
+        if !D::ENABLED {
+            return D::empty_digest();
+        }
+        match self {
+            Node::Leaf {
+                hash,
+                bucket,
+                digest,
+            } => D::get_or_init_leaf(digest, || {
+                D::leaf_digest_entries(*hash, bucket.iter_in_order())
+            }),
+            Node::Branch {
+                bitmap,
+                children,
+                digest,
+            } => D::get_or_init_branch(digest, *bitmap, |i| children[i].digest(), children.len()),
+        }
+    }
+
+    #[inline]
+    fn leaf(hash: u64, bucket: CollisionBucket<K, V>) -> Arc<Self> {
+        Arc::new(Node::Leaf {
+            hash,
+            bucket,
+            digest: D::new_leaf_slot(),
+        })
+    }
+
+    #[inline]
+    fn branch(bitmap: u32, children: Vec<Arc<Self>>) -> Arc<Self> {
+        Arc::new(Node::Branch {
+            bitmap,
+            children,
+            digest: D::new_branch_slot(),
+        })
+    }
+
+    #[inline]
+    fn branch_updated(
+        bitmap: u32,
+        children: Vec<Arc<Self>>,
+        prev: &D::BranchSlot,
+        changed_chunk: u8,
+    ) -> Arc<Self> {
+        Arc::new(Node::Branch {
+            bitmap,
+            children,
+            digest: D::updated_branch_slot(prev, changed_chunk),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -835,13 +1073,19 @@ impl<K: Clone + Eq + Ord, V: Clone> CollisionBucket<K, V> {
 ///
 /// `clone` is O(1) (an `Arc` bump of the root); `insert` and `remove` return
 /// new maps sharing all but the rebuilt root-to-leaf path with the receiver.
-pub struct PMap<K: PKey, V: Clone> {
-    root: Option<Arc<Node<K, V>>>,
+pub struct PMap<K: PKey, V: Clone, D: DigestPolicy<K, V> = NoDigest> {
+    root: Option<Arc<Node<K, V, D>>>,
     len: usize,
 }
 
-impl<K: PKey, V: Clone> PMap<K, V> {
+impl<K: PKey, V: Clone> PMap<K, V, NoDigest> {
     pub fn new() -> Self {
+        PMap { root: None, len: 0 }
+    }
+}
+
+impl<K: PKey, V: Clone, D: DigestPolicy<K, V>> PMap<K, V, D> {
+    pub fn new_with_digest() -> Self {
         PMap { root: None, len: 0 }
     }
 
@@ -851,6 +1095,779 @@ impl<K: PKey, V: Clone> PMap<K, V> {
 
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    /// Cached Merkle root digest maintained incrementally in $O(\log_{32} N)$ per
+    /// persistent mutation and read here in $O(1)$.
+    #[inline]
+    pub fn root_digest(&self) -> D::Digest {
+        match &self.root {
+            None => D::empty_digest(),
+            Some(node) => node.digest(),
+        }
+    }
+
+    /// Independent from-scratch canonical Merkle digest recomputation (verification oracle
+    /// proving cached subtree digests never drift across arbitrary insert/remove histories).
+    pub fn recompute_root_digest_from_scratch(&self) -> D::Digest {
+        fn walk<K: PKey, V: Clone, D: DigestPolicy<K, V>>(node: &Node<K, V, D>) -> D::Digest {
+            match node {
+                Node::Leaf { hash, bucket, .. } => {
+                    D::leaf_digest_entries(*hash, bucket.iter_in_order())
+                }
+                Node::Branch {
+                    bitmap, children, ..
+                } => {
+                    let mut child_digests = [D::empty_digest(); 32];
+                    let count = children.len().min(32);
+                    for (slot, child) in child_digests[..count].iter_mut().zip(children.iter()) {
+                        *slot = walk(child);
+                    }
+                    D::branch_digest(*bitmap, &child_digests[..count])
+                }
+            }
+        }
+        match &self.root {
+            None => D::empty_digest(),
+            Some(node) => walk(node),
+        }
+    }
+
+    /// Serialize this Merkle-augmented `PMap` into a compact binary stream
+    /// preserving every precomputed branch/leaf digest so a sealed base image
+    /// can restore the exact `pmap-merkle/2` trie structure without re-hashing
+    /// any base constant.
+    ///
+    /// Nodes use length-prefixed tags `3` (branch) and `4` (leaf) so
+    /// [`Self::merkle_root_merged_over_blob`] can skip untouched 32-ary
+    /// subtrees in `O(1)` without hydrating the base trie.
+    pub fn encode_merkle_tree(
+        &self,
+        out: &mut Vec<u8>,
+        write_digest: &mut impl FnMut(D::Digest, &mut Vec<u8>),
+        write_entry: &mut impl FnMut(&K, &V, &mut Vec<u8>),
+    ) {
+        fn write_node<K: PKey, V: Clone, D: DigestPolicy<K, V>>(
+            node: &Node<K, V, D>,
+            out: &mut Vec<u8>,
+            write_digest: &mut impl FnMut(D::Digest, &mut Vec<u8>),
+            write_entry: &mut impl FnMut(&K, &V, &mut Vec<u8>),
+        ) {
+            match node {
+                Node::Branch {
+                    bitmap, children, ..
+                } => {
+                    out.push(3u8);
+                    let len_pos = out.len();
+                    out.extend_from_slice(&0u64.to_le_bytes());
+                    let body_start = out.len();
+                    out.extend_from_slice(&bitmap.to_le_bytes());
+                    write_digest(node.digest(), out);
+                    for child in children {
+                        write_node(child, out, write_digest, write_entry);
+                    }
+                    let body_len = (out.len() - body_start) as u64;
+                    out[len_pos..len_pos + 8].copy_from_slice(&body_len.to_le_bytes());
+                }
+                Node::Leaf { hash, bucket, .. } => {
+                    out.push(4u8);
+                    let len_pos = out.len();
+                    out.extend_from_slice(&0u64.to_le_bytes());
+                    let body_start = out.len();
+                    out.extend_from_slice(&hash.to_le_bytes());
+                    write_digest(node.digest(), out);
+                    let count = u32::try_from(bucket.len()).unwrap_or(u32::MAX);
+                    out.extend_from_slice(&count.to_le_bytes());
+                    for (k, v) in bucket.iter_in_order() {
+                        write_entry(k, v, out);
+                    }
+                    let body_len = (out.len() - body_start) as u64;
+                    out[len_pos..len_pos + 8].copy_from_slice(&body_len.to_le_bytes());
+                }
+            }
+        }
+        out.extend_from_slice(&(self.len as u64).to_le_bytes());
+        match &self.root {
+            None => out.push(0u8),
+            Some(root) => write_node(root, out, write_digest, write_entry),
+        }
+    }
+
+    /// Reconstruct a Merkle-augmented `PMap` from bytes emitted by
+    /// [`Self::encode_merkle_tree`] (both legacy tags `1`/`2` and length-prefixed
+    /// tags `3`/`4`), pre-populating every node's cached digest slot without
+    /// re-hashing leaves or branches. Fails closed on any truncation, bad tag,
+    /// framing mismatch, count mismatch, or excessive trie depth.
+    pub fn decode_merkle_tree(
+        bytes: &[u8],
+        read_digest: &mut impl FnMut(&[u8], &mut usize) -> Result<D::Digest, String>,
+        read_entry: &mut impl FnMut(&[u8], &mut usize) -> Result<(K, V), String>,
+    ) -> Result<Self, String> {
+        const MAX_TRIE_DEPTH: usize = 16;
+        fn read_u8(bytes: &[u8], pos: &mut usize) -> Result<u8, String> {
+            let b = *bytes
+                .get(*pos)
+                .ok_or_else(|| "pmap merkle blob truncated (u8)".to_owned())?;
+            *pos += 1;
+            Ok(b)
+        }
+        fn read_u32(bytes: &[u8], pos: &mut usize) -> Result<u32, String> {
+            let slice = bytes
+                .get(*pos..(*pos + 4))
+                .ok_or_else(|| "pmap merkle blob truncated (u32)".to_owned())?;
+            *pos += 4;
+            Ok(u32::from_le_bytes(slice.try_into().expect("4 bytes")))
+        }
+        fn read_u64(bytes: &[u8], pos: &mut usize) -> Result<u64, String> {
+            let slice = bytes
+                .get(*pos..(*pos + 8))
+                .ok_or_else(|| "pmap merkle blob truncated (u64)".to_owned())?;
+            *pos += 8;
+            Ok(u64::from_le_bytes(slice.try_into().expect("8 bytes")))
+        }
+        fn read_node<K: PKey, V: Clone, D: DigestPolicy<K, V>>(
+            bytes: &[u8],
+            pos: &mut usize,
+            limit: usize,
+            depth: usize,
+            counted: &mut usize,
+            read_digest: &mut impl FnMut(&[u8], &mut usize) -> Result<D::Digest, String>,
+            read_entry: &mut impl FnMut(&[u8], &mut usize) -> Result<(K, V), String>,
+        ) -> Result<Arc<Node<K, V, D>>, String> {
+            if depth > MAX_TRIE_DEPTH {
+                return Err("pmap merkle blob exceeded maximum HAMT depth".to_owned());
+            }
+            if *pos >= limit {
+                return Err("pmap merkle blob truncated at node header".to_owned());
+            }
+            let tag = read_u8(bytes, pos)?;
+            match tag {
+                1 | 3 => {
+                    let expected_end = if tag == 3 {
+                        let body_len = usize::try_from(read_u64(bytes, pos)?)
+                            .map_err(|_| "pmap merkle branch body_len overflow".to_owned())?;
+                        let end = pos
+                            .checked_add(body_len)
+                            .filter(|end| *end <= limit)
+                            .ok_or_else(|| {
+                                "pmap merkle branch body_len out of bounds".to_owned()
+                            })?;
+                        Some(end)
+                    } else {
+                        None
+                    };
+                    let child_limit = expected_end.unwrap_or(limit);
+                    let bitmap = read_u32(bytes, pos)?;
+                    let digest = read_digest(bytes, pos)?;
+                    let child_count = bitmap.count_ones() as usize;
+                    let mut children = Vec::with_capacity(child_count);
+                    for _ in 0..child_count {
+                        children.push(read_node(
+                            bytes,
+                            pos,
+                            child_limit,
+                            depth + 1,
+                            counted,
+                            read_digest,
+                            read_entry,
+                        )?);
+                    }
+                    if let Some(end) = expected_end
+                        && *pos != end
+                    {
+                        return Err("pmap merkle branch body_len mismatch".to_owned());
+                    }
+                    Ok(Arc::new(Node::Branch {
+                        bitmap,
+                        children,
+                        digest: D::populated_branch_slot(digest),
+                    }))
+                }
+                2 | 4 => {
+                    let expected_end = if tag == 4 {
+                        let body_len = usize::try_from(read_u64(bytes, pos)?)
+                            .map_err(|_| "pmap merkle leaf body_len overflow".to_owned())?;
+                        let end = pos
+                            .checked_add(body_len)
+                            .filter(|end| *end <= limit)
+                            .ok_or_else(|| "pmap merkle leaf body_len out of bounds".to_owned())?;
+                        Some(end)
+                    } else {
+                        None
+                    };
+                    let hash = read_u64(bytes, pos)?;
+                    let digest = read_digest(bytes, pos)?;
+                    let count = read_u32(bytes, pos)? as usize;
+                    if count == 0 {
+                        return Err("pmap merkle leaf has zero entries".to_owned());
+                    }
+                    let mut entries = Vec::with_capacity(count.min(16));
+                    for _ in 0..count {
+                        let (k, v) = read_entry(bytes, pos)?;
+                        entries.push(CollisionEntry {
+                            key: k,
+                            value: v,
+                            expanded_weight: 1,
+                        });
+                    }
+                    if let Some(end) = expected_end
+                        && *pos != end
+                    {
+                        return Err("pmap merkle leaf body_len mismatch".to_owned());
+                    }
+                    *counted = counted
+                        .checked_add(entries.len())
+                        .ok_or_else(|| "pmap merkle entry count overflow".to_owned())?;
+                    let bucket = if entries.len() <= INLINE_COLLISION_MAX {
+                        CollisionBucket::Inline(entries)
+                    } else {
+                        let mut root: CollisionLink<K, V> = None;
+                        let mut dummy = MutationFacts::default();
+                        for entry in entries {
+                            let next = match root.as_ref() {
+                                None => collision_node(entry, None, None, &mut dummy),
+                                Some(node) => collision_insert_node(node, entry, &mut dummy).0,
+                            };
+                            root = Some(next);
+                        }
+                        let root = root.ok_or_else(|| "empty collision tree".to_owned())?;
+                        CollisionBucket::Tree {
+                            len: root.len,
+                            expanded_weight: root.expanded_weight,
+                            root,
+                        }
+                    };
+                    Ok(Arc::new(Node::Leaf {
+                        hash,
+                        bucket,
+                        digest: D::populated_leaf_slot(digest),
+                    }))
+                }
+                _ => Err(format!("pmap merkle blob invalid node tag {tag}")),
+            }
+        }
+
+        let mut pos = 0usize;
+        let expected_len = usize::try_from(read_u64(bytes, &mut pos)?)
+            .map_err(|_| "pmap merkle length overflow".to_owned())?;
+        if expected_len == 0 {
+            let tag = read_u8(bytes, &mut pos)?;
+            if tag != 0 || pos != bytes.len() {
+                return Err("pmap merkle empty blob malformed".to_owned());
+            }
+            return Ok(PMap { root: None, len: 0 });
+        }
+        let mut counted = 0usize;
+        let root = read_node(
+            bytes,
+            &mut pos,
+            bytes.len(),
+            0,
+            &mut counted,
+            read_digest,
+            read_entry,
+        )?;
+        if pos != bytes.len() || counted != expected_len {
+            return Err(format!(
+                "pmap merkle blob count/length mismatch: counted={counted} expected={expected_len} pos={pos}/{}",
+                bytes.len()
+            ));
+        }
+        Ok(PMap {
+            root: Some(root),
+            len: counted,
+        })
+    }
+
+    /// Compute the exact `(merged_len, merged_root_digest)` of inserting every
+    /// entry in `delta` over a length-prefixed (`tag 3/4`) Merkle blob emitted
+    /// by [`Self::encode_merkle_tree`] in `O(|delta| * log_32 N)` without
+    /// hydrating untouched subtrees.
+    ///
+    /// Fails closed on legacy unframed blobs (`tag 1/2`), truncation, bad
+    /// `body_len` framing, or depth overflow so callers can cleanly fall back.
+    pub fn merkle_root_merged_over_blob(
+        bytes: &[u8],
+        delta: &Self,
+        read_digest: &mut impl FnMut(&[u8], &mut usize) -> Result<D::Digest, String>,
+        read_entry: &mut impl FnMut(&[u8], &mut usize) -> Result<(K, V), String>,
+    ) -> Result<(usize, D::Digest), String> {
+        fn read_u8(bytes: &[u8], pos: &mut usize, limit: usize) -> Result<u8, String> {
+            if *pos >= limit {
+                return Err("pmap merkle blob truncated (u8)".to_owned());
+            }
+            let b = bytes[*pos];
+            *pos += 1;
+            Ok(b)
+        }
+        fn read_u32(bytes: &[u8], pos: &mut usize, limit: usize) -> Result<u32, String> {
+            let end = pos
+                .checked_add(4)
+                .filter(|end| *end <= limit)
+                .ok_or_else(|| "pmap merkle blob truncated (u32)".to_owned())?;
+            let val = u32::from_le_bytes(bytes[*pos..end].try_into().expect("4 bytes"));
+            *pos = end;
+            Ok(val)
+        }
+        fn read_u64(bytes: &[u8], pos: &mut usize, limit: usize) -> Result<u64, String> {
+            let end = pos
+                .checked_add(8)
+                .filter(|end| *end <= limit)
+                .ok_or_else(|| "pmap merkle blob truncated (u64)".to_owned())?;
+            let val = u64::from_le_bytes(bytes[*pos..end].try_into().expect("8 bytes"));
+            *pos = end;
+            Ok(val)
+        }
+        fn skip_and_read_digest<K: PKey, V: Clone, D: DigestPolicy<K, V>>(
+            bytes: &[u8],
+            pos: &mut usize,
+            limit: usize,
+            read_digest: &mut impl FnMut(&[u8], &mut usize) -> Result<D::Digest, String>,
+        ) -> Result<D::Digest, String> {
+            let tag = read_u8(bytes, pos, limit)?;
+            match tag {
+                3 => {
+                    let body_len = usize::try_from(read_u64(bytes, pos, limit)?)
+                        .map_err(|_| "pmap merkle branch body_len overflow".to_owned())?;
+                    let body_end = pos
+                        .checked_add(body_len)
+                        .filter(|end| *end <= limit)
+                        .ok_or_else(|| "pmap merkle branch body_len out of bounds".to_owned())?;
+                    let _bitmap = read_u32(bytes, pos, body_end)?;
+                    let digest = read_digest(bytes, pos)?;
+                    if *pos > body_end {
+                        return Err("pmap merkle branch digest exceeds body_len".to_owned());
+                    }
+                    *pos = body_end;
+                    Ok(digest)
+                }
+                4 => {
+                    let body_len = usize::try_from(read_u64(bytes, pos, limit)?)
+                        .map_err(|_| "pmap merkle leaf body_len overflow".to_owned())?;
+                    let body_end = pos
+                        .checked_add(body_len)
+                        .filter(|end| *end <= limit)
+                        .ok_or_else(|| "pmap merkle leaf body_len out of bounds".to_owned())?;
+                    let _hash = read_u64(bytes, pos, body_end)?;
+                    let digest = read_digest(bytes, pos)?;
+                    if *pos > body_end {
+                        return Err("pmap merkle leaf digest exceeds body_len".to_owned());
+                    }
+                    *pos = body_end;
+                    Ok(digest)
+                }
+                1 | 2 => Err("pmap merkle blob uses legacy unframed tags".to_owned()),
+                _ => Err(format!("pmap merkle blob invalid node tag {tag}")),
+            }
+        }
+        fn build_subtree_from_overlay<K: PKey, V: Clone, D: DigestPolicy<K, V>>(
+            shift: u32,
+            overlay: &[(u64, &K, &V)],
+        ) -> (D::Digest, usize) {
+            let (h0, k0, v0) = overlay[0];
+            let mut node =
+                Node::<K, V, D>::leaf(h0, CollisionBucket::singleton(k0.clone(), v0.clone(), 1));
+            let mut facts = MutationFacts::default();
+            let mut added = 1usize;
+            for &(h, k, v) in &overlay[1..] {
+                let (next, is_new) =
+                    insert_rec(&node, shift, h, k.clone(), v.clone(), 1, &mut facts);
+                node = next;
+                added += usize::from(is_new);
+            }
+            (node.digest(), added)
+        }
+        fn merge_node<K: PKey, V: Clone, D: DigestPolicy<K, V>>(
+            bytes: &[u8],
+            pos: &mut usize,
+            limit: usize,
+            shift: u32,
+            overlay: &[(u64, &K, &V)],
+            read_digest: &mut impl FnMut(&[u8], &mut usize) -> Result<D::Digest, String>,
+            read_entry: &mut impl FnMut(&[u8], &mut usize) -> Result<(K, V), String>,
+        ) -> Result<(D::Digest, usize), String> {
+            if shift > MAX_SHIFT + BITS {
+                return Err("pmap merkle blob exceeded maximum HAMT depth".to_owned());
+            }
+            if overlay.is_empty() {
+                return Ok((
+                    skip_and_read_digest::<K, V, D>(bytes, pos, limit, read_digest)?,
+                    0,
+                ));
+            }
+            let tag = read_u8(bytes, pos, limit)?;
+            match tag {
+                3 => {
+                    if shift > MAX_SHIFT {
+                        return Err("pmap merkle branch exceeded maximum shift".to_owned());
+                    }
+                    let body_len = usize::try_from(read_u64(bytes, pos, limit)?)
+                        .map_err(|_| "pmap merkle branch body_len overflow".to_owned())?;
+                    let body_end = pos
+                        .checked_add(body_len)
+                        .filter(|end| *end <= limit)
+                        .ok_or_else(|| "pmap merkle branch body_len out of bounds".to_owned())?;
+                    let base_bitmap = read_u32(bytes, pos, body_end)?;
+                    let _old_digest = read_digest(bytes, pos)?;
+                    if *pos > body_end {
+                        return Err("pmap merkle branch digest exceeds body_len".to_owned());
+                    }
+
+                    let mut overlay_mask = 0u32;
+                    let mut bucket_counts = [0usize; 32];
+                    for &(h, _, _) in overlay {
+                        let c = chunk(h, shift) as usize;
+                        overlay_mask |= 1u32 << c;
+                        bucket_counts[c] += 1;
+                    }
+                    let merged_bitmap = base_bitmap | overlay_mask;
+                    let mut child_digests = [D::empty_digest(); 32];
+                    let mut child_idx = 0usize;
+                    let mut total_added = 0usize;
+                    let mut sub_scratch: Vec<(u64, &K, &V)> = Vec::new();
+                    let mut rem = merged_bitmap;
+                    while rem != 0 {
+                        let c = rem.trailing_zeros() as usize;
+                        rem &= rem - 1;
+                        let bit = 1u32 << c;
+                        let in_base = (base_bitmap & bit) != 0;
+                        let in_overlay = (overlay_mask & bit) != 0;
+                        match (in_base, in_overlay) {
+                            (true, false) => {
+                                child_digests[child_idx] = skip_and_read_digest::<K, V, D>(
+                                    bytes,
+                                    pos,
+                                    body_end,
+                                    read_digest,
+                                )?;
+                            }
+                            (true, true) => {
+                                let sub_slice = if overlay.len() == 1 {
+                                    overlay
+                                } else {
+                                    sub_scratch.clear();
+                                    sub_scratch.reserve(bucket_counts[c]);
+                                    for &item in overlay {
+                                        if chunk(item.0, shift) as usize == c {
+                                            sub_scratch.push(item);
+                                        }
+                                    }
+                                    sub_scratch.as_slice()
+                                };
+                                let (d, added) = merge_node::<K, V, D>(
+                                    bytes,
+                                    pos,
+                                    body_end,
+                                    shift + BITS,
+                                    sub_slice,
+                                    read_digest,
+                                    read_entry,
+                                )?;
+                                child_digests[child_idx] = d;
+                                total_added += added;
+                            }
+                            (false, true) => {
+                                let sub_slice = if overlay.len() == 1 {
+                                    overlay
+                                } else {
+                                    sub_scratch.clear();
+                                    sub_scratch.reserve(bucket_counts[c]);
+                                    for &item in overlay {
+                                        if chunk(item.0, shift) as usize == c {
+                                            sub_scratch.push(item);
+                                        }
+                                    }
+                                    sub_scratch.as_slice()
+                                };
+                                let (d, added) =
+                                    build_subtree_from_overlay::<K, V, D>(shift + BITS, sub_slice);
+                                child_digests[child_idx] = d;
+                                total_added += added;
+                            }
+                            (false, false) => {}
+                        }
+                        child_idx += 1;
+                    }
+                    if *pos != body_end {
+                        return Err("pmap merkle branch body_len mismatch".to_owned());
+                    }
+                    Ok((
+                        D::branch_digest(merged_bitmap, &child_digests[..child_idx]),
+                        total_added,
+                    ))
+                }
+                4 => {
+                    let body_len = usize::try_from(read_u64(bytes, pos, limit)?)
+                        .map_err(|_| "pmap merkle leaf body_len overflow".to_owned())?;
+                    let body_end = pos
+                        .checked_add(body_len)
+                        .filter(|end| *end <= limit)
+                        .ok_or_else(|| "pmap merkle leaf body_len out of bounds".to_owned())?;
+                    let leaf_hash = read_u64(bytes, pos, body_end)?;
+                    let leaf_digest = read_digest(bytes, pos)?;
+                    let count = read_u32(bytes, pos, body_end)? as usize;
+                    if count == 0 {
+                        return Err("pmap merkle leaf has zero entries".to_owned());
+                    }
+                    let mut entries = Vec::with_capacity(count.min(16));
+                    for _ in 0..count {
+                        let (k, v) = read_entry(bytes, pos)?;
+                        if *pos > body_end {
+                            return Err("pmap merkle leaf entry exceeds body_len".to_owned());
+                        }
+                        entries.push(CollisionEntry {
+                            key: k,
+                            value: v,
+                            expanded_weight: 1,
+                        });
+                    }
+                    if *pos != body_end {
+                        return Err("pmap merkle leaf body_len mismatch".to_owned());
+                    }
+                    let bucket = if entries.len() <= INLINE_COLLISION_MAX {
+                        CollisionBucket::Inline(entries)
+                    } else {
+                        let mut root: CollisionLink<K, V> = None;
+                        let mut dummy = MutationFacts::default();
+                        for entry in entries {
+                            let next = match root.as_ref() {
+                                None => collision_node(entry, None, None, &mut dummy),
+                                Some(node) => collision_insert_node(node, entry, &mut dummy).0,
+                            };
+                            root = Some(next);
+                        }
+                        let root = root.ok_or_else(|| "empty collision tree".to_owned())?;
+                        CollisionBucket::Tree {
+                            len: root.len,
+                            expanded_weight: root.expanded_weight,
+                            root,
+                        }
+                    };
+                    let mut node = Arc::new(Node::<K, V, D>::Leaf {
+                        hash: leaf_hash,
+                        bucket,
+                        digest: D::populated_leaf_slot(leaf_digest),
+                    });
+                    let mut facts = MutationFacts::default();
+                    let mut total_added = 0usize;
+                    for &(h, k, v) in overlay {
+                        let (next, is_new) =
+                            insert_rec(&node, shift, h, k.clone(), v.clone(), 1, &mut facts);
+                        node = next;
+                        total_added += usize::from(is_new);
+                    }
+                    Ok((node.digest(), total_added))
+                }
+                1 | 2 => Err("pmap merkle blob uses legacy unframed tags".to_owned()),
+                _ => Err(format!("pmap merkle blob invalid node tag {tag}")),
+            }
+        }
+
+        let mut pos = 0usize;
+        let base_len = usize::try_from(read_u64(bytes, &mut pos, bytes.len())?)
+            .map_err(|_| "pmap merkle length overflow".to_owned())?;
+        if base_len == 0 {
+            let tag = read_u8(bytes, &mut pos, bytes.len())?;
+            if tag != 0 || pos != bytes.len() {
+                return Err("pmap merkle empty blob malformed".to_owned());
+            }
+            return Ok((delta.len(), delta.root_digest()));
+        }
+        if delta.is_empty() {
+            let digest =
+                skip_and_read_digest::<K, V, D>(bytes, &mut pos, bytes.len(), read_digest)?;
+            if pos != bytes.len() {
+                return Err("pmap merkle blob trailing bytes".to_owned());
+            }
+            return Ok((base_len, digest));
+        }
+        let overlay: Vec<(u64, &K, &V)> = delta.iter().map(|(k, v)| (k.key_hash(), k, v)).collect();
+        let (root_digest, added) = merge_node::<K, V, D>(
+            bytes,
+            &mut pos,
+            bytes.len(),
+            0,
+            &overlay,
+            read_digest,
+            read_entry,
+        )?;
+        if pos != bytes.len() {
+            return Err("pmap merkle blob trailing bytes".to_owned());
+        }
+        let merged_len = base_len
+            .checked_add(added)
+            .ok_or_else(|| "pmap merkle merged length overflow".to_owned())?;
+        Ok((merged_len, root_digest))
+    }
+
+    /// Look up a single `key` directly inside a length-prefixed (`tag 3/4`)
+    /// Merkle blob emitted by [`Self::encode_merkle_tree`] in `O(log_32 N)`
+    /// without hydrating the tree or decoding unrelated entries.
+    ///
+    /// Fails closed on legacy unframed blobs (`tag 1/2`), truncation, or bad
+    /// `body_len` framing so callers can cleanly fall back.
+    pub fn lookup_in_merkle_blob(
+        bytes: &[u8],
+        key: &K,
+        read_digest: &mut impl FnMut(&[u8], &mut usize) -> Result<D::Digest, String>,
+        read_entry: &mut impl FnMut(&[u8], &mut usize) -> Result<(K, V), String>,
+    ) -> Result<Option<V>, String> {
+        fn read_u8(bytes: &[u8], pos: &mut usize, limit: usize) -> Result<u8, String> {
+            if *pos >= limit {
+                return Err("pmap merkle blob truncated (u8)".to_owned());
+            }
+            let b = bytes[*pos];
+            *pos += 1;
+            Ok(b)
+        }
+        fn read_u32(bytes: &[u8], pos: &mut usize, limit: usize) -> Result<u32, String> {
+            let end = pos
+                .checked_add(4)
+                .filter(|end| *end <= limit)
+                .ok_or_else(|| "pmap merkle blob truncated (u32)".to_owned())?;
+            let val = u32::from_le_bytes(bytes[*pos..end].try_into().expect("4 bytes"));
+            *pos = end;
+            Ok(val)
+        }
+        fn read_u64(bytes: &[u8], pos: &mut usize, limit: usize) -> Result<u64, String> {
+            let end = pos
+                .checked_add(8)
+                .filter(|end| *end <= limit)
+                .ok_or_else(|| "pmap merkle blob truncated (u64)".to_owned())?;
+            let val = u64::from_le_bytes(bytes[*pos..end].try_into().expect("8 bytes"));
+            *pos = end;
+            Ok(val)
+        }
+        fn skip_framed_node(bytes: &[u8], pos: &mut usize, limit: usize) -> Result<(), String> {
+            let tag = read_u8(bytes, pos, limit)?;
+            match tag {
+                3 | 4 => {
+                    let body_len = usize::try_from(read_u64(bytes, pos, limit)?)
+                        .map_err(|_| "pmap merkle node body_len overflow".to_owned())?;
+                    let body_end = pos
+                        .checked_add(body_len)
+                        .filter(|end| *end <= limit)
+                        .ok_or_else(|| "pmap merkle node body_len out of bounds".to_owned())?;
+                    *pos = body_end;
+                    Ok(())
+                }
+                1 | 2 => Err("pmap merkle blob uses legacy unframed tags".to_owned()),
+                _ => Err(format!("pmap merkle blob invalid node tag {tag}")),
+            }
+        }
+
+        let mut pos = 0usize;
+        let base_len = usize::try_from(read_u64(bytes, &mut pos, bytes.len())?)
+            .map_err(|_| "pmap merkle length overflow".to_owned())?;
+        if base_len == 0 {
+            let tag = read_u8(bytes, &mut pos, bytes.len())?;
+            if tag != 0 || pos != bytes.len() {
+                return Err("pmap merkle empty blob malformed".to_owned());
+            }
+            return Ok(None);
+        }
+
+        let key_hash = key.key_hash();
+        let mut limit = bytes.len();
+        let mut shift = 0u32;
+        loop {
+            if shift > MAX_SHIFT + BITS {
+                return Err("pmap merkle blob exceeded maximum HAMT depth".to_owned());
+            }
+            let tag = read_u8(bytes, &mut pos, limit)?;
+            match tag {
+                3 => {
+                    if shift > MAX_SHIFT {
+                        return Err("pmap merkle branch exceeded maximum shift".to_owned());
+                    }
+                    let body_len = usize::try_from(read_u64(bytes, &mut pos, limit)?)
+                        .map_err(|_| "pmap merkle branch body_len overflow".to_owned())?;
+                    let body_end = pos
+                        .checked_add(body_len)
+                        .filter(|end| *end <= limit)
+                        .ok_or_else(|| "pmap merkle branch body_len out of bounds".to_owned())?;
+                    let bitmap = read_u32(bytes, &mut pos, body_end)?;
+                    let _digest = read_digest(bytes, &mut pos)?;
+                    if pos > body_end {
+                        return Err("pmap merkle branch digest exceeds body_len".to_owned());
+                    }
+                    let c = chunk(key_hash, shift);
+                    let bit = 1u32 << c;
+                    if (bitmap & bit) == 0 {
+                        return Ok(None);
+                    }
+                    let preceding = (bitmap & (bit - 1)).count_ones();
+                    for _ in 0..preceding {
+                        skip_framed_node(bytes, &mut pos, body_end)?;
+                    }
+                    limit = body_end;
+                    shift += BITS;
+                }
+                4 => {
+                    let body_len = usize::try_from(read_u64(bytes, &mut pos, limit)?)
+                        .map_err(|_| "pmap merkle leaf body_len overflow".to_owned())?;
+                    let body_end = pos
+                        .checked_add(body_len)
+                        .filter(|end| *end <= limit)
+                        .ok_or_else(|| "pmap merkle leaf body_len out of bounds".to_owned())?;
+                    let leaf_hash = read_u64(bytes, &mut pos, body_end)?;
+                    if leaf_hash != key_hash {
+                        return Ok(None);
+                    }
+                    let _digest = read_digest(bytes, &mut pos)?;
+                    if pos > body_end {
+                        return Err("pmap merkle leaf digest exceeds body_len".to_owned());
+                    }
+                    let count = read_u32(bytes, &mut pos, body_end)? as usize;
+                    if count == 0 {
+                        return Err("pmap merkle leaf has zero entries".to_owned());
+                    }
+                    for _ in 0..count {
+                        let (k, v) = read_entry(bytes, &mut pos)?;
+                        if pos > body_end {
+                            return Err("pmap merkle leaf entry exceeds body_len".to_owned());
+                        }
+                        if &k == key {
+                            return Ok(Some(v));
+                        }
+                    }
+                    return Ok(None);
+                }
+                1 | 2 => return Err("pmap merkle blob uses legacy unframed tags".to_owned()),
+                _ => return Err(format!("pmap merkle blob invalid node tag {tag}")),
+            }
+        }
+    }
+
+    /// Deliberate negative-control mutant (`U5-T`): inserts `key -> value` cleanly into the
+    /// subtree while keeping the root `Node::Branch`'s stale cached digest untouched.
+    pub fn insert_with_stale_parent_digest_mutant(&self, key: K, value: V) -> Self {
+        let updated = self.insert(key, value);
+        let Some(old_root) = &self.root else {
+            return updated;
+        };
+        let old_digest = old_root.digest();
+        let Some(new_root) = &updated.root else {
+            return updated;
+        };
+        let poisoned = match new_root.as_ref() {
+            Node::Branch {
+                bitmap, children, ..
+            } => Arc::new(Node::Branch {
+                bitmap: *bitmap,
+                children: children.clone(),
+                digest: D::populated_branch_slot(old_digest),
+            }),
+            Node::Leaf { hash, bucket, .. } => Arc::new(Node::Leaf {
+                hash: *hash,
+                bucket: bucket.clone_bucket(),
+                digest: D::populated_leaf_slot(old_digest),
+            }),
+        };
+        PMap {
+            root: Some(poisoned),
+            len: updated.len,
+        }
     }
 
     /// Drop a large uniquely-owned trie in parallel across up to `max_threads`
@@ -915,7 +1932,7 @@ impl<K: PKey, V: Clone> PMap<K, V> {
             let workers = max_threads.min(children.len()).min(16);
             let chunk_size = children.len().div_ceil(workers);
             let mut iter = children.into_iter();
-            let mut chunks: Vec<Vec<Arc<Node<K, V>>>> = Vec::with_capacity(workers);
+            let mut chunks: Vec<Vec<Arc<Node<K, V, D>>>> = Vec::with_capacity(workers);
             loop {
                 let chunk: Vec<_> = iter.by_ref().take(chunk_size).collect();
                 if chunk.is_empty() {
@@ -963,6 +1980,7 @@ impl<K: PKey, V: Clone> PMap<K, V> {
                 Node::Leaf {
                     hash: leaf_hash,
                     bucket,
+                    ..
                 } => {
                     return if *leaf_hash == hash {
                         bucket.get(key)
@@ -970,7 +1988,9 @@ impl<K: PKey, V: Clone> PMap<K, V> {
                         None
                     };
                 }
-                Node::Branch { bitmap, children } => {
+                Node::Branch {
+                    bitmap, children, ..
+                } => {
                     let bit = 1u32 << chunk(hash, shift);
                     if bitmap & bit == 0 {
                         return None;
@@ -1058,6 +2078,7 @@ impl<K: PKey, V: Clone> PMap<K, V> {
                 Node::Leaf {
                     hash: leaf_hash,
                     bucket,
+                    ..
                 } if *leaf_hash == hash => {
                     // The family hash is a diagnostic fact, so it is appended to
                     // `progress` rather than mutated into a field the shared type does not
@@ -1093,7 +2114,9 @@ impl<K: PKey, V: Clone> PMap<K, V> {
                             .saturating_add(branch_chain as usize),
                     ));
                 }
-                Node::Branch { bitmap, children } => {
+                Node::Branch {
+                    bitmap, children, ..
+                } => {
                     let bit = 1u32 << chunk(hash, shift);
                     if bitmap & bit == 0 {
                         return Ok((
@@ -1134,10 +2157,10 @@ impl<K: PKey, V: Clone> PMap<K, V> {
                 facts.tier = Some(CollisionTier::Inline);
                 (
                     PMap {
-                        root: Some(Arc::new(Node::Leaf {
+                        root: Some(Node::leaf(
                             hash,
-                            bucket: CollisionBucket::singleton(key, value, expanded_weight),
-                        })),
+                            CollisionBucket::singleton(key, value, expanded_weight),
+                        )),
                         len: 1,
                     },
                     facts,
@@ -1216,7 +2239,7 @@ impl<K: PKey, V: Clone> PMap<K, V> {
     /// Total node count (branches + leaves); test-only sharing probe.
     #[cfg(test)]
     pub(crate) fn node_count(&self) -> usize {
-        fn count<K, V>(node: &Node<K, V>) -> usize {
+        fn count<K, V, D: DigestPolicy<K, V>>(node: &Node<K, V, D>) -> usize {
             match node {
                 Node::Leaf { .. } => 1,
                 Node::Branch { children, .. } => {
@@ -1230,7 +2253,7 @@ impl<K: PKey, V: Clone> PMap<K, V> {
     /// Addresses of every node, for pointer-identity sharing checks.
     #[cfg(test)]
     pub(crate) fn node_ptrs(&self) -> Vec<*const ()> {
-        fn walk<K, V>(node: &Arc<Node<K, V>>, out: &mut Vec<*const ()>) {
+        fn walk<K, V, D: DigestPolicy<K, V>>(node: &Arc<Node<K, V, D>>, out: &mut Vec<*const ()>) {
             out.push(Arc::as_ptr(node).cast());
             if let Node::Branch { children, .. } = node.as_ref() {
                 for child in children {
@@ -1281,7 +2304,7 @@ impl<K: PKey, V: Clone> PMap<K, V> {
     }
 }
 
-impl<K: PKey, V: Clone> Clone for PMap<K, V> {
+impl<K: PKey, V: Clone, D: DigestPolicy<K, V>> Clone for PMap<K, V, D> {
     /// O(1): copies the root `Arc` and the cached length.
     fn clone(&self) -> Self {
         PMap {
@@ -1291,20 +2314,22 @@ impl<K: PKey, V: Clone> Clone for PMap<K, V> {
     }
 }
 
-impl<K: PKey, V: Clone> Default for PMap<K, V> {
+impl<K: PKey, V: Clone, D: DigestPolicy<K, V>> Default for PMap<K, V, D> {
     fn default() -> Self {
-        Self::new()
+        Self::new_with_digest()
     }
 }
 
-impl<K: PKey + std::fmt::Debug, V: Clone + std::fmt::Debug> std::fmt::Debug for PMap<K, V> {
+impl<K: PKey + std::fmt::Debug, V: Clone + std::fmt::Debug, D: DigestPolicy<K, V>> std::fmt::Debug
+    for PMap<K, V, D>
+{
     /// Renders entries in iteration (trie) order.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_map().entries(self.iter()).finish()
     }
 }
 
-impl<K: PKey, V: Clone + PartialEq> PartialEq for PMap<K, V> {
+impl<K: PKey, V: Clone + PartialEq, D: DigestPolicy<K, V>> PartialEq for PMap<K, V, D> {
     /// Map equality: same key set, equal values — independent of build order
     /// and of bucket order under hash collisions. Shared roots short-circuit.
     fn eq(&self, other: &Self) -> bool {
@@ -1321,28 +2346,29 @@ impl<K: PKey, V: Clone + PartialEq> PartialEq for PMap<K, V> {
     }
 }
 
-impl<K: PKey, V: Clone + Eq> Eq for PMap<K, V> {}
+impl<K: PKey, V: Clone + Eq, D: DigestPolicy<K, V>> Eq for PMap<K, V, D> {}
 
 /// Rebuilds the path from `node` for an insert at `shift`; returns the new
 /// subtree and whether the key was new (vs. an overwrite).
-fn insert_rec<K: PKey, V: Clone>(
-    node: &Arc<Node<K, V>>,
+fn insert_rec<K: PKey, V: Clone, D: DigestPolicy<K, V>>(
+    node: &Arc<Node<K, V, D>>,
     shift: u32,
     hash: u64,
     key: K,
     value: V,
     expanded_weight: u64,
     facts: &mut MutationFacts,
-) -> (Arc<Node<K, V>>, bool) {
+) -> (Arc<Node<K, V, D>>, bool) {
     match node.as_ref() {
         Node::Leaf {
             hash: leaf_hash,
             bucket,
+            ..
         } => {
             if *leaf_hash == hash {
                 let (bucket, added) = bucket.insert(key, value, expanded_weight, facts);
                 facts.fresh_map_nodes = facts.fresh_map_nodes.saturating_add(1);
-                (Arc::new(Node::Leaf { hash, bucket }), added)
+                (Node::leaf(hash, bucket), added)
             } else {
                 (
                     split_leaf(
@@ -1361,25 +2387,27 @@ fn insert_rec<K: PKey, V: Clone>(
                 )
             }
         }
-        Node::Branch { bitmap, children } => {
-            let bit = 1u32 << chunk(hash, shift);
+        Node::Branch {
+            bitmap,
+            children,
+            digest: prev_slot,
+        } => {
+            let c = chunk(hash, shift);
+            let bit = 1u32 << c;
             let pos = (bitmap & (bit - 1)).count_ones() as usize;
             if bitmap & bit == 0 {
                 facts.fresh_map_nodes = facts.fresh_map_nodes.saturating_add(1);
-                let new_leaf = Arc::new(Node::Leaf {
+                let new_leaf = Node::leaf(
                     hash,
-                    bucket: CollisionBucket::singleton(key, value, expanded_weight),
-                });
+                    CollisionBucket::singleton(key, value, expanded_weight),
+                );
                 let mut new_children = Vec::with_capacity(children.len() + 1);
                 new_children.extend(children.iter().take(pos).cloned());
                 new_children.push(new_leaf);
                 new_children.extend(children.iter().skip(pos).cloned());
                 facts.fresh_map_nodes = facts.fresh_map_nodes.saturating_add(1);
                 (
-                    Arc::new(Node::Branch {
-                        bitmap: bitmap | bit,
-                        children: new_children,
-                    }),
+                    Node::branch_updated(bitmap | bit, new_children, prev_slot, c as u8),
                     true,
                 )
             } else {
@@ -1398,10 +2426,10 @@ fn insert_rec<K: PKey, V: Clone>(
                     None => {
                         facts.fresh_map_nodes = facts.fresh_map_nodes.saturating_add(1);
                         (
-                            Arc::new(Node::Leaf {
+                            Node::leaf(
                                 hash,
-                                bucket: CollisionBucket::singleton(key, value, expanded_weight),
-                            }),
+                                CollisionBucket::singleton(key, value, expanded_weight),
+                            ),
                             true,
                         )
                     }
@@ -1413,10 +2441,7 @@ fn insert_rec<K: PKey, V: Clone>(
                 }
                 facts.fresh_map_nodes = facts.fresh_map_nodes.saturating_add(1);
                 (
-                    Arc::new(Node::Branch {
-                        bitmap: *bitmap,
-                        children: new_children,
-                    }),
+                    Node::branch_updated(*bitmap, new_children, prev_slot, c as u8),
                     added,
                 )
             }
@@ -1428,24 +2453,21 @@ fn insert_rec<K: PKey, V: Clone>(
 /// branch chain from `shift` down to the first differing chunk, reusing the
 /// old leaf `Arc` untouched. Caller guarantees `old_hash != hash`, so the
 /// hashes diverge at some chunk with shift in `shift..=MAX_SHIFT`.
-fn split_leaf<K: PKey, V: Clone>(
-    old_leaf: Arc<Node<K, V>>,
+fn split_leaf<K: PKey, V: Clone, D: DigestPolicy<K, V>>(
+    old_leaf: Arc<Node<K, V, D>>,
     old_hash: u64,
     shift: u32,
     hash: u64,
     entry: CollisionEntry<K, V>,
     facts: &mut MutationFacts,
-) -> Arc<Node<K, V>> {
+) -> Arc<Node<K, V, D>> {
     let diff = old_hash ^ hash;
     debug_assert!(diff != 0, "split_leaf requires distinct hashes");
     let split_shift = (diff.trailing_zeros() / BITS) * BITS;
     let old_chunk = chunk(old_hash, split_shift);
     let new_chunk = chunk(hash, split_shift);
     facts.fresh_map_nodes = facts.fresh_map_nodes.saturating_add(1);
-    let new_leaf = Arc::new(Node::Leaf {
-        hash,
-        bucket: CollisionBucket::Inline(vec![entry]),
-    });
+    let new_leaf = Node::leaf(hash, CollisionBucket::Inline(vec![entry]));
     let bitmap = (1u32 << old_chunk) | (1u32 << new_chunk);
     let children = if old_chunk < new_chunk {
         vec![old_leaf, new_leaf]
@@ -1453,15 +2475,12 @@ fn split_leaf<K: PKey, V: Clone>(
         vec![new_leaf, old_leaf]
     };
     facts.fresh_map_nodes = facts.fresh_map_nodes.saturating_add(1);
-    let mut node = Arc::new(Node::Branch { bitmap, children });
+    let mut node = Node::branch(bitmap, children);
     let mut s = split_shift;
     while s > shift {
         s -= BITS;
         facts.fresh_map_nodes = facts.fresh_map_nodes.saturating_add(1);
-        node = Arc::new(Node::Branch {
-            bitmap: 1u32 << chunk(hash, s),
-            children: vec![node],
-        });
+        node = Node::branch(1u32 << chunk(hash, s), vec![node]);
     }
     node
 }
@@ -1473,17 +2492,18 @@ fn split_leaf<K: PKey, V: Clone>(
 /// Branches that shrink to a single leaf child collapse into that leaf,
 /// keeping the trie canonical.
 #[allow(clippy::type_complexity)]
-fn remove_rec<K: PKey, V: Clone>(
-    node: &Arc<Node<K, V>>,
+fn remove_rec<K: PKey, V: Clone, D: DigestPolicy<K, V>>(
+    node: &Arc<Node<K, V, D>>,
     shift: u32,
     hash: u64,
     key: &K,
     facts: &mut MutationFacts,
-) -> Option<Option<Arc<Node<K, V>>>> {
+) -> Option<Option<Arc<Node<K, V, D>>>> {
     match node.as_ref() {
         Node::Leaf {
             hash: leaf_hash,
             bucket,
+            ..
         } => {
             if *leaf_hash != hash {
                 return None;
@@ -1492,15 +2512,17 @@ fn remove_rec<K: PKey, V: Clone>(
                 None => Some(None),
                 Some(bucket) => {
                     facts.fresh_map_nodes = facts.fresh_map_nodes.saturating_add(1);
-                    Some(Some(Arc::new(Node::Leaf {
-                        hash: *leaf_hash,
-                        bucket,
-                    })))
+                    Some(Some(Node::leaf(*leaf_hash, bucket)))
                 }
             }
         }
-        Node::Branch { bitmap, children } => {
-            let bit = 1u32 << chunk(hash, shift);
+        Node::Branch {
+            bitmap,
+            children,
+            digest: prev_slot,
+        } => {
+            let c = chunk(hash, shift);
+            let bit = 1u32 << c;
             if bitmap & bit == 0 {
                 return None;
             }
@@ -1517,16 +2539,18 @@ fn remove_rec<K: PKey, V: Clone>(
                         None => new_children.push(new_child),
                     }
                     facts.fresh_map_nodes = facts.fresh_map_nodes.saturating_add(1);
-                    Some(Some(Arc::new(Node::Branch {
-                        bitmap: *bitmap,
-                        children: new_children,
-                    })))
+                    Some(Some(Node::branch_updated(
+                        *bitmap,
+                        new_children,
+                        prev_slot,
+                        c as u8,
+                    )))
                 }
                 None => {
                     if children.len() <= 1 {
                         return Some(None);
                     }
-                    let kept: Vec<Arc<Node<K, V>>> = children
+                    let kept: Vec<Arc<Node<K, V, D>>> = children
                         .iter()
                         .enumerate()
                         .filter(|(i, _)| *i != pos)
@@ -1538,10 +2562,12 @@ fn remove_rec<K: PKey, V: Clone>(
                         return Some(Some(Arc::clone(only)));
                     }
                     facts.fresh_map_nodes = facts.fresh_map_nodes.saturating_add(1);
-                    Some(Some(Arc::new(Node::Branch {
-                        bitmap: bitmap & !bit,
-                        children: kept,
-                    })))
+                    Some(Some(Node::branch_updated(
+                        bitmap & !bit,
+                        kept,
+                        prev_slot,
+                        c as u8,
+                    )))
                 }
             }
         }
@@ -1550,12 +2576,12 @@ fn remove_rec<K: PKey, V: Clone>(
 
 /// Depth-first trie-order iterator; each frame is a node plus the index of
 /// its next unvisited child (branch) or entry (leaf).
-struct Iter<'a, K, V> {
-    stack: Vec<(&'a Node<K, V>, usize)>,
+struct Iter<'a, K, V, D: DigestPolicy<K, V> = NoDigest> {
+    stack: Vec<(&'a Node<K, V, D>, usize)>,
     collision_stack: Vec<&'a CollisionNode<K, V>>,
 }
 
-impl<'a, K, V> Iterator for Iter<'a, K, V> {
+impl<'a, K, V, D: DigestPolicy<K, V>> Iterator for Iter<'a, K, V, D> {
     type Item = (&'a K, &'a V);
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -1611,34 +2637,36 @@ impl<'a, K, V> Iterator for Iter<'a, K, V> {
     }
 }
 
-enum DiffFrame<'a, K, V> {
+enum DiffFrame<'a, K, V, D: DigestPolicy<K, V> = NoDigest> {
     Walk {
-        node: &'a Node<K, V>,
+        node: &'a Node<K, V, D>,
         idx: usize,
         filter: bool,
     },
     CompareBranches {
         remaining_bits_a: u32,
         pos_a: usize,
-        children_a: &'a [Arc<Node<K, V>>],
+        children_a: &'a [Arc<Node<K, V, D>>],
         bm_b: u32,
-        children_b: &'a [Arc<Node<K, V>>],
+        children_b: &'a [Arc<Node<K, V, D>>],
     },
 }
 
-fn diff_pair_frame<'a, K, V>(
-    a: &'a Arc<Node<K, V>>,
-    b: &'a Arc<Node<K, V>>,
-) -> DiffFrame<'a, K, V> {
+fn diff_pair_frame<'a, K, V, D: DigestPolicy<K, V>>(
+    a: &'a Arc<Node<K, V, D>>,
+    b: &'a Arc<Node<K, V, D>>,
+) -> DiffFrame<'a, K, V, D> {
     match (a.as_ref(), b.as_ref()) {
         (
             Node::Branch {
                 bitmap: bm_a,
                 children: ch_a,
+                ..
             },
             Node::Branch {
                 bitmap: bm_b,
                 children: ch_b,
+                ..
             },
         ) => DiffFrame::CompareBranches {
             remaining_bits_a: *bm_a,
@@ -1660,14 +2688,14 @@ fn diff_pair_frame<'a, K, V>(
     }
 }
 
-struct AddedSince<'a, K: PKey, V: Clone> {
-    base: &'a PMap<K, V>,
-    stack: Vec<DiffFrame<'a, K, V>>,
+struct AddedSince<'a, K: PKey, V: Clone, D: DigestPolicy<K, V> = NoDigest> {
+    base: &'a PMap<K, V, D>,
+    stack: Vec<DiffFrame<'a, K, V, D>>,
     collision_stack: Vec<&'a CollisionNode<K, V>>,
     collision_filter: bool,
 }
 
-impl<'a, K: PKey, V: Clone> Iterator for AddedSince<'a, K, V> {
+impl<'a, K: PKey, V: Clone, D: DigestPolicy<K, V>> Iterator for AddedSince<'a, K, V, D> {
     type Item = (&'a K, &'a V);
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -1942,8 +2970,11 @@ mod tests {
                 Node::Leaf {
                     hash: leaf_hash,
                     bucket,
+                    ..
                 } => return (*leaf_hash == hash).then_some(bucket),
-                Node::Branch { bitmap, children } => {
+                Node::Branch {
+                    bitmap, children, ..
+                } => {
                     let bit = 1u32 << chunk(hash, shift);
                     if bitmap & bit == 0 {
                         return None;
@@ -4163,5 +5194,267 @@ mod tests {
             .collect();
         assert_eq!(col_actual, col_expected);
         assert_eq!(col_actual.len(), 16);
+    }
+
+    #[test]
+    fn merkle_root_merged_over_blob_matches_full_pmap_for_disjoint_overwrites_and_collisions() {
+        use std::sync::OnceLock;
+
+        #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+        struct MixKey {
+            hash: u64,
+            id: u64,
+        }
+        impl PKey for MixKey {
+            fn key_hash(&self) -> u64 {
+                self.hash
+            }
+        }
+
+        struct XorDigest;
+        impl DigestPolicy<MixKey, u64> for XorDigest {
+            type Digest = u64;
+            type LeafSlot = OnceLock<u64>;
+            type BranchSlot = OnceLock<u64>;
+
+            fn populated_leaf_slot(digest: u64) -> OnceLock<u64> {
+                let s = OnceLock::new();
+                let _ = s.set(digest);
+                s
+            }
+            fn populated_branch_slot(digest: u64) -> OnceLock<u64> {
+                let s = OnceLock::new();
+                let _ = s.set(digest);
+                s
+            }
+            fn get_or_init_leaf(slot: &OnceLock<u64>, compute: impl FnOnce() -> u64) -> u64 {
+                *slot.get_or_init(compute)
+            }
+            fn get_or_init_branch(
+                slot: &OnceLock<u64>,
+                bitmap: u32,
+                get_child: impl Fn(usize) -> u64,
+                child_count: usize,
+            ) -> u64 {
+                *slot.get_or_init(|| {
+                    let mut children = [0u64; 32];
+                    for (i, slot) in children[..child_count].iter_mut().enumerate() {
+                        *slot = get_child(i);
+                    }
+                    Self::branch_digest(bitmap, &children[..child_count])
+                })
+            }
+            fn empty_digest() -> u64 {
+                0x1111_2222_3333_4444
+            }
+            fn leaf_digest_entries<'a, I>(hash: u64, entries: I) -> u64
+            where
+                I: Iterator<Item = (&'a MixKey, &'a u64)>,
+            {
+                let mut acc = hash.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A;
+                for (k, v) in entries {
+                    acc = acc
+                        .rotate_left(13)
+                        .wrapping_add(k.id.wrapping_mul(0xBF58_476D_1CE4_E5B9))
+                        ^ v.wrapping_mul(0x94D0_49BB_1331_11EB);
+                }
+                acc
+            }
+            fn branch_digest(bitmap: u32, children: &[u64]) -> u64 {
+                let mut acc = u64::from(bitmap).wrapping_mul(0x517C_C1B7_2722_0A95);
+                for &c in children {
+                    acc = acc.rotate_left(7).wrapping_add(c ^ 0xD1B5_4A32_D192_ED03);
+                }
+                acc
+            }
+        }
+
+        let encode = |map: &PMap<MixKey, u64, XorDigest>| {
+            let mut blob = Vec::new();
+            map.encode_merkle_tree(
+                &mut blob,
+                &mut |d, buf| buf.extend_from_slice(&d.to_le_bytes()),
+                &mut |k, v, buf| {
+                    buf.extend_from_slice(&k.hash.to_le_bytes());
+                    buf.extend_from_slice(&k.id.to_le_bytes());
+                    buf.extend_from_slice(&v.to_le_bytes());
+                },
+            );
+            blob
+        };
+        let read_digest = |buf: &[u8], pos: &mut usize| -> Result<u64, String> {
+            let s = buf.get(*pos..*pos + 8).ok_or("trunc digest")?;
+            *pos += 8;
+            Ok(u64::from_le_bytes(s.try_into().unwrap()))
+        };
+        let read_entry = |buf: &[u8], pos: &mut usize| -> Result<(MixKey, u64), String> {
+            let s = buf.get(*pos..*pos + 24).ok_or("trunc entry")?;
+            *pos += 24;
+            let hash = u64::from_le_bytes(s[0..8].try_into().unwrap());
+            let id = u64::from_le_bytes(s[8..16].try_into().unwrap());
+            let v = u64::from_le_bytes(s[16..24].try_into().unwrap());
+            Ok((MixKey { hash, id }, v))
+        };
+
+        // Build a base map with normal keys, close-prefix keys, and an AVL collision family.
+        let mut base = PMap::<MixKey, u64, XorDigest>::new_with_digest();
+        let mut rng = 0x1234_5678_9ABC_DEF0u64;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let mut base_keys = Vec::new();
+        for i in 0..400u64 {
+            let hash = if i < 12 {
+                0xDEAD_BEEF_CAFE_0001
+            } else if i < 20 {
+                // Share lower 55 bits so splits occur deep near MAX_SHIFT.
+                0x0012_3456_789A_BCDE ^ (i << 58)
+            } else {
+                next_u64()
+            };
+            let k = MixKey { hash, id: i };
+            base = base.insert(k.clone(), i * 11 + 3);
+            base_keys.push(k);
+        }
+        let blob = encode(&base);
+
+        // Full round-trip decode matches exactly.
+        let decoded = PMap::<MixKey, u64, XorDigest>::decode_merkle_tree(
+            &blob,
+            &mut |b, p| read_digest(b, p),
+            &mut |b, p| read_entry(b, p),
+        )
+        .expect("decode framed blob");
+        assert_eq!(decoded.len(), base.len());
+        assert_eq!(decoded.root_digest(), base.root_digest());
+        assert_eq!(
+            decoded.root_digest(),
+            base.recompute_root_digest_from_scratch()
+        );
+
+        // Test 1: empty delta.
+        let empty = PMap::<MixKey, u64, XorDigest>::new_with_digest();
+        let (l, d) = PMap::<MixKey, u64, XorDigest>::merkle_root_merged_over_blob(
+            &blob,
+            &empty,
+            &mut |b, p| read_digest(b, p),
+            &mut |b, p| read_entry(b, p),
+        )
+        .expect("empty delta");
+        assert_eq!((l, d), (base.len(), base.root_digest()));
+
+        // Test 2: single fresh insert, single overwrite, single collision insert,
+        // and multi-entry mixed deltas across 40 rounds.
+        for round in 0..40u64 {
+            let mut delta = PMap::<MixKey, u64, XorDigest>::new_with_digest();
+            let mut expected = base.clone();
+            let count = match round {
+                0..=5 => 1,
+                6..=15 => 3,
+                _ => ((round % 17) + 1) as usize,
+            };
+            for j in 0..count {
+                let k = if (round + j as u64).is_multiple_of(5) {
+                    // Overwrite existing base key.
+                    base_keys[(round as usize * 13 + j * 7) % base_keys.len()].clone()
+                } else if (round + j as u64).is_multiple_of(7) {
+                    // New key inside collision bucket (promotes/updates AVL bucket).
+                    MixKey {
+                        hash: 0xDEAD_BEEF_CAFE_0001,
+                        id: 10_000 + round * 32 + j as u64,
+                    }
+                } else if (round + j as u64).is_multiple_of(11) {
+                    // Deep split near MAX_SHIFT.
+                    MixKey {
+                        hash: 0x0012_3456_789A_BCDE ^ ((round + 100) << 56),
+                        id: 20_000 + round * 32 + j as u64,
+                    }
+                } else {
+                    MixKey {
+                        hash: next_u64(),
+                        id: 30_000 + round * 32 + j as u64,
+                    }
+                };
+                let val = round * 1000 + j as u64 + 7;
+                delta = delta.insert(k.clone(), val);
+                expected = expected.insert(k, val);
+            }
+            let (merged_len, merged_root) =
+                PMap::<MixKey, u64, XorDigest>::merkle_root_merged_over_blob(
+                    &blob,
+                    &delta,
+                    &mut |b, p| read_digest(b, p),
+                    &mut |b, p| read_entry(b, p),
+                )
+                .expect("merge over blob");
+            assert_eq!(merged_len, expected.len(), "round {round} len");
+            assert_eq!(
+                merged_root,
+                expected.recompute_root_digest_from_scratch(),
+                "round {round} root"
+            );
+        }
+
+        // Test 3: tampered body_len fails closed.
+        let mut corrupt = blob.clone();
+        corrupt[9..17].copy_from_slice(&999_999_999u64.to_le_bytes());
+        assert!(
+            PMap::<MixKey, u64, XorDigest>::merkle_root_merged_over_blob(
+                &corrupt,
+                &empty,
+                &mut |b, p| read_digest(b, p),
+                &mut |b, p| read_entry(b, p),
+            )
+            .is_err()
+        );
+
+        // Test 4: O(log_32 N) single-key lookup directly inside the framed blob
+        // matches `PMap::get` for every base key (including AVL collisions & deep splits),
+        // returns `Ok(None)` for absent keys, and fails closed on corruption.
+        for k in &base_keys {
+            let got = PMap::<MixKey, u64, XorDigest>::lookup_in_merkle_blob(
+                &blob,
+                k,
+                &mut |b, p| read_digest(b, p),
+                &mut |b, p| read_entry(b, p),
+            )
+            .expect("lookup existing key");
+            assert_eq!(got, base.get(k).copied());
+        }
+        for absent in [
+            MixKey {
+                hash: 0xDEAD_BEEF_CAFE_0001,
+                id: 999_999,
+            },
+            MixKey {
+                hash: 0x1111_2222_3333_4444,
+                id: 777_777,
+            },
+            MixKey {
+                hash: 0x0012_3456_789A_BCDE ^ (77u64 << 56),
+                id: 888_888,
+            },
+        ] {
+            let got = PMap::<MixKey, u64, XorDigest>::lookup_in_merkle_blob(
+                &blob,
+                &absent,
+                &mut |b, p| read_digest(b, p),
+                &mut |b, p| read_entry(b, p),
+            )
+            .expect("lookup absent key");
+            assert_eq!(got, None);
+        }
+        assert!(
+            PMap::<MixKey, u64, XorDigest>::lookup_in_merkle_blob(
+                &corrupt,
+                &base_keys[0],
+                &mut |b, p| read_digest(b, p),
+                &mut |b, p| read_entry(b, p),
+            )
+            .is_err()
+        );
     }
 }

@@ -648,6 +648,122 @@ fn trailing_zero_bits_limbs(limbs: &[u64]) -> u64 {
     0
 }
 
+fn mul_u64_limbs(limbs: &[u64], k: u64) -> BigNat {
+    if k == 0 || limbs.is_empty() {
+        return BigNat::zero();
+    }
+    if k == 1 {
+        return BigNat::from_limbs_le(limbs.to_vec());
+    }
+    let mut out = Vec::with_capacity(limbs.len() + 1);
+    let mut carry: u128 = 0;
+    let k128 = u128::from(k);
+    for &limb in limbs {
+        let prod = u128::from(limb) * k128 + carry;
+        out.push(prod as u64);
+        carry = prod >> 64;
+    }
+    if carry != 0 {
+        out.push(carry as u64);
+    }
+    BigNat::from_limbs_le(out)
+}
+
+fn shr_to_u64(limbs: &[u64], shift: u64) -> u64 {
+    let idx = (shift / 64) as usize;
+    let bit = (shift % 64) as u32;
+    let lo = limbs.get(idx).copied().unwrap_or(0);
+    if bit == 0 {
+        lo
+    } else {
+        let hi = limbs.get(idx + 1).copied().unwrap_or(0);
+        (lo >> bit) | (hi << (64 - bit))
+    }
+}
+
+fn lehmer_linear_combine(a: i128, u: &BigNat, b: i128, v: &BigNat) -> BigNat {
+    let au = mul_u64_limbs(u.limbs_le(), a.unsigned_abs() as u64);
+    let bv = mul_u64_limbs(v.limbs_le(), b.unsigned_abs() as u64);
+    match (a >= 0, b >= 0) {
+        (true, true) => au.add(&bv),
+        (true, false) => au.sub(&bv),
+        (false, true) => bv.sub(&au),
+        (false, false) => BigNat::zero(),
+    }
+}
+
+/// Lehmer-accelerated multi-limb GCD (`fln-bignum`, bead `fln-rc1218-bridge-program-gtxv.15`):
+/// extracts exact Euclidean cosequence steps from the top 62 bits via interval
+/// arithmetic (`u/2^s ∈ [x, x+1)`, `v/2^s ∈ [y, y+1)`), performing O(N) scalar
+/// combinations per ~30 bits reduced and finishing small operands via Stein's
+/// binary GCD.
+fn lehmer_gcd_limbs(a: &[u64], b: &[u64]) -> BigNat {
+    const LEHMER_THRESHOLD_LIMBS: usize = 3;
+    const COEFF_BOUND: i128 = 1i128 << 31;
+
+    if a.len() < LEHMER_THRESHOLD_LIMBS || b.len() < LEHMER_THRESHOLD_LIMBS {
+        return binary_gcd_limbs(a, b);
+    }
+
+    let mut u = BigNat::from_limbs_le(a.to_vec());
+    let mut v = BigNat::from_limbs_le(b.to_vec());
+    if cmp_limbs(u.limbs_le(), v.limbs_le()) == Ordering::Less {
+        std::mem::swap(&mut u, &mut v);
+    }
+
+    while v.limbs_le().len() >= LEHMER_THRESHOLD_LIMBS {
+        let u_bits = u.bit_length();
+        let v_bits = v.bit_length();
+        if u_bits.saturating_sub(v_bits) >= 32 {
+            let r = u.rem(&v);
+            u = v;
+            v = r;
+            continue;
+        }
+        let shift = u_bits.saturating_sub(62);
+        let x = i128::from(shr_to_u64(u.limbs_le(), shift));
+        let y = i128::from(shr_to_u64(v.limbs_le(), shift));
+        let (mut ca, mut cb, mut cc, mut cd): (i128, i128, i128, i128) = (1, 0, 0, 1);
+        let mut steps = 0usize;
+        loop {
+            let u_lo = ca * if ca >= 0 { x } else { x + 1 } + cb * if cb >= 0 { y } else { y + 1 };
+            let u_hi = ca * if ca >= 0 { x + 1 } else { x } + cb * if cb >= 0 { y + 1 } else { y };
+            let v_lo = cc * if cc >= 0 { x } else { x + 1 } + cd * if cd >= 0 { y } else { y + 1 };
+            let v_hi = cc * if cc >= 0 { x + 1 } else { x } + cd * if cd >= 0 { y + 1 } else { y };
+            if v_lo <= 0 || u_lo < 0 {
+                break;
+            }
+            let q_lo = u_lo / v_hi;
+            let q_hi = u_hi / v_lo;
+            if q_lo != q_hi || q_lo <= 0 {
+                break;
+            }
+            let next_c = ca - q_lo * cc;
+            let next_d = cb - q_lo * cd;
+            if next_c.abs() >= COEFF_BOUND || next_d.abs() >= COEFF_BOUND {
+                break;
+            }
+            ca = cc;
+            cb = cd;
+            cc = next_c;
+            cd = next_d;
+            steps += 1;
+        }
+        if steps == 0 {
+            let r = u.rem(&v);
+            u = v;
+            v = r;
+        } else {
+            let next_u = lehmer_linear_combine(ca, &u, cb, &v);
+            let next_v = lehmer_linear_combine(cc, &u, cd, &v);
+            u = next_u;
+            v = next_v;
+        }
+    }
+
+    binary_gcd_limbs(u.limbs_le(), v.limbs_le())
+}
+
 fn binary_gcd_limbs(a: &[u64], b: &[u64]) -> BigNat {
     if a.is_empty() {
         return BigNat::from_limbs_le(b.to_vec());
@@ -881,8 +997,24 @@ impl<'a> BigNatView<'a> {
         })
     }
 
+    /// Modular exponentiation `(self ^ exp) mod modulus` via binary square-and-multiply.
+    ///
+    /// Follows Lean 4 `Nat.powMod` / `lean_nat_powmod` (`object.cpp:1629-1641`):
+    /// - `modulus == 1` yields `0` for all `self`, `exp` (including `0^0 % 1 = 0`).
+    /// - `modulus == 0` reduces to `self ^ exp` when `exp` fits in `u32`.
+    pub fn powmod(self, exp: BigNatView<'_>, modulus: BigNatView<'_>) -> BigNat {
+        powmod_limbs(self.limbs, exp.limbs, modulus.limbs)
+    }
+
+    /// Backing limb byte size (`limbs.len() * size_of::<u64>()`), matching
+    /// upstream `mpz::size_in_bytes` (`mpz.cpp:232-234`).
+    #[must_use]
+    pub fn size_in_bytes(self) -> usize {
+        self.limbs.len().saturating_mul(core::mem::size_of::<u64>())
+    }
+
     pub fn gcd(self, other: BigNatView<'_>) -> BigNat {
-        binary_gcd_limbs(self.limbs, other.limbs)
+        lehmer_gcd_limbs(self.limbs, other.limbs)
     }
 
     pub fn land(self, other: BigNatView<'_>) -> BigNat {
@@ -1096,6 +1228,18 @@ impl BigNat {
         checked_pow_limbs(&self.limbs, exp)
     }
 
+    /// Modular exponentiation `(self ^ exp) mod modulus` via binary square-and-multiply.
+    pub fn powmod(&self, exp: &BigNat, modulus: &BigNat) -> BigNat {
+        self.as_view().powmod(exp.as_view(), modulus.as_view())
+    }
+
+    /// Backing limb byte size (`limbs.len() * size_of::<u64>()`), matching
+    /// upstream `mpz::size_in_bytes` (`mpz.cpp:232-234`).
+    #[must_use]
+    pub fn size_in_bytes(&self) -> usize {
+        self.as_view().size_in_bytes()
+    }
+
     /// Greatest common divisor by Stein's binary algorithm; `gcd(0, x) = x`
     /// (KR-313).
     pub fn gcd(&self, other: &BigNat) -> BigNat {
@@ -1198,6 +1342,38 @@ impl PartialOrd for BigNat {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
+}
+
+fn powmod_limbs(base: &[u64], exp: &[u64], modulus: &[u64]) -> BigNat {
+    if modulus.is_empty() {
+        assert!(
+            exp.len() <= 1 && exp.first().copied().unwrap_or(0) <= u32::MAX as u64,
+            "BigNat::powmod: modulus is 0 and exponent exceeds u32::MAX"
+        );
+        let e = exp.first().copied().unwrap_or(0) as u32;
+        return BigNatView::from_limbs_le(base).pow(e);
+    }
+    if modulus.len() == 1 && modulus[0] == 1 {
+        return BigNat::zero();
+    }
+    let exp_bits = bit_length_limbs(exp);
+    if exp_bits == 0 {
+        return BigNat::from_u64(1);
+    }
+    let m = BigNat::from_limbs_le(modulus.to_vec());
+    let mut cur = div_rem_limbs(base, modulus).1;
+    let mut acc = BigNat::from_u64(1);
+    let total_bits = usize::try_from(exp_bits).expect("exponent bit length fits in usize");
+    for bit_idx in 0..total_bits {
+        let limb = exp[bit_idx / 64];
+        if ((limb >> (bit_idx % 64)) & 1) != 0 {
+            acc = acc.mul(&cur).rem(&m);
+        }
+        if bit_idx + 1 < total_bits {
+            cur = cur.mul(&cur).rem(&m);
+        }
+    }
+    acc
 }
 
 #[cfg(test)]
@@ -1891,5 +2067,114 @@ mod tests {
         let actual = karatsuba_mul_balanced(&a_limbs, &b_limbs);
         assert_eq!(actual, expected);
         assert_ne!(actual.limbs_le().last(), Some(&0));
+    }
+
+    #[test]
+    fn powmod_and_size_in_bytes_match_lean_and_number_theory_identities() {
+        let z = BigNat::zero();
+        let one = BigNat::from_u64(1);
+        let two = BigNat::from_u64(2);
+        let five = BigNat::from_u64(5);
+        let seven = BigNat::from_u64(7);
+
+        // Modulus 1 always reduces to 0, including 0^0 % 1.
+        assert_eq!(z.powmod(&z, &one), z);
+        assert_eq!(seven.powmod(&z, &one), z);
+        assert_eq!(seven.powmod(&five, &one), z);
+
+        // Exponent 0 with modulus > 1 yields 1, including 0^0 % 5.
+        assert_eq!(z.powmod(&z, &five), one);
+        assert_eq!(seven.powmod(&z, &five), one);
+
+        // Modulus 0 follows Lean `_ % 0 = _` (`b ^ e`).
+        assert_eq!(two.powmod(&seven, &z), BigNat::from_u64(128));
+
+        // 128-bit prime p = 2^127 - 1 (Mersenne prime M127): Fermat's Little Theorem
+        // a^(p-1) ≡ 1 (mod p) with an exponent strictly > u64::MAX!
+        let p = BigNat::from_u64(1).shl(127).sub(&one);
+        let p_minus_1 = p.sub(&one);
+        assert_eq!(seven.powmod(&p_minus_1, &p), one);
+        assert_eq!(
+            BigNat::from_u64(0xdead_beef_cafe_babe).powmod(&p_minus_1, &p),
+            one
+        );
+
+        // Backing byte size equals limb count * 8.
+        assert_eq!(z.size_in_bytes(), 0);
+        assert_eq!(one.size_in_bytes(), 8);
+        assert_eq!(p.size_in_bytes(), 16);
+    }
+
+    #[test]
+    fn lehmer_gcd_and_bignum_algorithms_match_oracle_through_4096_bits() {
+        // Boundary operands: 0, 1, 2^64-1, 2^64, 2^128, 2^256-1, 4096-bit limbs.
+        let one = BigNat::from_u64(1);
+        let boundaries = vec![
+            BigNat::zero(),
+            one.clone(),
+            BigNat::from_u64(u64::MAX),
+            one.shl(64),
+            one.shl(128),
+            one.shl(128).sub(&one),
+            one.shl(256).sub(&one),
+            one.shl(4096).sub(&one),
+            one.shl(4095).add(&BigNat::from_u64(0x9e37_79b9_7f4a_7c15)),
+        ];
+
+        // 1. Lehmer GCD == Stein binary GCD across all boundary pairs.
+        for a in &boundaries {
+            for b in &boundaries {
+                assert_eq!(
+                    super::lehmer_gcd_limbs(a.limbs_le(), b.limbs_le()),
+                    super::binary_gcd_limbs(a.limbs_le(), b.limbs_le()),
+                    "lehmer vs binary gcd mismatch on bits ({}, {})",
+                    a.bit_length(),
+                    b.bit_length()
+                );
+            }
+        }
+
+        // 2. Worst-case Fibonacci pairs up to ~4096 bits (F_n, F_{n-1} are coprime,
+        // and gcd(k * F_n, k * F_{n-1}) == k for 1024-bit factor k!).
+        let mut f_prev = BigNat::from_u64(1);
+        let mut f_curr = BigNat::from_u64(1);
+        while f_curr.bit_length() < 3072 {
+            let next = f_prev.add(&f_curr);
+            f_prev = f_curr;
+            f_curr = next;
+        }
+        assert_eq!(
+            super::lehmer_gcd_limbs(f_curr.limbs_le(), f_prev.limbs_le()),
+            one
+        );
+        let k = one.shl(1024).add(&BigNat::from_u64(1_000_000_007));
+        let kf_curr = k.mul(&f_curr);
+        let kf_prev = k.mul(&f_prev);
+        assert!(kf_curr.bit_length() >= 4096);
+        assert_eq!(
+            super::lehmer_gcd_limbs(kf_curr.limbs_le(), kf_prev.limbs_le()),
+            k
+        );
+        assert_eq!(
+            super::lehmer_gcd_limbs(kf_curr.limbs_le(), kf_prev.limbs_le()),
+            super::binary_gcd_limbs(kf_curr.limbs_le(), kf_prev.limbs_le())
+        );
+
+        // 3. Karatsuba / Toom-3 / Knuth-D round-trip identity on 4096-bit operands:
+        // (q * d + r) == n with r < d and (a * b) / b == a.
+        let a4096 = one.shl(4095).add(&kf_prev.shr(1));
+        let b2048 = one.shl(2047).add(&k);
+        let prod = a4096.mul(&b2048);
+        let (q, r) = prod.div_rem(&b2048);
+        assert_eq!(q, a4096);
+        assert!(r.is_zero());
+        let (q2, r2) = a4096.div_rem(&b2048);
+        assert_eq!(q2.mul(&b2048).add(&r2), a4096);
+        assert!(r2 < b2048);
+
+        // 4. 521-bit Mersenne prime M521 = 2^521 - 1 Fermat Little Theorem via powmod!
+        let m521 = one.shl(521).sub(&one);
+        let m521_minus_1 = m521.sub(&one);
+        assert_eq!(BigNat::from_u64(3).powmod(&m521_minus_1, &m521), one);
     }
 }

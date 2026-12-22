@@ -85,6 +85,115 @@ const INTERN_TAG: &[u8] = b"fln.term-store.intern-identity/1";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TermId(u32);
 
+/// Maximum index representable inside one 31-bit [`TaggedTermId`] slab (`2^31 - 1`).
+///
+/// Bit 31 is reserved for the LeanStore (`§15.3`, bead `U2`) residency tag
+/// (`0 = frozen mmap slab` with zero refcount / zero `Drop`, `1 = active overlay arena`).
+/// Existing [`TermId`] and [`MAX_STORED_NODES`] remain unchanged for full backward compatibility.
+pub const MAX_TAGGED_SLAB_NODES: u64 = (u32::MAX >> 1) as u64;
+
+const TAGGED_OVERLAY_BIT: u32 = 1u32 << 31;
+const TAGGED_INDEX_MASK: u32 = u32::MAX >> 1;
+
+/// Refusal returned when a slab index exceeds [`MAX_TAGGED_SLAB_NODES`], preventing
+/// silent bit-31 tag aliasing between frozen mmap and active overlay terms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaggedTermError {
+    IndexOutOfBounds { index: u64, limit: u64 },
+}
+
+impl std::fmt::Display for TaggedTermError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::IndexOutOfBounds { index, limit } => {
+                write!(
+                    f,
+                    "tagged term index {index} exceeds 31-bit slab limit {limit}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for TaggedTermError {}
+
+/// LeanStore 1-bit hot/cold tagged term handle (`§15.3`, bead `U2`).
+///
+/// Carries the exact same `FL-INV-01` law as [`TermId`]: inner `u32` is private and
+/// `Ord` is deliberately NOT derived so schedule-dependent slab IDs can never leak
+/// into canonical ordering.
+///
+/// * Bit 31 == `0`: frozen read-only mmap slab (zero refcount traffic, zero `Drop`).
+/// * Bit 31 == `1`: active mutable/overlay arena (requires normal lifetime cleanup).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TaggedTermId(u32);
+
+impl TaggedTermId {
+    /// Construct a frozen-mmap-slab handle (`bit 31 = 0`, zero `Drop`).
+    pub const fn frozen_slab(index: u64) -> Result<Self, TaggedTermError> {
+        if index > MAX_TAGGED_SLAB_NODES {
+            Err(TaggedTermError::IndexOutOfBounds {
+                index,
+                limit: MAX_TAGGED_SLAB_NODES,
+            })
+        } else {
+            Ok(Self((index as u32) & TAGGED_INDEX_MASK))
+        }
+    }
+
+    /// Construct an active-overlay-arena handle (`bit 31 = 1`).
+    pub const fn active_overlay(index: u64) -> Result<Self, TaggedTermError> {
+        if index > MAX_TAGGED_SLAB_NODES {
+            Err(TaggedTermError::IndexOutOfBounds {
+                index,
+                limit: MAX_TAGGED_SLAB_NODES,
+            })
+        } else {
+            Ok(Self(
+                ((index as u32) & TAGGED_INDEX_MASK) | TAGGED_OVERLAY_BIT,
+            ))
+        }
+    }
+
+    /// Tag an existing [`TermId`] if its index fits in the 31-bit tagged slab space.
+    pub const fn try_from_term_id(
+        id: TermId,
+        is_active_overlay: bool,
+    ) -> Result<Self, TaggedTermError> {
+        let index = id.0 as u64;
+        if is_active_overlay {
+            Self::active_overlay(index)
+        } else {
+            Self::frozen_slab(index)
+        }
+    }
+
+    /// True when the handle points into a frozen read-only mmap slab (zero `Drop`).
+    pub const fn is_frozen_slab(self) -> bool {
+        (self.0 & TAGGED_OVERLAY_BIT) == 0
+    }
+
+    /// True when the handle points into the active overlay arena.
+    pub const fn is_active_overlay(self) -> bool {
+        (self.0 & TAGGED_OVERLAY_BIT) != 0
+    }
+
+    /// Whether dropping this term requires overlay reclamation (`false` for frozen slabs).
+    pub const fn needs_drop(self) -> bool {
+        self.is_active_overlay()
+    }
+
+    /// 31-bit unmasked index within its residency plane (`<= MAX_TAGGED_SLAB_NODES`).
+    pub const fn slab_index(self) -> u32 {
+        self.0 & TAGGED_INDEX_MASK
+    }
+
+    /// Project the unmasked 31-bit index back to a plain [`TermId`].
+    pub const fn to_term_id(self) -> TermId {
+        TermId(self.slab_index())
+    }
+}
+
 /// How much sharing a store achieved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SharingStats {
@@ -1916,5 +2025,52 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn tagged_term_id_enforces_31_bit_limit_without_tag_aliasing() {
+        assert_eq!(MAX_TAGGED_SLAB_NODES, (u32::MAX >> 1) as u64);
+        assert_eq!(MAX_STORED_NODES, u32::MAX as u64);
+
+        let frozen_zero = TaggedTermId::frozen_slab(0).expect("0 fits");
+        let overlay_zero = TaggedTermId::active_overlay(0).expect("0 fits");
+        assert!(frozen_zero.is_frozen_slab());
+        assert!(!frozen_zero.needs_drop());
+        assert!(overlay_zero.is_active_overlay());
+        assert!(overlay_zero.needs_drop());
+        assert_ne!(frozen_zero, overlay_zero);
+        assert_eq!(frozen_zero.slab_index(), 0);
+        assert_eq!(overlay_zero.slab_index(), 0);
+        assert_eq!(frozen_zero.to_term_id(), overlay_zero.to_term_id());
+
+        let frozen_max = TaggedTermId::frozen_slab(MAX_TAGGED_SLAB_NODES).expect("max fits");
+        let overlay_max = TaggedTermId::active_overlay(MAX_TAGGED_SLAB_NODES).expect("max fits");
+        assert!(frozen_max.is_frozen_slab());
+        assert!(overlay_max.is_active_overlay());
+        assert_eq!(u64::from(frozen_max.slab_index()), MAX_TAGGED_SLAB_NODES);
+        assert_eq!(u64::from(overlay_max.slab_index()), MAX_TAGGED_SLAB_NODES);
+        assert_ne!(frozen_max, overlay_max);
+
+        // Exceeding 31-bit index MUST refuse cleanly rather than aliasing bit 31.
+        let overflow = MAX_TAGGED_SLAB_NODES + 1;
+        assert_eq!(
+            TaggedTermId::frozen_slab(overflow),
+            Err(TaggedTermError::IndexOutOfBounds {
+                index: overflow,
+                limit: MAX_TAGGED_SLAB_NODES,
+            })
+        );
+        assert_eq!(
+            TaggedTermId::active_overlay(overflow),
+            Err(TaggedTermError::IndexOutOfBounds {
+                index: overflow,
+                limit: MAX_TAGGED_SLAB_NODES,
+            })
+        );
+        assert!(TaggedTermId::try_from_term_id(TermId(u32::MAX), false).is_err());
+        assert_eq!(
+            TaggedTermId::try_from_term_id(TermId(42), true).unwrap(),
+            TaggedTermId::active_overlay(42).unwrap()
+        );
     }
 }

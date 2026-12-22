@@ -33,15 +33,26 @@
 
 mod debug_walk;
 
+pub mod arena;
 pub mod diag;
+pub mod divergence_barrier;
 pub mod expr;
+pub mod galaxy_brain;
+pub mod hindsight;
 pub mod ids;
 pub mod lean_hash;
+pub mod left_right;
 pub mod level;
+pub mod level_norm;
 pub mod mode;
 pub mod name;
 pub mod options;
 pub mod outcome;
 pub mod pos;
+pub mod s3_fifo;
 pub mod scratch;
+pub mod seqlock;
+pub mod term_ops;
+pub mod trace_port;
 pub mod tree_identity;
+pub mod tslp;

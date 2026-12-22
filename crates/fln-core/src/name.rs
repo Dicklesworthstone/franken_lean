@@ -144,6 +144,11 @@ impl Name {
         }
     }
 
+    /// Borrow the parent prefix without cloning its `Arc` (`None` iff anonymous).
+    pub fn parent_ref(&self) -> Option<&Name> {
+        self.0.as_deref().map(|node| &node.pre)
+    }
+
     /// `true` iff the leaf is a `.num` whose literal exceeded `u64` and fell back to 17.
     pub fn component_overflowed(&self) -> bool {
         matches!(
@@ -654,6 +659,62 @@ pub enum LeafView<'a> {
 /// — see [`Name::quick_cmp`].
 impl Ord for Name {
     fn cmp(&self, other: &Name) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+
+        // Fold the return path into one ordering. For matching constructors
+        // cmp = prefix.then(component), so each step *prepends* to the suffix.
+        // A constructor mismatch decides immediately, regardless of the suffix.
+        const MAX_EAGER_BYTES: usize = 64;
+        let mut suffix = Ordering::Equal;
+        let mut left = &self.0;
+        let mut right = &other.0;
+        loop {
+            let (a, b) = match (left, right) {
+                (None, None) => return suffix,
+                (None, Some(_)) => return Ordering::Less,
+                (Some(_), None) => return Ordering::Greater,
+                (Some(a), Some(b)) if Arc::ptr_eq(a, b) => return suffix,
+                (Some(a), Some(b)) => (a, b),
+            };
+            match (&a.kind, &b.kind) {
+                (NameKind::Num { .. }, NameKind::Str(_)) => return Ordering::Less,
+                (NameKind::Str(_), NameKind::Num { .. }) => return Ordering::Greater,
+                (
+                    NameKind::Num {
+                        component: ca,
+                        overflowed: oa,
+                    },
+                    NameKind::Num {
+                        component: cb,
+                        overflowed: ob,
+                    },
+                ) => suffix = (ca, oa).cmp(&(cb, ob)).then(suffix),
+                (NameKind::Str(sa), NameKind::Str(sb)) => {
+                    // Different hashes prove the prefix will decide. Matching
+                    // hashes prove nothing, so always check that prefix.
+                    if a.pre.hash() == b.pre.hash() {
+                        if sa.len().min(sb.len()) > MAX_EAGER_BYTES {
+                            return a
+                                .pre
+                                .cmp_deferred(&b.pre)
+                                .then_with(|| sa.cmp(sb))
+                                .then(suffix);
+                        }
+                        suffix = sa.cmp(sb).then(suffix);
+                    }
+                }
+            }
+            left = &a.pre.0;
+            right = &b.pre.0;
+        }
+    }
+}
+
+impl Name {
+    // For unbounded string comparisons, defer payloads until their prefixes
+    // tie. Even colliding prefixes cannot force a scan of a huge suffix.
+    #[cold]
+    fn cmp_deferred(&self, other: &Name) -> std::cmp::Ordering {
         use std::cmp::Ordering;
 
         const INLINE_CAP: usize = 16;
@@ -1260,6 +1321,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn structural_cmp_matches_recursion_across_colliding_prefixes_and_long_components() {
+        let shared = mixed_name(20);
+        let exact = Name::num(shared.clone(), 17);
+        let overflow = Name::num_overflowing(shared.clone(), 17);
+        assert_eq!(exact.hash(), overflow.hash());
+        let prefixes = [
+            Name::anonymous(),
+            exact,
+            overflow,
+            Name::num(mixed_name(20), 17),
+            Name::num_overflowing(mixed_name(20), 16),
+            Name::num(shared.clone(), 18),
+            Name::str(shared, "17"),
+        ];
+
+        // Exercise both sides of the eager byte limit. The final component
+        // sometimes disagrees with the middle one or the colliding prefix.
+        for len in [1, 64, 65, 1024] {
+            let pad = "x".repeat(len - 1);
+            let mut names = Vec::new();
+            for prefix in &prefixes {
+                for last in ["a", "z"] {
+                    let middle = Name::str(prefix.clone(), format!("{pad}{last}"));
+                    names.push(Name::str(middle.clone(), "α"));
+                    names.push(Name::str(middle.clone(), "β"));
+                    names.push(Name::num(middle, 0));
+                }
+            }
+            for left in &names {
+                for right in &names {
+                    assert_eq!(left.cmp(right), recursive_cmp(left, right));
+                }
+            }
+        }
+    }
+
     /// The hygiene hooks Vellum needs (bead franken_lean-p8a), against the grammar
     /// `<name>._@.(<module>.<scopes>)*.<mainModule>._hyg.<scopes>`.
     ///
@@ -1426,6 +1524,11 @@ mod tests {
                 assert!(left == right, "independently built deep names differ");
                 assert_eq!(standard_hash(&left), standard_hash(&right));
                 assert_eq!(left.cmp(&right), std::cmp::Ordering::Equal);
+                let long = "x".repeat(1024);
+                assert_eq!(
+                    Name::str(left.clone(), long.clone()).cmp(&Name::str(right.clone(), long)),
+                    std::cmp::Ordering::Equal
+                );
                 assert_eq!(left.quick_cmp(&right), std::cmp::Ordering::Equal);
                 assert_eq!(left.quick_cmp_aux(&right), std::cmp::Ordering::Equal);
 

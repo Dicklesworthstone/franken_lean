@@ -82,6 +82,21 @@
 //! producer starts constructing a guard, and cannot move the other way without
 //! someone deciding to. Both directions are bound by the census.
 //!
+//! # The shared suite family
+//!
+//! The table binds a prefix to one source, which suits a harness that owns a namespace.
+//! An ordinary test that needs one throwaway directory does not need a namespace of its
+//! own, and before 2026-12-21 it had no short way to ask for a reclaimed one: the 4.36
+//! merge arrived with 39 test files that each built a directory by hand and left it
+//! behind on every run. [`ScratchRoot::suite`] is that short way. All such roots share
+//! [`SUITE_PREFIX`], whose one producer is this module, so the calling file never names
+//! the temp directory and the tag says which test made the root.
+//!
+//! Three binaries that verify themselves on real files (`fln-bench self-verify`,
+//! `witness-pg-verify`, and the CAS fault drill of the fuzz campaigns) are families too.
+//! They return an error instead of panicking, so a failed run is reclaimed as well; the
+//! error names the control that failed and a rerun rebuilds the files.
+//!
 //! `fln-rt/tests/region_engine.rs` is deliberately **not** a family at all: it
 //! removes its own root on the passing path, so it is classified self-cleaning
 //! by the census rather than held here as a remainder.
@@ -145,6 +160,14 @@ pub const OLEAN_MIXED_PRODUCER_PREFIX: &str = "fln-olean-mixed-producer-";
 /// differential workspaces, pinned `.olean` outputs, and crash/resume checkpoints
 /// (bead `fln-file-scale-t2-differential-5f1b`).
 pub const T2_DIFFERENTIAL_PREFIX: &str = "fln-t2-differential-";
+/// Any test's throwaway directory, made with [`ScratchRoot::suite`].
+pub const SUITE_PREFIX: &str = "fln-suite-";
+/// `crates/fln-bench/src/bin/fln-bench.rs` — the bundles `self-verify` writes and tampers with.
+pub const BENCH_CONTROLS_PREFIX: &str = "fln-bench-controls-";
+/// `crates/fln-conformance/src/bin/witness-pg-verify.rs` — the promotion-control bundles.
+pub const WITNESS_PG_VERIFY_PREFIX: &str = "fln-witness-pg-verify-";
+/// `crates/fln-conformance/src/fuzz_campaigns.rs` — the CAS fault drill's artifact store.
+pub const CAS_FAULT_DRILL_PREFIX: &str = "fln-cas-fault-drill-";
 
 /// One scratch-root namespace: its prefix, the constant producers name it by, the source
 /// that produces it, and whether that source routes through [`ScratchRoot`].
@@ -265,6 +288,30 @@ pub const SCRATCH_FAMILIES: &[ScratchFamily] = &[
         producer: "crates/fln-conformance/src/t2_differential.rs",
         routed: true,
     },
+    ScratchFamily {
+        prefix: SUITE_PREFIX,
+        constant: "SUITE_PREFIX",
+        producer: "crates/fln-core/src/scratch.rs",
+        routed: true,
+    },
+    ScratchFamily {
+        prefix: BENCH_CONTROLS_PREFIX,
+        constant: "BENCH_CONTROLS_PREFIX",
+        producer: "crates/fln-bench/src/bin/fln-bench.rs",
+        routed: true,
+    },
+    ScratchFamily {
+        prefix: WITNESS_PG_VERIFY_PREFIX,
+        constant: "WITNESS_PG_VERIFY_PREFIX",
+        producer: "crates/fln-conformance/src/bin/witness-pg-verify.rs",
+        routed: true,
+    },
+    ScratchFamily {
+        prefix: CAS_FAULT_DRILL_PREFIX,
+        constant: "CAS_FAULT_DRILL_PREFIX",
+        producer: "crates/fln-conformance/src/fuzz_campaigns.rs",
+        routed: true,
+    },
     // --- declared remainders; each one's reason is in the module header. A row here
     // moves to `routed: true` when its producer starts constructing a guard, and the
     // census refuses both an unrouted producer and an emptied remainder.
@@ -361,6 +408,12 @@ impl ScratchRoot {
                 Err(error) => return Err(error),
             }
         }
+    }
+
+    /// Create a throwaway directory for one test. `tag` names the test in the directory's
+    /// name and is its last component, so it may carry any characters a file name may.
+    pub fn suite(tag: &str) -> io::Result<ScratchRoot> {
+        ScratchRoot::create(SUITE_PREFIX, "suite", tag)
     }
 
     pub fn path(&self) -> &Path {
@@ -492,6 +545,27 @@ mod tests {
 
         // The proof must not itself be a new leak, so reclaim what it deliberately kept.
         std::fs::remove_dir_all(&retained).expect("the probe reclaims the root it retained");
+    }
+
+    #[test]
+    fn suite_roots_are_distinct_reclaimed_and_keep_their_tag() {
+        let (first, second) = {
+            let first = ScratchRoot::suite("same-tag-\u{3bb}").expect("create the first root");
+            let second = ScratchRoot::suite("same-tag-\u{3bb}").expect("create the second root");
+            for root in [&first, &second] {
+                let name = root.file_name().and_then(|name| name.to_str());
+                let name = name.expect("a suite root has a UTF-8 name");
+                assert!(name.starts_with(SUITE_PREFIX) && name.ends_with("-same-tag-\u{3bb}"));
+                std::fs::create_dir(root.join("nested")).expect("nest a directory");
+                std::fs::write(root.join("nested/file"), b"bytes").expect("plant a file");
+            }
+            (first.path().to_path_buf(), second.path().to_path_buf())
+        };
+        assert_ne!(first, second, "two roots with one tag must not be shared");
+        assert!(
+            !first.exists() && !second.exists(),
+            "both must be reclaimed"
+        );
     }
 
     #[test]

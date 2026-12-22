@@ -868,6 +868,267 @@ pub fn hypot(x: f64, y: f64) -> f64 {
     scalbn(sum_sq.sqrt().to_f64(), e)
 }
 
+/// IEEE 754-2019 `minimum`: propagates NaN (canonicalized) and orders `-0.0 < +0.0`.
+pub fn minimum(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        return canonical_nan();
+    }
+    if a == b {
+        return if (a.to_bits() & SIGN) != 0 { a } else { b };
+    }
+    if a < b { a } else { b }
+}
+
+/// IEEE 754-2019 `minimumNumber`: prefers non-NaN operand and orders `-0.0 < +0.0`.
+pub fn minimum_number(a: f64, b: f64) -> f64 {
+    if a.is_nan() && b.is_nan() {
+        return canonical_nan();
+    }
+    if a.is_nan() {
+        return b;
+    }
+    if b.is_nan() {
+        return a;
+    }
+    if a == b {
+        return if (a.to_bits() & SIGN) != 0 { a } else { b };
+    }
+    if a < b { a } else { b }
+}
+
+/// IEEE 754-2019 `maximum`: propagates NaN (canonicalized) and orders `+0.0 > -0.0`.
+pub fn maximum(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        return canonical_nan();
+    }
+    if a == b {
+        return if (a.to_bits() & SIGN) != 0 { b } else { a };
+    }
+    if a > b { a } else { b }
+}
+
+/// IEEE 754-2019 `maximumNumber`: prefers non-NaN operand and orders `+0.0 > -0.0`.
+pub fn maximum_number(a: f64, b: f64) -> f64 {
+    if a.is_nan() && b.is_nan() {
+        return canonical_nan();
+    }
+    if a.is_nan() {
+        return b;
+    }
+    if b.is_nan() {
+        return a;
+    }
+    if a == b {
+        return if (a.to_bits() & SIGN) != 0 { b } else { a };
+    }
+    if a > b { a } else { b }
+}
+
+fn shift_right_sticky_u128(val: u128, shift: u32) -> u128 {
+    if shift == 0 {
+        return val;
+    }
+    if shift >= 128 {
+        return u128::from(val != 0);
+    }
+    let shifted = val >> shift;
+    let mask = (1u128 << shift) - 1;
+    shifted | u128::from((val & mask) != 0)
+}
+
+/// Bit-exact IEEE 754-2008 software fused multiply-add (`a * b + c`) with a
+/// single round-to-nearest-even step for any binary IEEE format up to binary64.
+fn fma_binary_bits(a_bits: u64, b_bits: u64, c_bits: u64, mant_bits: u32, exp_bits: u32) -> u64 {
+    let sign_shift = mant_bits + exp_bits;
+    let sign_mask = 1u64 << sign_shift;
+    let exp_mask = ((1u64 << exp_bits) - 1) << mant_bits;
+    let frac_mask = (1u64 << mant_bits) - 1;
+    let bias = (1i32 << (exp_bits - 1)) - 1;
+    let max_biased_exp = ((1u64 << exp_bits) - 1) as i32;
+    let qnan = exp_mask | (1u64 << (mant_bits - 1));
+
+    let decode_special = |bits: u64| -> (bool, i32, u64) {
+        let s = (bits & sign_mask) != 0;
+        let e = ((bits & exp_mask) >> mant_bits) as i32;
+        let f = bits & frac_mask;
+        (s, e, f)
+    };
+
+    let (sa, ea, fa) = decode_special(a_bits);
+    let (sb, eb, fb) = decode_special(b_bits);
+    let (sc, ec, fc) = decode_special(c_bits);
+
+    let a_nan = ea == max_biased_exp && fa != 0;
+    let b_nan = eb == max_biased_exp && fb != 0;
+    let c_nan = ec == max_biased_exp && fc != 0;
+    if a_nan || b_nan || c_nan {
+        return qnan;
+    }
+
+    let a_inf = ea == max_biased_exp && fa == 0;
+    let b_inf = eb == max_biased_exp && fb == 0;
+    let c_inf = ec == max_biased_exp && fc == 0;
+    let a_zero = ea == 0 && fa == 0;
+    let b_zero = eb == 0 && fb == 0;
+    let c_zero = ec == 0 && fc == 0;
+    let prod_sign = sa ^ sb;
+
+    if a_inf || b_inf {
+        if a_zero || b_zero {
+            return qnan;
+        }
+        if c_inf && sc != prod_sign {
+            return qnan;
+        }
+        return (u64::from(prod_sign) << sign_shift) | exp_mask;
+    }
+    if c_inf {
+        return c_bits;
+    }
+    if a_zero || b_zero {
+        if c_zero {
+            let zsign = prod_sign && sc;
+            return u64::from(zsign) << sign_shift;
+        }
+        return c_bits;
+    }
+
+    // Normalize a, b into sig * 2^exp with MSB at bit `mant_bits`.
+    let norm = |e: i32, f: u64| -> (i32, u64) {
+        if e == 0 {
+            let lz = f.leading_zeros() as i32 - (63 - mant_bits as i32);
+            ((1 - bias) - (mant_bits as i32) - lz, f << (lz as u32))
+        } else {
+            ((e - bias) - (mant_bits as i32), (1u64 << mant_bits) | f)
+        }
+    };
+
+    let (ea_u, ma) = norm(ea, fa);
+    let (eb_u, mb) = norm(eb, fb);
+    let mut p_sig: u128 = u128::from(ma) * u128::from(mb);
+    let mut p_exp: i32 = ea_u + eb_u;
+
+    // Position product MSB at bit 115 (12 bits of headroom below bit 127).
+    let target_msb: u32 = 115;
+    let p_msb = 127 - p_sig.leading_zeros();
+    if p_msb < target_msb {
+        let sh = target_msb - p_msb;
+        p_sig <<= sh;
+        p_exp -= sh as i32;
+    } else if p_msb > target_msb {
+        let sh = p_msb - target_msb;
+        p_sig = shift_right_sticky_u128(p_sig, sh);
+        p_exp += sh as i32;
+    }
+
+    let (res_sign, mut res_sig, mut res_exp) = if c_zero {
+        (prod_sign, p_sig, p_exp)
+    } else {
+        let (ec_u, mc) = norm(ec, fc);
+        let c_shift = target_msb - mant_bits;
+        let c_sig: u128 = u128::from(mc) << c_shift;
+        let c_exp: i32 = ec_u - c_shift as i32;
+
+        let (hi_sign, hi_sig, lo_sign, lo_sig, base_exp) = if p_exp >= c_exp {
+            let diff = (p_exp - c_exp) as u32;
+            (
+                prod_sign,
+                p_sig,
+                sc,
+                shift_right_sticky_u128(c_sig, diff),
+                p_exp,
+            )
+        } else {
+            let diff = (c_exp - p_exp) as u32;
+            (
+                sc,
+                c_sig,
+                prod_sign,
+                shift_right_sticky_u128(p_sig, diff),
+                c_exp,
+            )
+        };
+
+        if hi_sign == lo_sign {
+            (hi_sign, hi_sig + lo_sig, base_exp)
+        } else if hi_sig == lo_sig {
+            // Exact cancellation under round-to-nearest-even produces +0.0.
+            return 0;
+        } else if hi_sig > lo_sig {
+            (hi_sign, hi_sig - lo_sig, base_exp)
+        } else {
+            (lo_sign, lo_sig - hi_sig, base_exp)
+        }
+    };
+
+    // Normalize res_sig so MSB sits at bit `mant_bits + 3` (guard, round, sticky).
+    let r_msb = 127 - res_sig.leading_zeros();
+    let keep_msb = mant_bits + 3;
+    if r_msb > keep_msb {
+        let sh = r_msb - keep_msb;
+        res_sig = shift_right_sticky_u128(res_sig, sh);
+        res_exp += sh as i32;
+    } else if r_msb < keep_msb {
+        let sh = keep_msb - r_msb;
+        res_sig <<= sh;
+        res_exp -= sh as i32;
+    }
+
+    // Mathematical value is now `res_sig * 2^res_exp` with `res_sig` in `[2^(m+3), 2^(m+4))`.
+    // Normal unbiased exponent is `unbiased = res_exp + mant_bits + 3`.
+    let unbiased = res_exp + (mant_bits as i32) + 3;
+    let biased = unbiased + bias;
+    let sign_out = u64::from(res_sign) << sign_shift;
+
+    if biased >= max_biased_exp {
+        return sign_out | exp_mask;
+    }
+
+    let (mut final_biased, final_sig) = if biased <= 0 {
+        let sub_shift = (1 - biased) as u32;
+        (0i32, shift_right_sticky_u128(res_sig, sub_shift))
+    } else {
+        (biased, res_sig)
+    };
+
+    // Round-to-nearest-even using bottom 3 bits (guard=bit 2, round=bit 1, sticky=bit 0).
+    let mut mant = (final_sig >> 3) as u64;
+    let rem = (final_sig & 0b111) as u64;
+    if rem > 4 || (rem == 4 && (mant & 1) != 0) {
+        mant += 1;
+        if final_biased == 0 {
+            if mant == (1u64 << mant_bits) {
+                final_biased = 1;
+                mant = 0;
+            }
+        } else if mant == (1u64 << (mant_bits + 1)) {
+            mant >>= 1;
+            final_biased += 1;
+            if final_biased >= max_biased_exp {
+                return sign_out | exp_mask;
+            }
+        }
+    }
+
+    if final_biased == 0 {
+        sign_out | (mant & frac_mask)
+    } else {
+        sign_out | ((final_biased as u64) << mant_bits) | (mant & frac_mask)
+    }
+}
+
+/// Bit-exact deterministic IEEE 754-2008 fused multiply-add (`a * b + c`) with
+/// single rounding and no platform-libm or hardware-FMA dependence.
+pub fn fma(a: f64, b: f64, c: f64) -> f64 {
+    f64::from_bits(fma_binary_bits(
+        a.to_bits(),
+        b.to_bits(),
+        c.to_bits(),
+        52,
+        11,
+    ))
+}
+
 /// Deterministic f32 entry points use the binary64 implementation then round
 /// exactly once at the public boundary.
 pub mod f32 {
@@ -878,6 +1139,67 @@ pub mod f32 {
         sin, cos, tan, asin, acos, atan, sinh, cosh, tanh, asinh, acosh, atanh, exp, exp2, expm1,
         log, log2, log10, log1p, cbrt, floor, ceil, trunc, round
     );
+    const CANONICAL_NAN32_BITS: u32 = 0x7fc0_0000;
+    const SIGN32: u32 = 1u32 << 31;
+
+    pub fn minimum(a: f32, b: f32) -> f32 {
+        if a.is_nan() || b.is_nan() {
+            return f32::from_bits(CANONICAL_NAN32_BITS);
+        }
+        if a == b {
+            return if (a.to_bits() & SIGN32) != 0 { a } else { b };
+        }
+        if a < b { a } else { b }
+    }
+    pub fn minimum_number(a: f32, b: f32) -> f32 {
+        if a.is_nan() && b.is_nan() {
+            return f32::from_bits(CANONICAL_NAN32_BITS);
+        }
+        if a.is_nan() {
+            return b;
+        }
+        if b.is_nan() {
+            return a;
+        }
+        if a == b {
+            return if (a.to_bits() & SIGN32) != 0 { a } else { b };
+        }
+        if a < b { a } else { b }
+    }
+    pub fn maximum(a: f32, b: f32) -> f32 {
+        if a.is_nan() || b.is_nan() {
+            return f32::from_bits(CANONICAL_NAN32_BITS);
+        }
+        if a == b {
+            return if (a.to_bits() & SIGN32) != 0 { b } else { a };
+        }
+        if a > b { a } else { b }
+    }
+    pub fn maximum_number(a: f32, b: f32) -> f32 {
+        if a.is_nan() && b.is_nan() {
+            return f32::from_bits(CANONICAL_NAN32_BITS);
+        }
+        if a.is_nan() {
+            return b;
+        }
+        if b.is_nan() {
+            return a;
+        }
+        if a == b {
+            return if (a.to_bits() & SIGN32) != 0 { b } else { a };
+        }
+        if a > b { a } else { b }
+    }
+    /// Bit-exact deterministic IEEE 754-2008 binary32 fused multiply-add.
+    pub fn fma(a: f32, b: f32, c: f32) -> f32 {
+        f32::from_bits(super::fma_binary_bits(
+            u64::from(a.to_bits()),
+            u64::from(b.to_bits()),
+            u64::from(c.to_bits()),
+            23,
+            8,
+        ) as u32)
+    }
     /// Absolute value by binary32 sign-bit clearing.
     pub fn abs(x: f32) -> f32 {
         f32::from_bits(x.to_bits() & !(1_u32 << 31))
@@ -1593,5 +1915,55 @@ mod tests {
         assert_eq!(dd::exp2_to_f64(Dd::new(-1075.0, -1.0e-25)).to_bits(), 0);
         assert!(dd::exp2_to_f64(Dd::new(1024.0, -3.0e-15)).is_finite());
         assert!(dd::exp2_to_f64(Dd::new(1024.0, 0.0)).is_infinite());
+    }
+
+    #[test]
+    fn ieee_minimum_maximum_and_software_fma_are_bit_exact() {
+        let nan = f64::from_bits(CANONICAL_NAN_BITS);
+        // Signed zeros & NaN propagation per IEEE 754-2019 / lean.h:3392-3470
+        same_bits(minimum(-0.0, 0.0), -0.0);
+        same_bits(minimum(0.0, -0.0), -0.0);
+        same_bits(maximum(-0.0, 0.0), 0.0);
+        same_bits(maximum(0.0, -0.0), 0.0);
+        same_bits(minimum(1.0, nan), nan);
+        same_bits(maximum(1.0, nan), nan);
+        same_bits(minimum_number(1.0, nan), 1.0);
+        same_bits(minimum_number(nan, -2.0), -2.0);
+        same_bits(maximum_number(1.0, nan), 1.0);
+        same_bits(maximum_number(nan, -2.0), -2.0);
+
+        // Software FMA: catastrophic cancellation (1 + 2^-27)^2 - 1 = 2^-26 + 2^-54
+        // Without FMA, (1 + 2^-27)^2 rounds away 2^-54! With exact single-rounding FMA,
+        // the exact result `2^-26 + 2^-54` is preserved bit-for-bit.
+        let x = 1.0_f64 + f64::from_bits(0x3e40_0000_0000_0000); // 1 + 2^-27
+        let expected = f64::from_bits(0x3e50_0000_0000_0000) // 2^-26
+            + f64::from_bits(0x3c90_0000_0000_0000); // 2^-54
+        same_bits(fma(x, x, -1.0), expected);
+
+        // Overflowing intermediate product cancelled by large negative c stays finite!
+        let big = f64::from_bits(0x7fe0_0000_0000_0000); // 2^1023
+        same_bits(fma(big, 2.0, -big), big);
+
+        // Signed-zero exact cancellation and infinities
+        same_bits(fma(-0.0, 0.0, -0.0), -0.0);
+        same_bits(fma(0.0, 0.0, -0.0), 0.0);
+        same_bits(fma(1.0, -1.0, 1.0), 0.0);
+        same_bits(fma(f64::INFINITY, 0.0, 1.0), nan);
+        same_bits(fma(f64::INFINITY, 1.0, f64::NEG_INFINITY), nan);
+        same_bits(fma(f64::INFINITY, -2.0, 5.0), f64::NEG_INFINITY);
+
+        // Binary32 FMA & min/max parity
+        let x32 = 1.0_f32 + f32::from_bits(0x3980_0000); // 1 + 2^-12
+        let exp32 = f32::from_bits(0x3a00_0000) + f32::from_bits(0x3380_0000); // 2^-11 + 2^-24
+        assert_eq!(f32::fma(x32, x32, -1.0_f32).to_bits(), exp32.to_bits());
+        assert_eq!(
+            f32::minimum(-0.0_f32, 0.0_f32).to_bits(),
+            (-0.0_f32).to_bits()
+        );
+        assert_eq!(f32::maximum(-0.0_f32, 0.0_f32).to_bits(), 0.0_f32.to_bits());
+        assert_eq!(
+            f32::minimum_number(3.0_f32, f32::NAN).to_bits(),
+            3.0_f32.to_bits()
+        );
     }
 }

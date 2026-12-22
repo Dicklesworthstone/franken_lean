@@ -19,7 +19,7 @@ use fln_core::diag::{ResourceReason, StructuralUnit};
 use fln_core::name::{LeafView, Name};
 use fln_core::outcome::{Inconclusive, InternalFault, NonAuthoritative, Outcome, ResourceUsage};
 use fln_hash::canon::{CanonWriter, Canonical};
-use fln_hash::domain::{Digest, Domain, hash};
+use fln_hash::domain::{Digest, Domain, DomainHasher, hash};
 
 use crate::modules::{CancellationProbe, ModuleEpoch};
 use crate::provenance::ExtensionEntryId;
@@ -226,6 +226,78 @@ impl ExtensionJournal {
         }
     }
 
+    /// Conservative `O(log_32 N)` structural proof that every entry `0..earlier.len`
+    /// of `self` is `Arc::ptr_eq`-identical in payload to `earlier`, by walking only
+    /// the rightmost spine of `earlier` in the left-packed 32-ary radix tree.
+    ///
+    /// Pointers are compared, never recorded. An independently rebuilt equal journal
+    /// returns `false` and must be checked by exact linear comparison.
+    fn shares_structural_prefix(&self, earlier: &Self) -> bool {
+        if earlier.len == 0 {
+            return true;
+        }
+        if self.len < earlier.len || self.depth < earlier.depth {
+            return false;
+        }
+        if self.is_same_structure(earlier) {
+            return true;
+        }
+        let (Some(mut cur), Some(mut old)) = (self.root.as_ref(), earlier.root.as_ref()) else {
+            return false;
+        };
+        for _ in 0..(self.depth - earlier.depth) {
+            match cur.as_ref() {
+                JournalNode::Branch { children } => {
+                    let Some(first) = children.first() else {
+                        return false;
+                    };
+                    cur = first;
+                }
+                JournalNode::Leaf { .. } => return false,
+            }
+        }
+        let last_idx = earlier.len - 1;
+        let mut depth = earlier.depth;
+        loop {
+            if Arc::ptr_eq(cur, old) {
+                return true;
+            }
+            if depth == 0 {
+                let (JournalNode::Leaf { records: cur_r }, JournalNode::Leaf { records: old_r }) =
+                    (cur.as_ref(), old.as_ref())
+                else {
+                    return false;
+                };
+                let count = (last_idx & (JOURNAL_CHUNK_CAPACITY - 1)) + 1;
+                return old_r.len() == count
+                    && cur_r.len() >= count
+                    && old_r
+                        .iter()
+                        .zip(cur_r.iter())
+                        .all(|(a, b)| Arc::ptr_eq(&a.entry.payload, &b.entry.payload));
+            }
+            let (JournalNode::Branch { children: cur_c }, JournalNode::Branch { children: old_c }) =
+                (cur.as_ref(), old.as_ref())
+            else {
+                return false;
+            };
+            let slot = (last_idx >> (JOURNAL_BITS * depth)) & (JOURNAL_CHUNK_CAPACITY - 1);
+            if old_c.len() != slot + 1 || cur_c.len() <= slot {
+                return false;
+            }
+            if !old_c[..slot]
+                .iter()
+                .zip(&cur_c[..slot])
+                .all(|(a, b)| Arc::ptr_eq(a, b))
+            {
+                return false;
+            }
+            old = &old_c[slot];
+            cur = &cur_c[slot];
+            depth -= 1;
+        }
+    }
+
     fn records(&self) -> JournalIter<'_> {
         let mut stack = Vec::with_capacity(self.depth as usize + 1);
         if let Some(root) = &self.root {
@@ -387,21 +459,46 @@ struct JournalAppendWork {
 }
 
 fn empty_journal_digest() -> Digest {
-    let mut w = CanonWriter::new();
-    w.str("fln.extension-journal-history");
-    w.u16(1);
-    w.u8(0);
-    hash(Domain::ExtensionDelta, &w.into_bytes())
+    static EMPTY: std::sync::OnceLock<Digest> = std::sync::OnceLock::new();
+    *EMPTY.get_or_init(|| {
+        let mut w = CanonWriter::new();
+        w.str("fln.extension-journal-history");
+        w.u16(1);
+        w.u8(0);
+        hash(Domain::ExtensionDelta, &w.into_bytes())
+    })
 }
 
+/// Zero-allocation canonical digest matching `CanonWriter` over
+/// `("fln.extension-journal-history", 1u16, 1u8, previous.0, payload)`.
 fn next_journal_digest(previous: Digest, payload: &[u8]) -> Digest {
-    let mut w = CanonWriter::new();
-    w.str("fln.extension-journal-history");
-    w.u16(1);
-    w.u8(1);
-    w.bytes(&previous.0);
-    w.bytes(payload);
-    hash(Domain::ExtensionDelta, &w.into_bytes())
+    const PREFIX_LEN: usize = 8 + 29 + 2 + 1 + 8;
+    const HEADER_LEN: usize = PREFIX_LEN + 32 + 8;
+    static PREFIX: std::sync::OnceLock<[u8; PREFIX_LEN]> = std::sync::OnceLock::new();
+    let prefix = PREFIX.get_or_init(|| {
+        let mut w = CanonWriter::new();
+        w.str("fln.extension-journal-history");
+        w.u16(1);
+        w.u8(1);
+        w.u64(32);
+        let bytes = w.into_bytes();
+        bytes.try_into().expect("48-byte fixed journal prefix")
+    });
+    let payload_len = (payload.len() as u64).to_le_bytes();
+    if payload.len() <= 512 - HEADER_LEN {
+        let mut buf = [0u8; 512];
+        buf[..PREFIX_LEN].copy_from_slice(prefix);
+        buf[PREFIX_LEN..PREFIX_LEN + 32].copy_from_slice(&previous.0);
+        buf[PREFIX_LEN + 32..HEADER_LEN].copy_from_slice(&payload_len);
+        buf[HEADER_LEN..HEADER_LEN + payload.len()].copy_from_slice(payload);
+        return hash(Domain::ExtensionDelta, &buf[..HEADER_LEN + payload.len()]);
+    }
+    let mut h = DomainHasher::new(Domain::ExtensionDelta);
+    h.update(prefix);
+    h.update(&previous.0);
+    h.update(&payload_len);
+    h.update(payload);
+    h.finalize()
 }
 
 fn journal_capacity(depth: u32) -> usize {
@@ -2024,6 +2121,19 @@ impl ExtensionState {
         }
     }
 
+    /// Build an immutable extension journal bottom-up in O(N) from ordered
+    /// replay entries without per-entry path copying (used when restoring a
+    /// cryptographically sealed `fln.baseimg/1` metadata section).
+    pub fn from_entries(
+        descriptor: ExtensionDescriptor,
+        entries: impl IntoIterator<Item = ExtensionEntry>,
+    ) -> ExtensionState {
+        ExtensionState {
+            descriptor,
+            journal: ExtensionJournal::from_entries(entries),
+        }
+    }
+
     /// Append one imported entry (replay order is the Reference's order).
     pub fn push_entry(&self, payload: impl Into<Arc<[u8]>>) -> ExtensionState {
         ExtensionState {
@@ -2051,6 +2161,21 @@ impl ExtensionState {
 
     pub fn entries(&self) -> impl Iterator<Item = &ExtensionEntry> {
         self.journal.records().map(|record| &record.entry)
+    }
+
+    /// Seek to `index` in `O(log_32 N)` and iterate all entries from `index..self.len()`.
+    pub fn entries_from(&self, index: usize) -> impl Iterator<Item = &ExtensionEntry> {
+        self.journal.records_from(index).map(|record| &record.entry)
+    }
+
+    /// Conservative `O(log_32 N)` structural proof that `self` has the same descriptor
+    /// as `earlier` and shares every entry `0..earlier.len()` by `Arc::ptr_eq`.
+    pub fn shares_structural_prefix(&self, earlier: &ExtensionState) -> bool {
+        if std::ptr::eq(self, earlier) {
+            return true;
+        }
+        self.descriptor == earlier.descriptor
+            && self.journal.shares_structural_prefix(&earlier.journal)
     }
 
     /// Exact-byte semantic set projection in first raw-occurrence order.
@@ -4590,7 +4715,7 @@ mod tests {
                 "identical descriptor and journal must have stable logical identity"
             );
 
-            let mut expected_root = fln_hash::root::LogicalRootBuilder::new();
+            let mut expected_root = crate::environment::PmapMerkleRootBuilder::new();
             expected_root.add_extension_delta(&name, actual_digest);
             expected_root.set_options(&options);
             assert_eq!(
@@ -4675,7 +4800,7 @@ mod tests {
                 .and_then(|next| next.push_extension_entry(&name, bytes(b"beta")))
                 .expect("descriptor fixture builds");
             let actual_root = environment.logical_root(&options);
-            let mut expected_root_builder = fln_hash::root::LogicalRootBuilder::new();
+            let mut expected_root_builder = crate::environment::PmapMerkleRootBuilder::new();
             expected_root_builder.add_extension_delta(&name, actual_digest);
             expected_root_builder.set_options(&options);
             let expected_root = expected_root_builder.finalize();
@@ -4943,7 +5068,7 @@ mod tests {
         let canonical_environment = identity_environment(cases.iter().copied());
         let canonical_root = canonical_environment.logical_root(&options);
 
-        let mut expected_builder = fln_hash::root::LogicalRootBuilder::new();
+        let mut expected_builder = crate::environment::PmapMerkleRootBuilder::new();
         for case in cases.iter().copied() {
             let state = identity_state(case, true);
             expected_builder.add_extension_delta(
@@ -14198,5 +14323,26 @@ mod tests {
             assert_eq!(digest, first, "a tier must be internally consistent");
         }
         first
+    }
+
+    #[test]
+    fn stack_next_journal_digest_is_bit_identical_to_canon_writer() {
+        let reference = |previous: Digest, payload: &[u8]| {
+            let mut w = CanonWriter::new();
+            w.str("fln.extension-journal-history");
+            w.u16(1);
+            w.u8(1);
+            w.bytes(&previous.0);
+            w.bytes(payload);
+            hash(Domain::ExtensionDelta, &w.into_bytes())
+        };
+        let mut prev = empty_journal_digest();
+        for len in [0usize, 1, 17, 63, 64, 423, 424, 425, 512, 1024] {
+            let payload: Vec<u8> = (0..len).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+            let actual = next_journal_digest(prev, &payload);
+            let expected = reference(prev, &payload);
+            assert_eq!(actual, expected, "mismatch at payload len={len}");
+            prev = actual;
+        }
     }
 }

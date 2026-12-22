@@ -196,7 +196,83 @@ pub fn sorted_logical_root<'a, 'b>(
     )
 }
 
-/// The one encoding of a logical root, hashed as it is written.
+/// The unfinalized declaration part of a logical root. Reusing this state
+/// preserves the original byte stream, including the declaration count.
+#[derive(Debug)]
+pub struct LogicalRootPrefix(CanonHasher);
+
+impl LogicalRootPrefix {
+    /// As in [`sorted_logical_root`], names must be strictly ascending in
+    /// canonical byte order and the count must match the stream length.
+    pub fn from_sorted<'a>(
+        count: usize,
+        decls: impl IntoIterator<Item = (&'a [u8], &'a Digest)>,
+    ) -> Self {
+        let mut stream = declaration_stream(count, decls);
+        stream.compact();
+        Self(stream)
+    }
+
+    /// Complete a fresh fork with the current sorted extensions and ordered options.
+    pub fn finish<'a>(
+        &self,
+        count: usize,
+        extensions: impl IntoIterator<Item = (&'a [u8], &'a Digest)>,
+        options: &KVMap,
+    ) -> LogicalRoot {
+        let options = hash(Domain::OptionsSet, &options.to_canonical_bytes());
+        finish_root(self.0.clone(), count, extensions, Some(&options))
+    }
+}
+
+/// Combine an $O(\log_{32} N)$ persistent HAMT declaration Merkle root, sorted
+/// extension deltas, and order-sensitive options into a canonical `pmap-merkle/2`
+/// [`LogicalRoot`] (`Domain::LogicalRootPmapMerkle`, bead `U5`).
+pub fn pmap_merkle_logical_root<'a>(
+    decl_count: usize,
+    decls_merkle_root: Digest,
+    extension_count: usize,
+    extensions: impl IntoIterator<Item = (&'a [u8], &'a Digest)>,
+    options: Option<&KVMap>,
+) -> LogicalRoot {
+    let options_digest = options.map(|o| {
+        if o.is_empty() {
+            static EMPTY_OPTIONS: std::sync::OnceLock<Digest> = std::sync::OnceLock::new();
+            *EMPTY_OPTIONS
+                .get_or_init(|| hash(Domain::OptionsSet, &KVMap::new().to_canonical_bytes()))
+        } else {
+            hash(Domain::OptionsSet, &o.to_canonical_bytes())
+        }
+    });
+    if extension_count == 0 {
+        // Exact canonical byte layout of `CanonHasher::new(Domain::LogicalRootPmapMerkle)`:
+        // u64(decl_count) | bytes(32, decls_merkle_root) | u64(0) | [0 | (1 | bytes(32, opt))]
+        // Total = 8 + (8 + 32) + 8 + (1 + 8 + 32) = 97 bytes (zero heap allocation!).
+        let mut buf = [0u8; 97];
+        buf[0..8].copy_from_slice(&(decl_count as u64).to_le_bytes());
+        buf[8..16].copy_from_slice(&32u64.to_le_bytes());
+        buf[16..48].copy_from_slice(&decls_merkle_root.0);
+        buf[48..56].copy_from_slice(&0u64.to_le_bytes());
+        let len = match options_digest {
+            Some(d) => {
+                buf[56] = 1;
+                buf[57..65].copy_from_slice(&32u64.to_le_bytes());
+                buf[65..97].copy_from_slice(&d.0);
+                97
+            }
+            None => {
+                buf[56] = 0;
+                57
+            }
+        };
+        return LogicalRoot(hash(Domain::LogicalRootPmapMerkle, &buf[..len]));
+    }
+    let mut stream = CanonHasher::new(Domain::LogicalRootPmapMerkle);
+    stream.u64(decl_count as u64);
+    stream.bytes(&decls_merkle_root.0);
+    finish_root(stream, extension_count, extensions, options_digest.as_ref())
+}
+
 fn root_of_sorted<'a, 'b>(
     decl_count: usize,
     decls: impl IntoIterator<Item = (&'a [u8], &'a Digest)>,
@@ -204,12 +280,33 @@ fn root_of_sorted<'a, 'b>(
     extensions: impl IntoIterator<Item = (&'b [u8], &'b Digest)>,
     options: Option<&Digest>,
 ) -> LogicalRoot {
+    finish_root(
+        declaration_stream(decl_count, decls),
+        extension_count,
+        extensions,
+        options,
+    )
+}
+
+fn declaration_stream<'a>(
+    decl_count: usize,
+    decls: impl IntoIterator<Item = (&'a [u8], &'a Digest)>,
+) -> CanonHasher {
     let mut stream = CanonHasher::new(Domain::LogicalRoot);
     stream.u64(decl_count as u64);
     for (name_bytes, digest) in decls {
         stream.bytes(name_bytes);
         stream.bytes(&digest.0);
     }
+    stream
+}
+
+fn finish_root<'a>(
+    mut stream: CanonHasher,
+    extension_count: usize,
+    extensions: impl IntoIterator<Item = (&'a [u8], &'a Digest)>,
+    options: Option<&Digest>,
+) -> LogicalRoot {
     stream.u64(extension_count as u64);
     for (ext_bytes, digest) in extensions {
         stream.bytes(ext_bytes);
@@ -294,6 +391,40 @@ mod tests {
             declaration_root(0, std::iter::empty(), None),
             LogicalRootBuilder::new().finalize()
         );
+    }
+
+    #[test]
+    fn forked_roots_match_uninterrupted_encoding_at_stream_boundaries() {
+        use crate::canon::HASH_CHUNK;
+
+        let digest = decl_content_digest(b"one");
+        let ext = extension_delta_digest(b"v");
+        let mut ab = KVMap::new();
+        ab.insert(name("a"), DataValue::OfNat(1));
+        ab.insert(name("b"), DataValue::OfNat(2));
+        let mut ba = KVMap::new();
+        ba.insert(name("b"), DataValue::OfNat(2));
+        ba.insert(name("a"), DataValue::OfNat(1));
+        let empty = KVMap::new();
+        // The count, two length fields and digest take 56 bytes before the suffix.
+        for boundary in [64, 1024, HASH_CHUNK, 2 * HASH_CHUNK] {
+            for len in [boundary - 1, boundary, boundary + 1] {
+                let bytes = vec![42; len - 56];
+                let decls = [(bytes.as_slice(), &digest)];
+                let prefix = LogicalRootPrefix::from_sorted(1, decls);
+                let extensions = [(b"ext".as_slice(), &ext)];
+                for options in [&empty, &ab, &ba, &empty] {
+                    for count in [0, 1] {
+                        let entries = &extensions[..count];
+                        assert_eq!(
+                            prefix.finish(count, entries.iter().copied(), options),
+                            sorted_logical_root(1, decls, count, entries.iter().copied(), options),
+                            "declaration bytes {len}, extensions {count}",
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

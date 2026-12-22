@@ -3318,7 +3318,8 @@ mod tests {
         // The IR call-graph codec's two domains (fln-ir-decoder-call-graph-sjzl).
         assert!(Domain::ALL.contains(&Domain::IrCallGraph));
         assert!(Domain::ALL.contains(&Domain::IrPartition));
-        assert_eq!(Domain::ALL.len(), 22);
+        assert!(Domain::ALL.contains(&Domain::LogicalRootPmapMerkle));
+        assert_eq!(Domain::ALL.len(), 23);
         assert_ne!(
             hash(Domain::LogicalRoot, b"same"),
             hash(Domain::ModuleProvenance, b"same")

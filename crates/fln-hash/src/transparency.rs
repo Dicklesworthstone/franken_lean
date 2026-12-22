@@ -865,6 +865,162 @@ impl WitnessVerifier for KeyedBlake3WitnessRing {
     }
 }
 
+/// Domain-separated canonical RFC 8032 Ed25519 signing message for a
+/// transparency checkpoint body digest.
+fn ed25519_checkpoint_signing_message(
+    witness_id: &str,
+    key_id: Digest,
+    checkpoint_body_digest: Digest,
+) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(64 + witness_id.len() + 64);
+    msg.extend_from_slice(b"fln.tlog.ed25519-checkpoint/1\0");
+    msg.extend_from_slice(&(witness_id.len() as u64).to_le_bytes());
+    msg.extend_from_slice(witness_id.as_bytes());
+    msg.extend_from_slice(&key_id.0);
+    msg.extend_from_slice(&checkpoint_body_digest.0);
+    msg
+}
+
+/// Public-key-only RFC 8032 Ed25519 verifier for `WitnessAlgorithmV1::ExternalEd25519V1`.
+///
+/// Requires ZERO secret keys — safe for third-party auditors and offline browser
+/// WASM verifiers (`fln-wasm`). Enforces strict canonical RFC 8032 / Wycheproof
+/// checks (canonical `S < L`, canonical `y < p`, zero small-order keys).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Ed25519WitnessVerifier;
+
+impl Ed25519WitnessVerifier {
+    pub const fn new() -> Self {
+        Self
+    }
+
+    /// Derive the deterministic key id for an Ed25519 witness public key.
+    pub fn key_id_for_public_key(witness_id: &str, public_key: &[u8; 32]) -> Digest {
+        let mut h = DomainHasher::new(Domain::TransparencyNode);
+        h.update(b"fln.tlog.ed25519-key-id/1\0");
+        h.update(&(witness_id.len() as u64).to_le_bytes());
+        h.update(witness_id.as_bytes());
+        h.update(public_key);
+        h.finalize()
+    }
+
+    /// Verify a raw RFC 8032 pure Ed25519 signature over arbitrary bytes.
+    pub fn verify_raw(public_key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bool {
+        crate::ed25519::verify_strict(public_key, message, signature)
+    }
+}
+
+impl WitnessVerifier for Ed25519WitnessVerifier {
+    fn verify(
+        &self,
+        record: &WitnessKeyRecordV1,
+        checkpoint_body_digest: Digest,
+        signature: &[u8],
+    ) -> Result<(), WitnessVerifyError> {
+        if record.algorithm != WitnessAlgorithmV1::ExternalEd25519V1 {
+            return Err(WitnessVerifyError::UnsupportedAlgorithm(record.algorithm));
+        }
+        let Ok(pk): Result<[u8; 32], _> = record.public_material.as_slice().try_into() else {
+            return Err(WitnessVerifyError::InvalidSignature);
+        };
+        let derived_id = Self::key_id_for_public_key(&record.witness_id, &pk);
+        if !ct_eq_digest(derived_id, record.key_id) {
+            return Err(WitnessVerifyError::InvalidSignature);
+        }
+        let Ok(sig): Result<[u8; 64], _> = signature.try_into() else {
+            return Err(WitnessVerifyError::InvalidSignature);
+        };
+        let msg = ed25519_checkpoint_signing_message(
+            &record.witness_id,
+            record.key_id,
+            checkpoint_body_digest,
+        );
+        if crate::ed25519::verify_strict(&pk, &msg, &sig) {
+            Ok(())
+        } else {
+            Err(WitnessVerifyError::InvalidSignature)
+        }
+    }
+}
+
+/// Built-in RFC 8032 Ed25519 witness signing ring (bead `fln-rc1218-bridge-program-gtxv.41`).
+///
+/// Signs transparency checkpoints with deterministic RFC 8032 pure Ed25519;
+/// third-party verifiers verify checkpoints using only [`Ed25519WitnessVerifier`]
+/// and the public [`WitnessKeyRecordV1`].
+#[derive(Debug, Clone, Default)]
+pub struct Ed25519WitnessRing {
+    seeds: BTreeMap<Digest, [u8; 32]>,
+}
+
+impl Ed25519WitnessRing {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Derive the 32-byte RFC 8032 Ed25519 public key from a 32-byte seed.
+    pub fn public_key_from_seed(seed: &[u8; 32]) -> [u8; 32] {
+        crate::ed25519::public_key_from_seed(seed)
+    }
+
+    /// Sign arbitrary raw bytes with RFC 8032 pure Ed25519 (e.g. release manifests).
+    pub fn sign_raw(seed: &[u8; 32], message: &[u8]) -> [u8; 64] {
+        crate::ed25519::sign(seed, message)
+    }
+
+    /// Register a 32-byte Ed25519 seed and return its public [`WitnessKeyRecordV1`].
+    pub fn register_seed(
+        &mut self,
+        witness_id: impl Into<String>,
+        seed: [u8; 32],
+        valid_from_tree_size: u64,
+    ) -> WitnessKeyRecordV1 {
+        let witness_id = witness_id.into();
+        let pk = crate::ed25519::public_key_from_seed(&seed);
+        let key_id = Ed25519WitnessVerifier::key_id_for_public_key(&witness_id, &pk);
+        self.seeds.insert(key_id, seed);
+        WitnessKeyRecordV1 {
+            witness_id,
+            key_id,
+            algorithm: WitnessAlgorithmV1::ExternalEd25519V1,
+            public_material: pk.to_vec(),
+            valid_from_tree_size,
+            revoked_at_tree_size: None,
+            superseded_by: None,
+        }
+    }
+
+    /// Sign a checkpoint body digest with a registered Ed25519 witness key.
+    pub fn sign_checkpoint(
+        &self,
+        witness_id: &str,
+        key_id: Digest,
+        checkpoint: &SignedCheckpointV1,
+    ) -> Option<WitnessSignatureV1> {
+        let seed = self.seeds.get(&key_id)?;
+        let body_digest = checkpoint.body_digest().ok()?;
+        let msg = ed25519_checkpoint_signing_message(witness_id, key_id, body_digest);
+        let sig = crate::ed25519::sign(seed, &msg);
+        Some(WitnessSignatureV1 {
+            witness_id: witness_id.to_owned(),
+            key_id,
+            algorithm: WitnessAlgorithmV1::ExternalEd25519V1,
+            signature: sig.to_vec(),
+        })
+    }
+}
+
+impl WitnessVerifier for Ed25519WitnessRing {
+    fn verify(
+        &self,
+        record: &WitnessKeyRecordV1,
+        checkpoint_body_digest: Digest,
+        signature: &[u8],
+    ) -> Result<(), WitnessVerifyError> {
+        Ed25519WitnessVerifier.verify(record, checkpoint_body_digest, signature)
+    }
+}
+
 /// Registry tracking active, rotated, and revoked witness keys.
 #[derive(Debug, Clone, Default)]
 pub struct WitnessRegistryV1 {
@@ -2672,4 +2828,62 @@ fn read_consistency_proof(reader: &mut CanonReader<'_>) -> Result<ConsistencyPro
         new_size,
         proof_hashes,
     })
+}
+
+#[cfg(test)]
+mod ed25519_witness_tests {
+    use super::*;
+
+    #[test]
+    fn ed25519_checkpoint_sign_and_public_key_only_verify_roundtrip() {
+        let mut ring = Ed25519WitnessRing::new();
+        let seed_a = [0x11u8; 32];
+        let seed_b = [0x22u8; 32];
+        let rec_a = ring.register_seed("witness-alpha", seed_a, 1);
+        let rec_b = ring.register_seed("witness-beta", seed_b, 1);
+
+        let mut registry = WitnessRegistryV1::default();
+        registry.register_key(rec_a.clone()).unwrap();
+        registry.register_key(rec_b.clone()).unwrap();
+
+        let mut cp = SignedCheckpointV1 {
+            authority: TransparencyAuthorityV1::HistoryAttestationOnly,
+            log_id: "fln.tlog.main".to_owned(),
+            tree_size: 4,
+            root_hash: hash(Domain::TransparencyNode, b"root-4"),
+            signatures: Vec::new(),
+        };
+        let sig_a = ring
+            .sign_checkpoint("witness-alpha", rec_a.key_id, &cp)
+            .expect("sign alpha");
+        let sig_b = ring
+            .sign_checkpoint("witness-beta", rec_b.key_id, &cp)
+            .expect("sign beta");
+        cp.signatures.push(sig_a);
+        cp.signatures.push(sig_b);
+
+        // Public-key-only verification with ZERO private seed material!
+        let verified = registry
+            .verify_checkpoint(&cp, &Ed25519WitnessVerifier::new(), 2)
+            .expect("2 distinct Ed25519 witnesses verify cleanly");
+        assert_eq!(verified.verified_witness_ids.len(), 2);
+
+        // Flip 1 bit in signature -> MUST fail!
+        let mut forged = cp.clone();
+        forged.signatures[0].signature[10] ^= 0x80;
+        assert!(
+            registry
+                .verify_checkpoint(&forged, &Ed25519WitnessVerifier::new(), 2)
+                .is_err()
+        );
+
+        // Tamper root_hash -> MUST fail!
+        let mut tampered_root = cp;
+        tampered_root.root_hash = hash(Domain::TransparencyNode, b"split-view-root");
+        assert!(
+            registry
+                .verify_checkpoint(&tampered_root, &Ed25519WitnessVerifier::new(), 1)
+                .is_err()
+        );
+    }
 }

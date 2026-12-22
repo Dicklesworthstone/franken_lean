@@ -308,7 +308,10 @@ fn compress_chunks<const N: usize>(
     base_counter: u64,
     flags: u32,
 ) -> [[u32; 8]; N] {
-    debug_assert_eq!(chunks.len(), N * CHUNK_LEN);
+    // Both streaming and parallel callers pass exactly one batch. Keep the
+    // length visible in release builds so the byte gathers below need only
+    // this one bounds check even when the compiler cannot inline the caller.
+    assert_eq!(chunks.len(), N * CHUNK_LEN);
     let mut cv: [Simd<u32, N>; 8] = std::array::from_fn(|w| Simd::splat(key_words[w]));
     let counter_lo: Simd<u32, N> =
         Simd::from_array(std::array::from_fn(|i| (base_counter + i as u64) as u32));
@@ -942,6 +945,352 @@ impl Hasher {
         self
     }
 
+    /// Absorb `input` using BLAKE3's exact chunk-tree parallelism across OS
+    /// worker threads when `input` is large (`>= 256 KiB`). Produces the
+    /// bit-identical digest to [`Self::update`].
+    pub fn update_parallel(&mut self, input: &[u8]) -> &mut Hasher {
+        self.update_parallel_with_limit(input, 16)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn update_parallel_with_limit(&mut self, input: &[u8], _: usize) -> &mut Hasher {
+        self.update(input)
+    }
+
+    /// Fold a complete aligned `2^k`-chunk subtree CV into `cv_stack`.
+    /// When `self.chunk_state.chunk_counter` is a multiple of `2^k`, calling
+    /// this with `total_subtrees = (new_chunk_counter >> k)` performs the exact
+    /// same parent merges at heights `>= k` as calling `add_chunk_chaining_value`
+    /// on all `2^k` individual chunks.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn add_subtree_chaining_value(&mut self, mut new_cv: [u32; 8], mut total_subtrees: u64) {
+        while total_subtrees & 1 == 0 {
+            new_cv = parent_cv(self.pop_stack(), new_cv, &self.key_words, self.flags);
+            total_subtrees >>= 1;
+        }
+        self.push_stack(new_cv);
+    }
+
+    /// Absorb `input` using BLAKE3's exact chunk-tree parallelism across OS
+    /// worker threads when `input` is large (`>= 256 KiB`). Produces the
+    /// bit-identical digest to [`Self::update`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn update_parallel_with_limit(
+        &mut self,
+        mut input: &[u8],
+        limit: usize,
+    ) -> &mut Hasher {
+        const PARALLEL_THRESHOLD_CHUNKS: usize = 256;
+        if limit <= 1 || input.len() <= PARALLEL_THRESHOLD_CHUNKS * CHUNK_LEN {
+            return self.update(input);
+        }
+        if self.chunk_state.len() > 0 {
+            if self.chunk_state.len() == CHUNK_LEN {
+                let chunk_cv = self.chunk_state.output().chaining_value();
+                let total_chunks = self.chunk_state.chunk_counter + 1;
+                self.add_chunk_chaining_value(chunk_cv, total_chunks);
+                self.chunk_state = ChunkState::new(&self.key_words, total_chunks, self.flags);
+            } else {
+                let want = CHUNK_LEN - self.chunk_state.len();
+                let take = want.min(input.len());
+                self.chunk_state.update(&input[..take]);
+                input = &input[take..];
+                if input.is_empty() {
+                    return self;
+                }
+                let chunk_cv = self.chunk_state.output().chaining_value();
+                let total_chunks = self.chunk_state.chunk_counter + 1;
+                self.add_chunk_chaining_value(chunk_cv, total_chunks);
+                self.chunk_state = ChunkState::new(&self.key_words, total_chunks, self.flags);
+            }
+        }
+        // Align `chunk_counter` to a `SUBTREE_CHUNKS` (64) boundary so each
+        // worker can fold its own complete 64-chunk subtrees in parallel.
+        let rem_align = (self.chunk_state.chunk_counter as usize) & (SUBTREE_CHUNKS - 1);
+        if rem_align != 0 {
+            let need_chunks = SUBTREE_CHUNKS - rem_align;
+            let need_bytes = need_chunks * CHUNK_LEN;
+            if input.len() <= need_bytes {
+                return self.update(input);
+            }
+            let (prefix, rest) = input.split_at(need_bytes);
+            self.update(prefix);
+            let chunk_cv = self.chunk_state.output().chaining_value();
+            let total_chunks = self.chunk_state.chunk_counter + 1;
+            self.add_chunk_chaining_value(chunk_cv, total_chunks);
+            self.chunk_state = ChunkState::new(&self.key_words, total_chunks, self.flags);
+            input = rest;
+        }
+        let total_subtrees = ((input.len() - 1) / CHUNK_LEN) / SUBTREE_CHUNKS;
+        if total_subtrees < PARALLEL_THRESHOLD_CHUNKS / SUBTREE_CHUNKS {
+            return self.update(input);
+        }
+        let threads = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .min(limit)
+            .min(16)
+            .min(total_subtrees);
+        if threads <= 1 {
+            return self.update(input);
+        }
+        let total_full_chunks = total_subtrees * SUBTREE_CHUNKS;
+        let (full_bytes, tail) = input.split_at(total_full_chunks * CHUNK_LEN);
+        let base_counter = self.chunk_state.chunk_counter;
+        let base_subtree = base_counter / (SUBTREE_CHUNKS as u64);
+        let key_words = self.key_words;
+        let flags = self.flags;
+        let mut subtree_cvs = vec![[0u32; 8]; total_subtrees];
+        let subtrees_per_worker = total_subtrees.div_ceil(threads);
+        let complete = std::thread::scope(|scope| {
+            let mut rem_bytes = full_bytes;
+            let mut rem_cvs = subtree_cvs.as_mut_slice();
+            let mut cur_counter = base_counter;
+            for _ in 0..threads.saturating_sub(1) {
+                if rem_cvs.is_empty() {
+                    break;
+                }
+                let take_subtrees = subtrees_per_worker.min(rem_cvs.len());
+                let take_chunks = take_subtrees * SUBTREE_CHUNKS;
+                let (w_bytes, next_bytes) = rem_bytes.split_at(take_chunks * CHUNK_LEN);
+                let (w_cvs, next_cvs) = rem_cvs.split_at_mut(take_subtrees);
+                let w_counter = cur_counter;
+                if std::thread::Builder::new()
+                    .spawn_scoped(scope, move || {
+                        compress_subtrees_contiguous(w_bytes, &key_words, w_counter, flags, w_cvs);
+                    })
+                    .is_err()
+                {
+                    return false;
+                }
+                rem_bytes = next_bytes;
+                rem_cvs = next_cvs;
+                cur_counter += take_chunks as u64;
+            }
+            if !rem_cvs.is_empty() {
+                compress_subtrees_contiguous(rem_bytes, &key_words, cur_counter, flags, rem_cvs);
+            }
+            true
+        });
+        // Scope joins every helper before any result enters the stream.
+        // On spawn refusal only the alignment prefix has been committed.
+        if !complete {
+            return self.update(input);
+        }
+        for (i, cv) in subtree_cvs.into_iter().enumerate() {
+            self.add_subtree_chaining_value(cv, base_subtree + i as u64 + 1);
+        }
+        self.chunk_state = ChunkState::new(
+            &self.key_words,
+            base_counter + total_full_chunks as u64,
+            self.flags,
+        );
+        self.update(tail)
+    }
+
+    /// Absorb a scatter-gather list of byte slices using exact BLAKE3
+    /// chunk-tree parallelism without copying the concatenated stream.
+    /// Produces the bit-identical digest to calling [`Self::update`] on each
+    /// slice in order.
+    #[cfg(target_arch = "wasm32")]
+    pub fn update_slices_parallel(&mut self, slices: &[&[u8]]) -> &mut Hasher {
+        for slice in slices {
+            self.update(slice);
+        }
+        self
+    }
+
+    /// Absorb a scatter-gather list of byte slices using exact BLAKE3
+    /// chunk-tree parallelism without copying the concatenated stream.
+    /// Produces the bit-identical digest to calling [`Self::update`] on each
+    /// slice in order.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn update_slices_parallel(&mut self, slices: &[&[u8]]) -> &mut Hasher {
+        const PARALLEL_THRESHOLD_CHUNKS: usize = 256;
+        let mut offsets = Vec::with_capacity(slices.len() + 1);
+        let mut total_len = 0usize;
+        offsets.push(0usize);
+        for slice in slices {
+            total_len = total_len.saturating_add(slice.len());
+            offsets.push(total_len);
+        }
+        if total_len == 0 {
+            return self;
+        }
+        if total_len <= PARALLEL_THRESHOLD_CHUNKS * CHUNK_LEN {
+            for slice in slices {
+                self.update(slice);
+            }
+            return self;
+        }
+        let mut start_byte = 0usize;
+        if self.chunk_state.len() > 0 {
+            if self.chunk_state.len() == CHUNK_LEN {
+                let chunk_cv = self.chunk_state.output().chaining_value();
+                let total_chunks = self.chunk_state.chunk_counter + 1;
+                self.add_chunk_chaining_value(chunk_cv, total_chunks);
+                self.chunk_state = ChunkState::new(&self.key_words, total_chunks, self.flags);
+            } else {
+                let want = CHUNK_LEN - self.chunk_state.len();
+                if total_len <= want {
+                    for slice in slices {
+                        self.update(slice);
+                    }
+                    return self;
+                }
+                let mut left = want;
+                for slice in slices {
+                    if left == 0 {
+                        break;
+                    }
+                    let take = left.min(slice.len());
+                    if take > 0 {
+                        self.chunk_state.update(&slice[..take]);
+                        left -= take;
+                    }
+                }
+                let chunk_cv = self.chunk_state.output().chaining_value();
+                let total_chunks = self.chunk_state.chunk_counter + 1;
+                self.add_chunk_chaining_value(chunk_cv, total_chunks);
+                self.chunk_state = ChunkState::new(&self.key_words, total_chunks, self.flags);
+                start_byte = want;
+            }
+        }
+        // Align `chunk_counter` to a `SUBTREE_CHUNKS` (64) boundary so each
+        // worker folds complete 64-chunk subtrees locally in parallel.
+        let rem_align = (self.chunk_state.chunk_counter as usize) & (SUBTREE_CHUNKS - 1);
+        if rem_align != 0 {
+            let need_bytes = (SUBTREE_CHUNKS - rem_align) * CHUNK_LEN;
+            if total_len - start_byte <= need_bytes {
+                let mut si = offsets
+                    .partition_point(|&o| o <= start_byte)
+                    .saturating_sub(1);
+                let mut off = start_byte - offsets[si];
+                while si < slices.len() {
+                    if off < slices[si].len() {
+                        self.update(&slices[si][off..]);
+                    }
+                    si += 1;
+                    off = 0;
+                }
+                return self;
+            }
+            let mut left = need_bytes;
+            let mut si = offsets
+                .partition_point(|&o| o <= start_byte)
+                .saturating_sub(1);
+            let mut off = start_byte - offsets[si];
+            while left > 0 {
+                while si < slices.len() && off == slices[si].len() {
+                    si += 1;
+                    off = 0;
+                }
+                let take = left.min(slices[si].len() - off);
+                self.update(&slices[si][off..off + take]);
+                off += take;
+                left -= take;
+            }
+            let chunk_cv = self.chunk_state.output().chaining_value();
+            let total_chunks = self.chunk_state.chunk_counter + 1;
+            self.add_chunk_chaining_value(chunk_cv, total_chunks);
+            self.chunk_state = ChunkState::new(&self.key_words, total_chunks, self.flags);
+            start_byte += need_bytes;
+        }
+        let remaining = total_len - start_byte;
+        let total_subtrees = ((remaining - 1) / CHUNK_LEN) / SUBTREE_CHUNKS;
+        let threads = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .min(16)
+            .min(total_subtrees);
+        if total_subtrees < PARALLEL_THRESHOLD_CHUNKS / SUBTREE_CHUNKS || threads <= 1 {
+            let mut si = offsets
+                .partition_point(|&o| o <= start_byte)
+                .saturating_sub(1);
+            let mut off = start_byte - offsets[si];
+            while si < slices.len() {
+                if off < slices[si].len() {
+                    self.update(&slices[si][off..]);
+                }
+                si += 1;
+                off = 0;
+            }
+            return self;
+        }
+        let total_full_chunks = total_subtrees * SUBTREE_CHUNKS;
+        let base_counter = self.chunk_state.chunk_counter;
+        let base_subtree = base_counter / (SUBTREE_CHUNKS as u64);
+        let key_words = self.key_words;
+        let flags = self.flags;
+        let mut subtree_cvs = vec![[0u32; 8]; total_subtrees];
+        let subtrees_per_worker = total_subtrees.div_ceil(threads);
+        let offsets_ref = offsets.as_slice();
+        std::thread::scope(|scope| {
+            let mut rem_cvs = subtree_cvs.as_mut_slice();
+            let mut cur_subtree = 0usize;
+            let mut handles = Vec::with_capacity(threads.saturating_sub(1));
+            for _ in 0..threads.saturating_sub(1) {
+                if rem_cvs.is_empty() {
+                    break;
+                }
+                let take_subtrees = subtrees_per_worker.min(rem_cvs.len());
+                let (w_cvs, next_cvs) = rem_cvs.split_at_mut(take_subtrees);
+                let w_start_byte = start_byte + cur_subtree * SUBTREE_CHUNKS * CHUNK_LEN;
+                let w_counter = base_counter + (cur_subtree * SUBTREE_CHUNKS) as u64;
+                handles.push(scope.spawn(move || {
+                    compress_subtrees_slices(
+                        slices,
+                        offsets_ref,
+                        w_start_byte,
+                        &key_words,
+                        w_counter,
+                        flags,
+                        w_cvs,
+                    );
+                }));
+                rem_cvs = next_cvs;
+                cur_subtree += take_subtrees;
+            }
+            if !rem_cvs.is_empty() {
+                let w_start_byte = start_byte + cur_subtree * SUBTREE_CHUNKS * CHUNK_LEN;
+                let w_counter = base_counter + (cur_subtree * SUBTREE_CHUNKS) as u64;
+                compress_subtrees_slices(
+                    slices,
+                    offsets_ref,
+                    w_start_byte,
+                    &key_words,
+                    w_counter,
+                    flags,
+                    rem_cvs,
+                );
+            }
+            for h in handles {
+                let _ = h.join();
+            }
+        });
+        for (i, cv) in subtree_cvs.into_iter().enumerate() {
+            self.add_subtree_chaining_value(cv, base_subtree + i as u64 + 1);
+        }
+        self.chunk_state = ChunkState::new(
+            &self.key_words,
+            base_counter + total_full_chunks as u64,
+            self.flags,
+        );
+        let tail_start = start_byte + total_full_chunks * CHUNK_LEN;
+        let mut si = offsets
+            .partition_point(|&o| o <= tail_start)
+            .saturating_sub(1);
+        let mut off = tail_start - offsets[si];
+        while si < slices.len() {
+            if off < slices[si].len() {
+                self.update(&slices[si][off..]);
+            }
+            si += 1;
+            off = 0;
+        }
+        self
+    }
+
     /// Default-length (32-byte) digest. Does not consume the hasher.
     pub fn finalize(&self) -> [u8; OUT_LEN] {
         let mut out = [0u8; OUT_LEN];
@@ -986,6 +1335,131 @@ impl Default for Hasher {
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn hash(input: &[u8]) -> [u8; OUT_LEN] {
     Hasher::new().update(input).finalize()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+const SUBTREE_CHUNKS: usize = 64;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn fold_subtree_64(
+    cvs: &mut [[u32; 8]; SUBTREE_CHUNKS],
+    key_words: &[u32; 8],
+    flags: u32,
+) -> [u32; 8] {
+    let mut len = SUBTREE_CHUNKS;
+    while len > 1 {
+        let half = len / 2;
+        for i in 0..half {
+            cvs[i] = parent_cv(cvs[2 * i], cvs[2 * i + 1], key_words, flags);
+        }
+        len = half;
+    }
+    cvs[0]
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn compress_subtrees_contiguous(
+    mut input: &[u8],
+    key_words: &[u32; 8],
+    mut counter: u64,
+    flags: u32,
+    out_subtrees: &mut [[u32; 8]],
+) {
+    let mut buf = [[0u32; 8]; SUBTREE_CHUNKS];
+    for slot in out_subtrees.iter_mut() {
+        let mut idx = 0usize;
+        #[cfg(target_feature = "avx2")]
+        while idx + 8 <= SUBTREE_CHUNKS {
+            let (batch, rest) = input.split_at(8 * CHUNK_LEN);
+            let cvs = compress_chunks::<8>(batch, key_words, counter, flags);
+            buf[idx..idx + 8].copy_from_slice(&cvs);
+            counter += 8;
+            idx += 8;
+            input = rest;
+        }
+        while idx + 4 <= SUBTREE_CHUNKS {
+            let (batch, rest) = input.split_at(4 * CHUNK_LEN);
+            let cvs = compress_chunks::<4>(batch, key_words, counter, flags);
+            buf[idx..idx + 4].copy_from_slice(&cvs);
+            counter += 4;
+            idx += 4;
+            input = rest;
+        }
+        *slot = fold_subtree_64(&mut buf, key_words, flags);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn compress_subtrees_slices(
+    slices: &[&[u8]],
+    offsets: &[usize],
+    start_byte: usize,
+    key_words: &[u32; 8],
+    mut counter: u64,
+    flags: u32,
+    out_subtrees: &mut [[u32; 8]],
+) {
+    let mut si = offsets
+        .partition_point(|&o| o <= start_byte)
+        .saturating_sub(1);
+    let mut off = start_byte - offsets[si];
+    let mut scratch = [0u8; CHUNK_LEN];
+    let mut buf = [[0u32; 8]; SUBTREE_CHUNKS];
+    for slot in out_subtrees.iter_mut() {
+        let mut idx = 0usize;
+        while idx < SUBTREE_CHUNKS {
+            while si < slices.len() && off == slices[si].len() {
+                si += 1;
+                off = 0;
+            }
+            let avail = slices[si].len() - off;
+            let rem = SUBTREE_CHUNKS - idx;
+            #[cfg(target_feature = "avx2")]
+            if rem >= 8 && avail >= 8 * CHUNK_LEN {
+                let batch = &slices[si][off..off + 8 * CHUNK_LEN];
+                let cvs = compress_chunks::<8>(batch, key_words, counter, flags);
+                buf[idx..idx + 8].copy_from_slice(&cvs);
+                off += 8 * CHUNK_LEN;
+                counter += 8;
+                idx += 8;
+                continue;
+            }
+            if rem >= 4 && avail >= 4 * CHUNK_LEN {
+                let batch = &slices[si][off..off + 4 * CHUNK_LEN];
+                let cvs = compress_chunks::<4>(batch, key_words, counter, flags);
+                buf[idx..idx + 4].copy_from_slice(&cvs);
+                off += 4 * CHUNK_LEN;
+                counter += 4;
+                idx += 4;
+                continue;
+            }
+            if avail >= CHUNK_LEN {
+                let chunk: &[u8; CHUNK_LEN] = slices[si][off..off + CHUNK_LEN]
+                    .try_into()
+                    .expect("1024-byte chunk");
+                buf[idx] = compress_single_chunk(chunk, key_words, counter, flags);
+                off += CHUNK_LEN;
+                counter += 1;
+                idx += 1;
+                continue;
+            }
+            let mut filled = 0usize;
+            while filled < CHUNK_LEN {
+                while si < slices.len() && off == slices[si].len() {
+                    si += 1;
+                    off = 0;
+                }
+                let take = (CHUNK_LEN - filled).min(slices[si].len() - off);
+                scratch[filled..filled + take].copy_from_slice(&slices[si][off..off + take]);
+                filled += take;
+                off += take;
+            }
+            buf[idx] = compress_single_chunk(&scratch, key_words, counter, flags);
+            counter += 1;
+            idx += 1;
+        }
+        *slot = fold_subtree_64(&mut buf, key_words, flags);
+    }
 }
 
 #[cfg(test)]
@@ -1648,6 +2122,54 @@ mod tests {
             if i < 4 {
                 assert_eq!(s4[i], expected, "single-block batch4 lane {i}");
             }
+        }
+    }
+
+    #[test]
+    fn parallel_update_and_scatter_gather_are_bit_identical_to_sequential() {
+        let len = 600 * super::CHUNK_LEN + 317;
+        let data: Vec<u8> = (0..len)
+            .map(|i| ((i.wrapping_mul(131) ^ (i >> 7)) & 0xff) as u8)
+            .collect();
+        let key_words = super::derive_key_words_short("fln 2026 test parallel blake3");
+
+        for prefix_len in [0usize, 1, 63, 64, 511, 1023, 1024, 1025] {
+            let mut seq = Hasher::new_with_derived_key(key_words);
+            seq.update(&data[..prefix_len]);
+            seq.update(&data[prefix_len..]);
+            let expected = seq.finalize();
+
+            let mut par = Hasher::new_with_derived_key(key_words);
+            par.update(&data[..prefix_len]);
+            par.update_parallel(&data[prefix_len..]);
+            assert_eq!(
+                par.finalize(),
+                expected,
+                "update_parallel prefix={prefix_len}"
+            );
+
+            // Build irregular slices including empty slices, tiny 1..17B slices,
+            // exact 1024B boundaries, and large multi-chunk slices.
+            let mut slices: Vec<&[u8]> = Vec::new();
+            let mut pos = prefix_len;
+            let pattern = [
+                0usize, 1, 0, 7, 13, 64, 500, 1024, 0, 5000, 17, 16384, 3, 65537,
+            ];
+            let mut step = 0usize;
+            while pos < data.len() {
+                let take = pattern[step % pattern.len()].min(data.len() - pos);
+                slices.push(&data[pos..pos + take]);
+                pos += take;
+                step += 1;
+            }
+            let mut spar = Hasher::new_with_derived_key(key_words);
+            spar.update(&data[..prefix_len]);
+            spar.update_slices_parallel(&slices);
+            assert_eq!(
+                spar.finalize(),
+                expected,
+                "update_slices_parallel prefix={prefix_len}"
+            );
         }
     }
 }
