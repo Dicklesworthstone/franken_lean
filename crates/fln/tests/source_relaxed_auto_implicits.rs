@@ -672,15 +672,7 @@ fn exact_pin_agrees_on_relaxed_header_option_and_unknown_name_cases() {
         String::from_utf8(identity.stdout).unwrap().trim(),
         fln::OLEAN_PIN_COMMIT
     );
-    let root = std::env::temp_dir().join(format!(
-        "fln-relaxed-auto-implicits-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos(),
-    ));
-    std::fs::create_dir(&root).unwrap();
+    let root = fln_core::scratch::ScratchRoot::suite("relaxed-auto-implicits").unwrap();
     let prelude_instance = indexed_instance("@[implicit_reducible] ", "");
     let relaxed = indexed_instance("", RELAX_TYPES);
     let accepted = [

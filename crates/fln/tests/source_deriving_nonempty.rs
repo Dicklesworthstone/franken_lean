@@ -143,29 +143,31 @@ fn admission() -> EngineAdmissionLimits {
     EngineAdmissionLimits::new(Budget::for_stack_bytes(STACK))
 }
 
+fn reference_library() -> Option<PathBuf> {
+    let library = std::env::var_os("FLN_REFERENCE_LIB")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| {
+                PathBuf::from(home).join(".elan/toolchains/leanprover--lean4---v4.36.0/lib/lean")
+            })
+        })
+        .filter(|path| path.is_dir());
+    if library.is_none() {
+        assert!(
+            std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
+            "the actual pinned Prelude artifacts are required"
+        );
+        eprintln!("SKIP: pinned Reference lib/lean unavailable");
+    }
+    library
+}
+
 fn foundation() -> Option<&'static Engine> {
     static ENGINE: OnceLock<Option<Engine>> = OnceLock::new();
+    // The pin wraps each specialized constructor noConfusion proof in id.
+    // The selected Nonempty declarations alone do not pull it into the slice.
     ENGINE
-        .get_or_init(|| {
-            let library = std::env::var_os("FLN_REFERENCE_LIB")
-                .map(PathBuf::from)
-                .or_else(|| {
-                    std::env::var_os("HOME").map(|home| {
-                        PathBuf::from(home)
-                            .join(".elan/toolchains/leanprover--lean4---v4.36.0/lib/lean")
-                    })
-                })
-                .filter(|path| path.is_dir());
-            let Some(library) = library else {
-                assert!(
-                    std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
-                    "the actual pinned Prelude artifacts are required"
-                );
-                eprintln!("SKIP: pinned Reference lib/lean unavailable");
-                return None;
-            };
-            Some(fixture::admitted(&library))
-        })
+        .get_or_init(|| Some(fixture::admitted(&reference_library()?, &["id"])))
         .as_ref()
 }
 
@@ -300,10 +302,49 @@ fn references(expr: &Expr, expected: &Name) -> bool {
 }
 
 #[test]
+fn missing_identity_rejects_the_generated_constructor_proof() {
+    with_foundation(|_| {
+        let base = fixture::admitted(&reference_library().unwrap(), &[]);
+        assert!(!base.environment().contains(&name("id")));
+        let error = base
+            .check_source_files(
+                &[BASIC.as_bytes()],
+                &KVMap::new(),
+                SourceCheckLimits::new(admission()),
+            )
+            .unwrap_err();
+        let fln::SourceCheckError::Command { error, .. } = error else {
+            panic!("expected a command failure, got {error:?}");
+        };
+        let fln::EngineExecutionError::BatchCommand { error, .. } = *error else {
+            panic!("expected a generated declaration failure, got {error:?}");
+        };
+        assert!(
+            matches!(
+                *error,
+                fln::EngineExecutionError::KernelRejected {
+                    class: fln::RejectClass::UnknownConstant, ref message
+                } if message.contains("`id`")
+            ),
+            "{error:?}"
+        );
+        for label in ["Point", "Point.mk.noConfusion", "instNonemptyPoint"] {
+            assert!(!base.environment().contains(&name(label)));
+        }
+    });
+}
+
+#[test]
 fn real_nonempty_proofs_pass_both_checkers_and_erase_before_native_execution() {
     with_foundation(|base| {
         let before = base.logical_root(&KVMap::new());
         let engine = checked(base, BASIC);
+        let Some(ConstantInfo::Defn(proof)) =
+            engine.environment().find(&name("Point.mk.noConfusion"))
+        else {
+            panic!("missing specialized Point constructor proof");
+        };
+        assert!(references(&proof.value, &name("id")));
         for label in [
             "instNonemptyFlag",
             "instNonemptyPoint",

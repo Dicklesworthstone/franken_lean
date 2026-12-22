@@ -7,6 +7,17 @@ struct ExtensionSuffix {
     entries: Vec<Arc<[u8]>>,
 }
 
+/// A reused declaration still consumes one unit before polling the caller.
+pub(super) fn declaration_checkpoint(
+    meter: &mut Meter,
+    cancellation: Option<&dyn CancellationProbe>,
+) -> Result<Option<Inconclusive>, SourceModuleCheckError> {
+    meter.work(1)?;
+    Ok(cancellation
+        .is_some_and(CancellationProbe::is_cancelled)
+        .then(|| Inconclusive::cancelled("source-modules/replay-declaration")))
+}
+
 /// Only this module's successful ordinary source checker can construct an export.
 /// No public API accepts a caller-authored declaration or metadata inventory here.
 pub(super) struct Export {
@@ -64,8 +75,10 @@ pub(super) fn supports_artifact_extension(descriptor: &ExtensionDescriptor) -> b
         || fln_elab::source::scope::simp::equations::supports(descriptor)
         || fln_elab::reducibility::export::supports(descriptor)
         || fln_elab::csimp::supports(descriptor)
+        || fln_elab::csimp::supports_imported(descriptor)
         || fln_elab::macro_inline::supports(descriptor)
         || fln_elab::deprecations::supports(descriptor)
+        || *descriptor == fln_elab::deprecations::syntax_descriptor()
         || fln_elab::implemented_by::supports(descriptor)
         || fln_elab::externs::supports(descriptor)
         || fln_elab::records::imported::export::supports(descriptor)
@@ -180,6 +193,9 @@ impl Export {
             let prior = base.extension(name);
             let base_len = prior.map_or(0, |state| state.len());
             if let Some(prior) = prior {
+                if std::ptr::eq(prior, state) {
+                    continue;
+                }
                 if state.descriptor != prior.descriptor || state.len() < base_len {
                     return Err(extension_error(
                         module,
@@ -192,19 +208,21 @@ impl Export {
                 // an imported entry the module left alone is checked by identity
                 // and charged nothing, so a module over a large closure (`import
                 // Init`) is not charged for metadata the import already admitted.
-                for (old, new) in prior.entries().zip(state.entries()) {
-                    if Arc::ptr_eq(&old.payload, &new.payload) {
-                        continue;
-                    }
-                    meter.work(1)?;
-                    meter.bytes(old.payload.len())?;
-                    meter.bytes(new.payload.len())?;
-                    if old != new {
-                        return Err(extension_error(
-                            module,
-                            name,
-                            "source checking rewrote imported metadata",
-                        ));
+                if !state.shares_structural_prefix(prior) {
+                    for (old, new) in prior.entries().zip(state.entries()) {
+                        if Arc::ptr_eq(&old.payload, &new.payload) {
+                            continue;
+                        }
+                        meter.work(1)?;
+                        meter.bytes(old.payload.len())?;
+                        meter.bytes(new.payload.len())?;
+                        if old != new {
+                            return Err(extension_error(
+                                module,
+                                name,
+                                "source checking rewrote imported metadata",
+                            ));
+                        }
                     }
                 }
             }
@@ -221,7 +239,7 @@ impl Export {
                 ));
             }
             let mut entries = Vec::new();
-            for entry in state.entries().skip(base_len) {
+            for entry in state.entries_from(base_len) {
                 meter.work(1)?;
                 meter.bytes(entry.payload.len())?;
                 entries.push(Arc::clone(&entry.payload));
@@ -257,31 +275,32 @@ impl Export {
 
     pub(super) fn replay_declarations(
         &self,
-        mut engine: Engine,
+        engine: Engine,
         module: &Name,
         options: &KVMap,
         meter: &mut Meter,
         cancellation: Option<&dyn CancellationProbe>,
     ) -> Result<Outcome<Engine>, SourceModuleCheckError> {
+        if self.declarations.is_empty() {
+            return Ok(Outcome::Complete(engine));
+        }
+        let mut admitted = engine.admitted();
         for declaration in &self.declarations {
-            meter.work(1)?;
-            if cancellation.is_some_and(CancellationProbe::is_cancelled) {
-                return Ok(Outcome::Inconclusive(Inconclusive::cancelled(
-                    "source-modules/replay-declaration",
-                )));
+            if let Some(reason) = declaration_checkpoint(meter, cancellation)? {
+                return Ok(Outcome::Inconclusive(reason));
             }
-            engine = match engine
-                .admit_declaration(declaration.clone(), options, meter.limits.source.admission)
+            admitted = match admitted
+                .replay_declaration(declaration.clone(), options, meter.limits.source.admission)
                 .map_err(|error| SourceModuleCheckError::Replay {
                     module: module.clone(),
                     error: Box::new(error.into()),
                 })? {
-                Outcome::Complete(admitted) => admitted.engine,
+                Outcome::Complete(successor) => successor,
                 Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
                 Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
             };
         }
-        Ok(Outcome::Complete(engine))
+        Ok(Outcome::Complete(engine.with_admitted(admitted)))
     }
 
     pub(super) fn replay_metadata(

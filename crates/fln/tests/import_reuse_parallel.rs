@@ -1,13 +1,15 @@
 //! Public import results stay identical across serial, parallel, and mixed reuse.
 #![forbid(unsafe_code)]
 
-use fln::source_check::modules::SourceModuleCheckLimits;
 use fln::source_check::modules::imported::{
     SourceOleanImport, SourceOleanImportError, SourceOleanImportLimits,
 };
 use fln::source_check::modules::reuse::{
     CheckerIdentity, ImportClosureKey, ImportPostureRequest, ImportReuseStore, RecordLookup,
     ReuseVerified,
+};
+use fln::source_check::modules::{
+    SourceModuleBuildError, SourceModuleCheckError, SourceModuleCheckLimits,
 };
 use fln::{
     AxiomVal, Budget, ConstantInfo, ConstantVal, Engine, EngineAdmissionLimits, Expr, KVMap, Level,
@@ -95,7 +97,42 @@ fn reuse(checker: CheckerIdentity, store: &Memory) -> ImportPostureRequest<'_> {
     ImportPostureRequest::ReuseVerified(ReuseVerified { checker, store })
 }
 
+const IDENTITY: &str = "def baseId.{u} {A : Sort u} (x : A) : A := x";
+
+#[test]
+fn empty_prelude_cannot_supply_the_polymorphic_identity_carriers() {
+    on_import_stack(|| {
+        let base = n("Base");
+        let source = format!("prelude\n{IDENTITY}");
+        let error = Engine::builder()
+            .build_empty()
+            .compile_source_modules(
+                &[SourceModuleInput {
+                    name: &base,
+                    source: source.as_bytes(),
+                }],
+                &base,
+                &KVMap::new(),
+                source_limits(),
+                OleanWriteBudget::default(),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&error,
+                SourceModuleBuildError::Check(SourceModuleCheckError::Source {
+                    module, error: fln::SourceCheckError::Command { error, .. },
+                }) if *module == base && matches!(error.as_ref(),
+                    fln::EngineExecutionError::MissingCompilerConstant { name } if *name == n("lcAny"))
+            ),
+            "{error:?}"
+        );
+    });
+}
+
 fn diamond() -> Artifacts {
+    // The reduced identity needs lcAny and its type parameter needs lcErased.
+    // Both come from the base module in this deliberately Init-free closure.
+    let base = format!("prelude\naxiom lcAny : Type\naxiom lcErased : Type\n{IDENTITY}");
     let files = [
         (
             "Main",
@@ -109,10 +146,7 @@ fn diamond() -> Artifacts {
             "Right",
             "prelude\nimport Base\ndef rightId.{u} {A : Sort u} (x : A) : A := baseId x",
         ),
-        (
-            "Base",
-            "prelude\ndef baseId.{u} {A : Sort u} (x : A) : A := x",
-        ),
+        ("Base", base.as_str()),
     ];
     let names: Vec<_> = files.iter().map(|(name, _)| n(name)).collect();
     let modules: Vec<_> = files

@@ -134,7 +134,7 @@ fn source_importing_the_real_prelude_checks_against_council_admitted_declaration
         .expect("the source checks against the imported Prelude");
         assert_eq!(checked.checked.theorems, 1);
 
-        // fln-snv7: the exact programs are accepted/refused by Lean 4.32.0
+        // fln-snv7: the exact programs are accepted/refused by Lean 4.36.0
         // with this explicit import. Reuse the real admitted Prelude rather
         // than relying on the source seed's Nat and numeral dictionaries.
         let predicates = "prelude
@@ -159,14 +159,26 @@ theorem preserve (n : Nat) (h : Even n) : Even n :=
             .unwrap_or_else(|error| panic!("real-Prelude mutual predicates: {error:?}"))
             .into_complete()
             .expect("both checkers admit the mutual predicate proofs");
-        assert_eq!(predicate_checked.checked.theorems, 2);
-        for name in ["Even.rec", "Odd.rec", "evenTwo", "preserve"] {
+        // The count includes generated admissions. Lean 4.36 prints one
+        // brecOn theorem for each predicate alongside the two source proofs.
+        let env = predicate_checked.checked.engine.environment();
+        let mut theorems = env
+            .constants()
+            .filter(|(name, info)| {
+                !prelude.environment().contains(name)
+                    && matches!(info, fln_env::constants::ConstantInfo::Thm(_))
+            })
+            .map(|(name, _)| name.to_display_string())
+            .collect::<Vec<_>>();
+        theorems.sort_unstable();
+        assert_eq!(
+            theorems,
+            ["Even.brecOn", "Odd.brecOn", "evenTwo", "preserve"]
+        );
+        assert_eq!(predicate_checked.checked.theorems, theorems.len());
+        for name in ["Even.rec", "Odd.rec"] {
             assert!(
-                predicate_checked
-                    .checked
-                    .engine
-                    .environment()
-                    .contains(&Name::from_components(name.split('.'))),
+                env.contains(&Name::from_components(name.split('.'))),
                 "{name}"
             );
         }

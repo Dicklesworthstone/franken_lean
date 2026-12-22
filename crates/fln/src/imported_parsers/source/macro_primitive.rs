@@ -73,17 +73,13 @@ pub(super) fn checked(engine: &Engine) -> Result<bool, EngineExecutionError> {
     }
 
     // This is the exact checked executable world, not a source lookup table.
-    // Every retained name and every transitive body visit spends the same
-    // allowance. Static inspection includes discarded let/application values.
-    let mut allowed = BTreeSet::new();
-    for (name, _) in environment.constants() {
-        remaining.max_steps = remaining
-            .max_steps
-            .checked_sub(1)
-            .ok_or_else(|| resource("macro primitive dependency declarations", MAX_WORK))?;
-        allowed.insert(name.clone());
-    }
-    let mut reader = data::Reader::new(environment, &allowed, remaining);
+    // Charge the exact declaration count against `remaining.max_steps` without
+    // materializing a 52k-entry `BTreeSet<Name>` on sealed base images.
+    remaining.max_steps = remaining
+        .max_steps
+        .checked_sub(environment.len())
+        .ok_or_else(|| resource("macro primitive dependency declarations", MAX_WORK))?;
+    let mut reader = data::Reader::new_all_env(environment, remaining);
     let module = Name::anonymous();
     let dependencies = super::super::aliases::static_dependencies(
         &mut reader,

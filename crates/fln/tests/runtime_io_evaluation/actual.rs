@@ -141,6 +141,36 @@ fn extern_entry(entry: metadata::ExternEntry) -> fln_elab::externs::ExternEntry 
     }
 }
 
+/// One pinned structure row as the activation takes it. Record notation reads this journal:
+/// a class without its row is no structure, at the pin as here.
+pub(super) fn structure_entry(
+    row: metadata::StructureEntry,
+) -> fln_elab::records::imported::StructureEntry {
+    use fln_elab::records::imported::{StructureEntry, StructureField, StructureParent};
+    StructureEntry {
+        name: row.name,
+        fields: row
+            .fields
+            .into_iter()
+            .map(|field| StructureField {
+                name: field.name,
+                projection: field.projection,
+                subobject: field.subobject,
+                binder_info: field.binder_info,
+            })
+            .collect(),
+        parents: row
+            .parents
+            .into_iter()
+            .map(|parent| StructureParent {
+                name: parent.name,
+                subobject: parent.subobject,
+                projection: parent.projection,
+            })
+            .collect(),
+    }
+}
+
 pub(super) fn decoded_io_with_source_metadata(library: &Path) -> SourceFixture {
     let root = name("Init.System.IO");
     let artifacts = artifacts(library, &root);
@@ -204,15 +234,15 @@ pub(super) fn decoded_io_with_source_metadata(library: &Path) -> SourceFixture {
     }
     let order = replay_order(&modules, &root);
     let selected = [
-        metadata::CLASS_EXTENSION,
-        metadata::INSTANCE_EXTENSION,
-        metadata::DEFAULT_EXTENSION,
-        metadata::ALIAS_EXTENSION,
-        metadata::PROTECTED_EXTENSION,
-        metadata::REDUCIBILITY_EXTENSION,
-        metadata::EXTERN_EXTENSION,
-    ]
-    .map(name);
+        name(metadata::CLASS_EXTENSION),
+        name(metadata::INSTANCE_EXTENSION),
+        name(metadata::DEFAULT_EXTENSION),
+        name(metadata::ALIAS_EXTENSION),
+        name(metadata::PROTECTED_EXTENSION),
+        name(metadata::REDUCIBILITY_EXTENSION),
+        name(metadata::EXTERN_EXTENSION),
+        metadata::structure_extension_name(),
+    ];
     let mut blocks: Vec<_> = selected
         .iter()
         .map(|name| OpaqueExtensionBlock {
@@ -225,7 +255,7 @@ pub(super) fn decoded_io_with_source_metadata(library: &Path) -> SourceFixture {
     let mut entries_left = limits.metadata.max_entries;
     for module in &order {
         let mut seen = BTreeSet::new();
-        let mut count = [0usize; 7];
+        let mut count = [0usize; 8];
         for block in std::mem::take(&mut modules.get_mut(module).unwrap().blocks) {
             assert!(seen.insert(block.name.clone()), "duplicate extension block");
             for payload in &block.entries {
@@ -251,6 +281,7 @@ pub(super) fn decoded_io_with_source_metadata(library: &Path) -> SourceFixture {
     let mut protected = decoded.protected.into_iter();
     let mut reductions = decoded.reducibility.into_iter();
     let mut externs = decoded.externs.into_iter();
+    let mut structures = decoded.structures.into_iter();
     let mut activation = ImportActivation::new(environment);
     for (module, count) in order.iter().zip(&counts) {
         for _ in 0..count[0] {
@@ -339,6 +370,13 @@ pub(super) fn decoded_io_with_source_metadata(library: &Path) -> SourceFixture {
                 )
                 .unwrap();
         }
+        let rows: Vec<_> = structures
+            .by_ref()
+            .take(count[7])
+            .map(structure_entry)
+            .collect();
+        assert_eq!(rows.len(), count[7]);
+        activation = activation.register_structures(&rows).unwrap();
     }
     assert!(
         classes.next().is_none()
@@ -348,17 +386,18 @@ pub(super) fn decoded_io_with_source_metadata(library: &Path) -> SourceFixture {
             && protected.next().is_none()
             && reductions.next().is_none()
             && externs.next().is_none()
+            && structures.next().is_none()
     );
     let environment = activation.finish().unwrap();
-    let totals = counts.iter().fold([0usize; 7], |mut totals, count| {
+    let totals = counts.iter().fold([0usize; 8], |mut totals, count| {
         for (total, count) in totals.iter_mut().zip(count) {
             *total += count;
         }
         totals
     });
-    assert!(totals[0] > 0 && totals[1] > 0 && totals[5] > 0 && totals[6] > 0);
+    assert!(totals[0] > 0 && totals[1] > 0 && totals[5] > 0 && totals[6] > 0 && totals[7] > 0);
     eprintln!(
-        "RAW DECODED IO WITH ACTUAL SOURCE METADATA, NOT MODULE ADMISSION: {} modules, {constant_count} declarations; class/instance/default/alias/protected/reducibility/extern rows {totals:?}",
+        "RAW DECODED IO WITH ACTUAL SOURCE METADATA, NOT MODULE ADMISSION: {} modules, {constant_count} declarations; class/instance/default/alias/protected/reducibility/extern/structure rows {totals:?}",
         order.len()
     );
     SourceFixture {

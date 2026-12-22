@@ -1,4 +1,4 @@
-//! Native division and remainder for the exact imported logical models.
+//! Native division, remainder, GCD and bitwise operations for exact imported models.
 //!
 //! The pin defines division by recursive subtraction and gives both operations
 //! efficient externs. Running that logical division exhausts ordinary runtime
@@ -17,6 +17,9 @@ use super::*;
 
 const DIV_DEPENDENCIES: &str = include_str!("nat_div_mod/div_dependencies.txt");
 const MOD_DEPENDENCIES: &str = include_str!("nat_div_mod/mod_dependencies.txt");
+// Extract with `extract_text_equality NatGcd`. Include the well-founded worker
+// and termination proof even though the runtime uses neither.
+const GCD_DEPENDENCIES: &str = include_str!("nat_div_mod/gcd_dependencies.txt");
 const LAND_DEPENDENCIES: &str = include_str!("nat_div_mod/land_dependencies.txt");
 const LOR_DEPENDENCIES: &str = include_str!("nat_div_mod/lor_dependencies.txt");
 const XOR_DEPENDENCIES: &str = include_str!("nat_div_mod/xor_dependencies.txt");
@@ -32,6 +35,8 @@ fn inventory(requested: &Name) -> Option<&'static str> {
         Some(DIV_DEPENDENCIES)
     } else if requested == &name("Nat.mod") {
         Some(MOD_DEPENDENCIES)
+    } else if requested == &name("Nat.gcd") {
+        Some(GCD_DEPENDENCIES)
     } else if requested == &name("Nat.land") {
         Some(LAND_DEPENDENCIES)
     } else if requested == &name("Nat.lor") {
@@ -96,11 +101,16 @@ pub(super) fn matches(
             .expect("fixed Nat division dependency row");
         let dependency = dependency_name(encoded, visited, limits)?;
         if environment
-            .entry(&dependency)
-            .is_none_or(|entry| entry.digest().to_hex() != digest)
+            .decl_digest(&dependency)
+            .is_none_or(|actual| actual.to_hex() != digest)
         {
+            // The source compiler emits different recursion workers. Restart
+            // from the root and require its entire source-built closure.
+            if hash::source_scalar(environment, requested, externs, visited, limits)? {
+                return Ok(true);
+            }
             return Err(IngressError::UnsupportedNode {
-                kind: "imported Nat division dependency differs from the exact pinned model",
+                kind: "imported Nat operation dependency differs from the exact pinned model",
             });
         }
         // Extension journals are not part of the declaration digest. An

@@ -7,15 +7,8 @@ pub(super) use fln_elab::computed_fields::ComputedFamily as Family;
 use fln_elab::computed_fields::{self, ComputedFieldError};
 use fln_elab::constraint::unify::{UnificationBudget, UnificationError, UnificationTransparency};
 use fln_elab::records::RecordBudget;
-
-#[derive(Default)]
-pub(super) struct Captured {
-    pub(super) owned: Vec<Family>,
-    /// An owned cache-bearing family still needs generated executable entries.
-    /// Imported families are checked separately when a source ABI or runtime
-    /// preparation actually reaches their representation.
-    pub(super) owned_family: Option<Name>,
-}
+use fln_olean::ir::{IrParam, IrType};
+use fln_olean::write::source::PureCompilerSignature;
 
 fn error(module: &Name, reason: &'static str) -> SourceModuleCheckError {
     SourceModuleCheckError::Extension {
@@ -67,9 +60,9 @@ pub(super) fn models(
     base: &Environment,
     private: &Environment,
     meter: &mut Meter,
-) -> Result<Captured, SourceModuleCheckError> {
+) -> Result<Vec<Family>, SourceModuleCheckError> {
     let Some(journal) = private.extension(&computed_fields::journal_name()) else {
-        return Ok(Captured::default());
+        return Ok(Vec::new());
     };
     let inherited = base.extension(&computed_fields::journal_name());
     let mut unchanged = inherited.is_some_and(|previous| previous.len() == journal.len());
@@ -85,7 +78,7 @@ pub(super) fn models(
         .map_err(|failure| failed(module, meter, failure))?;
     meter.work(work)?;
     if unchanged {
-        return Ok(Captured::default());
+        return Ok(Vec::new());
     }
     let mut owned = Vec::new();
     for family in claims {
@@ -103,7 +96,6 @@ pub(super) fn models(
         }
     }
     let mut models = Vec::with_capacity(owned.len());
-    let owned_family = owned.first().cloned();
     let mut words_checked = BTreeSet::new();
     for (index, family) in owned.iter().enumerate() {
         let budget = budget(
@@ -143,10 +135,7 @@ pub(super) fn models(
         }
         models.push(model);
     }
-    Ok(Captured {
-        owned: models,
-        owned_family,
-    })
+    Ok(models)
 }
 
 fn word_widths(
@@ -280,50 +269,73 @@ fn word_bound(
     };
     let allowance = budget(meter, 2, remaining_words.saturating_add(1)).max_nodes;
     let mut transaction = fln_elab::ElabTxn::new(private.clone(), KVMap::new(), 0);
-    let reduce = |transaction: &mut fln_elab::ElabTxn, expression: &Expr, meter: &mut Meter| {
-        let allowance = allowance.min(meter.limits.max_work.saturating_sub(meter.work));
-        let mut reduction = UnificationBudget::new(meter.limits.source.admission.kernel);
-        reduction.transparency = UnificationTransparency::SafeDefinitions;
-        reduction.max_steps = reduction.max_steps.min(allowance as u64);
-        reduction.max_visited_nodes = reduction.max_visited_nodes.min(allowance);
-        let before = transaction.budget.heartbeats_consumed;
-        transaction.budget.max_heartbeats = transaction
-            .budget
-            .heartbeats_consumed
-            .saturating_add(allowance as u64);
-        let locals = transaction.lctx.clone();
-        let result = transaction.whnf_with(expression, &locals, reduction);
-        let used = transaction
-            .budget
-            .heartbeats_consumed
-            .saturating_sub(before);
-        // The reducer charges every visited node through its step counter.
-        // Retain the old step/node ceilings, and charge the actual work before
-        // inspecting success or continuing with the second checked reduction.
-        meter.work(
-            usize::try_from(used).map_err(|_| SourceModuleCheckError::Limit {
-                resource: "module work",
-                limit: meter.limits.max_work,
-            })?,
-        )?;
-        result.map_err(|failure| match failure {
-            UnificationError::StepLimit { .. }
-            | UnificationError::NodeLimit { .. }
-            | UnificationError::AssignmentLimit { .. }
-            | UnificationError::HeartbeatLimit => SourceModuleCheckError::Limit {
-                resource: "module work",
-                limit: meter.limits.max_work,
-            },
-            other => reduction_failed(module, Box::new(other)),
-        })
-    };
-    let reduced = reduce(&mut transaction, &bound, meter)?;
+    let reduced = reduce_checked(module, &mut transaction, &bound, meter, allowance)?;
     if !matches!(without_metadata(&reduced, meter)?.node(), ExprNode::Lit { literal: Literal::Nat(value) }
         if value == &expected_bound)
     {
         return Err(invalid());
     }
 
+    check_finite_relation(module, private, meter, &mut transaction, allowance)
+}
+
+fn reduce_checked(
+    module: &Name,
+    transaction: &mut fln_elab::ElabTxn,
+    expression: &Expr,
+    meter: &mut Meter,
+    allowance: usize,
+) -> Result<Expr, SourceModuleCheckError> {
+    let allowance = allowance.min(meter.limits.max_work.saturating_sub(meter.work));
+    let mut reduction = UnificationBudget::new(meter.limits.source.admission.kernel);
+    reduction.transparency = UnificationTransparency::SafeDefinitions;
+    reduction.max_steps = reduction.max_steps.min(allowance as u64);
+    reduction.max_visited_nodes = reduction.max_visited_nodes.min(allowance);
+    let before = transaction.budget.heartbeats_consumed;
+    transaction.budget.max_heartbeats = transaction
+        .budget
+        .heartbeats_consumed
+        .saturating_add(allowance as u64);
+    let locals = transaction.lctx.clone();
+    let result = transaction.whnf_with(expression, &locals, reduction);
+    let used = transaction
+        .budget
+        .heartbeats_consumed
+        .saturating_sub(before);
+    // The reducer charges every visited node through its step counter.
+    // Retain the old step/node ceilings, and charge the actual work before
+    // inspecting success or continuing with the second checked reduction.
+    meter.work(
+        usize::try_from(used).map_err(|_| SourceModuleCheckError::Limit {
+            resource: "module work",
+            limit: meter.limits.max_work,
+        })?,
+    )?;
+    result.map_err(|failure| match failure {
+        UnificationError::StepLimit { .. }
+        | UnificationError::NodeLimit { .. }
+        | UnificationError::AssignmentLimit { .. }
+        | UnificationError::HeartbeatLimit => SourceModuleCheckError::Limit {
+            resource: "module work",
+            limit: meter.limits.max_work,
+        },
+        other => reduction_failed(module, Box::new(other)),
+    })
+}
+
+fn check_finite_relation(
+    module: &Name,
+    private: &Environment,
+    meter: &mut Meter,
+    transaction: &mut fln_elab::ElabTxn,
+    allowance: usize,
+) -> Result<(), SourceModuleCheckError> {
+    let invalid = || {
+        error(
+            module,
+            "unsigned word compiler layout requires its checked finite bound",
+        )
+    };
     // Fin's proof must constrain the numeric payload, not just inhabit an
     // arbitrary proposition selected by a same-named comparison dictionary.
     let Some(ConstantInfo::Ctor(finite)) = private.find(&Name::from_components(["Fin", "mk"]))
@@ -362,7 +374,7 @@ fn word_bound(
     let bound = Expr::fvar(bound_id);
     let value = Expr::fvar(value_id);
     let proof = instantiate_word_model(module, proof, &[bound.clone(), value.clone()], meter)?;
-    let reduced = reduce(&mut transaction, &proof, meter)?;
+    let reduced = reduce_checked(module, transaction, &proof, meter, allowance)?;
     let expected = Expr::app(
         Expr::app(
             Expr::const_(Name::from_components(["Nat", "le"]), Vec::new()),
@@ -460,6 +472,411 @@ pub(super) fn entries(
         });
     }
     Ok(entries)
+}
+
+// A nullary branch has no stored fields. Reduce its actual checked term,
+// including the finite representation of a word, before emitting a literal.
+fn default_value(
+    module: &Name,
+    checked: &Environment,
+    result: &Name,
+    expression: &Expr,
+    meter: &mut Meter,
+) -> Result<Option<Expr>, SourceModuleCheckError> {
+    let mut transaction = fln_elab::ElabTxn::new(checked.clone(), KVMap::new(), 0);
+    let allowance = budget(meter, 4, 1).max_nodes;
+    let mut value = reduce_checked(module, &mut transaction, expression, meter, allowance)?;
+    let word = result == &Name::from_components(["UInt64"]);
+    if word {
+        for (constructor, count, index) in [
+            (["UInt64", "ofBitVec"], 1, 0),
+            (["BitVec", "ofFin"], 2, 1),
+            (["Fin", "mk"], 3, 1),
+        ] {
+            let mut head = &value;
+            let mut payload = None;
+            for i in (0..count).rev() {
+                meter.work(1)?;
+                let ExprNode::App { f, a } = without_metadata(head, meter)?.node() else {
+                    return Ok(None);
+                };
+                if i == index {
+                    payload = Some(a);
+                }
+                head = f;
+            }
+            if !matches!(without_metadata(head, meter)?.node(), ExprNode::Const { name, levels }
+                if name == &Name::from_components(constructor) && levels.is_empty())
+            {
+                return Ok(None);
+            }
+            let Some(payload) = payload else {
+                return Ok(None);
+            };
+            value = reduce_checked(module, &mut transaction, payload, meter, allowance)?;
+        }
+    }
+    let value = without_metadata(&value, meter)?;
+    let supported = match value.node() {
+        ExprNode::Lit {
+            literal: Literal::Nat(n),
+        } => result == &Name::from_components(["Nat"]) || (word && n.to_u64().is_some()),
+        ExprNode::Lit {
+            literal: Literal::Str(_),
+        } => result == &Name::from_components(["String"]),
+        ExprNode::Const { name, levels } => {
+            levels.is_empty()
+                && result == &Name::from_components(["Bool"])
+                && ["true", "false"]
+                    .iter()
+                    .any(|v| name == &Name::str(result.clone(), *v))
+        }
+        _ => false,
+    };
+    Ok(supported.then(|| value.clone()))
+}
+
+fn projection_body(
+    module: &Name,
+    model: &Family,
+    slot: usize,
+    getter: &Name,
+    checked: &Environment,
+    meter: &mut Meter,
+) -> Result<Option<PureCompilerSignature>, SourceModuleCheckError> {
+    let field = &model.fields[slot];
+    meter.work(model.inline_fields.len())?;
+    if !model.inline_fields.contains(&field.name) {
+        return Ok(None);
+    }
+    let ExprNode::Const { name: result, .. } = field.result_type.node() else {
+        return Ok(None);
+    };
+    let Some(ConstantInfo::Defn(definition)) = checked.find(getter) else {
+        return Ok(None);
+    };
+    let ExprNode::Lam { body, .. } = without_metadata(&definition.value, meter)?.node() else {
+        return Ok(None);
+    };
+    // The last arguments to the generated casesOn are the branches, in
+    // declaration order. Read them right to left from the application spine.
+    let mut spine = body;
+    let mut branches = Vec::new();
+    for ctor in model.constructors.iter().rev() {
+        meter.work(1)?;
+        let ExprNode::App { f, a } = without_metadata(spine, meter)?.node() else {
+            return Ok(None);
+        };
+        spine = f;
+        let mut types = Vec::new();
+        let default = if ctor.cached {
+            let Some(ConstantInfo::Ctor(info)) = checked.find(&ctor.implementation) else {
+                return Ok(None);
+            };
+            let mut telescope = &info.base.type_;
+            let mut branch = a;
+            while let ExprNode::ForallE {
+                binder_type, body, ..
+            } = without_metadata(telescope, meter)?.node()
+            {
+                meter.work(1)?;
+                let ExprNode::Const { name, levels } = without_metadata(binder_type, meter)?.node()
+                else {
+                    return Ok(None);
+                };
+                let ExprNode::Lam { body: next, .. } = without_metadata(branch, meter)?.node()
+                else {
+                    return Ok(None);
+                };
+                if !levels.is_empty() {
+                    return Ok(None);
+                }
+                types.push(name.clone());
+                telescope = body;
+                branch = next;
+            }
+            if types.get(slot) != Some(result)
+                || !matches!(without_metadata(branch, meter)?.node(), ExprNode::BVar { idx }
+                    if *idx as usize == types.len() - 1 - slot)
+            {
+                return Ok(None);
+            }
+            None
+        } else {
+            let Some(value) = default_value(module, checked, result, a, meter)? else {
+                return Ok(None);
+            };
+            Some(value)
+        };
+        branches.push((ctor.implementation.clone(), types, default));
+    }
+    branches.reverse();
+    Ok(Some(PureCompilerSignature::CachedProjection {
+        family: model.family.clone(),
+        result: result.clone(),
+        slot,
+        branches,
+    }))
+}
+
+pub(super) fn capture_replacements(
+    models: &[Family],
+    public: &mut ArtifactData,
+    private: &mut ArtifactData,
+    checked: &Environment,
+    meter: &mut Meter,
+) -> Result<(), SourceModuleCheckError> {
+    if models.is_empty() {
+        return Ok(());
+    }
+    let mut layouts = BTreeMap::new();
+    for data in &public.metadata.compiler_data {
+        meter.work(1)?;
+        layouts.insert(data.name(), data);
+    }
+    let mut excluded = BTreeSet::new();
+    for name in private
+        .metadata
+        .noncomputable
+        .iter()
+        .chain(&private.metadata.meta)
+    {
+        meter.work(1)?;
+        excluded.insert(name);
+    }
+    let mut signatures = Vec::new();
+    for model in models {
+        meter.work(model.overrides.len())?;
+        if model
+            .overrides
+            .iter()
+            .any(|d| excluded.contains(&d.base.name))
+        {
+            continue;
+        }
+        let [Some(&logical), Some(&physical)] = [
+            layouts.get(&model.family),
+            layouts.get(&model.implementation),
+        ] else {
+            return Err(error(&public.name, "missing computed compiler layout"));
+        };
+        replacement_interfaces(
+            &public.name,
+            model,
+            [logical, physical],
+            checked,
+            &mut signatures,
+            meter,
+        )?;
+    }
+    public
+        .metadata
+        .compiler_signatures
+        .extend(signatures.iter().cloned());
+    private.metadata.compiler_signatures.extend(signatures);
+    Ok(())
+}
+
+// The compiler calls the generated replacements, never the logical
+// constructors. No executable IR or foreign symbol is supplied by a layout.
+fn replacement_interfaces(
+    module: &Name,
+    model: &Family,
+    [logical, physical]: [&CompilerData; 2],
+    checked: &Environment,
+    signatures: &mut Vec<CompilerSignature>,
+    meter: &mut Meter,
+) -> Result<(), SourceModuleCheckError> {
+    let carrier = logical.carrier();
+    if !matches!(carrier, IrType::Object | IrType::TObject) || carrier != physical.carrier() {
+        return Ok(());
+    }
+    let mut cache = None;
+    let mut borrow_major = true;
+    let mut minors = Vec::new();
+    for ((ctor, (original, fields)), (implementation, stored)) in model
+        .constructors
+        .iter()
+        .zip(logical.constructors())
+        .zip(physical.constructors())
+    {
+        meter.work(1 + stored.len())?;
+        // Only non-nullary constructors prepend the cache. The parameters
+        // of their replacement are exactly the original fields, in order.
+        let prefix = if ctor.cached { model.fields.len() } else { 0 };
+        if original != &ctor.logical
+            || implementation != &ctor.implementation
+            || fields.len() != ctor.num_fields as usize
+            || stored.get(prefix..) != Some(fields)
+        {
+            return Err(error(module, "inconsistent computed constructor layouts"));
+        }
+        if ctor.cached && cache.get_or_insert(&stored[..prefix]) != &&stored[..prefix] {
+            return Err(error(module, "inconsistent computed field slots"));
+        }
+        // casesOn forwards the original payload to a consuming closure.
+        // Scalar projections and cache slots do not transfer a reference.
+        borrow_major &= !fields
+            .iter()
+            .any(|ty| matches!(ty, IrType::Object | IrType::TObject));
+        minors.push((IrType::TObject, fields.is_empty()));
+        append_interface(
+            &ctor.override_,
+            fields.iter().cloned().map(|ty| (ty, false)),
+            carrier,
+            match checked.find(&ctor.override_) {
+                Some(ConstantInfo::Defn(definition)) => crate::ir::computed::constructor_body(
+                    model,
+                    ctor,
+                    definition,
+                    stored.len(),
+                    |n| meter.work(n),
+                )?,
+                _ => None,
+            },
+            checked,
+            signatures,
+            meter,
+        )?;
+    }
+    let Some(cache) = cache else {
+        return Ok(());
+    };
+    append_interface(
+        &model.cases_on_override,
+        [(IrType::Erased, false), (carrier.clone(), borrow_major)]
+            .into_iter()
+            .chain(minors),
+        &IrType::TObject,
+        None,
+        checked,
+        signatures,
+        meter,
+    )?;
+    for (slot, (field, result)) in model.fields.iter().zip(cache).enumerate() {
+        let getter = Name::str(field.name.clone(), "_override");
+        append_interface(
+            &getter,
+            [(carrier.clone(), true)],
+            result,
+            projection_body(module, model, slot, &getter, checked, meter)?,
+            checked,
+            signatures,
+            meter,
+        )?;
+    }
+    Ok(())
+}
+
+fn append_interface(
+    name: &Name,
+    parameters: impl IntoIterator<Item = (IrType, bool)>,
+    result: &IrType,
+    pure_signature: Option<PureCompilerSignature>,
+    checked: &Environment,
+    signatures: &mut Vec<CompilerSignature>,
+    meter: &mut Meter,
+) -> Result<(), SourceModuleCheckError> {
+    // LCNF ExplicitBoxing uses owned parameters and distinguishes boxed
+    // small words from UInt32 (possibly immediate) and UInt64 (heap).
+    let boxed = |ty: &IrType| match ty {
+        IrType::Object | IrType::UInt64 => IrType::Object,
+        IrType::UInt8 | IrType::UInt16 => IrType::Tagged,
+        _ => IrType::TObject,
+    };
+    let scalar = |ty: &IrType| {
+        matches!(
+            ty,
+            IrType::UInt8 | IrType::UInt16 | IrType::UInt32 | IrType::UInt64
+        )
+    };
+    let mut params = Vec::new();
+    meter.work(1)?;
+    for (ty, borrow) in parameters {
+        meter.work(1)?;
+        params.push(IrParam {
+            x: params.len() as u64 + 1,
+            borrow,
+            ty,
+        });
+    }
+    if !params.is_empty()
+        && (scalar(result)
+            || params.len() > fln_rt::abi::CLOSURE_MAX_ARGS
+            || params.iter().any(|p| p.borrow || scalar(&p.ty)))
+    {
+        meter.work(1 + params.len())?;
+        let adapter = Name::str(name.clone(), "_boxed");
+        if checked.contains(&adapter) {
+            return Ok(());
+        }
+        signatures.push(CompilerSignature {
+            name: adapter,
+            params: params
+                .iter()
+                .map(|p| IrParam {
+                    x: p.x,
+                    borrow: false,
+                    ty: boxed(&p.ty),
+                })
+                .collect(),
+            result: boxed(result),
+            safe: false,
+            declaration: None,
+            pure_signature: None,
+        });
+    }
+    signatures.push(CompilerSignature {
+        name: name.clone(),
+        params,
+        result: result.clone(),
+        safe: false,
+        declaration: None,
+        pure_signature,
+    });
+    Ok(())
+}
+
+/// Structural groups leave a checked recursor for the logical getters.
+/// Runtime calls go through the validated replacements. Only omit an actual
+/// group member's shared recursor, never a definition on its suffix alone.
+pub(super) fn logical_recursor<'a, E>(
+    env: &'a Environment,
+    field: &Name,
+    charge: &mut impl FnMut(usize) -> Result<(), E>,
+) -> Result<Option<&'a Name>, E> {
+    use fln_env::constants::{DefinitionSafety, ReducibilityHints};
+    let Some(ConstantInfo::Defn(getter)) = env.find(field) else {
+        return Ok(None);
+    };
+    charge(getter.all.len())?;
+    let mut head = &getter.value;
+    loop {
+        charge(1)?;
+        match head.node() {
+            ExprNode::Lam { body, .. } => head = body,
+            ExprNode::App { f, .. } | ExprNode::Proj { expr: f, .. } => head = f,
+            _ => break,
+        }
+    }
+    let ExprNode::Const { name, .. } = head.node() else {
+        return Ok(None);
+    };
+    if getter.safety == DefinitionSafety::Safe
+        && getter.all.contains(field)
+        && getter
+            .all
+            .first()
+            .is_some_and(|first| name == &Name::str(first.clone(), "_mutual"))
+        && let Some(ConstantInfo::Defn(aux)) = env.find(name)
+        && aux.safety == DefinitionSafety::Safe
+        && aux.hints == ReducibilityHints::Regular(1)
+        && aux.all.as_slice() == std::slice::from_ref(name)
+        && matches!(aux.value.node(), ExprNode::LetE { decl_name, .. } if decl_name.is_anonymous())
+    {
+        return Ok(Some(name));
+    }
+    Ok(None)
 }
 
 /// Project both compiler interfaces from the world being serialized.

@@ -174,7 +174,8 @@ pub fn classify_parse_error(
             ParserFailure::Boundary => ("internal-fault", false, 4),
             ParserFailure::Syntax { .. } | ParserFailure::Recovered { .. } => ("input", false, 1),
         },
-        fln_parse::NatDefinitionParseError::ModuleHeader { .. } => ("input", false, 1),
+        fln_parse::NatDefinitionParseError::ModuleHeader { .. }
+        | fln_parse::NatDefinitionParseError::DocCommentLink { .. } => ("input", false, 1),
         // Fixed pin core lexer refusals (malformed literals, unterminated comments,
         // unterminated `«` escapes) cannot be overridden by any syntax extension and
         // remain authoritative exit-1 rejections. Token-table misses (`"token"`, e.g.
@@ -407,6 +408,7 @@ pub fn classify(error: &EngineExecutionError) -> (&'static str, bool, u8) {
         )) => ("capability", false, 5),
         EngineExecutionError::Frontend(NatDefinitionFrontendError::Elaborate(
             NatDefinitionElabError::InvalidModifier { .. }
+            | NatDefinitionElabError::InvalidAttribute { .. }
             | NatDefinitionElabError::UnknownAttribute(_),
         )) => ("elaboration", false, 1),
         EngineExecutionError::Frontend(NatDefinitionFrontendError::Elaborate(
@@ -705,6 +707,11 @@ pub(crate) fn apply_control_command(
                 };
                 next = checked.engine;
                 admissions.extend(checked.admissions);
+                if attribute.rule.is_some() {
+                    scope.local_simp_erased.remove(&name);
+                } else {
+                    scope.local_simp.retain(|rule| rule.declaration != name);
+                }
             }
             *engine = next;
             return Ok(Outcome::Complete(admissions));
@@ -1005,8 +1012,66 @@ pub(crate) fn apply_module_control_command(
             };
         }
         *engine = next;
+        for rule in &rules {
+            scopes.current.local_simp_erased.remove(&rule.declaration);
+        }
         scopes.current.local_simp.extend(rules);
         return Ok(Outcome::Complete(admissions));
+    }
+    // `attribute [-simp] x` inside a nested scope (`in`, `section`, `namespace`)
+    // changes only the lexical selection state and is restored automatically
+    // when the enclosing scope frame ends; it never mutates the persistent
+    // environment journal. Top-level `attribute [-simp]` keeps its existing
+    // module-local journal path below.
+    if let ScopeCommand::Simp(attribute) = &control
+        && attribute.rule.is_none()
+        && !scopes.is_top_level()
+    {
+        let (file, command, offset) = position;
+        let refuse = |message: String| SourceCheckError::Scope {
+            file,
+            command,
+            offset,
+            message,
+        };
+        let aliases = fln_elab::aliases::AliasTable::read(engine.environment())
+            .map_err(|error| refuse(error.to_string()))?;
+        let protected = fln_elab::protected_names::ProtectedNames::read(engine.environment())
+            .map_err(|error| refuse(error.to_string()))?;
+        let mut to_erase = Vec::new();
+        for requested in &attribute.declarations {
+            let name = scopes
+                .current
+                .resolve_with_aliases(
+                    requested,
+                    |name| {
+                        engine.environment().contains(name)
+                            || public
+                                .as_ref()
+                                .is_some_and(|world| world.engine().environment().contains(name))
+                    },
+                    &aliases,
+                    &protected,
+                )
+                .map_err(|error| refuse(error.to_string()))?
+                .ok_or_else(|| {
+                    refuse(format!(
+                        "unknown simp declaration `{}`",
+                        requested.to_display_string()
+                    ))
+                })?;
+            let closure = fln_elab::source::scope::simp::erase_closure(engine.environment(), &name)
+                .map_err(|error| refuse(error.to_string()))?;
+            to_erase.extend(closure);
+        }
+        for name in to_erase {
+            scopes
+                .current
+                .local_simp
+                .retain(|rule| rule.declaration != name);
+            scopes.current.local_simp_erased.insert(name);
+        }
+        return Ok(Outcome::Complete(Vec::new()));
     }
     // Erasure changes only the lexical selection state. In particular it must
     // not enter the persistent registration branch below or a module export.
@@ -1291,6 +1356,17 @@ pub(crate) fn apply_module_control_command(
     Ok(Outcome::Complete(admissions))
 }
 
+/// A read-only view before a written command. An editor observation can use
+/// earlier declarations and the current grammar, never later admissions.
+pub(crate) struct CommandPrefix<'a> {
+    start: fln_parse::BytePos,
+    command: &'a [u8],
+    engine: &'a Engine,
+    public: Option<&'a Engine>,
+    scopes: &'a scopes::Scopes,
+    grammar: &'a grammar::SourceGrammar,
+}
+
 impl Engine {
     /// Check ordered, import-free declarations with native namespace, section,
     /// open and universe scopes. File boundaries restore source scope; checked
@@ -1315,6 +1391,7 @@ impl Engine {
             None,
             None,
             false,
+            None,
             None,
         )
     }
@@ -1350,6 +1427,7 @@ impl Engine {
         mut macros: Option<&mut crate::imported_macros::source::FileSession<'_>>,
         check_compiler_prerequisites: bool,
         cancellation: Option<&dyn crate::CancellationProbe>,
+        mut observe: Option<&mut dyn FnMut(CommandPrefix<'_>)>,
     ) -> Result<Outcome<SourceFileCheck>, SourceCheckError> {
         if cancellation.is_some_and(crate::CancellationProbe::is_cancelled) {
             return Ok(Outcome::Inconclusive(Inconclusive::cancelled(
@@ -1381,6 +1459,8 @@ impl Engine {
         let base_logical_root = self.logical_root(options);
         let mut engine = self.clone();
         let mut count = 0;
+        // Commands before this index run one at a time.
+        let mut source_order_until = 0;
         let mut theorems = 0;
         let mut final_scope = engine.source_scope_with_options(options);
         for (file, source) in sources.iter().enumerate() {
@@ -1495,6 +1575,16 @@ impl Engine {
                 };
                 scopes.current.source_site =
                     Some(site.at_offset(fln_parse::BytePos(source_offset.0 + start.0)));
+                if top_level && let Some(observe) = observe.as_deref_mut() {
+                    observe(CommandPrefix {
+                        start,
+                        command,
+                        engine: &engine,
+                        public: public.as_deref().map(|world| world.engine()),
+                        scopes: &scopes,
+                        grammar: &grammar,
+                    });
+                }
                 if let Some(session) = macros.as_deref_mut() {
                     session.set_templates(
                         grammar
@@ -1528,6 +1618,7 @@ impl Engine {
                     && !grammar.has_declared_syntax()
                     && scopes.is_default_scope(&engine, options)
                     && !source_records::may_name_equation_theorems(command)
+                    && count >= source_order_until
                     && let Some(first_name) =
                         grammar.enter(|| crate::parallel_elab::is_declaration_only_source(command))
                 {
@@ -1577,10 +1668,7 @@ impl Engine {
                                 limits.admission,
                             )
                         }) {
-                            Ok(Outcome::Complete((checked, admitted_decls)))
-                                if checked.strategy
-                                    == crate::parallel_elab::ParallelSourceStrategy::Dataflow =>
-                            {
+                            Ok(Outcome::Complete(Some((checked, admitted_decls)))) => {
                                 for _ in 0..extra {
                                     queue.pop_front();
                                 }
@@ -1606,7 +1694,11 @@ impl Engine {
                             }
                             // Fall back to ordinary sequential execution so
                             // error coordinates and messages stay bit-identical.
-                            Ok(Outcome::Complete(_)) | Err(_) => {}
+                            // The whole batch goes, or its tail would be tried
+                            // again after every command.
+                            Ok(Outcome::Complete(None)) | Err(_) => {
+                                source_order_until = count + batch_sources.len();
+                            }
                         }
                     }
                 }

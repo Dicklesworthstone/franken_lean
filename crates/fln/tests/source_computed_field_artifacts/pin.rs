@@ -69,6 +69,36 @@ fn metadata(bytes: &[u8]) -> fln_olean::source_extensions::SourceExtensions {
     fln_olean::source_extensions::decode(&blocks, Default::default()).unwrap()
 }
 
+fn replacement_headers(bytes: &[u8]) -> Vec<fln_olean::ir::IrDecl> {
+    let blocks = fln_olean::region::OleanView::parse(bytes)
+        .unwrap()
+        .extension_payloads(OleanWalkBudget::default(), BYTES)
+        .unwrap();
+    let mut headers = fln_olean::ir::decode_ir(&blocks, Default::default())
+        .unwrap()
+        .decls;
+    headers.retain(|row| row.name().to_display_string().contains("._override"));
+    headers.sort_by(|a, b| a.name().quick_cmp(b.name()));
+    headers
+}
+
+#[test]
+fn occupied_boxed_name_withholds_just_the_colliding_replacement_pair() {
+    on_stack(|| {
+        let source = format!("module\nprelude\npublic section\n{PRIMITIVES}{CAST}{FLAG}");
+        let headers = |text: &str| replacement_headers(&build(text).artifacts[0].bytes);
+        let mut expected = headers(&source);
+        let getter = name("Flag.value._override");
+        let boxed = Name::str(getter.clone(), "_boxed");
+        assert!(expected.iter().any(|d| d.name() == &getter));
+        assert!(expected.iter().any(|d| d.name() == &boxed));
+        expected.retain(|d| d.name() != &getter && d.name() != &boxed);
+        assert!(!expected.is_empty());
+        let occupied = format!("{source}axiom Flag.value._override._boxed : Bool\n");
+        assert_eq!(headers(&occupied), expected);
+    });
+}
+
 fn run_reference(compiler: &Path, library: &Path, directory: &Path, file: &str, args: &[&str]) {
     let output = Command::new(compiler)
         .current_dir(directory)
@@ -96,14 +126,7 @@ fn actual_pin_reads_native_computed_field_tags_and_matches_cache_declarations() 
     std::thread::Builder::new()
         .stack_size(PIN_STACK)
         .spawn(move || {
-            let workspace = std::env::temp_dir().join(format!(
-                "fln-computed-fields-pin-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos(),
-            ));
+            let workspace = fln_core::scratch::ScratchRoot::suite("computed-fields-pin").unwrap();
             let pinned = workspace.join("pin");
             let native = workspace.join("native");
             std::fs::create_dir_all(&pinned).unwrap();
@@ -162,6 +185,11 @@ fn actual_pin_reads_native_computed_field_tags_and_matches_cache_declarations() 
             assert_eq!(base.engine.logical_root(&KVMap::new()), initial);
             let artifact = &built.artifacts[0];
             let pin_bytes = std::fs::read(pinned.join(format!("{MODULE}.olean"))).unwrap();
+            let expected = replacement_headers(&pin_bytes);
+            // Two constructor, one eliminator and two getter interfaces,
+            // plus owned boxed entry points for all except the empty case.
+            assert_eq!(expected.len(), 9);
+            assert_eq!(replacement_headers(&artifact.bytes), expected);
             let ours = metadata(&artifact.bytes);
             let theirs = metadata(&pin_bytes);
             assert_eq!(ours.computed_fields, theirs.computed_fields);
@@ -229,6 +257,23 @@ fn actual_pin_reads_native_computed_field_tags_and_matches_cache_declarations() 
             )
             .unwrap();
             assert!(!native.join(format!("{MODULE}.ir")).exists());
+            // A fresh compiler must be able to compile calls through the
+            // logical import even though the provider has no executable IR.
+            for directory in [&pinned, &native] {
+                std::fs::write(
+                    directory.join("Use.lean"),
+                    "module\nprelude\npublic import NativeComputedFields\npublic section\n\
+                     def make (b : Bool) : NativeCache := NativeCache.on b\n\
+                     def read (c : NativeCache) : Nat := NativeCache.score c\n\
+                     def enabled (c : NativeCache) : Bool := NativeCache.value c\n\
+                     def empty : NativeCache := NativeCache.off\n",
+                )
+                .unwrap();
+                run_reference(&compiler, &library, directory, "Use.lean", &["-o", "Use.olean"]);
+            }
+            let expected_ir = std::fs::read(pinned.join("Use.ir")).unwrap();
+            assert!(!expected_ir.is_empty());
+            assert_eq!(std::fs::read(native.join("Use.ir")).unwrap(), expected_ir);
             std::fs::write(
                 native.join("Consumer.lean"),
                 r#"module

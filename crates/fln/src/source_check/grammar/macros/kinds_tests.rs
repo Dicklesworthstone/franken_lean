@@ -26,18 +26,15 @@ fn prelude_fixture() -> &'static Engine {
             .import_olean_modules_for_source(
                 &[OleanModuleInput {
                     name: &prelude,
-                    artifact: include_bytes!(concat!(
-                        env!("CARGO_MANIFEST_DIR"),
-                        "/../fln-conformance/fixtures/tag_attributes/prelude.olean"
+                    artifact: include_bytes!(
+                        "../../../../../fln-conformance/fixtures/tag_attributes/prelude.olean"
+                    ),
+                    server_artifact: Some(include_bytes!(
+                        "../../../../../fln-conformance/fixtures/tag_attributes/prelude.olean.server"
                     )),
-                    server_artifact: Some(include_bytes!(concat!(
-                        env!("CARGO_MANIFEST_DIR"),
-                        "/../fln-conformance/fixtures/tag_attributes/prelude.olean.server"
-                    ))),
-                    private_artifact: Some(include_bytes!(concat!(
-                        env!("CARGO_MANIFEST_DIR"),
-                        "/../fln-conformance/fixtures/tag_attributes/prelude.olean.private"
-                    ))),
+                    private_artifact: Some(include_bytes!(
+                        "../../../../../fln-conformance/fixtures/tag_attributes/prelude.olean.private"
+                    )),
                 }],
                 std::slice::from_ref(&prelude),
                 &KVMap::new(),

@@ -7,6 +7,7 @@ use fln_elab::source::scope::options::OptionRefusal;
 use fln_elab::source::scope::{SourceScope, components};
 use fln_parse::command_scope::ScopeCommand;
 use std::collections::BTreeSet;
+use std::sync::{Arc, OnceLock};
 
 mod instance_erasure;
 
@@ -36,7 +37,38 @@ pub(crate) struct Scopes {
     // ordinary source name-resolution state.
     imported_macros: Option<RegisteredMacros>,
     stack: Vec<Frame>,
+    initial: Option<Arc<InitialNamespaces>>,
     namespaces: BTreeSet<Name>,
+}
+
+/// A file that never resolves an `open` need not scan its entire import
+/// closure. Freeze the initial name view too: later private-module settings
+/// must not rename an imported prefix. Local observations stay per branch.
+struct InitialNamespaces {
+    env: Environment,
+    scope: SourceScope,
+    names: OnceLock<BTreeSet<Name>>,
+}
+
+impl InitialNamespaces {
+    fn contains(&self, candidate: &Name) -> bool {
+        self.names
+            .get_or_init(|| {
+                let mut names = BTreeSet::new();
+                for name in self.env.constant_names() {
+                    observe_parents(&mut names, self.scope.user_name(name));
+                }
+                names
+            })
+            .contains(candidate)
+    }
+}
+
+fn observe_parents(names: &mut BTreeSet<Name>, name: Name) {
+    let mut parent = name.parent();
+    while !parent.is_anonymous() && names.insert(parent.clone()) {
+        parent = parent.parent();
+    }
 }
 
 pub(crate) enum TransitionError {
@@ -393,8 +425,8 @@ impl Scopes {
         let mut public_custom_eliminators = self.public_custom_eliminators.clone();
         let mut public_named_simp = self.public_named_simp.clone();
         let mut imported_macros = self.imported_macros.clone();
-        let registry =
-            fln_elab::instances::InstanceRegistry::read(env).map_err(TransitionError::Registry)?;
+        let registry = fln_elab::instances::InstanceRegistry::read_arc(env)
+            .map_err(TransitionError::Registry)?;
         for namespace in registry.instance_namespaces() {
             self.namespaces.insert(namespace.clone());
             self.observe(namespace);
@@ -739,7 +771,7 @@ impl Scopes {
             } else {
                 enclosing.append_core(name)
             };
-            if self.namespaces.contains(&candidate) {
+            if self.has_namespace(&candidate) {
                 resolved.push(candidate);
                 break;
             }
@@ -757,7 +789,7 @@ impl Scopes {
                 continue;
             }
             let candidate = opened.append_core(name);
-            if self.namespaces.contains(&candidate) {
+            if self.has_namespace(&candidate) {
                 resolved.push(candidate);
             }
         }
@@ -786,14 +818,24 @@ impl Scopes {
     /// A file's initial lexical scope retains the engine's native capabilities
     /// and its mode's code generation permissions.
     pub fn new(engine: &Engine, options: &KVMap) -> Self {
-        let mut scopes = Self {
-            current: engine.source_scope_with_options(options),
+        let current = engine.source_scope_with_options(options);
+        Self {
+            initial: Some(Arc::new(InitialNamespaces {
+                env: engine.environment().clone(),
+                scope: current.clone(),
+                names: OnceLock::new(),
+            })),
+            current,
             ..Self::default()
-        };
-        for (name, _) in engine.environment().constants() {
-            scopes.observe(name);
         }
-        scopes
+    }
+
+    fn has_namespace(&self, candidate: &Name) -> bool {
+        self.namespaces.contains(candidate)
+            || self
+                .initial
+                .as_ref()
+                .is_some_and(|base| base.contains(candidate))
     }
 
     /// Resume an editor's completed lexical prefix. Preserve both journals'
@@ -823,7 +865,7 @@ impl Scopes {
                 .unwrap_or_default(),
             ..Self::default()
         };
-        for (index, (name, _)) in env.constants().enumerate() {
+        for (index, name) in env.constant_names().enumerate() {
             if index >= max_names {
                 return Err(("completion scope candidates", max_names));
             }
@@ -865,10 +907,7 @@ impl Scopes {
     }
 
     fn observe(&mut self, name: &Name) {
-        let mut parent = self.current.user_name(name).parent();
-        while !parent.is_anonymous() && self.namespaces.insert(parent.clone()) {
-            parent = parent.parent();
-        }
+        observe_parents(&mut self.namespaces, self.current.user_name(name));
     }
     pub(super) fn observe_syntax(&mut self, declaration: &Name) {
         self.observe(declaration);
@@ -962,6 +1001,7 @@ impl Scopes {
         for entry in &batch.local_simp {
             let mut rule = entry.clone();
             rule.order = usize::MAX - self.current.local_simp.len();
+            self.current.local_simp_erased.remove(&rule.declaration);
             self.current.local_simp.push(rule);
         }
         for (kind, entry) in &batch.congr_theorems {
@@ -1042,6 +1082,11 @@ impl Scopes {
                 }
             }
         }
+    }
+
+    /// Whether the scope stack is at top level (outside any `section`, `namespace`, or `... in`).
+    pub(crate) fn is_top_level(&self) -> bool {
+        self.stack.is_empty()
     }
 
     /// Whether no namespace, section, open, variable, option, computability,
@@ -1447,6 +1492,40 @@ mod tests {
                 &Environment::new(),
             )
             .unwrap_or_else(|error| panic!("{}", error.message()));
+    }
+
+    #[test]
+    fn imported_namespace_lookup_is_lazy_and_local_observations_do_not_leak() {
+        let env = Environment::new()
+            .add_decl(fln_env::constants::ConstantInfo::Axiom(
+                fln_env::constants::AxiomVal {
+                    base: fln_env::constants::ConstantVal {
+                        name: n("Imported.Inner.value"),
+                        level_params: Vec::new(),
+                        type_: fln_core::expr::Expr::sort(fln_core::level::Level::one()),
+                    },
+                    is_unsafe: false,
+                },
+            ))
+            .unwrap();
+        let mut scopes = Scopes::new(&Engine::from_environment(env), &KVMap::new());
+        let sibling = scopes.clone();
+        let initial = sibling.initial.as_ref().unwrap();
+        scopes.observe_syntax(&n("Local.term"));
+        open(&mut scopes, &["Local"]);
+        assert!(initial.names.get().is_none());
+        open(&mut scopes, &["Imported", "Inner"]);
+        assert_eq!(
+            scopes.current.opened,
+            [n("Local"), n("Imported"), n("Imported.Inner")]
+        );
+        assert_eq!(
+            initial.names.get().unwrap(),
+            &BTreeSet::from([n("Imported"), n("Imported.Inner")])
+        );
+        assert!(sibling.has_namespace(&n("Imported.Inner")));
+        assert!(!sibling.has_namespace(&n("Local")));
+        assert!(!sibling.has_namespace(&n("Imported.Inner.value")));
     }
 
     #[test]

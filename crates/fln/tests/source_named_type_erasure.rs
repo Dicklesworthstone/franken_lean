@@ -185,7 +185,8 @@ fn named_sorts_survive_compiled_module_export_checked_import_and_execution() {
         &[
             SourceModuleInput {
                 name: &lib,
-                source: b"prelude\ndef U : Type 1 := Type\naxiom Carrier : U\naxiom Family : U -> U\ninductive Bit where | off | on\ndef keep (_ : U) : Bit := Bit.on\n",
+                // `keep` uses no parameter, so the pin compiles it with an `lcVoid` argument.
+                source: b"prelude\nunsafe axiom lcErased : Type\nunsafe axiom lcAny : Type\nunsafe axiom lcVoid : Type\ndef U : Type 1 := Type\naxiom Carrier : U\naxiom Family : U -> U\ninductive Bit where | off | on\ndef keep (_ : U) : Bit := Bit.on\n",
             },
             SourceModuleInput {
                 name: &main,

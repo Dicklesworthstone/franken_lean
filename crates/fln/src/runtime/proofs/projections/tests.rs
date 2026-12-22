@@ -90,6 +90,164 @@ fn a_class_projection_is_not_inlined() {
     );
 }
 #[test]
+fn forwarded_nat_method_resolves_the_imported_homogeneous_dictionary() {
+    let Some(library) = std::env::var_os("FLN_REFERENCE_LIB").map(std::path::PathBuf::from) else {
+        assert!(std::env::var_os("FLN_REQUIRE_REFERENCE").is_none());
+        eprintln!("SKIP: pinned Reference lib/lean is absent");
+        return;
+    };
+    let path = library.join("Init/Prelude.olean");
+    let decoded = crate::decode_olean_module_artifacts(
+        &std::fs::read(&path).unwrap(),
+        &std::fs::read(path.with_extension("olean.server")).unwrap(),
+        &std::fs::read(path.with_extension("olean.private")).unwrap(),
+        crate::OleanDecodeLimits::new(256 * 1024 * 1024),
+    )
+    .unwrap();
+    let environment = decoded
+        .constants
+        .into_iter()
+        .fold(Environment::new(), |env, info| env.add_decl(info).unwrap());
+    let mut preparation = Preparation::new(&environment, IngressLimits::default());
+    let c = |label| Expr::const_(name(label), vec![]);
+    let operator = Expr::const_(name("HAdd.hAdd"), vec![Level::zero(); 3]);
+    let dictionary = Expr::app(
+        Expr::app(
+            Expr::const_(name("instHAdd"), vec![Level::zero()]),
+            c("Nat"),
+        ),
+        c("instAddNat"),
+    );
+    let args = [
+        c("Nat"),
+        c("Nat"),
+        c("Nat"),
+        dictionary,
+        nat::literal(20),
+        nat::literal(22),
+    ];
+    // The raw constants do not include the module extern journal. Without
+    // that selection the recursive companion still owns execution.
+    assert_eq!(
+        preparation.forwarded_nat_method(&operator, &args).unwrap(),
+        None
+    );
+    let environment = fln_elab::externs::register(
+        &environment,
+        &name("Nat.add"),
+        vec![fln_elab::externs::ExternEntry::Standard {
+            backend: name("all"),
+            symbol: "lean_nat_add".into(),
+        }],
+    )
+    .unwrap();
+    let mut preparation = Preparation::new(&environment, IngressLimits::default());
+    assert_eq!(preparation.instance_factory_value(&args[3]).unwrap(), None);
+    let actual = preparation
+        .inline_generated_projection(&operator, &args)
+        .unwrap();
+    let initialized = BTreeSet::from([name("Nat.add")]);
+    let mut blocked = Preparation::new(&environment, IngressLimits::default())
+        .with_runtime_initializers(&initialized);
+    assert_eq!(
+        blocked.forwarded_nat_method(&operator, &args).unwrap(),
+        None
+    );
+    assert_eq!(
+        actual,
+        Some(Expr::app(
+            Expr::app(c("Nat.add"), nat::literal(20)),
+            nat::literal(22)
+        ))
+    );
+}
+
+#[test]
+fn forwarded_nat_methods_preserve_operands_and_refuse_nontrivial_wrappers() {
+    let environment = engine().environment();
+    let nat = Expr::const_(name("Nat"), vec![]);
+    let add = Expr::const_(name("Nat.add"), vec![]);
+    let operator = Expr::const_(name("HAdd.hAdd"), vec![Level::zero(); 3]);
+    let x = Expr::bvar(1).unwrap();
+    let y = Expr::bvar(0).unwrap();
+    let call = |f, a, b| Expr::app(Expr::app(f, a), b);
+    let lambda = |body| Expr::lam(Name::anonymous(), nat.clone(), body, BinderInfo::Default);
+    let args = |body| {
+        let method = lambda(lambda(body));
+        let dictionary = [nat.clone(), nat.clone(), nat.clone(), method]
+            .into_iter()
+            .fold(
+                Expr::const_(name("HAdd.mk"), vec![Level::zero(); 3]),
+                Expr::app,
+            );
+        [
+            nat.clone(),
+            nat.clone(),
+            nat.clone(),
+            dictionary,
+            x.clone(),
+            call(add.clone(), y.clone(), nat::literal(1)),
+        ]
+    };
+    let good = args(call(add.clone(), x.clone(), y.clone()));
+    let mut preparation = Preparation::new(environment, IngressLimits::default());
+    assert_eq!(
+        preparation.forwarded_nat_method(&operator, &good).unwrap(),
+        Some(call(add.clone(), good[4].clone(), good[5].clone()))
+    );
+    for other in [
+        call(add.clone(), y.clone(), x.clone()),
+        call(add.clone(), x.clone(), x.clone()),
+        call(add.clone(), x.clone(), nat::literal(0)),
+        call(Expr::const_(name("Nat.sub"), vec![]), x.clone(), y.clone()),
+    ] {
+        assert_eq!(
+            preparation
+                .forwarded_nat_method(&operator, &args(other))
+                .unwrap(),
+            None
+        );
+    }
+    for label in ["HAdd.hAdd", "HAdd.mk", "Nat.add"] {
+        let initialized = BTreeSet::from([name(label)]);
+        let mut blocked = Preparation::new(environment, IngressLimits::default())
+            .with_runtime_initializers(&initialized);
+        assert_eq!(
+            blocked.forwarded_nat_method(&operator, &good).unwrap(),
+            None,
+            "{label}"
+        );
+    }
+    let external = fln_elab::externs::register(
+        environment,
+        &name("HAdd.mk"),
+        vec![fln_elab::externs::ExternEntry::Standard {
+            backend: name("all"),
+            symbol: "foreign_constructor".into(),
+        }],
+    )
+    .unwrap();
+    let mut blocked = Preparation::new(&external, IngressLimits::default());
+    assert_eq!(
+        blocked.forwarded_nat_method(&operator, &good).unwrap(),
+        None
+    );
+    let mut limited = Preparation::new(
+        environment,
+        IngressLimits {
+            max_nodes: 1,
+            ..IngressLimits::default()
+        },
+    );
+    assert!(
+        limited
+            .forwarded_nat_method(&operator, &good)
+            .unwrap_err()
+            .is_resource_exhaustion()
+    );
+}
+
+#[test]
 fn initialized_and_overridden_projections_never_inline_their_logical_body() {
     let environment = engine().environment();
     let initialized = BTreeSet::from([name("Projection.value")]);

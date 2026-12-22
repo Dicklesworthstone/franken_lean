@@ -367,7 +367,7 @@ pub(super) fn elaborate(
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
         };
     let request = fln_elab::source::deriving::ExistingDeriving {
-        handlers: vec![fln_elab::source::deriving::DerivingHandler::Named(
+        handlers: vec![fln_elab::source::deriving::DerivingHandler::named(
             Name::from_components(["_root_", "Repr"]),
         )],
         targets: vec![target],
@@ -416,6 +416,7 @@ fn missing_printer(error: &fln_elab::NatDefinitionElabError) -> bool {
         fln_elab::NatDefinitionElabError::Inference(
             fln_elab::source::SourceInferenceError::EvaluationPrinting(
                 fln_elab::source::evaluation::PrintingError::MissingPrinter
+                    | fln_elab::source::evaluation::PrintingError::MissingMessageDataPrinter
             )
         )
     )

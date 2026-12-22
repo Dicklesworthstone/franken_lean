@@ -72,14 +72,22 @@ pub(super) fn capture(
     meter: &mut Meter,
 ) -> Result<ParserArtifacts, SourceModuleCheckError> {
     let private = checked.environment();
+    // Bound every full scan, including inherited parser data. Only the
+    // module's new records consume the aggregate SourceModuleCheckLimits.
     let data = crate::source_check::grammar::artifact_export(
         name,
         base,
         private,
         public,
         physical_imports,
-        meter.limits.max_work.saturating_sub(meter.work),
-        meter.limits.max_extension_bytes.saturating_sub(meter.bytes),
+        grammar::ParserArtifactLimits {
+            work: meter.limits.max_work,
+            bytes: meter.limits.max_extension_bytes,
+        },
+        grammar::ParserArtifactLimits {
+            work: meter.limits.max_work.saturating_sub(meter.work),
+            bytes: meter.limits.max_extension_bytes.saturating_sub(meter.bytes),
+        },
     )
     .map_err(|cause| error(name, cause))?;
     meter.work(data.work)?;
@@ -137,11 +145,17 @@ pub(super) fn capture(
                 phase_only.push(owner.clone());
             }
             Some(ConstantInfo::Defn(value)) => {
-                let ctor = phase::marker_constructor(private, value).ok_or_else(|| {
-                    unsupported(name, "source meta marker is not a constructor value")
-                })?;
-                producers.insert(ctor.clone());
-                marker_values.push((owner.clone(), ctor));
+                if let Some(ctor) = phase::marker_constructor(private, value) {
+                    producers.insert(ctor.clone());
+                    marker_values.push((owner.clone(), ctor));
+                } else if phase::is_unexpander_def(value) {
+                    phase_only.push(owner.clone());
+                } else {
+                    return Err(unsupported(
+                        name,
+                        "source meta marker is not a constructor value",
+                    ));
+                }
             }
             _ => return Err(unsupported(name, "unsupported checked source meta marker")),
         }
@@ -453,8 +467,45 @@ fn reject_executable_overrides(
 #[derive(Default)]
 struct Info {
     tokens: Vec<String>,
-    /// Chronological insertions, before PersistentHashMap traversal.
+    /// Insertion order within each collision bucket, before final traversal.
     kinds: Vec<Name>,
+}
+
+struct AliasCollector {
+    tokens: &'static str,
+    kinds: &'static str,
+}
+
+fn alias_collectors() -> Option<&'static BTreeMap<&'static str, AliasCollector>> {
+    static TABLE: std::sync::OnceLock<Option<BTreeMap<&str, AliasCollector>>> =
+        std::sync::OnceLock::new();
+    TABLE
+        .get_or_init(|| {
+            let mut rows = include_str!("parsers/collectors.tsv").lines();
+            let (_, commit) = rows.next()?.rsplit_once(' ')?;
+            let pin = include_str!("../../../../../../SUITE.lock")
+                .lines()
+                .find(|line| line.starts_with("reference leanprover/lean4 "))?
+                .split_whitespace()
+                .find_map(|field| field.strip_prefix("commit="))?;
+            if commit != pin {
+                return None;
+            }
+            let mut table = BTreeMap::new();
+            for row in rows {
+                let (key, data) = row.split_once("\ttokens=")?;
+                let (tokens, kinds) = data.split_once("\tkinds=")?;
+                if key.is_empty()
+                    || table
+                        .insert(key, AliasCollector { tokens, kinds })
+                        .is_some()
+                {
+                    return None;
+                }
+            }
+            Some(table)
+        })
+        .as_ref()
 }
 
 struct Collector<'a> {
@@ -485,6 +536,23 @@ fn trim_symbol(value: &str) -> &str {
 }
 
 impl Collector<'_> {
+    fn constant(&mut self, alias: &Name) -> Result<Info, SourceModuleCheckError> {
+        let row = simple_name(alias)
+            .and_then(|key| alias_collectors()?.get(key))
+            .ok_or_else(|| unsupported(self.module, "source parser alias registration metadata"))?;
+        let mut info = Info::default();
+        for token in row.tokens.split_ascii_whitespace() {
+            info.tokens.extend(self.token(token)?.tokens);
+        }
+        // A parser's traversal preserves insertion order within each
+        // unsplit collision bucket. Composing collectors can only split
+        // buckets further, so replaying this order gives the same union.
+        for kind in row.kinds.split_ascii_whitespace() {
+            self.kind(&mut info, Name::from_components(kind.split('.')))?;
+        }
+        Ok(info)
+    }
+
     fn token(&mut self, value: &str) -> Result<Info, SourceModuleCheckError> {
         let value = trim_symbol(value);
         if value.is_empty() {
@@ -604,29 +672,15 @@ impl Collector<'_> {
                 let right = self.descr(right, depth + 1)?;
                 self.sequence(left, right)
             }
-            Descr::Const(alias) => match simple_name(alias) {
-                Some("ident" | "rawIdent") => self.antiquot(&name("ident")),
-                Some(kind @ ("num" | "str" | "char" | "name" | "scientific" | "hexnum")) => {
-                    self.antiquot(&name(kind))
-                }
-                Some("hygieneInfo") => {
-                    let antiquot = self.antiquot(&name("hygieneInfo"))?;
-                    let mut ordinary = Info::default();
-                    self.kind(&mut ordinary, name("hygieneInfo"))?;
-                    self.sequence(antiquot, ordinary)
-                }
-                Some(
-                    "ppSpace"
-                    | "ppHardSpace"
-                    | "ppLine"
-                    | "ppAllowUngrouped"
-                    | "ppHardLineUnlessUngrouped",
-                ) => Ok(Info::default()),
-                _ => Err(unsupported(
-                    self.module,
-                    "source parser alias registration metadata",
-                )),
-            },
+            Descr::Const(alias) if simple_name(alias) == Some("hygieneInfo") => {
+                // Preserve the ordinary node before the antiquotation in
+                // the pre-traversal event stream as well.
+                let antiquot = self.antiquot(alias)?;
+                let mut ordinary = Info::default();
+                self.kind(&mut ordinary, alias.clone())?;
+                self.sequence(antiquot, ordinary)
+            }
+            Descr::Const(alias) => self.constant(alias),
             Descr::Unary(alias, body) => {
                 let mut body = self.descr(body, depth + 1)?;
                 match simple_name(alias) {

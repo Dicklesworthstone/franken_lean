@@ -55,6 +55,29 @@ fn reject(source: &str) {
 }
 
 #[test]
+fn named_equality_proves_the_payload_without_identifying_outer_locals() {
+    check(
+        "def keep (n : Nat) : Nat := match n with\n\
+         | x@h:(Nat.succ k) => let proof : Eq x (Nat.succ k) := h; x\n\
+         | x@h:Nat.zero => let proof : Eq x Nat.zero := h; x\n\
+         theorem kept : keep 3 = 3 := rfl\n\
+         theorem empty : keep 0 = 0 := rfl",
+    );
+    for claim in [
+        "Eq x k := h",
+        "Eq n (Nat.succ k) := h",
+        "Eq x (Nat.succ k) := Eq.refl x",
+        "Eq x n := Eq.refl x",
+    ] {
+        reject(&format!(
+            "def bad (n : Nat) : Nat := match n with\n\
+             | x@h:(Nat.succ k) => let proof : {claim}; x\n\
+             | Nat.zero => 0"
+        ));
+    }
+}
+
+#[test]
 fn named_constructor_returns_the_whole_not_a_field() {
     check(
         "def keep : List Nat -> List Nat | whole@(x :: xs) => whole | [] => []\n\

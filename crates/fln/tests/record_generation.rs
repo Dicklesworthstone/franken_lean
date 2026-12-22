@@ -191,6 +191,36 @@ fn forward_references_duplicate_names_and_unresolved_domains_are_refused() {
 }
 
 #[test]
+fn reserved_members_and_budget_exhaustion_are_distinct_from_duplicate_fields() {
+    for label in ["mk", "rec"] {
+        let mut fields = LocalContext::new();
+        local(&mut fields, label, nat());
+        assert_eq!(
+            record_declarations(
+                &record("Reserved", fields, Level::one()),
+                RecordBudget::default(),
+            ),
+            Err(RecordError::InvalidName)
+        );
+    }
+    let mut fields = LocalContext::new();
+    local(&mut fields, "first", nat());
+    local(&mut fields, "second", nat());
+    let mut spec = record("Duplicate", fields, Level::one());
+    spec.fields[1].user_name = n("first");
+    assert_eq!(
+        record_declarations(
+            &spec,
+            RecordBudget {
+                max_binders: 2,
+                max_nodes: 1,
+            },
+        ),
+        Err(RecordError::ResourceLimit)
+    );
+}
+
+#[test]
 fn late_projection_failure_does_not_publish_the_record_block() {
     let base = engine();
     let mut fields = LocalContext::new();

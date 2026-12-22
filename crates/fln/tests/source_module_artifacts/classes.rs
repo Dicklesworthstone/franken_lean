@@ -139,12 +139,7 @@ def run {m : Type → Type} [Chain m] {α : Type} (x : m α) : m α :=
         String::from_utf8(pin.stdout).unwrap().trim(),
         fln::OLEAN_PIN_COMMIT
     );
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let root = std::env::temp_dir().join(format!("fln-classes-{}-{stamp}", std::process::id()));
-    std::fs::create_dir(&root).unwrap();
+    let root = fln_core::scratch::ScratchRoot::suite("classes").unwrap();
     let compile = |provider: &str, module: &str, source: &str| {
         let dir = root.join(provider);
         let input = format!("{module}.lean");
@@ -251,7 +246,10 @@ fn class_inductive_output_parameters_and_universes_survive_serialization() {
     let built = compiled(&[(
         "Main",
         r#"prelude
-def outParam.{u} (A : Sort u) : Sort u := A
+unsafe axiom lcAny : Type
+unsafe axiom lcErased : Type
+unsafe axiom lcVoid : Type
+@[reducible] def outParam.{u} (A : Sort u) : Sort u := A
 class inductive Convert.{u,v} (A : Type u) (B : outParam (Type v)) where
   | mk (convert : A -> B) : Convert A B
 "#,
@@ -760,7 +758,7 @@ fn polymorphic_instances_survive_compilation_and_dual_checked_import() {
     let initial = Engine::builder().build_empty();
     let root = initial.logical_root(&KVMap::new());
     let source = format!(
-        "{CLASS}\naxiom lcAny : Type\naxiom lcErased : Type\ninstance mapperId (A : Type) : Mapper A := Mapper.mk (fun x => x)"
+        "{CLASS}\naxiom lcAny : Type\naxiom lcErased : Type\naxiom lcVoid : Type\ninstance mapperId (A : Type) : Mapper A := Mapper.mk (fun x => x)"
     );
     let built = build(&initial, &[("Main", &source)], OleanWriteBudget::default())
         .unwrap()

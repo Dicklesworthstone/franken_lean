@@ -104,9 +104,12 @@ impl Fixture {
             pending.extend(
                 olean_module_imports(&exported, OleanDecodeLimits::new(exported.len())).unwrap(),
             );
-            let ir =
-                fln::decode_ir_artifact(&std::fs::read(path.with_extension("ir")).unwrap(), STACK)
-                    .unwrap();
+            let ir = fln::imported_ir::decode_ir_artifact_with_sig(
+                &std::fs::read(path.with_extension("ir")).unwrap(),
+                Some(&std::fs::read(path.with_extension("ir.sig")).unwrap()),
+                STACK,
+            )
+            .unwrap();
             // Only declarations actually emitted from this user provider are
             // users. Every dependency keeps its verified pinned classification.
             if current == module {

@@ -120,3 +120,38 @@ theorem secondValue : result.second = 7 := by rfl"#,
         "theorem staleFirstChoice : result.first = 99 := by rfl",
     );
 }
+
+/// `x :: xs` is first elaborated with an unknown element type, so the search is for
+/// `Tag (List ?α)`, and `[Tag α] : Tag (List α)` waits for `?α`. The pin stops the whole search
+/// there and retries it once `?α` is known; going on to the catch-all instance would give the
+/// statement another meaning. A class with no instances at all only fails its candidate
+/// (checked with the pinned `lean` v4.36.0 on 2026-12-22).
+#[test]
+fn a_prerequisite_waiting_for_the_callers_unknown_does_not_fall_through_to_a_catch_all() {
+    const CLASS: &str = "class Tag (α : Type) where tag : Nat\ninstance (priority := low) anyTag (α : Type) : Tag α := ⟨0⟩\ninstance : Tag Nat := ⟨1⟩\n";
+    const TAG_OF: &str = "def tagOf {α : Type} [Tag α] (x : α) : Nat := Tag.tag α\n";
+    let nested =
+        format!("{CLASS}instance [Tag α] : Tag (List α) := ⟨Nat.succ (Tag.tag α)⟩\n{TAG_OF}");
+    let base = source(&nested);
+    for statement in [
+        "theorem known (xs : List Nat) : tagOf xs = 2 := rfl",
+        "theorem cons (x : Nat) (xs : List Nat) : tagOf (List.cons x xs) = 2 := rfl",
+        "theorem twice (x : Nat) : tagOf (List.cons (List.cons x List.nil) List.nil) = 3 := rfl",
+        "theorem other (x : Bool) (xs : List Bool) : tagOf (List.cons x xs) = 1 := rfl",
+    ] {
+        checked(&base, statement);
+    }
+    for statement in [
+        "theorem cons (x : Nat) (xs : List Nat) : tagOf (List.cons x xs) = 0 := rfl",
+        "theorem twice (x : Nat) : tagOf (List.cons (List.cons x List.nil) List.nil) = 0 := rfl",
+    ] {
+        refuses(&base, statement);
+    }
+    let without = source(&format!(
+        "class Never (α : Type) where never : Nat\n{CLASS}instance [Never α] : Tag (List α) := ⟨Nat.succ (Never.never α)⟩\n{TAG_OF}"
+    ));
+    checked(
+        &without,
+        "theorem cons (x : Nat) (xs : List Nat) : tagOf (List.cons x xs) = 0 := rfl",
+    );
+}

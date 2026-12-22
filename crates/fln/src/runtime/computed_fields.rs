@@ -7,6 +7,8 @@ use fln_elab::records::RecordBudget;
 use std::collections::HashMap;
 mod cast;
 
+type CacheProjection = (ComputedFamily, usize, usize);
+
 #[derive(Default)]
 pub(super) struct Store {
     claims: Option<HashSet<Name>>,
@@ -57,10 +59,10 @@ impl Preparation<'_> {
     pub(crate) fn track_source_abi_computed_fields(
         &mut self,
         input: &Expr,
-    ) -> Result<Option<Name>, IngressError> {
+    ) -> Result<Option<ComputedFamily>, IngressError> {
         let erased = self.erase_runtime_type(input)?;
         let mut pending = vec![&erased];
-        let mut first = None;
+        let mut first: Option<ComputedFamily> = None;
         while let Some(expression) = pending.pop() {
             self.tick()?;
             match expression.node() {
@@ -68,9 +70,9 @@ impl Preparation<'_> {
                     if let Some(model) = self.computed_family_for_type(name)?
                         && first
                             .as_ref()
-                            .is_none_or(|previous| model.family.quick_cmp(previous).is_lt())
+                            .is_none_or(|previous| model.family.quick_cmp(&previous.family).is_lt())
                     {
-                        first = Some(model.family);
+                        first = Some(model);
                     }
                 }
                 ExprNode::ForallE {
@@ -257,6 +259,94 @@ impl Preparation<'_> {
         Ok(self
             .computed_family_for_name(requested)?
             .filter(|model| model.family == *requested || model.implementation == *requested))
+    }
+
+    /// Evidence for arity reduction of an inlined cached projection. Both
+    /// dispatch edges must still select the exact regenerated operations.
+    pub(crate) fn projected_cache_slot(
+        mut self,
+        getter: &Name,
+        constructor: &Name,
+        application: &Expr,
+    ) -> Result<(Option<CacheProjection>, usize), IngressError> {
+        let projection = self.cache_projection(getter, constructor, application)?;
+        Ok((projection, self.visited))
+    }
+
+    fn cache_projection(
+        &mut self,
+        getter: &Name,
+        constructor: &Name,
+        application: &Expr,
+    ) -> Result<Option<CacheProjection>, IngressError> {
+        self.tick()?;
+        let Some(ConstantInfo::Ctor(info)) = self.environment.find(constructor) else {
+            return Ok(None);
+        };
+        let Some(model) = self.computed_family(&info.induct)? else {
+            return Ok(None);
+        };
+        let Some(ctor) = model.constructors.get(info.cidx as usize) else {
+            return Ok(None);
+        };
+        if ctor.logical != *constructor
+            || !ctor.cached
+            || !model.inline_fields.contains(getter)
+            || self.has_extern_attribute(getter)?
+            || self.implementations()?.get(getter) != Some(&Name::str(getter.clone(), "_override"))
+            || !self.constructor_tree(application, &model)?
+        {
+            return Ok(None);
+        }
+        let Some(slot) = model.fields.iter().position(|field| field.name == *getter) else {
+            return Ok(None);
+        };
+        Ok(Some((model, info.cidx as usize, slot)))
+    }
+
+    // The reduced entry eliminates the unobserved parameters entirely.
+    // Reject arbitrary computations even in a discarded argument. Only the
+    // checked constructors of this family may combine parameters and literals.
+    fn constructor_tree(
+        &mut self,
+        root: &Expr,
+        model: &ComputedFamily,
+    ) -> Result<bool, IngressError> {
+        let mut pending = vec![root];
+        while let Some(mut head) = pending.pop() {
+            let mut fields = 0;
+            loop {
+                self.tick()?;
+                match head.node() {
+                    ExprNode::MData { expr, .. } => head = expr,
+                    ExprNode::App { f, a } => {
+                        reserve(&mut pending, self.limits.max_nodes)?;
+                        pending.push(a);
+                        fields += 1;
+                        head = f;
+                    }
+                    ExprNode::BVar { .. } | ExprNode::Lit { .. } if fields == 0 => break,
+                    ExprNode::Const { name, levels } if levels.is_empty() => {
+                        let Some(ConstantInfo::Ctor(info)) = self.environment.find(name) else {
+                            return Ok(false);
+                        };
+                        let Some(ctor) = model.constructors.get(info.cidx as usize) else {
+                            return Ok(false);
+                        };
+                        if ctor.logical != *name
+                            || ctor.num_fields as usize != fields
+                            || self.has_extern_attribute(name)?
+                            || self.implementations()?.get(name) != Some(&ctor.override_)
+                        {
+                            return Ok(false);
+                        }
+                        break;
+                    }
+                    _ => return Ok(false),
+                }
+            }
+        }
+        Ok(true)
     }
 
     pub(super) fn native_computed_operation(

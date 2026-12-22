@@ -140,6 +140,21 @@ fn engine_builder_seeded_nat_and_admission_continuity() {
 }
 
 #[test]
+fn advancing_module_state_preserves_the_attached_observer() {
+    use fln_core::trace_port::{BoundedRingTraceSink, TraceSinkHandle};
+    use std::sync::Arc;
+
+    let state = ModuleApplyState::from_epoch(Engine::pinned_epoch()).unwrap();
+    let base = Engine::from_environment(state.environment().clone());
+    assert!(base.trace_sink().is_none());
+    let sink = TraceSinkHandle::new(Arc::new(BoundedRingTraceSink::with_defaults()));
+    let observed = base.with_trace_sink(Some(sink.clone()));
+    let advanced = observed.apply_module_state(&state);
+    assert!(Arc::ptr_eq(&advanced.trace_sink().unwrap().0, &sink.0));
+    assert!(base.apply_module_state(&state).trace_sink().is_none());
+}
+
+#[test]
 fn engine_module_apply_state_integration() {
     let epoch = ModuleEpoch::new("v4.32.0", "8c9756b28d64dab099da31a4c09229a9e6a2ef35");
     let state = ModuleApplyState::from_epoch(epoch.clone())

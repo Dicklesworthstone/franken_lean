@@ -120,6 +120,23 @@ theorem remembered (x : Loop 7) : True := let original := x; by
 }
 
 #[test]
+fn simplifying_an_unknown_tree_does_not_recurse_under_minor_premises() {
+    reject(
+        r#"
+inductive Branch where
+  | leaf
+  | pair (left right : Branch)
+def flipBranch : Branch -> Branch
+  | .leaf => Branch.leaf
+  | .pair left right => Branch.pair (flipBranch right) (flipBranch left)
+example (tree : Branch) : flipBranch tree = tree := by
+  simp only [flipBranch]
+"#,
+        Some("SimplificationNoProgress"),
+    );
+}
+
+#[test]
 fn multiple_recursive_children_have_separate_hypotheses() {
     check(
         r#"

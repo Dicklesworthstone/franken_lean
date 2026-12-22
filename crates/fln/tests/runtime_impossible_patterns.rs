@@ -66,6 +66,21 @@ fn several_omitted_literal_index_arms_are_proof_checked() {
     );
 }
 #[test]
+fn equal_large_indices_still_require_every_inhabited_arm() {
+    let tag = "inductive Tag : Nat -> Type where | a : Tag 18446744073709551616 | b (n : Nat) : Tag 18446744073709551616\n";
+    let get = "def get (x : Tag 18446744073709551616) : Nat := match x with | .b n => n";
+    let invalid = format!("{tag}{get}\n#eval get (Tag.b 42)");
+    let base = engine();
+    let options = KVMap::new();
+    let root = base.logical_root(&options);
+    assert!(
+        base.execute_source_definitions(&[invalid.as_bytes()], &options, limits())
+            .is_err()
+    );
+    assert_eq!(base.logical_root(&options), root);
+    run(&format!("{tag}{get} | .a => 7\n#eval get Tag.a"), "7");
+}
+#[test]
 fn dependent_tail_results_and_nested_matches_preserve_the_refined_index() {
     let source = format!(
         "{VEC}{HEAD}def rest (n : Nat) (xs : Vec Nat (Nat.succ n)) : Vec Nat n := match xs with | .cons k x tail => tail\n#eval first 0 (rest 1 (Vec.cons 1 7 (Vec.cons 0 42 Vec.nil)))"

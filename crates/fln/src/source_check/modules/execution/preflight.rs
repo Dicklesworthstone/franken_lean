@@ -3,7 +3,7 @@
 //! module's admitted declaration world, and no preflight result is published.
 use super::*;
 use crate::imported_parsers::SourceParserProjection;
-use crate::source_check::grammar::{PreludeWorld, SourceGrammar};
+use crate::source_check::grammar::{PreludeWorld, SourceGrammar, may_declare};
 use fln_parse::command_scope::ScopeCommand;
 use fln_parse::extensions::NativeSyntaxModule;
 use std::collections::BTreeSet;
@@ -14,6 +14,10 @@ enum Mode {
     Program,
     Library,
 }
+
+// Limit both the header projection and the native replay to at most one
+// import per command in the smallest worker chunk, even with custom limits.
+const MIN_CHUNK: usize = 128;
 
 /// Check the declaration grammar of a Lake source closure before loading
 /// external artifacts. Imported native notation is available in dependency
@@ -175,38 +179,116 @@ fn check_mode(
                     }
                 }
             }
-            let mut grammar = SourceGrammar::for_header_in_world(
-                Some(module.name),
-                header.module_system,
-                use_header && header.prelude,
-                &header_imports,
-                prelude_world,
-            );
+            let fresh_grammar = || {
+                SourceGrammar::for_header_in_world(
+                    Some(module.name),
+                    header.module_system,
+                    use_header && header.prelude,
+                    &header_imports,
+                    prelude_world,
+                )
+            };
+            let mut grammar = fresh_grammar();
             let parsers = project(module.name)?;
             if let Some(environment) = environment {
                 grammar
                     .import_artifact_dependencies(environment, &parsers)
                     .map_err(|error| source_error(module.name, error))?;
             }
+            // Record the caller's actual replay order without allocating a
+            // second graph or repeating any metered DFS on a worker. A hole
+            // means a predecessor exported syntax and requires serial work.
+            let mut replay = [None; MIN_CHUNK];
             let mut seen = BTreeSet::new();
             for &dependency in &dependencies[index] {
                 for predecessor in graph::postorder(dependency, &dependencies, modules, &mut meter)?
                 {
                     if seen.insert(predecessor) {
+                        let native = &completed[&predecessor];
+                        let module_system = headers[predecessor].module_system;
                         grammar
-                            .import_native(
-                                &completed[&predecessor],
-                                headers[predecessor].module_system,
-                            )
+                            .import_native(native, module_system)
                             .map_err(|error| source_error(module.name, error))?;
+                        if let Some(slot) = replay.get_mut(seen.len() - 1)
+                            && native.is_empty()
+                        {
+                            *slot = Some((native, module_system));
+                        }
                     }
                 }
             }
+            let syntax = parsers.syntax();
             grammar
-                .import_artifact(parsers.syntax())
+                .import_artifact(syntax)
                 .map_err(|error| source_error(module.name, error))?;
-            let commands = grammar.enter(|| super::commands(module.name, module.source, header))?;
-            for (command, (at, source)) in commands.into_iter().enumerate() {
+            let available = limits
+                .source
+                .max_commands
+                .saturating_sub(count)
+                .min(limits.max_work.saturating_sub(meter.work));
+            let replay = replay.get(..seen.len()).filter(|replay| {
+                mode == Mode::Library
+                    && limits.source.worker_threads >= 2
+                    && available >= 2 * MIN_CHUNK
+                    && environment.is_none()
+                    && syntax.is_empty()
+                    && parsers.aliases().is_empty()
+                    && parsers.rule_keys().is_empty()
+                    && header_imports.len() <= MIN_CHUNK
+                    // External-only headers retain their serial command history.
+                    && (header_imports.is_empty() || !seen.is_empty())
+                    && replay.iter().all(Option::is_some)
+            });
+            let (commands, stable) = grammar.enter(|| {
+                let partition = || {
+                    let commands = super::commands(module.name, module.source, header)?;
+                    let stable = if replay.is_some() && commands.len() >= 2 * MIN_CHUNK {
+                        commands
+                            .iter()
+                            .take(available)
+                            .take_while(|(_, source)| {
+                                !may_declare(source)
+                                    && matches!(fln_parse::command_scope::parse(source), Ok(None))
+                            })
+                            .count()
+                    } else {
+                        0
+                    };
+                    Ok::<_, SourceModuleCheckError>((commands, stable))
+                };
+                // Use one of the remaining jobs only during partition and
+                // prefix discovery. Small bodies have little work to hide.
+                if replay.is_some() && module.source.len() - header.body_start.0 >= 4096 {
+                    fln_parse::extensions::with_own_syntax_warmup(partition)
+                } else {
+                    partition()
+                }
+            })?;
+            let mut checked = 0;
+            if let Some(replay) = replay {
+                let worker_grammar = || {
+                    let mut worker = fresh_grammar();
+                    // Even an empty import advances the generation and clears
+                    // the grammar cache, disabling census-only command reuse.
+                    for &entry in replay {
+                        let (native, module_system) = entry?;
+                        worker.import_native(native, module_system).ok()?;
+                    }
+                    worker.import_artifact(syntax).ok()?;
+                    Some(worker)
+                };
+                checked = check_library_prefix(
+                    module.name,
+                    &commands[..stable],
+                    &mut grammar,
+                    &worker_grammar,
+                    &mut meter,
+                )?;
+                count += checked;
+            }
+            #[cfg(test)]
+            tests::LAST_PREFIX.set(checked);
+            for (command, (at, source)) in commands.into_iter().enumerate().skip(checked) {
                 count = count
                     .checked_add(1)
                     .filter(|count| *count <= limits.source.max_commands)
@@ -233,6 +315,99 @@ fn check_mode(
         }
     }
     Ok(())
+}
+
+/// The caller has selected the stable prefix within both command and work limits.
+/// With no control command or possible syntax declaration, each command costs
+/// exactly one step. Keep both checks in the ordinary parser even on workers.
+fn check_library_prefix(
+    module: &Name,
+    commands: &[(fln_parse::BytePos, &[u8])],
+    grammar: &mut SourceGrammar,
+    worker_grammar: &(impl Fn() -> Option<SourceGrammar> + Sync),
+    meter: &mut Meter,
+) -> Result<usize, SourceModuleCheckError> {
+    // Lake has already reserved slots for any concurrent startup tasks.
+    // Bound the remaining width, including the caller, by grammar cost.
+    let limits = meter.limits;
+    let stable = commands.len();
+    let width = limits.source.worker_threads.min(8).min(stable / MIN_CHUNK);
+    if width < 2 {
+        return Ok(0);
+    }
+    let chunk = stable.div_ceil(width);
+    let check = |index: usize, grammar: &mut SourceGrammar, meter: &mut Meter| {
+        let (at, source) = commands[index];
+        check_command(module, index, at, source, grammar, meter, Mode::Library)
+    };
+    // Initialize the parser on the original stack, then retain the first
+    // contiguous chunk in the caller's command history for cold elaboration.
+    check(0, grammar, meter)?;
+    if grammar.has_allocated_macro_scopes() {
+        return Ok(1);
+    }
+    std::thread::scope(|scope| {
+        let mut workers = Vec::new();
+        for start in (chunk..stable).step_by(chunk) {
+            let len = chunk.min(stable - start);
+            let worker = std::thread::Builder::new()
+                .name("fln-preflight".to_owned())
+                .stack_size(64 * 1024 * 1024)
+                .spawn_scoped(scope, move || {
+                    let Some(mut grammar) = worker_grammar() else {
+                        // Replay refused. Resume this entire chunk serially.
+                        return 0;
+                    };
+                    let mut local = Meter {
+                        work: 0,
+                        bytes: 0,
+                        limits,
+                    };
+                    for offset in 0..len {
+                        if check(start + offset, &mut grammar, &mut local).is_err()
+                            || grammar.has_allocated_macro_scopes()
+                        {
+                            return offset;
+                        }
+                    }
+                    len
+                });
+            let Ok(worker) = worker else {
+                // Leave this chunk and the remaining suffix to the caller.
+                break;
+            };
+            workers.push((len, worker));
+        }
+        let caller = (1..chunk).try_for_each(|index| check(index, grammar, meter));
+        let results = workers
+            .into_iter()
+            .map(|(len, worker)| (len, worker.join()))
+            .collect::<Vec<_>>();
+        caller?;
+        if grammar.has_allocated_macro_scopes() {
+            return Ok(chunk);
+        }
+        // Commit only consecutive successes in source order. An error or
+        // scope-allocating expansion starts the ordinary serial suffix at
+        // that exact command, with the original coordinates and scope seed.
+        let mut checked = chunk;
+        for (len, result) in results {
+            let parsed = result.map_err(|_| {
+                source_error(
+                    module,
+                    EngineExecutionError::UnexpectedPublication {
+                        detail: "library preflight worker panicked",
+                    },
+                )
+            })?;
+            meter.work(parsed)?;
+            checked += parsed;
+            if parsed < len {
+                break;
+            }
+        }
+        Ok(checked)
+    })
 }
 
 fn check_command(
@@ -348,6 +523,276 @@ fn check_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    std::thread_local! {
+        pub(super) static LAST_PREFIX: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn library_limits(jobs: usize) -> SourceModuleCheckLimits {
+        let admission =
+            crate::EngineAdmissionLimits::new(crate::Budget::for_stack_bytes(2 * 1024 * 1024));
+        SourceModuleCheckLimits::new(SourceCheckLimits::new(admission).with_worker_threads(jobs))
+    }
+
+    #[test]
+    fn library_prefix_handles_an_interpreter_request_during_partition() {
+        fln_parse::builtin_interpreter::reference_builtin_interpreter();
+        let name = Name::from_components(["Main"]);
+        // Filtering trivia invokes the interpreter for recommended_spelling.
+        // The stable prefix must stop there even with a later invalid query.
+        let source = format!(
+            "module\r\nprelude\r\n{}recommended_spelling \"plus\" for \"+++\" in [x]\r\n\
+             -- λ\r\n#eval 1\r\n#check 2\r\n",
+            "public def x := 1\r\n".repeat(256)
+        );
+        let input = SourceModuleInput {
+            name: &name,
+            source: source.as_bytes(),
+        };
+        let run = |jobs| preflight_source_library(&[input], library_limits(jobs)).unwrap_err();
+        let parallel = run(2);
+        assert_eq!(LAST_PREFIX.get(), 256);
+        assert!(matches!(
+            &parallel,
+            SourceModuleCheckError::Source {
+                error: SourceCheckError::Command { command: 257, offset, .. },
+                ..
+            } if *offset == source.find("#eval").unwrap()
+        ));
+        let serial = run(1);
+        assert_eq!(LAST_PREFIX.get(), 0);
+        assert_eq!(parallel.to_string(), serial.to_string());
+        assert_eq!(parallel.disposition(), serial.disposition());
+    }
+
+    #[test]
+    fn library_prefix_keeps_macro_scope_effects_on_the_caller() {
+        let name = Name::from_components(["Main"]);
+        let fresh = || SourceGrammar::for_header(Some(&name), true, true, &[]);
+        // Three chunks. A builtin interpolation in the middle one leaves
+        // that command and all later work for serial replay. An expansion
+        // already performed by the caller must not be consumed twice.
+        for (index, expected) in [(192, 192), (32, 128)] {
+            let mut grammar = fresh();
+            let mut meter = Meter {
+                work: 0,
+                bytes: 0,
+                limits: library_limits(5),
+            };
+            let mut commands = vec![(fln_parse::BytePos(0), &b"def x := 1"[..]); 384];
+            commands[index].1 = br#"def text := s!"value {1}""#;
+            let checked = check_library_prefix(
+                &name,
+                &commands,
+                &mut grammar,
+                &|| Some(fresh()),
+                &mut meter,
+            )
+            .unwrap();
+            assert_eq!(checked, expected);
+            assert_eq!(meter.work, checked);
+            assert_eq!(grammar.has_allocated_macro_scopes(), index < checked);
+            if index == checked {
+                let (at, source) = commands[index];
+                check_command(
+                    &name,
+                    index,
+                    at,
+                    source,
+                    &mut grammar,
+                    &mut meter,
+                    Mode::Library,
+                )
+                .unwrap();
+                assert!(grammar.has_allocated_macro_scopes());
+            }
+        }
+    }
+
+    #[test]
+    fn library_prefix_uses_the_available_width_including_the_caller() {
+        let name = Name::from_components(["Main"]);
+        let commands = vec![(fln_parse::BytePos(0), &b"def x := 1"[..]); 1024];
+        // Refuse every worker grammar. Only the caller's contiguous chunk
+        // can commit, exposing the actual partition and the eight-job cap.
+        for (jobs, expected) in [(1, 0), (2, 512), (3, 342), (4, 256), (32, 128)] {
+            let mut grammar = SourceGrammar::for_header(Some(&name), true, true, &[]);
+            let mut meter = Meter {
+                work: 0,
+                bytes: 0,
+                limits: library_limits(jobs),
+            };
+            let checked =
+                check_library_prefix(&name, &commands, &mut grammar, &|| None, &mut meter).unwrap();
+            assert_eq!(checked, expected, "{jobs} parser jobs");
+            assert_eq!(meter.work, checked);
+        }
+    }
+
+    #[test]
+    fn library_prefix_setup_refusal_leaves_worker_chunks_uncharged() {
+        let name = Name::from_components(["Main"]);
+        let mut grammar = SourceGrammar::for_header(Some(&name), true, true, &[]);
+        let mut meter = Meter {
+            work: 0,
+            bytes: 0,
+            limits: library_limits(5),
+        };
+        let commands = vec![(fln_parse::BytePos(0), &b"def x := 1"[..]); 384];
+        let checked =
+            check_library_prefix(&name, &commands, &mut grammar, &|| None, &mut meter).unwrap();
+        assert_eq!(checked, 128);
+        assert_eq!(meter.work, checked);
+    }
+
+    #[test]
+    fn imported_library_prefix_replays_the_first_failure_at_its_original_budget() {
+        let base = Name::from_components(["Base"]);
+        let user = Name::from_components(["User"]);
+        let prefix = "public def x := 1\r\n".repeat(260);
+        let suffix = "public def y := 2\r\n".repeat(122);
+        let source = format!(
+            "module\r\nprelude\r\npublic import Base\r\n{prefix}-- λ\r\n#eval 1\r\n{suffix}#check 2\r\n"
+        );
+        let inputs = [
+            SourceModuleInput {
+                name: &base,
+                source: b"module\nprelude\npublic def anchor := 1\n",
+            },
+            SourceModuleInput {
+                name: &user,
+                source: source.as_bytes(),
+            },
+        ];
+        let run = |jobs, commands: usize, work: usize| {
+            let mut limits = library_limits(jobs);
+            limits.source.max_commands = 1 + commands;
+            // Three names, two root walks (3 + 5), two dependency walks
+            // (3 + 3) and Base's one command precede User's first command.
+            limits.max_work = 18 + work;
+            preflight_source_library(&inputs, limits).unwrap_err()
+        };
+        let first = run(1, 384, 384);
+        assert!(matches!(
+            &first,
+            SourceModuleCheckError::Source {
+                error: SourceCheckError::Command { command: 260, offset, .. },
+                ..
+            } if *offset == source.find("#eval").unwrap()
+        ));
+        for jobs in [2, 3, 4, 8, 32] {
+            for (commands, work) in [(384, 384), (261, 261), (260, 260), (261, 260)] {
+                let serial = run(1, commands, work);
+                assert_eq!(LAST_PREFIX.get(), 0);
+                let parallel = run(jobs, commands, work);
+                assert_eq!(LAST_PREFIX.get(), 260);
+                assert_eq!(parallel.to_string(), serial.to_string());
+                assert_eq!(parallel.disposition(), serial.disposition());
+            }
+        }
+    }
+
+    #[test]
+    fn imported_library_prefix_requires_empty_transitive_exports() {
+        let names = ["Base", "Middle", "User"].map(|name| Name::from_components([name]));
+        let prefix = "def x := 1\n".repeat(256);
+        let run = |base: &[u8], tail: &str| {
+            let user = format!("prelude\nimport Middle\n{prefix}{tail}");
+            let sources = [base, b"prelude\nimport Base\n", user.as_bytes()];
+            let inputs = std::array::from_fn::<_, 3, _>(|index| SourceModuleInput {
+                name: &names[index],
+                source: sources[index],
+            });
+            preflight_source_library(&inputs, library_limits(4)).unwrap();
+            LAST_PREFIX.get()
+        };
+        assert_eq!(run(b"prelude\ndef anchor := 1\n", ""), 256);
+        assert_eq!(
+            run(
+                "prelude\nnotation \"⟪\" p \"⟫\" => p\n".as_bytes(),
+                "def wrap (P : Prop) (h : P) : P := ⟪h⟫\n"
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn library_prefix_preserves_source_order_and_limit_precedence() {
+        let name = Name::from_components(["Main"]);
+        let prefix = "def x := 1\r\n".repeat(256);
+        let source = format!("prelude\r\n{prefix}-- invalid λ\r\n#eval 1\r\n{prefix}#check 2\r\n");
+        let input = SourceModuleInput {
+            name: &name,
+            source: source.as_bytes(),
+        };
+        // A single-component name, the graph color and the root visit each
+        // cost one step before command processing begins.
+        let run = |jobs, max_commands, work: usize| {
+            let mut limits = library_limits(jobs);
+            limits.source.max_commands = max_commands;
+            limits.max_work = 3 + work;
+            preflight_source_library(&[input], limits).unwrap_err()
+        };
+        let first = run(1, 514, 514);
+        assert!(matches!(
+            &first,
+            SourceModuleCheckError::Source {
+                error: SourceCheckError::Command { command: 256, offset, .. },
+                ..
+            } if *offset == source.find("#eval").unwrap()
+        ));
+        for jobs in [4, 8, 32] {
+            for (commands, work) in [(514, 514), (257, 257)] {
+                let error = run(jobs, commands, work);
+                assert_eq!(error.to_string(), first.to_string());
+                assert_eq!(error.disposition(), first.disposition());
+            }
+            assert!(matches!(
+                run(jobs, 256, 256),
+                SourceModuleCheckError::Limit {
+                    resource: "source commands",
+                    ..
+                }
+            ));
+            assert!(matches!(
+                run(jobs, 257, 256),
+                SourceModuleCheckError::Limit {
+                    resource: "module work",
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn library_prefix_stops_before_notation_and_temporary_scopes() {
+        let name = Name::from_components(["Main"]);
+        let prefix = "def x := 1\n".repeat(256);
+        let source = format!(
+            "prelude\n{prefix}notation \"⟪\" p \"⟫\" => p\n\
+             set_option pp.universes true in\n\
+             def viaNotation (P : Prop) : Prop := ⟪P⟫\n"
+        );
+        let input = SourceModuleInput {
+            name: &name,
+            source: source.as_bytes(),
+        };
+        for jobs in [1, 4] {
+            let mut limits = library_limits(jobs);
+            limits.source.max_commands = 258;
+            // Graph, prefix, notation, wrapper and four in_steps.
+            limits.max_work = 3 + 256 + 1 + 1 + 4;
+            preflight_source_library(&[input], limits).unwrap();
+            limits.max_work -= 1;
+            assert!(matches!(
+                preflight_source_library(&[input], limits),
+                Err(SourceModuleCheckError::Limit {
+                    resource: "module work",
+                    ..
+                })
+            ));
+        }
+    }
 
     fn preflight(source: &str, implicit_init: bool) -> Result<(), SourceModuleCheckError> {
         let name = Name::from_components(["Main"]);

@@ -109,9 +109,14 @@ pub(super) struct OwnerWorlds<'a> {
     pub base: &'a BTreeSet<Name>,
 }
 
+enum AllowedNames<'a> {
+    Set(&'a BTreeSet<Name>),
+    AllInEnvironment,
+}
+
 pub(super) struct Reader<'a> {
     environment: &'a Environment,
-    allowed: &'a BTreeSet<Name>,
+    allowed: AllowedNames<'a>,
     remaining: DataLimits,
     used: BTreeSet<Name>,
     validated: BTreeMap<Name, ConstructorFields>,
@@ -134,7 +139,18 @@ impl<'a> Reader<'a> {
     ) -> Self {
         Self {
             environment,
-            allowed,
+            allowed: AllowedNames::Set(allowed),
+            remaining: limits,
+            used: BTreeSet::new(),
+            validated: BTreeMap::new(),
+            owner_worlds: None,
+        }
+    }
+
+    pub(super) fn new_all_env(environment: &'a Environment, limits: DataLimits) -> Self {
+        Self {
+            environment,
+            allowed: AllowedNames::AllInEnvironment,
             remaining: limits,
             used: BTreeSet::new(),
             validated: BTreeMap::new(),
@@ -186,7 +202,11 @@ impl<'a> Reader<'a> {
 
     fn declaration(&mut self, symbol: &Name) -> Result<&'a ConstantInfo, DataError> {
         self.tick()?;
-        if !self.allowed.contains(symbol) {
+        let is_allowed = match self.allowed {
+            AllowedNames::Set(set) => set.contains(symbol),
+            AllowedNames::AllInEnvironment => self.environment.contains(symbol),
+        };
+        if !is_allowed {
             return Err(DataError::NotPermitted(symbol.clone()));
         }
         let declaration = self

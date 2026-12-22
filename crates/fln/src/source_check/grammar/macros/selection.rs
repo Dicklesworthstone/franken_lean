@@ -8,7 +8,7 @@
 use super::*;
 use crate::{Budget, Outcome};
 use fln_core::expr::ExprNode;
-use fln_elab::source::scope::SourceScope;
+use fln_elab::source::scope::{CheckQueries, SourceScope};
 use fln_kernel::verdict::Verdict;
 use fln_syntax::source::{BytePos, ByteSpan, SourceInfo};
 use std::collections::HashSet;
@@ -80,10 +80,8 @@ fn pinned_term(value: &Expr) -> Result<(), EngineExecutionError> {
     Ok(())
 }
 
-pub(super) fn synthesize(
-    environment: &Environment,
-    scope: &SourceScope,
-    budget: Budget,
+fn synthesize(
+    checks: &mut CheckQueries<'_>,
     goal: Syntax,
 ) -> Result<Outcome<Expr>, EngineExecutionError> {
     let query = Syntax::node(
@@ -91,13 +89,7 @@ pub(super) fn synthesize(
         vec![Syntax::atom(SourceInfo::None, "#synth"), goal],
     );
     let (candidate, captured) = match crate::source_records::elaboration_outcome(
-        fln_elab::elaborate_check_in_scope_with_budget(
-            &query,
-            Name::num(Name::anonymous(), u64::MAX),
-            environment,
-            budget,
-            scope,
-        ),
+        checks.elaborate(&query, Name::num(Name::anonymous(), u64::MAX)),
     )? {
         Outcome::Complete(candidate) => candidate,
         Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
@@ -221,18 +213,14 @@ pub(in crate::source_check::grammar) fn validate(
     scope: &SourceScope,
     budget: Budget,
 ) -> Result<Outcome<()>, EngineExecutionError> {
+    let mut checks = CheckQueries::new(environment, scope, budget);
     for (class, expected) in expected() {
         let mut arguments = Vec::new();
         if class == "MonadExcept" {
             arguments.push(identifier("Lean.Macro.Exception"));
         }
         arguments.push(identifier("Lean.MacroM"));
-        let value = match synthesize(
-            environment,
-            scope,
-            budget,
-            application(identifier(class), arguments),
-        )? {
+        let value = match synthesize(&mut checks, application(identifier(class), arguments))? {
             Outcome::Complete(value) => value,
             Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),

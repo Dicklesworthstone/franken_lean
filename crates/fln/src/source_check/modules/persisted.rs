@@ -24,14 +24,16 @@
 use super::reuse::CheckerIdentity;
 use super::*;
 use crate::{
-    ArtifactReadings, OleanCheckLimits, OleanDecodeLimits, ReadingCheck, decode_olean_artifact,
+    ArtifactReadings, OleanCheckLimits, ReadingCheck, decode_olean_artifact,
     plan_olean_declarations,
 };
+use fln_core::trace_port::{TraceRecord, TraceSink, TraceSinkHandle};
 use fln_env::extensions::{
     CheckpointSemantics, ExtensionDescriptor, MergeSemantics, PayloadProvenance,
 };
 use fln_hash::domain::{Digest, Domain, DomainHasher};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const RECORD_MAGIC: &[u8] = b"fln.source-module-record/1\0";
 const RECORD_MODULE_TAG: &[u8] = b"module/1\0";
@@ -500,20 +502,24 @@ impl SourceModuleRecord {
             fln_elab::eliminator_tags::journal_name(
                 fln_elab::eliminator_tags::TagKind::SparseCasesOn,
             ),
-            fln_elab::delaborator_tags::source_journal_name(),
+            fln_elab::delaborator_tags::SourceTag::AnonymousConstructor.journal_name(),
+            fln_elab::delaborator_tags::SourceTag::NoDot.journal_name(),
             fln_elab::delaborator_tags::coercions::journal_name(),
             fln_elab::source::scope::simp::export::journal_name(),
             fln_elab::source::scope::simp::named::journal_name(),
             fln_elab::source::scope::simp::defeq::journal_name(),
             fln_elab::source::scope::simp::equations::journal_name(),
             fln_elab::csimp::journal_name(),
+            fln_elab::csimp::imported_journal_name(),
             fln_elab::deprecations::journal_name(),
+            fln_elab::deprecations::syntax_descriptor().name,
             fln_elab::implemented_by::journal_name(),
             fln_elab::externs::journal_name(),
             fln_elab::records::imported::export::journal_name(),
             fln_elab::records::imported::export::parent_journal_name(),
             fln_elab::source::equation_theorems::journal::journal_name(),
             fln_elab::source::matcher::journal::journal_name(),
+            super::phase::journal_name(),
             super::super::grammar::journal_name(),
         ]
         .into_iter()
@@ -642,12 +648,22 @@ impl PendingRecord {
     }
 }
 
+/// A fresh declaration-only successor, never serialized or retained by a session.
+pub(super) struct ReadmittedPrefix {
+    pub(super) base: Environment,
+    pub(super) admission: EngineAdmissionLimits,
+    pub(super) engine: Engine,
+}
+
 /// A record re-admitted over its module's imported environment.
 pub(super) struct RecordHit {
     pub(super) engine: Engine,
     pub(super) public_environment: Option<Environment>,
     pub(super) export: Arc<replay::Export>,
+    pub(super) prefixes: [Option<Box<ReadmittedPrefix>>; 2],
     pub(super) artifact: Arc<artifacts::PendingArtifact>,
+    /// Our fresh writer output after comparing every region with the record.
+    pub(super) image: artifacts::SourceModuleArtifact,
     pub(super) base_root: LogicalRoot,
     pub(super) result_root: LogicalRoot,
     pub(super) commands: usize,
@@ -660,27 +676,40 @@ type Verdict = std::result::Result<RecordHit, ModuleRecordRefusal>;
 type WorldVerdict =
     std::result::Result<(Engine, LogicalRoot, LogicalRoot, replay::Export), ModuleRecordRefusal>;
 
-#[allow(clippy::too_many_arguments)]
-fn readmit_world(
+struct CheckedUnits {
+    engine: Engine,
+    base_root: LogicalRoot,
+    declarations: Vec<Declaration>,
+    reusable: bool,
+}
+
+type UnitVerdict = std::result::Result<CheckedUnits, ModuleRecordRefusal>;
+
+fn record_checkpoint(
+    meter: &mut Meter,
+    cancellation: Option<&dyn CancellationProbe>,
+) -> std::result::Result<Option<Inconclusive>, SourceModuleCheckError> {
+    meter.work(1)?;
+    Ok(cancellation
+        .is_some_and(CancellationProbe::is_cancelled)
+        .then(|| Inconclusive::cancelled("source-modules/record-declaration")))
+}
+
+fn readmit_units(
     artifact_bytes: &[u8],
-    extensions: &[RecordedExtension],
     expected_base_root: Digest,
-    expected_result_root: Digest,
-    module: &Name,
     imported: &Engine,
     options: &KVMap,
     meter: &mut Meter,
     cancellation: Option<&dyn CancellationProbe>,
-) -> std::result::Result<Outcome<WorldVerdict>, SourceModuleCheckError> {
+    limits: OleanCheckLimits,
+) -> std::result::Result<Outcome<UnitVerdict>, SourceModuleCheckError> {
     let refuse = |refusal| Ok(Outcome::Complete(Err(refusal)));
     let base_root = imported.logical_root(options);
     if base_root.0 != expected_base_root {
         return refuse(ModuleRecordRefusal::BaseRoot);
     }
-    let max_bytes = artifact_bytes.len().max(1);
-    let limits = OleanCheckLimits::new(max_bytes, meter.limits.source.admission.kernel);
-    let Ok(decoded) = decode_olean_artifact(artifact_bytes, OleanDecodeLimits::new(max_bytes))
-    else {
+    let Ok(decoded) = decode_olean_artifact(artifact_bytes, limits.decode) else {
         return refuse(ModuleRecordRefusal::Decode);
     };
     let Ok(plan) = plan_olean_declarations(imported.environment(), &decoded.constants, limits)
@@ -699,13 +728,11 @@ fn readmit_world(
         return refuse(ModuleRecordRefusal::Decode);
     };
     let mut engine = imported.clone();
+    let mut reusable = imported.checker_environment.is_none() && !plan.order.is_empty();
     let mut declarations = Vec::with_capacity(plan.order.len());
     for &unit in &plan.order {
-        meter.work(1)?;
-        if cancellation.is_some_and(CancellationProbe::is_cancelled) {
-            return Ok(Outcome::Inconclusive(Inconclusive::cancelled(
-                "source-modules/record-declaration",
-            )));
+        if let Some(reason) = record_checkpoint(meter, cancellation)? {
+            return Ok(Outcome::Inconclusive(reason));
         }
         let Some(unit) = plan.units.get(unit) else {
             return Ok(Outcome::InternalFault(InternalFault::new(
@@ -720,6 +747,11 @@ fn readmit_world(
             ReadingCheck::Artifact(&readings),
         ) {
             Ok(Outcome::Complete(admitted)) => {
+                // Source replay uses this same admission without the artifact
+                // reading, requires actual checker agreement, and additionally
+                // installs executable bodies for opaques. Exclude both gaps.
+                reusable &= admitted.checker.is_some()
+                    && !matches!(admitted.declaration, Declaration::Opaque(_));
                 engine = admitted.engine;
                 declarations.push(admitted.declaration);
             }
@@ -730,6 +762,158 @@ fn readmit_world(
                 return refuse(ModuleRecordRefusal::Admission);
             }
         }
+    }
+    Ok(Outcome::Complete(Ok(CheckedUnits {
+        engine,
+        base_root,
+        declarations,
+        reusable,
+    })))
+}
+
+// One verdict per attempted admission, with an Arc-backed name and fixed detail.
+// Keep the original records (including cost and seq=0) until the caller emits them.
+#[derive(Default)]
+struct DeferredVerdicts(std::sync::Mutex<Vec<TraceRecord>>);
+
+impl TraceSink for DeferredVerdicts {
+    fn emit(&self, record: TraceRecord) {
+        if let Ok(mut records) = self.0.lock() {
+            records.push(record);
+        }
+    }
+}
+
+struct PreparedUnits {
+    result: Outcome<UnitVerdict>,
+    attempts: usize,
+    events: Vec<TraceRecord>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static USED_PREPARED_UNITS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn prepare_private(
+    artifact: &[u8],
+    base: Digest,
+    imported: &Engine,
+    options: &KVMap,
+    mut meter: Meter,
+    stop: &AtomicBool,
+) -> Option<PreparedUnits> {
+    let mut limits = OleanCheckLimits::new(artifact.len(), meter.limits.source.admission.kernel);
+    for pass in [
+        &mut limits.decode.graph,
+        &mut limits.decode.module,
+        &mut limits.decode.declarations,
+    ] {
+        pass.max_objects = pass.max_objects.min(256 << 10);
+    }
+    limits.max_declarations = limits.max_declarations.min(meter.limits.max_work);
+    limits.max_dependency_presentations = limits.max_dependency_presentations.min(256 << 10);
+    let sink = Arc::new(DeferredVerdicts::default());
+    let private = imported.with_trace_sink(
+        imported
+            .trace_sink()
+            .map(|_| TraceSinkHandle::new(sink.clone())),
+    );
+    let mut result = readmit_units(
+        artifact,
+        base,
+        &private,
+        options,
+        &mut meter,
+        Some(stop),
+        limits,
+    )
+    .ok()?;
+    drop(private);
+    match &mut result {
+        Outcome::Complete(Ok(units)) => units.engine.trace_sink = imported.trace_sink().cloned(),
+        Outcome::InternalFault(_) => {}
+        // A tighter speculative ceiling cannot decide a record refusal.
+        Outcome::Complete(Err(_)) | Outcome::Inconclusive(_) => return None,
+    }
+    let events = Arc::try_unwrap(sink).ok()?.0.into_inner().ok()?;
+    if imported.trace_sink().is_some()
+        && events.len() != meter.work
+        && !matches!(result, Outcome::InternalFault(_))
+    {
+        return None;
+    }
+    Some(PreparedUnits {
+        result,
+        attempts: meter.work,
+        events,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn readmit_world(
+    artifact_bytes: &[u8],
+    extensions: &[RecordedExtension],
+    expected_base_root: Digest,
+    expected_result_root: Digest,
+    module: &Name,
+    imported: &Engine,
+    options: &KVMap,
+    meter: &mut Meter,
+    cancellation: Option<&dyn CancellationProbe>,
+    prefix: Option<&mut Option<Box<ReadmittedPrefix>>>,
+    prepared: Option<PreparedUnits>,
+) -> std::result::Result<Outcome<WorldVerdict>, SourceModuleCheckError> {
+    let refuse = |refusal| Ok(Outcome::Complete(Err(refusal)));
+    let result = if let Some(prepared) = prepared {
+        #[cfg(test)]
+        USED_PREPARED_UNITS.set(true);
+        // The declaration phase charges exactly one work unit per checkpoint,
+        // no bytes. A failed plan index faults after the poll, before the trace.
+        let mut events = prepared.events.into_iter();
+        for _ in 0..prepared.attempts {
+            if let Some(reason) = record_checkpoint(meter, cancellation)? {
+                return Ok(Outcome::Inconclusive(reason));
+            }
+            if let (Some(sink), Some(event)) = (imported.trace_sink(), events.next()) {
+                sink.emit(event);
+            }
+        }
+        prepared.result
+    } else {
+        let limits = OleanCheckLimits::new(
+            artifact_bytes.len().max(1),
+            meter.limits.source.admission.kernel,
+        );
+        readmit_units(
+            artifact_bytes,
+            expected_base_root,
+            imported,
+            options,
+            meter,
+            cancellation,
+            limits,
+        )?
+    };
+    let CheckedUnits {
+        mut engine,
+        base_root,
+        declarations,
+        reusable,
+    } = match result {
+        Outcome::Complete(Ok(units)) => units,
+        Outcome::Complete(Err(refusal)) => return refuse(refusal),
+        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+    };
+    // Importers replay metadata in their own order. Only publish this snapshot
+    // with the final RecordHit, after roots, journals and re-encoding all pass.
+    if reusable && let Some(slot) = prefix {
+        *slot = Some(Box::new(ReadmittedPrefix {
+            base: imported.environment.clone(),
+            admission: meter.limits.source.admission,
+            engine: engine.clone(),
+        }));
     }
     for extension in extensions {
         meter.work(1)?;
@@ -793,23 +977,77 @@ pub(super) fn readmit(
     cancellation: Option<&dyn CancellationProbe>,
 ) -> std::result::Result<Outcome<Verdict>, SourceModuleCheckError> {
     let refuse = |refusal| Ok(Outcome::Complete(Err(refusal)));
-    let (engine, public_environment, base_root, result_root, export, artifact) = if header
+    let mut prefixes = [None, None];
+    let (engine, public_environment, base_root, result_root, export, artifact, image) = if header
         .module_system
     {
         let (Some(worlds), Some(public_imported)) = (&record.module_worlds, public_imported) else {
             return refuse(ModuleRecordRefusal::Artifact);
         };
-        let (public_engine, _, _, public_export) = match readmit_world(
-            &record.artifact,
-            &record.extensions,
-            worlds.public_base_root,
-            worlds.public_result_root,
-            module,
-            public_imported,
-            options,
-            meter,
-            cancellation,
-        )? {
+        // Reserve a lane for Lake's other concurrent work. Never speculate
+        // on an unbounded image or exceed the caller's calibrated stack.
+        const STACK: usize = 64 << 20;
+        let sizes = (64 << 10)..=(2 << 20);
+        let mut limits = meter.limits;
+        limits.max_work = (limits.max_work.saturating_sub(meter.work) / 2).min(2048);
+        limits.max_extension_bytes = 0;
+        let overlap = header.imports.is_empty()
+            && limits.source.worker_threads >= 3
+            && limits.source.admission.kernel.depth <= Budget::depth_for_stack_bytes(STACK)
+            && limits.max_work > 0
+            && sizes.contains(&record.artifact.len())
+            && sizes.contains(&worlds.private_artifact.len());
+        let mut public = || {
+            readmit_world(
+                &record.artifact,
+                &record.extensions,
+                worlds.public_base_root,
+                worlds.public_result_root,
+                module,
+                public_imported,
+                options,
+                meter,
+                cancellation,
+                header.imports.is_empty().then_some(&mut prefixes[0]),
+                None,
+            )
+        };
+        let mut prepared = None;
+        let result = if overlap {
+            let stop = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                let worker = std::thread::Builder::new()
+                    .name("fln-world-check".to_owned())
+                    .stack_size(STACK)
+                    .spawn_scoped(scope, || {
+                        prepare_private(
+                            &worlds.private_artifact,
+                            record.base_root,
+                            imported,
+                            options,
+                            Meter {
+                                limits,
+                                work: 0,
+                                bytes: 0,
+                            },
+                            &stop,
+                        )
+                    });
+                let result = public();
+                if !matches!(result, Ok(Outcome::Complete(Ok(_)))) {
+                    stop.store(true, Ordering::Relaxed);
+                }
+                if let Ok(worker) = worker {
+                    prepared = worker
+                        .join()
+                        .unwrap_or_else(|e| std::panic::resume_unwind(e));
+                }
+                result
+            })
+        } else {
+            public()
+        };
+        let (public_engine, _, _, public_export) = match result? {
             Outcome::Complete(Ok(world)) => world,
             Outcome::Complete(Err(refusal)) => return refuse(refusal),
             Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
@@ -825,6 +1063,8 @@ pub(super) fn readmit(
             options,
             meter,
             cancellation,
+            header.imports.is_empty().then_some(&mut prefixes[1]),
+            prepared,
         )? {
             Outcome::Complete(Ok(world)) => world,
             Outcome::Complete(Err(refusal)) => return refuse(refusal),
@@ -866,6 +1106,7 @@ pub(super) fn readmit(
         if record.extensions.iter().any(|row| {
             row.descriptor.name == structures
                 || fln_elab::implemented_by::supports(&row.descriptor)
+                || fln_elab::csimp::supports_imported(&row.descriptor)
                 || fln_elab::macro_inline::supports(&row.descriptor)
         }) {
             let mut limits = crate::IngressLimits::default();
@@ -901,15 +1142,25 @@ pub(super) fn readmit(
         ) else {
             return refuse(ModuleRecordRefusal::Artifact);
         };
-        match artifact.encode(write_budget) {
+        // Reuse the private admission worker's slot only after it joined.
+        // Both images must still match the record byte for byte.
+        let encoded = if overlap {
+            artifact.encode_parallel(write_budget)
+        } else {
+            artifact.encode(write_budget)
+        };
+        let image = match encoded {
             Ok(encoded)
                 if encoded.bytes == record.artifact
                     && encoded.companions.as_ref().is_some_and(|companions| {
                         companions.server == worlds.server_artifact
                             && companions.private == worlds.private_artifact
-                    }) => {}
+                    }) =>
+            {
+                encoded
+            }
             _ => return refuse(ModuleRecordRefusal::Artifact),
-        }
+        };
         (
             engine,
             Some(public),
@@ -917,6 +1168,7 @@ pub(super) fn readmit(
             result_root,
             export,
             artifact,
+            image,
         )
     } else {
         if record.module_worlds.is_some() || public_imported.is_some() {
@@ -932,6 +1184,8 @@ pub(super) fn readmit(
             options,
             meter,
             cancellation,
+            header.imports.is_empty().then_some(&mut prefixes[1]),
+            None,
         )? {
             Outcome::Complete(Ok(world)) => world,
             Outcome::Complete(Err(refusal)) => return refuse(refusal),
@@ -956,18 +1210,30 @@ pub(super) fn readmit(
         ) else {
             return refuse(ModuleRecordRefusal::Artifact);
         };
-        match artifact.encode(write_budget) {
-            Ok(encoded) if encoded.bytes == record.artifact && encoded.companions.is_none() => {}
+        let image = match artifact.encode(write_budget) {
+            Ok(encoded) if encoded.bytes == record.artifact && encoded.companions.is_none() => {
+                encoded
+            }
             _ => return refuse(ModuleRecordRefusal::Artifact),
-        }
-        (engine, None, base_root, result_root, export, artifact)
+        };
+        (
+            engine,
+            None,
+            base_root,
+            result_root,
+            export,
+            artifact,
+            image,
+        )
     };
     let count = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
     Ok(Outcome::Complete(Ok(RecordHit {
         engine,
         public_environment,
         export: Arc::new(export),
+        prefixes,
         artifact: Arc::new(artifact),
+        image,
         base_root,
         result_root,
         commands: count(record.commands),
@@ -1165,6 +1431,288 @@ mod tests {
 
     fn checker(label: &[u8]) -> CheckerIdentity {
         CheckerIdentity::of_executable(label)
+    }
+
+    #[test]
+    fn private_worker_preserves_ordered_admission_effects() {
+        use std::fmt::Write;
+
+        struct Polls {
+            trace: Arc<DeferredVerdicts>,
+            samples: RefCell<Vec<usize>>,
+            stop: usize,
+        }
+        impl CancellationProbe for Polls {
+            fn is_cancelled(&self) -> bool {
+                let mut samples = self.samples.borrow_mut();
+                samples.push(self.trace.0.lock().unwrap().len());
+                samples.len() == self.stop
+            }
+        }
+        let mut source = String::from(
+            "module\nprelude\npublic inductive Token where | left | right\n\
+             private def hidden (x : Token) : Token := x\n",
+        );
+        for i in 0..192 {
+            writeln!(
+                source,
+                "@[expose] public def token{i} (x : Token) : Token := x"
+            )
+            .unwrap();
+        }
+        let store = Memory::default();
+        let id = checker(b"ordered-worlds");
+        let cold = compile(
+            &store,
+            id,
+            fln_core::mode::Mode::DEFAULT,
+            &[("Main", &source)],
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap();
+        let key = key_of(&cold, "Main");
+        let owner = n("Main");
+        let record =
+            SourceModuleRecord::parse(&store.load(key).unwrap().unwrap(), key, id, &owner).unwrap();
+        let header = parse_source_header(source.as_bytes()).unwrap();
+        // Persisted images do not yet carry the compiler's IR signatures.
+        // Check their actual lengths, independently of final product sizes.
+        let worlds = record.module_worlds.as_ref().unwrap();
+        for size in [record.artifact.len(), worlds.private_artifact.len()] {
+            assert!(((64 << 10)..=(2 << 20)).contains(&size), "{size}");
+        }
+        let run = |record: &SourceModuleRecord, jobs, stop, work, bytes, traced: bool| {
+            let probe = Polls {
+                trace: Arc::default(),
+                samples: RefCell::default(),
+                stop,
+            };
+            let sink = traced.then(|| TraceSinkHandle::new(probe.trace.clone()));
+            let base = Engine::builder()
+                .build_empty()
+                .with_trace_sink(sink.clone());
+            let mut limits = SourceModuleCheckLimits::new(
+                SourceCheckLimits::new(EngineAdmissionLimits::for_stack_bytes(2 << 20))
+                    .with_worker_threads(jobs),
+            );
+            limits.max_work = work;
+            limits.max_extension_bytes = bytes;
+            let mut meter = Meter {
+                limits,
+                work: 0,
+                bytes: 0,
+            };
+            USED_PREPARED_UNITS.set(false);
+            let result = readmit(
+                record,
+                &owner,
+                &header,
+                &base,
+                Some(&base),
+                &KVMap::new(),
+                OleanWriteBudget::default(),
+                &mut meter,
+                Some(&probe),
+            )
+            .map_err(|error| error.to_string())
+            .map(|outcome| {
+                outcome.map_complete(|hit| {
+                    hit.map(|hit| {
+                        assert_eq!(hit.image.bytes, cold.artifacts[0].bytes);
+                        assert_eq!(hit.result_root.0, record.result_root);
+                        let check_sink = |engine: &Engine| match (&sink, engine.trace_sink()) {
+                            (Some(a), Some(b)) => assert!(Arc::ptr_eq(&a.0, &b.0)),
+                            (None, None) => {}
+                            _ => panic!("returned engine changed its trace sink"),
+                        };
+                        check_sink(&hit.engine);
+                        for prefix in hit.prefixes {
+                            check_sink(&prefix.unwrap().engine);
+                        }
+                    })
+                })
+            });
+            let mut events = probe.trace.0.lock().unwrap().clone();
+            for event in &mut events {
+                assert_eq!(event.seq, 0);
+                event.elapsed_us = 0;
+            }
+            let samples = probe.samples.into_inner();
+            (result, meter.work, meter.bytes, samples, events)
+        };
+        let full = usize::MAX;
+        let serial = run(&record, 1, 0, full, full, true);
+        assert_eq!(serial.0, Ok(Outcome::Complete(Ok(()))));
+        assert!(!USED_PREPARED_UNITS.get());
+        assert!(serial.3.len() > 384);
+        assert_eq!(serial.3, (0..serial.4.len()).collect::<Vec<_>>());
+        assert_eq!(run(&record, 2, 0, full, full, true), serial);
+        assert!(!USED_PREPARED_UNITS.get());
+        assert_eq!(run(&record, 3, 0, full, full, true), serial);
+        assert!(USED_PREPARED_UNITS.get());
+
+        let mut bad_private = record.clone();
+        bad_private.base_root.0[0] ^= 1;
+        let public = run(&bad_private, 1, 0, full, full, true);
+        assert_eq!(
+            public.0,
+            Ok(Outcome::Complete(Err(ModuleRecordRefusal::BaseRoot)))
+        );
+        let mut bad_both = bad_private.clone();
+        let worlds = bad_both.module_worlds.as_mut().unwrap();
+        worlds.public_result_root.0[0] ^= 1;
+        let stop = public.3.len() + 2;
+        for (input, cancel, work, bytes, traced) in [
+            (&record, 0, full, full, false),
+            (&record, 1, full, full, true),
+            (&record, stop, full, full, true),
+            (&record, stop, public.1 + 1, full, true),
+            (&record, 0, full, public.2, true),
+            (&bad_private, 0, full, full, true),
+            (&bad_both, 0, full, full, true),
+        ] {
+            let expected = run(input, 1, cancel, work, bytes, traced);
+            assert_eq!(run(input, 8, cancel, work, bytes, traced), expected);
+            if cancel == stop && work == full {
+                assert!(USED_PREPARED_UNITS.get());
+                assert!(matches!(expected.0, Ok(Outcome::Inconclusive(_))));
+                assert_eq!((expected.1, expected.4.len()), (public.1 + 2, stop - 1));
+            } else if work != full {
+                assert!(expected.0.is_err());
+                assert_eq!(expected.3.len(), stop - 1);
+            }
+        }
+    }
+
+    #[test]
+    fn readmitted_prefix_reuses_checked_definitions_but_replays_opaques() {
+        for (source, declarations, opaque) in [
+            (GRAPH[0].1, 1, false),
+            (
+                "prelude\naxiom lcAny : Type\naxiom lcErased : Type\n\
+                 opaque sealed.{u} {A : Sort u} (x : A) : A := x\n",
+                3,
+                true,
+            ),
+        ] {
+            let graph = [("Base", source), ("Main", "prelude\nimport Base\n")];
+            let store = Memory::default();
+            let run = || {
+                compile(
+                    &store,
+                    checker(b"prefix"),
+                    fln_core::mode::Mode::DEFAULT,
+                    &graph,
+                )
+                .unwrap()
+                .into_complete()
+                .unwrap()
+            };
+            let cold = run();
+            let warm = run();
+            assert_eq!(cold.checked.replayed_declarations, declarations);
+            assert_eq!(warm.persisted_modules, 2);
+            assert_eq!(
+                warm.checked.replayed_declarations,
+                if opaque { declarations } else { 0 }
+            );
+            assert_eq!(products(&cold), products(&warm));
+            assert_eq!(
+                cold.checked.entry_imported_logical_root,
+                warm.checked.entry_imported_logical_root
+            );
+            for build in [&cold, &warm] {
+                let engine = &build.checked.checked.engine;
+                assert_eq!(
+                    matches!(
+                        engine.environment.find(&n("sealed")),
+                        Some(ConstantInfo::Opaque(_))
+                    ),
+                    opaque
+                );
+                assert_eq!(engine.executable_opaques.contains(&n("sealed")), opaque);
+            }
+        }
+    }
+
+    #[test]
+    fn readmitted_prefix_charges_before_polling_and_respects_admission_limits() {
+        struct Cancel;
+        impl CancellationProbe for Cancel {
+            fn is_cancelled(&self) -> bool {
+                true
+            }
+        }
+        let store = Memory::default();
+        let id = checker(b"prefix");
+        let cold = build(&store, id);
+        let key = key_of(&cold, "Base");
+        let owner = n("Base");
+        let record =
+            SourceModuleRecord::parse(&store.load(key).unwrap().unwrap(), key, id, &owner).unwrap();
+        let modules = [SourceModuleInput {
+            name: &owner,
+            source: GRAPH[0].1.as_bytes(),
+        }];
+        let base = Engine::builder().build_empty();
+        let options = KVMap::new();
+        let limits = SourceModuleCheckLimits::new(SourceCheckLimits::new(
+            EngineAdmissionLimits::new(Budget::for_stack_bytes(2 * 1024 * 1024)),
+        ));
+        let mut meter = Meter::for_imports(limits);
+        let plan = graph::Plan::new(&modules, &owner, base.imported_modules(), &mut meter).unwrap();
+        let mut hit = readmit(
+            &record,
+            &owner,
+            &plan.headers[0],
+            &base,
+            None,
+            &options,
+            OleanWriteBudget::default(),
+            &mut meter,
+            None,
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap()
+        .unwrap();
+        let mut replay =
+            contexts::ImportReplay::new(&base, None, &plan, &modules, &options, Some(&Cancel));
+        replay.insert_record(0, &mut hit);
+        let steps = [contexts::Step::Source(0, true)];
+        let mut meter = Meter::for_imports(limits);
+        meter.limits.max_work = 0;
+        assert!(matches!(
+            replay.declarations(base.clone(), &steps, false, &mut meter),
+            Err(SourceModuleCheckError::Limit {
+                resource: "module work",
+                limit: 0,
+            })
+        ));
+        let mut meter = Meter::for_imports(limits);
+        assert!(matches!(
+            replay.declarations(base.clone(), &steps, false, &mut meter),
+            Ok(Outcome::Inconclusive(reason))
+                if reason == Inconclusive::cancelled("source-modules/replay-declaration")
+        ));
+        assert_eq!(meter.work, 1);
+        replay.cancellation = None;
+        for expected in [0, 1] {
+            let mut meter = Meter::for_imports(limits);
+            if expected == 1 {
+                meter.limits.source.admission.high_risk_k1_steps ^= 1;
+            }
+            let (engine, count) = replay
+                .declarations(base.clone(), &steps, false, &mut meter)
+                .unwrap()
+                .into_complete()
+                .unwrap();
+            assert_eq!(count, expected);
+            assert_eq!(meter.work, 1);
+            assert!(engine.environment.contains(&n("base")));
+            assert!(engine.checker_environment.is_some());
+        }
     }
 
     #[test]
@@ -1483,6 +2031,44 @@ mod tests {
             format!("{refusal:?}").contains("UnsupportedRecursor"),
             "{refusal:?}"
         );
+    }
+
+    #[test]
+    fn generated_field_defaults_keep_the_same_ir_after_record_readmission() {
+        let store = Memory::default();
+        let graph = [(
+            "Main",
+            "module\nprelude\npublic section\n\
+             inductive Token where | left | right\n\
+             structure Parent where\n  value : Token := Token.left\n\
+             structure Child extends Parent\n\
+             structure Manual where\n  value : Token\n\
+             def Manual.value._default : Token := Token.right\n\
+             def selected : Token := ({} : Child).value",
+        )];
+        let run = |hits| {
+            let mut build = compile(
+                &store,
+                checker(b"record-default-ir"),
+                fln_core::mode::Mode::DEFAULT,
+                &graph,
+            )
+            .unwrap()
+            .into_complete()
+            .unwrap();
+            assert_eq!(build.persisted_modules, hits);
+            let limits = SourceModuleIrLimits::new(crate::EngineExecutionLimits::new(
+                Budget::for_stack_bytes(2 * 1024 * 1024),
+            ));
+            let ir = build.artifacts[0]
+                .compile_ir(limits)
+                .unwrap()
+                .into_complete()
+                .unwrap();
+            (ir.bytes, products(&build))
+        };
+        let cold = run(0);
+        assert_eq!(run(1), cold);
     }
 
     #[test]
@@ -2195,7 +2781,10 @@ with
                  public def hidden : Token := privateValue\n\
                  @[expose] public def exposed (x : Token) : Token := x\n\
                  private theorem localProof (P : Prop) (h : P) : P := h\n\
-                 public theorem exportedProof (P : Prop) (h : P) : P := localProof P h\n",
+                 public theorem exportedProof (P : Prop) (h : P) : P := localProof P h\n\
+                 public section\n\
+                 meta structure Badge\n\
+                 meta def badge : Badge := Badge.mk\n",
             ),
             (
                 "Left",
@@ -2287,6 +2876,27 @@ with
             .module_worlds
             .clone()
             .expect("module-system record carries companion worlds");
+        // Phase restrictions travel with both views of the module. A recognized
+        // name alone must never authorize a different extension descriptor.
+        let phase = super::super::phase::journal_name();
+        for view in [&original.extensions, &worlds.private_extensions] {
+            assert!(
+                view.iter()
+                    .any(|row| row.descriptor.name == phase && !row.entries.is_empty())
+            );
+        }
+        let mut wrong_phase = original.clone();
+        wrong_phase
+            .extensions
+            .iter_mut()
+            .find(|row| row.descriptor.name == phase)
+            .unwrap()
+            .descriptor
+            .provenance = PayloadProvenance::Opaque;
+        assert_eq!(
+            SourceModuleRecord::parse(&wrong_phase.to_bytes(), base_key, identity, &n("Base")),
+            Err(ModuleRecordRefusal::Extension)
+        );
         let flip = |digest: Digest| {
             let mut bytes = digest.0;
             bytes[0] ^= 1;

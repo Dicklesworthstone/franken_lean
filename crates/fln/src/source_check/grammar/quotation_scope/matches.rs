@@ -372,6 +372,24 @@ pub(super) fn schedule_alternatives<'a>(
             return Err(unsupported_binder());
         }
         let rows_args = separated(rows, "|")?;
+        // A fully forwarded alternative has no declaration-site binders
+        // or references. The pattern and its continuation share the caller's
+        // scopes and are checked together after substitution. Mixed patterns,
+        // alternative rows and literal bodies still need the analysis below.
+        let captured = |syntax: &Syntax| {
+            matches!(syntax, Syntax::Ident { val, .. }
+                if rule.variables.iter().any(|(_, variable)| variable == val))
+        };
+        if !rule.prechecked
+            && captured(body)
+            && let [row] = rows_args
+        {
+            let fields = separated(row, ",")?;
+            if fields.len().div_ceil(2) == columns && fields.iter().step_by(2).all(captured) {
+                tasks.push(Task::Copy(alternative));
+                continue;
+            }
+        }
         let mut transformed = Vec::with_capacity(rows_args.len());
         let mut variables = None;
         for (index, row) in rows_args.iter().enumerate() {

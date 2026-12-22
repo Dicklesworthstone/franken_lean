@@ -111,6 +111,27 @@ fn walk<'a>(syntax: &'a Syntax, mut visit: impl FnMut(&'a Syntax) -> bool) -> bo
     false
 }
 
+/// Collect the leaf spellings of every `Syntax::Ident` anywhere inside `syntax`
+/// so caller-side constructor indexing can filter sealed base-layer constructors
+/// without decoding thousands of untouched `Init` declarations.
+pub(crate) fn collect_ident_leaves(
+    syntax: &Syntax,
+    leaves: &mut HashSet<String>,
+    include_non_str: &mut bool,
+) {
+    walk(syntax, |node| {
+        if let Syntax::Ident { val, .. } = node {
+            match val.leaf_view() {
+                LeafView::Str(text) => {
+                    leaves.insert(text.to_owned());
+                }
+                _ => *include_non_str = true,
+            }
+        }
+        false
+    });
+}
+
 /// Quoted macro patterns bind syntax values, not elaborated term variables. The
 /// checked template retains those bindings as hygienic identifiers, so a use
 /// cannot be confused with an unrelated global of the same source spelling.
@@ -1593,13 +1614,18 @@ pub(crate) fn unused_type_binders(command: &Syntax, options: &KVMap) -> Vec<Unus
             Some(vec![(names, args(node).iter().skip(5).collect())])
         } else if let Some(binders) = binder_notation(node) {
             Some(whole(binder_idents(binders)))
-        } else if ["let", "have"]
+        } else if ["let", "have", "let_fun"]
             .iter()
             .any(|kind| is_kind(node, &["Term", kind]))
         {
             // `let x := v; b`: `x` is bound in `b`.
-            let name = let_name(args(node).get(2)?)?;
-            Some(vec![(vec![name], args(node).get(4).into_iter().collect())])
+            let index = if is_kind(node, &["Term", "let_fun"]) {
+                1
+            } else {
+                2
+            };
+            let name = let_name(args(node).get(index)?)?;
+            Some(vec![(vec![name], vec![args(node).get(index + 2)?])])
         } else if is_kind(node, &["Term", "doSeqIndent"])
             || is_kind(node, &["Term", "doSeqBracketed"])
         {

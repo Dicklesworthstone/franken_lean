@@ -93,7 +93,11 @@ fn binder_name(
             Ok(())
         }
         Syntax::Node { kind, args, .. }
-            if term_kind(kind, "hole") && args.len() == 1 && atom(&args[0], &["_"]) =>
+            if term_kind(kind, "hole")
+                && args.len() == 1
+                && (atom(&args[0], &["_"])
+                    || matches!(fln_parse::extensions::token_antiquotation(&args[0]),
+                        Ok(Some(("_", variable))) if rule.variables.iter().any(|(_, name)| name == variable))) =>
         {
             Ok(())
         }
@@ -630,9 +634,35 @@ fn field_syntax<'a>(
     Ok(true)
 }
 
+/// No local can capture a literal name if every identifier in the case
+/// (including tag, binders and tactics) is supplied by the caller. Preserve
+/// their scopes and source positions as a unit. Literal binders still need
+/// the tactic elaborator's rules for introducing and resolving local names.
+fn captured_case(kind: &Name, args: &[Syntax], rule: &NotationRule) -> bool {
+    if !matches!(
+        kind.leaf_view(),
+        fln_core::name::LeafView::Str("case" | "case'")
+    ) || kind.parent() != Name::from_components(["Lean", "Parser", "Tactic"])
+        || args.len() != 4
+    {
+        return false;
+    }
+    let mut pending: Vec<_> = args.iter().collect();
+    while let Some(node) = pending.pop() {
+        match node {
+            Syntax::Node { args, .. } => pending.extend(args),
+            Syntax::Atom { .. } => {}
+            Syntax::Ident { .. } if whole_capture(node, rule) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
 pub(super) fn preresolve(
     rule: &NotationRule,
     resolve: &impl Fn(&Name) -> Resolution,
+    mut on_precheck: impl FnMut(&Syntax),
 ) -> Result<Syntax, EngineExecutionError> {
     let mut tasks = vec![Task::Visit(&rule.rhs)];
     let mut built: Vec<Syntax> = Vec::new();
@@ -640,6 +670,9 @@ pub(super) fn preresolve(
     while let Some(task) = tasks.pop() {
         match task {
             Task::Visit(node @ Syntax::Node { kind, args, .. }) => {
+                if rule.prechecked {
+                    on_precheck(node);
+                }
                 if command_declarations::schedule(node, rule, &mut tasks, locals.len())? {
                     continue;
                 }
@@ -681,6 +714,10 @@ pub(super) fn preresolve(
                     .find(|leaf| term_kind(kind, leaf))
                 {
                     local_definition(node, leaf, rule, &mut tasks, locals.len())?;
+                    continue;
+                }
+                if captured_case(kind, args, rule) {
+                    tasks.push(Task::Copy(node));
                     continue;
                 }
                 if BINDING.iter().any(|leaf| term_kind(kind, leaf))
@@ -878,6 +915,13 @@ pub(super) fn preresolve(
 mod tests {
     use super::*;
     use crate::source_check::grammar::SourceGrammar;
+
+    fn preresolve(
+        rule: &NotationRule,
+        resolve: &impl Fn(&Name) -> Resolution,
+    ) -> Result<Syntax, EngineExecutionError> {
+        super::preresolve(rule, resolve, |_| {})
+    }
 
     fn rule(command: &str) -> NotationRule {
         let mut grammar = SourceGrammar::implicit_init();

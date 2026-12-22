@@ -141,8 +141,9 @@ fn actual_artifacts(reference: PathBuf, library: PathBuf, partition: PathBuf) {
             .any(|record| record.name == name("admittedChooseTerm")),
         "the actual macro owner must have a council admission record"
     );
-    let code = [fln::decode_ir_artifact(
+    let code = [fln::imported_ir::decode_ir_artifact_with_sig(
         &std::fs::read(dir.join("AdmittedSourceMacro.ir")).unwrap(),
+        Some(&std::fs::read(dir.join("AdmittedSourceMacro.ir.sig")).unwrap()),
         STACK,
     )
     .unwrap()];

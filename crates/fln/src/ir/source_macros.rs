@@ -234,11 +234,23 @@ impl Meter {
 struct Builder<'a> {
     meter: &'a mut Meter,
     statements: Vec<IrStmt>,
+    optional_joins: Vec<OptionalJoin>,
     next: IrIndex,
     owned: Vec<IrIndex>,
     names: BTreeMap<Name, IrIndex>,
     strings: BTreeMap<String, IrIndex>,
     externs: BTreeMap<Name, usize>,
+}
+
+// A quotation may forward several optional splices. Share the rest of
+// the clause through one join per splice instead of duplicating its tree.
+struct OptionalJoin {
+    prefix: Vec<IrStmt>,
+    singleton: IrIndex,
+    present: IrIndex,
+    empty: IrIndex,
+    parameter: IrIndex,
+    join: IrIndex,
 }
 
 #[derive(Clone)]
@@ -274,6 +286,7 @@ impl<'a> Builder<'a> {
         Self {
             meter,
             statements: Vec::new(),
+            optional_joins: Vec::new(),
             next: 4,
             owned: vec![INPUT, CONTEXT, STATE],
             names: BTreeMap::new(),
@@ -416,9 +429,33 @@ impl<'a> Builder<'a> {
             let value = self.capture(path)?;
             values.insert(variable, value);
         }
-        let value = self.syntax(&rule.rhs, source, &values, info, quotation, scope, 0)?;
-        let result = self.constructor(layout::RESULT_OK, "EStateM.Result.ok", &[value, STATE])?;
-        self.finish(result)
+        let quote = |builder: &mut Self, rhs: &Syntax| {
+            let value =
+                builder.syntax(rhs, source, &values, reference, info, quotation, scope, 0)?;
+            let result =
+                builder.constructor(layout::RESULT_OK, "EStateM.Result.ok", &[value, STATE])?;
+            builder.finish(result)
+        };
+        let Some(branch) =
+            fln_parse::extensions::quotation_missing_case(&rule.rhs).map_err(unsupported)?
+        else {
+            return quote(self, &rule.rhs);
+        };
+        // The test and both arms share the clause's captures. Each arm
+        // releases that prefix independently and owns only its own locals.
+        let argument = values
+            .get(branch.variable)
+            .ok_or_else(|| unsupported("an unbound missing-syntax test"))?;
+        let test = self.native("Lean.Syntax.isMissing", &[*argument])?;
+        let prefix = std::mem::take(&mut self.statements);
+        let common = self.branch_state();
+        let present = quote(self, branch.present)?;
+        self.restore(&common);
+        let missing = quote(self, branch.missing)?;
+        Ok(IrBody {
+            stmts: prefix,
+            terminal: Box::new(boolean_case(test, present, missing)),
+        })
     }
 
     fn capture(&mut self, path: &[usize]) -> Result<IrIndex> {
@@ -625,6 +662,27 @@ impl<'a> Builder<'a> {
         Ok(array)
     }
 
+    fn optional_children(&mut self, captured: IrIndex, present: IrIndex) -> Result<IrIndex> {
+        self.meter.depth(self.optional_joins.len() + 1)?;
+        // Charge the join, parameter, case, both alternatives and jumps.
+        self.meter.charge(9)?;
+        let one = self.number(1, IrType::TObject)?;
+        let singleton = self.native("Lean.Syntax.matchesNull", &[captured, one])?;
+        let empty = self.array(&[])?;
+        let parameter = self.fresh()?;
+        let join = self.fresh()?;
+        self.optional_joins.push(OptionalJoin {
+            prefix: std::mem::take(&mut self.statements),
+            singleton,
+            present,
+            empty,
+            parameter,
+            join,
+        });
+        self.owned.push(parameter);
+        Ok(parameter)
+    }
+
     fn push(&mut self, array: IrIndex, value: IrIndex) -> Result<IrIndex> {
         let push = name("Array.push");
         self.externs.insert(push.clone(), 3);
@@ -710,6 +768,7 @@ impl<'a> Builder<'a> {
         tree: &Syntax,
         source: &str,
         captures: &BTreeMap<&Name, IrIndex>,
+        reference: IrIndex,
         info: IrIndex,
         quotation: IrIndex,
         scope: IrIndex,
@@ -743,6 +802,51 @@ impl<'a> Builder<'a> {
                 self.constructor(layout::SYNTAX_ATOM, "Lean.Syntax.atom", &[info, text])
             }
             Syntax::Node { kind, args, .. } => {
+                if let Some(variable) =
+                    fln_parse::extensions::quotation_raw_input(tree).map_err(unsupported)?
+                {
+                    return captures
+                        .get(variable)
+                        .copied()
+                        .ok_or_else(|| unsupported("an unbound raw syntax capture"));
+                }
+                if let Some((token, variable)) =
+                    fln_parse::extensions::token_antiquotation(tree).map_err(unsupported)?
+                {
+                    let captured = captures
+                        .get(variable)
+                        .copied()
+                        .ok_or_else(|| unsupported("an unbound token reference"))?;
+                    let yes = self.number(1, IrType::UInt8)?;
+                    let canonical = self.native("Lean.SourceInfo.fromRef", &[captured, yes])?;
+                    let value = self.string(token)?;
+                    return self.constructor(
+                        layout::SYNTAX_ATOM,
+                        "Lean.Syntax.atom",
+                        &[canonical, value],
+                    );
+                }
+                if let Some((variable, body)) =
+                    fln_parse::extensions::quotation_reference(tree).map_err(unsupported)?
+                {
+                    let target = captures
+                        .get(variable)
+                        .copied()
+                        .ok_or_else(|| unsupported("an unbound quotation reference"))?;
+                    let selected = self.native("Lean.replaceRef", &[target, reference])?;
+                    let canonical = self.number(0, IrType::UInt8)?;
+                    let scoped = self.native("Lean.SourceInfo.fromRef", &[selected, canonical])?;
+                    return self.syntax(
+                        body,
+                        source,
+                        captures,
+                        selected,
+                        scoped,
+                        quotation,
+                        scope,
+                        depth + 1,
+                    );
+                }
                 if let Some(sequence) = source_macro_whole_sequence(tree)? {
                     let variable = sequence.capture.variable.ok_or_else(|| {
                         unsupported("an exported quotation splice without a bound sequence")
@@ -750,15 +854,19 @@ impl<'a> Builder<'a> {
                     let captured = captures.get(variable).copied().ok_or_else(|| {
                         unsupported("an exported quotation splice without its capture")
                     })?;
-                    // Whole suffix patterns bind getArgs unconditionally.
-                    // The logical TSyntaxArray / TSepArray wrappers erase
-                    // under the separately checked pinned helper contracts.
+                    // Array wrappers erase under the pinned helper contracts.
+                    // getOptional? contributes no children for any carrier
+                    // other than a singleton null, including a missing slot.
                     let mut children = self.native("Lean.Syntax.getArgs", &[captured])?;
+                    if sequence.is_optional() {
+                        children = self.optional_children(captured, children)?;
+                    }
                     for child in sequence.tail {
                         let child = self.syntax(
                             child,
                             source,
                             captures,
+                            reference,
                             info,
                             quotation,
                             scope,
@@ -791,6 +899,7 @@ impl<'a> Builder<'a> {
                         arg,
                         source,
                         captures,
+                        reference,
                         info,
                         quotation,
                         scope,
@@ -818,10 +927,44 @@ impl<'a> Builder<'a> {
                 persistent: false,
             })?;
         }
-        Ok(IrBody {
+        let mut body = IrBody {
             stmts: std::mem::take(&mut self.statements),
             terminal: Box::new(IrTerminal::Ret(IrArg::Var(result))),
-        })
+        };
+        while let Some(mut branch) = self.optional_joins.pop() {
+            branch.prefix.push(IrStmt::JDecl {
+                j: branch.join,
+                params: vec![IrParam {
+                    x: branch.parameter,
+                    borrow: false,
+                    ty: IrType::Object,
+                }],
+                value: body,
+            });
+            // The clause still owns both arrays. Transfer one additional
+            // reference to the continuation on exactly the selected arm.
+            let select = |x| IrBody {
+                stmts: vec![IrStmt::Inc {
+                    x,
+                    n: 1,
+                    checked: true,
+                    persistent: false,
+                }],
+                terminal: Box::new(IrTerminal::Jmp {
+                    j: branch.join,
+                    args: vec![IrArg::Var(x)],
+                }),
+            };
+            body = IrBody {
+                stmts: branch.prefix,
+                terminal: Box::new(boolean_case(
+                    branch.singleton,
+                    select(branch.empty),
+                    select(branch.present),
+                )),
+            };
+        }
+        Ok(body)
     }
 }
 

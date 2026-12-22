@@ -57,6 +57,11 @@ impl Preparation<'_> {
         {
             return Ok(());
         }
+        if let Some(target) = self.imported_csimp_target(name)?
+            && !self.is_noncomputable_name(&target)?
+        {
+            return Ok(());
+        }
         // The pin's checkComputable permits extern declarations. The ordinary
         // native-contract and catalog gates must still authorize their runtime
         // implementation; this exception does not execute their logical body.

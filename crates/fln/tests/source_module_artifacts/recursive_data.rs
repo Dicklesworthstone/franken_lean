@@ -358,15 +358,7 @@ fn check_recursive_module_consumers(lib: PathBuf) {
         String::from_utf8(identity.stdout).unwrap().trim(),
         fln::OLEAN_PIN_COMMIT
     );
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let directory = std::env::temp_dir().join(format!(
-        "fln-recursive-artifacts-{}-{nonce}",
-        std::process::id(),
-    ));
-    std::fs::create_dir_all(&directory).unwrap();
+    let directory = fln_core::scratch::ScratchRoot::suite("recursive-artifacts").unwrap();
     for (artifact, ir) in built.artifacts.iter().zip(executable_bytes) {
         let path = directory
             .join(artifact.name.to_display_string())

@@ -204,6 +204,77 @@ fn exported_unsafe_bodies_reuse_complete_admission_without_exposing_private_help
 }
 
 #[test]
+fn editor_session_reuses_only_the_successful_entrys_external_declarations() {
+    let exported = owner(DefinitionSafety::Unsafe);
+    let mut imports = receipt(
+        std::slice::from_ref(&exported),
+        &[helper(), exported.clone()],
+    )
+    .unwrap()
+    .into_complete()
+    .unwrap();
+    let main = name("Main");
+    let program = [SourceModuleInput {
+        name: &main,
+        source: b"module\nprelude\npublic import Implementations\npublic def answer : Nat := 42\n",
+    }];
+    let options = KVMap::new();
+    let limits = execution::SourceProgramLimits::new(crate::EngineExecutionLimits::new(
+        limits().source.admission.kernel,
+    ));
+    let run = |imports: &SourceOleanImport| {
+        imports
+            .execute_source_modules(&program, &main, &options, limits, None)
+            .unwrap()
+            .into_complete()
+            .unwrap();
+    };
+    run(&imports);
+    assert!(imports.contexts.session_seed.is_none());
+    imports.retain_projection_for_session();
+    let invalid = [SourceModuleInput {
+        name: &main,
+        source:
+            b"module\nprelude\npublic import Implementations\npublic def answer : Nat := false\n",
+    }];
+    assert!(
+        imports
+            .execute_source_modules(&invalid, &main, &options, limits, None)
+            .is_err()
+    );
+    let cell = imports.contexts.session_seed.as_ref().unwrap();
+    assert!(cell.get().is_none());
+    run(&imports);
+    let seed = cell.get().unwrap();
+    let environment = seed.engine.environment();
+    assert!(environment.contains(exported.name()));
+    assert!(!environment.contains(&private("helper")));
+    assert!(!environment.contains(&name("answer")));
+    let retained = Arc::downgrade(seed);
+    let mut session = SourceModuleSession::from_lean_imports(
+        imports,
+        options,
+        limits.modules,
+        SourceModuleCacheLimits::default(),
+    );
+    let checked = session
+        .check(&program, &main)
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    assert_eq!(checked.elaborated_modules, 1);
+    assert_eq!(checked.reused_modules, 0);
+    let environment = checked.checked.checked.engine.environment();
+    assert!(environment.contains(&name("answer")));
+    assert!(!environment.contains(&private("helper")));
+    // A miss replaces the Arc. Keeping it alive through a cold session
+    // check proves that the normal replay path actually reused this seed.
+    assert!(retained.upgrade().is_some());
+    session.clear();
+    assert!(retained.upgrade().is_none());
+}
+
+#[test]
 fn public_implementation_projection_still_checks_the_primary_independent_reading() {
     let exported = owner(DefinitionSafety::Unsafe);
     let mut receipt = receipt(

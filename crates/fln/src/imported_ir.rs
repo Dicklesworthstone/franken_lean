@@ -117,7 +117,9 @@ impl VerifiedPartition {
         }
     }
 
-    pub fn from_pinned_tsv(text: &str) -> Result<Self, IrExecutionError> {
+    /// Authenticate all policy bytes when discovery has no declaration
+    /// to classify. This check alone cannot produce an execution capability.
+    pub fn verify_pinned_digest(text: &str) -> Result<(), IrExecutionError> {
         let limits = GraphArchiveLimits::default();
         if text.len() > limits.max_bytes {
             return Err(IrExecutionError::Limit("partition bytes"));
@@ -130,7 +132,12 @@ impl VerifiedPartition {
         if sha256::hex_digest(text.as_bytes()) != expected {
             return Err(IrExecutionError::PartitionDigest);
         }
-        let partition = CensusPartition::parse(text, limits)
+        Ok(())
+    }
+
+    pub fn from_pinned_tsv(text: &str) -> Result<Self, IrExecutionError> {
+        Self::verify_pinned_digest(text)?;
+        let partition = CensusPartition::parse(text, GraphArchiveLimits::default())
             .map_err(|error| IrExecutionError::Partition(error.to_string()))?;
         Ok(Self { partition })
     }
@@ -326,6 +333,13 @@ impl ReferenceFunction {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+enum ScalarResult {
+    Float(crate::FloatWidth),
+    UInt64,
+    USize,
+}
+
 #[derive(Debug)]
 pub struct CompiledIr {
     program: flbc::OwnershipProgram,
@@ -334,7 +348,7 @@ pub struct CompiledIr {
     output_byte_limit: Option<usize>,
     stdin: Option<Box<[u8]>>,
     initialization: Option<globals::InitializationPlan>,
-    float_result: Option<crate::FloatWidth>,
+    scalar_result: Option<ScalarResult>,
     callable_entry: Option<(flbc::FunctionId, usize)>,
 }
 
@@ -462,9 +476,38 @@ impl CompiledIr {
         &self,
         exit: &VmExit,
     ) -> Result<Option<crate::ClosedFloatValue>, crate::ClosedVmValueError> {
-        self.float_result
-            .map(|width| width.project(exit))
-            .transpose()
+        match self.scalar_result {
+            Some(ScalarResult::Float(width)) => width.project(exit).map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    /// Project the raw unsigned word only for an entry whose IR result or
+    /// reviewed native signature declares this carrier. An ordinary constructor
+    /// can have exactly the same layout and must remain opaque.
+    pub fn closed_word_value(
+        &self,
+        exit: &VmExit,
+    ) -> Result<Option<u64>, crate::ClosedVmValueError> {
+        let source_type = match self.scalar_result {
+            Some(ScalarResult::UInt64) => "UInt64",
+            Some(ScalarResult::USize) => "USize",
+            _ => return Ok(None),
+        };
+        let VmExit::Returned(returned) = exit else {
+            return Err(crate::ClosedVmValueError::NonReturningExit);
+        };
+        let value = &returned.value;
+        let error = crate::ClosedVmValueError::InvalidWordRepresentation { source_type };
+        if value.is_scalar() || value.header().tag != 0 || value.header().other != 0 {
+            return Err(error);
+        }
+        let word = value.try_ctor_scalar_u64(0).ok_or(error)?;
+        if matches!(self.scalar_result, Some(ScalarResult::USize)) && usize::try_from(word).is_err()
+        {
+            return Err(crate::ClosedVmValueError::InvalidWordRepresentation { source_type });
+        }
+        Ok(Some(word))
     }
 
     pub fn reference_functions(&self) -> &[ReferenceFunction] {
@@ -576,6 +619,75 @@ fn authorize(
     }
 }
 
+fn is_closed_value(name: &Name) -> bool {
+    matches!(name.leaf_view(), fln_core::name::LeafView::Str(component)
+        if component.strip_prefix("_closed_").is_some_and(|index|
+            !index.is_empty()
+                && (index == "0" || !index.starts_with('0'))
+                && index.bytes().all(|byte| byte.is_ascii_digit())))
+}
+
+// With every source argument erased the pin can retain one inert Void
+// parameter. The census owner then returns a persistent closed value which
+// calls the reduced worker with an erased token. Verify both forwarding edges
+// before admitting this helper to the ordinary validation queue.
+fn forwards_through_closed_value(
+    partition: &VerifiedPartition,
+    declarations: &BTreeMap<Name, &IrDecl>,
+    worker: &Name,
+    owner_body: &IrBody,
+    result: &IrType,
+) -> bool {
+    use fln_olean::ir::{IrArg, IrExpr};
+    let [
+        IrStmt::VDecl {
+            x,
+            ty,
+            expr:
+                IrExpr::Fap {
+                    function: closed,
+                    args,
+                },
+        },
+        IrStmt::Inc {
+            x: retained,
+            n: 1,
+            checked: false,
+            persistent: true,
+        },
+    ] = owner_body.stmts.as_slice()
+    else {
+        return false;
+    };
+    if ty != result
+        || x != retained
+        || !args.is_empty()
+        || owner_body.terminal.as_ref() != &IrTerminal::Ret(IrArg::Var(*x))
+        || !is_closed_value(closed)
+        || closed.parent() != worker.parent()
+        || partition.classify(closed).is_some()
+        || reserved_native_name(closed)
+    {
+        return false;
+    }
+    let Some(IrDecl::Function {
+        params,
+        result: output,
+        body,
+        sorry_dep: None,
+        ..
+    }) = declarations.get(closed)
+    else {
+        return false;
+    };
+    params.is_empty()
+        && output == result
+        && matches!(body.stmts.as_slice(),
+        [IrStmt::VDecl { x, ty, expr: IrExpr::Fap { function, args } }]
+            if ty == result && function == worker && args.as_slice() == [IrArg::Erased]
+                && body.terminal.as_ref() == &IrTerminal::Ret(IrArg::Var(*x)))
+}
+
 // Compiler-generated helpers have no census rows of their own. Require a
 // verified forwarding relation to an exact library-code owner and select it
 // too, so both declarations receive ordinary structural and type validation.
@@ -590,16 +702,11 @@ fn library_forwarding_origin(
     let origin = name.parent();
     let reduced = Name::str(origin.clone(), "_redArg") == *name;
     let boxed = Name::str(origin.clone(), "_boxed") == *name;
-    let closed = matches!(name.leaf_view(), LeafView::Str(component)
-    if component.strip_prefix("_closed_").is_some_and(|index| {
-        !index.is_empty()
-            && (index == "0" || !index.starts_with('0'))
-            && index.bytes().all(|byte| byte.is_ascii_digit())
-    }));
+    let closed = is_closed_value(name);
     // A boxed reduced-arity helper has two forwarding edges. The callee
     // returned here is still the immediate _redArg function: selecting it
     // must independently verify the census owner's erased-parameter call.
-    let census_owner = if boxed
+    let census_owner = if (boxed || closed)
         && matches!(origin.leaf_view(), LeafView::Str("_redArg"))
         && partition.classify(&origin).is_none()
     {
@@ -610,6 +717,7 @@ fn library_forwarding_origin(
     if !(reduced || closed || boxed)
         || partition.classify(&census_owner) != Some(GraphClass::LibraryCode)
         || reserved_native_name(&origin)
+        || (census_owner != origin && reserved_native_name(&census_owner))
     {
         return None;
     }
@@ -623,13 +731,16 @@ fn library_forwarding_origin(
     else {
         return None;
     };
+    // A nested closed value can be returned directly by the classified
+    // owner. Its intermediate namespace alone conveys no authority.
+    let forwarder = if closed { &census_owner } else { &origin };
     let IrDecl::Function {
         params: original,
         result: original_result,
         body,
         sorry_dep: None,
         ..
-    } = *declarations.get(&origin)?
+    } = *declarations.get(forwarder)?
     else {
         return None;
     };
@@ -643,6 +754,15 @@ fn library_forwarding_origin(
             original_result,
             limits,
         )
+        .then_some(origin);
+    }
+    if reduced && matches!(params.as_slice(), [p] if p.ty == IrType::Void && !p.borrow) {
+        return (!original.is_empty()
+            && original.len() as u64 <= limits.ir.max_work
+            && original.iter().all(|p| p.ty == IrType::Erased && !p.borrow)
+            && *result == IrType::Object
+            && result == original_result
+            && forwards_through_closed_value(partition, declarations, name, body, result))
         .then_some(origin);
     }
     if original.len() as u64 > limits.ir.max_work
@@ -702,7 +822,7 @@ fn library_forwarding_origin(
     {
         return None;
     }
-    Some(origin)
+    Some(forwarder.clone())
 }
 
 /// Compile only the statically reachable closure rooted at `entry`.

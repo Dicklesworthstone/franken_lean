@@ -409,7 +409,9 @@ impl PublicWorld<'_> {
             } else {
                 body_scope.clone()
             };
-            if has_private_constructor
+            if handler.has_expose() {
+                selected_scope.expose_definitions = true;
+            } else if has_private_constructor
                 && matches!(
                     publication,
                     HandlerPublication::Inhabited | HandlerPublication::SizeOf

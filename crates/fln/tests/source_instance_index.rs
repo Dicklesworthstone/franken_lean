@@ -237,45 +237,62 @@ fn decidable_comparisons_on_nat_narrow_to_the_pins_list_under_init_core() {
 /// unfolding that type's `LE`/`LT` instance; the pin's tree keys the goal by the
 /// wrapper type and never tries it.
 ///
-/// Each row is the pin's own answer, measured on 2026-10-05 with the pinned
-/// `lean`, `set_option trace.Meta.synthInstance true`, on `Decidable (a ≤ b)` or
-/// `Decidable (a < b)` over `Fin 5`, `UInt32` and `BitVec 8`: `offers` is the
-/// instance list that trace printed, and `never_offered` the candidates this
-/// selection applies that the list leaves out. Both halves are checked: each
+/// `¬ p` is the same case one definition up: `Not` is `implicit_reducible` in
+/// v4.36.0, so `Decidable (?p → ?q)` unifies with `Decidable (¬ p)` (the pin's
+/// `isDefEq` says so too), while the tree keys the goal by `Not` and offers
+/// `instDecidableNot` alone.
+///
+/// Each row is the pin's own answer, measured on 2026-12-21 with the pinned
+/// `lean` v4.36.0, `set_option trace.Meta.synthInstance.instances true`, on
+/// `Decidable (a ≤ b)` or `Decidable (a < b)` over `Fin 5`, `UInt32` and
+/// `BitVec 8`, and on `Decidable (Not p)`: `offers` is the instance list that
+/// trace printed, and `never_offered` the candidates this selection applies
+/// that the list leaves out. Both halves are checked: each
 /// offered instance the closure holds must be kept, and the loss set must equal
 /// the `never_offered` union exactly, so any other loss fails and so does one of
 /// these becoming kept. A pin-extracted `getUnify` fixture for every goal is the
 /// lasting form of this check; when it lands this table goes stale and leaves.
 struct PinTracedGoal {
     goal: &'static str,
-    offers: [&'static str; 3],
+    offers: &'static [&'static str],
     never_offered: &'static [&'static str],
 }
 
-const PIN_TRACED_GOALS: [PinTracedGoal; 6] = [
+const PIN_TRACED_GOALS: [PinTracedGoal; 7] = [
     PinTracedGoal {
         goal: "Fin.decLe",
-        offers: ["instDecidableRelLe", "Std.instDecidableLE", "Fin.decLe"],
+        offers: &[
+            "Std.instDecidableLEOfDecidableLT",
+            "instDecidableRelLe",
+            "Std.instDecidableLE",
+            "Fin.decLe",
+        ],
         never_offered: &["Nat.decLe"],
     },
     PinTracedGoal {
         goal: "Fin.decLt",
-        offers: ["instDecidableRelLt", "Std.instDecidableLT", "Fin.decLt"],
+        offers: &["instDecidableRelLt", "Std.instDecidableLT", "Fin.decLt"],
         never_offered: &["Nat.decLt"],
     },
     PinTracedGoal {
         goal: "UInt32.decLe",
-        offers: ["instDecidableRelLe", "Std.instDecidableLE", "UInt32.decLe"],
+        offers: &[
+            "Std.instDecidableLEOfDecidableLT",
+            "instDecidableRelLe",
+            "Std.instDecidableLE",
+            "UInt32.decLe",
+        ],
         never_offered: &["Nat.decLe", "instDecidableLeBitVec"],
     },
     PinTracedGoal {
         goal: "UInt32.decLt",
-        offers: ["instDecidableRelLt", "Std.instDecidableLT", "UInt32.decLt"],
+        offers: &["instDecidableRelLt", "Std.instDecidableLT", "UInt32.decLt"],
         never_offered: &["Nat.decLt", "instDecidableLtBitVec"],
     },
     PinTracedGoal {
         goal: "instDecidableLeBitVec",
-        offers: [
+        offers: &[
+            "Std.instDecidableLEOfDecidableLT",
             "instDecidableRelLe",
             "Std.instDecidableLE",
             "instDecidableLeBitVec",
@@ -284,12 +301,17 @@ const PIN_TRACED_GOALS: [PinTracedGoal; 6] = [
     },
     PinTracedGoal {
         goal: "instDecidableLtBitVec",
-        offers: [
+        offers: &[
             "instDecidableRelLt",
             "Std.instDecidableLT",
             "instDecidableLtBitVec",
         ],
         never_offered: &["Nat.decLt"],
+    },
+    PinTracedGoal {
+        goal: "instDecidableNot",
+        offers: &["instDecidableNot"],
+        never_offered: &["instDecidableForall"],
     },
 ];
 

@@ -1,9 +1,22 @@
-//! Native cached values are private boxed data when they do not cross a source ABI.
+//! Private boxed caches and public cached values passed between compilers.
 
 #![forbid(unsafe_code)]
 
 use super::*;
 use fln_olean::ir::{IrArg, IrBody, IrExpr, IrLit, IrModule, IrStmt, IrTerminal};
+
+const FLAGS: &str = r#"
+inductive FlagCell where
+  | empty
+  | set (flag : Bool)
+with
+  @[computed_field, inline] state : FlagCell → Bool
+    | .empty => false
+    | .set b => b
+  @[computed_field] score : FlagCell → Nat
+    | .empty => 0
+    | .set _ => 42
+"#;
 
 const SOURCE: &str = r#"module
 prelude
@@ -25,6 +38,16 @@ public def CacheInternal.word (n : Nat) : Nat :=
     (PackedCache.mk true (UInt64.ofNatLT 2 (of_decide_eq_true rfl)) 7).wide))
 public def CacheInternal.flag : Bool :=
   (PackedCache.mk true (UInt64.ofNatLT 2 (of_decide_eq_true rfl)) 7).flag
+public def CacheInternal.keep (v : Cache) : Cache := v
+public def CacheInternal.make (n : Nat) : Cache := Cache.add n (Cache.add 5 Cache.empty)
+public def CacheInternal.chain (m n : Nat) : Cache := Cache.add m (Cache.add n Cache.empty)
+public def CacheInternal.read (v : Cache) : Nat := v.total
+public def CacheInternal.payload (v : Cache) : Nat := match v with
+  | .empty => 0
+  | .add n _ => n
+public def CacheInternal.mark (b : Bool) : FlagCell := FlagCell.set b
+public def CacheInternal.enabled (v : FlagCell) : Bool := v.state
+public def CacheInternal.score (v : FlagCell) : Nat := v.score
 "#;
 
 fn execute_ir(module: &IrModule, entry: &str, arguments: &[EntryArgument]) -> fln::ClosedVmValue {
@@ -87,7 +110,7 @@ fn encode_changed(module: &IrModule, original: &[u8]) -> Vec<u8> {
 fn private_cached_values_export_and_execute_without_exposing_their_layouts() {
     with_fixture(|fixture| {
         let provider_source = format!(
-            "module\nprelude\npublic import Init.Prelude\npublic section\n{SINGLE}{CROSS}{PACKED}"
+            "module\nprelude\npublic import Init.Prelude\npublic section\n{SINGLE}{CROSS}{PACKED}{FLAGS}"
         );
         let provider = build(&fixture.imported, "CacheProvider", &provider_source);
         let imported = fresh(fixture, &provider.artifacts[0]);
@@ -198,14 +221,7 @@ fn private_cached_values_export_and_execute_without_exposing_their_layouts() {
         assert_eq!(logical_artifacts(&built.artifacts[0]), before);
         assert_eq!(imported.engine.logical_root(&KVMap::new()), before_root);
 
-        let directory = std::env::temp_dir().join(format!(
-            "fln-private-computed-ir-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-        ));
+        let directory = fln_core::scratch::ScratchRoot::suite("private-computed-ir").unwrap();
         let reference = directory.join("reference");
         let native = directory.join("native");
         std::fs::create_dir_all(&reference).unwrap();
@@ -270,6 +286,26 @@ unsafe def main : IO Unit := do
     IO.println (function input)
   let flag ← fetch Bool env `CacheInternal.flag
   IO.println flag
+  let keep ← fetch (Cache → Cache) env `CacheInternal.keep
+  let make ← fetch (Nat → Cache) env `CacheInternal.make
+  let chain ← fetch (Nat → Nat → Cache) env `CacheInternal.chain
+  let read ← fetch (Cache → Nat) env `CacheInternal.read
+  let payload ← fetch (Cache → Nat) env `CacheInternal.payload
+  let value := keep (.add 37 (.add 5 .empty))
+  IO.println (read value)
+  IO.println (payload value)
+  IO.println (read .empty)
+  IO.println (make 18446744073709551616).total
+  IO.println (chain 31 18).total
+  let mark ← fetch (Bool → FlagCell) env `CacheInternal.mark
+  let enabled ← fetch (FlagCell → Bool) env `CacheInternal.enabled
+  let score ← fetch (FlagCell → Nat) env `CacheInternal.score
+  IO.println (enabled (.set true))
+  IO.println (enabled (.set false))
+  IO.println (score (.set false))
+  IO.println (score .empty)
+  IO.println (mark true).state
+  IO.println (mark false).score
 "#;
         let run = |directory: &Path, expected: &str| {
             std::fs::write(directory.join("Driver.lean"), driver).unwrap();
@@ -286,9 +322,10 @@ unsafe def main : IO Unit := do
             assert!(result.stderr.is_empty(), "{result:?}");
             assert_eq!(String::from_utf8(result.stdout).unwrap(), expected);
         };
-        let expected = "42\n42\n42\n42\n42\n42\nfalse\n";
-        run(&reference, expected);
-        run(&native, expected);
+        let shared = "42\n37\n0\n18446744073709551621\n49\ntrue\nfalse\n42\n0\ntrue\n42\n";
+        let expected = format!("42\n42\n42\n42\n42\n42\nfalse\n{shared}");
+        run(&reference, &expected);
+        run(&native, &expected);
 
         // Only native executable bytes change. The pinned loader must observe
         // this result even though the logical body and provider are unchanged.
@@ -315,6 +352,6 @@ unsafe def main : IO Unit := do
             encode_changed(&mutant, &encoded.bytes),
         )
         .unwrap();
-        run(&native, "99\n42\n42\n42\n42\n42\nfalse\n");
+        run(&native, &format!("99\n42\n42\n42\n42\n42\nfalse\n{shared}"));
     });
 }

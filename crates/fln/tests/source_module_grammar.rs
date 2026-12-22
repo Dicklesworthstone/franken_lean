@@ -297,6 +297,255 @@ fn direct_engine_entry_points_preserve_imported_interpolation_grammar() {
 }
 
 #[test]
+fn deprecated_syntax_replays_the_latest_message_and_respects_scoped_linter_options() {
+    let base = engine();
+    let library = r#"
+namespace Demo
+macro (name := old) "oldVal" : term => `(42)
+deprecated_syntax old "obsolete" (since := "v0")
+end Demo
+"#;
+    let main = "import Lib\ndeprecated_syntax Demo.old \"use 42\" (since := \"v1\")\n";
+    let imported = checked(&base, &[("Main", main), ("Lib", library)])
+        .checked
+        .engine;
+    let source = "-- λ\r\n#check oldVal\r\nset_option linter.deprecated.syntax false in\r\n#check oldVal\r\n#check oldVal\r\n";
+    let output = imported
+        .execute_source_commands_with_checks(
+            source.as_bytes(),
+            &KVMap::new(),
+            EngineExecutionLimits::new(limits().source.admission.kernel),
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    assert_eq!(output.warnings.len(), 2, "{:?}", output.warnings);
+    for (warning, at) in output
+        .warnings
+        .iter()
+        .zip([source.find("oldVal"), source.rfind("oldVal")])
+    {
+        assert_eq!(warning.at.0, at.unwrap());
+        assert_eq!(
+            warning.message,
+            "syntax 'Demo.old' has been deprecated: use 42\n\nNote: This linter can be disabled with `set_option linter.deprecated.syntax false`"
+        );
+    }
+    let error = check(
+        &base,
+        &[(
+            "Main",
+            "deprecated_syntax Demo.old \"unknown\" (since := \"v1\")",
+        )],
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&error, SourceModuleCheckError::Source {
+        error: fln::SourceCheckError::Command { error, .. }, ..
+    } if matches!(error.as_ref(), fln::EngineExecutionError::ScopeTransition { .. })),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn deprecated_syntax_follows_nested_expansions_and_ignores_discarded_arguments() {
+    let source = r#"namespace Demo
+macro (name := old) "oldVal" : term => `(42)
+macro (name := wrap) "nestedVal" : term => `(oldVal)
+macro (name := outer) "wrappedVal" : term => `(nestedVal)
+macro (name := drop) "dropVal " _x:term : term => `(42)
+macro (name := keep) "keepVal " x:term : term => `($x)
+deprecated_syntax old "use 42" (since := "v1")
+#check oldVal
+#check nestedVal
+#check wrappedVal
+#check dropVal oldVal
+#check keepVal oldVal
+#check keepVal nestedVal
+#check (nestedVal)
+deprecated_syntax keep "unnecessary" (since := "v1")
+#check keepVal oldVal
+macro (name := firstTac) "firstTac" : tactic => `(tactic| rfl)
+macro (name := secondTac) "secondTac" : tactic => `(tactic| firstTac)
+deprecated_syntax firstTac "now rfl" (since := "v1")
+deprecated_syntax secondTac "also rfl" (since := "v1")
+example : (1 : Nat) = 1 := by secondTac
+end Demo
+"#;
+    let output = engine()
+        .execute_source_commands_with_checks(
+            source.as_bytes(),
+            &KVMap::new(),
+            EngineExecutionLimits::new(limits().source.admission.kernel),
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    let uses: Vec<_> = output
+        .warnings
+        .iter()
+        .map(|warning| {
+            (
+                source[..warning.at.0].lines().count(),
+                warning.at.0 - source[..warning.at.0].rfind('\n').unwrap() - 1,
+                warning.message.lines().next().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        uses,
+        [
+            (8, 7, "syntax 'Demo.old' has been deprecated: use 42"),
+            (
+                9,
+                7,
+                "macro 'Demo.wrap' produces deprecated syntax 'Demo.old': use 42"
+            ),
+            (
+                10,
+                7,
+                "macro 'Demo.wrap' (expanded from 'Demo.outer') produces deprecated syntax 'Demo.old': use 42"
+            ),
+            (12, 15, "syntax 'Demo.old' has been deprecated: use 42"),
+            (
+                13,
+                15,
+                "macro 'Demo.wrap' (expanded from 'Demo.keep') produces deprecated syntax 'Demo.old': use 42"
+            ),
+            (
+                14,
+                8,
+                "macro 'Demo.wrap' (expanded from 'Lean.Parser.Term.paren') produces deprecated syntax 'Demo.old': use 42"
+            ),
+            (16, 7, "syntax 'Demo.keep' has been deprecated: unnecessary"),
+            (16, 15, "syntax 'Demo.old' has been deprecated: use 42"),
+            (
+                21,
+                30,
+                "syntax 'Demo.secondTac' has been deprecated: also rfl"
+            ),
+        ]
+    );
+}
+
+#[test]
+fn deprecated_syntax_in_prechecked_quotations_uses_the_definition_site_once() {
+    let source = concat!(
+        "-- λ\r\n",
+        "macro (name := old) \"oldVal\" : term => `(42)\r\n",
+        "deprecated_syntax old \"use 42\" (since := \"v1\")\r\n",
+        "syntax (name := say) \"sayVal\" : term\r\n",
+        "macro_rules | `(sayVal) => ``(oldVal)\r\n",
+        "syntax (name := silent) \"silentVal\" : term\r\n",
+        "set_option linter.deprecated.syntax false in\r\n",
+        "macro_rules | `(silentVal) => ``(oldVal)\r\n",
+        "syntax (name := normal) \"normalVal\" : term\r\n",
+        "macro_rules | `(normalVal) => `(oldVal)\r\n",
+        "#check silentVal\r\n",
+    );
+    let output = engine()
+        .execute_source_commands_with_checks(
+            source.as_bytes(),
+            &KVMap::new(),
+            EngineExecutionLimits::new(limits().source.admission.kernel),
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    assert_eq!(output.warnings.len(), 2, "{:?}", output.warnings);
+    let quoted = &output.warnings[0];
+    assert_eq!(quoted.at.0, source.find("``(oldVal)").unwrap() + 3);
+    assert_eq!(
+        quoted.message.lines().next(),
+        Some("quotation uses deprecated syntax 'old': use 42")
+    );
+    let expanded = &output.warnings[1];
+    assert_eq!(expanded.at.0, source.rfind("silentVal").unwrap());
+    assert_eq!(
+        expanded.message.lines().next(),
+        Some("macro 'silent' produces deprecated syntax 'old': use 42")
+    );
+}
+
+#[test]
+fn let_fun_reports_the_elaborator_and_syntax_warnings_independently() {
+    let source = r#"#check (let_fun x := 1; x)
+#check (let_λ x : Nat := 2; x)
+deprecated_syntax Lean.Parser.Term.let_fun "replacement" (since := "v1")
+set_option linter.deprecated.syntax false in
+#check (let_fun x := 3; x)
+set_option linter.deprecated false in
+#check (let_fun x := 4; x)
+set_option linter.all false in
+#check (let_fun x := 5; x)
+syntax "oldMacro" : term
+macro_rules | `(oldMacro) => `(let_fun x := 6; x)
+#check (oldMacro)
+#check (have x := 7; x)
+"#;
+    let output = engine()
+        .execute_source_commands_with_checks(
+            source.as_bytes(),
+            &KVMap::new(),
+            EngineExecutionLimits::new(limits().source.admission.kernel),
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    let warnings: Vec<_> = output
+        .warnings
+        .iter()
+        .map(|w| (w.at.0, w.message.lines().next().unwrap()))
+        .collect();
+    let legacy = "`let_fun` has been deprecated in favor of `have`";
+    let expanded = source.rfind("oldMacro").unwrap();
+    assert_eq!(
+        warnings,
+        [
+            (source.find("let_fun x := 1").unwrap(), legacy),
+            (source.find("let_λ").unwrap(), legacy),
+            (source.find("let_fun x := 3").unwrap(), legacy),
+            (
+                source.find("let_fun x := 4").unwrap(),
+                "syntax 'Lean.Parser.Term.let_fun' has been deprecated: replacement"
+            ),
+            (
+                expanded,
+                "macro 'termOldMacro' (expanded from 'Lean.Parser.Term.paren') produces deprecated syntax 'Lean.Parser.Term.let_fun': replacement"
+            ),
+            (expanded, legacy),
+        ]
+    );
+}
+
+#[test]
+fn deprecated_builtin_application_warns_on_use_and_missing_version() {
+    let source = "deprecated_syntax Lean.Parser.Term.app\n#check Nat.succ 1\n";
+    let output = engine()
+        .execute_source_commands_with_checks(
+            source.as_bytes(),
+            &KVMap::new(),
+            EngineExecutionLimits::new(limits().source.admission.kernel),
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    assert_eq!(output.warnings.len(), 2, "{:?}", output.warnings);
+    assert_eq!(output.warnings[0].at.0, 0);
+    assert!(
+        output.warnings[0]
+            .message
+            .contains("should specify the date")
+    );
+    assert_eq!(output.warnings[1].at.0, source.find("Nat.succ").unwrap());
+    assert!(
+        output.warnings[1]
+            .message
+            .starts_with("syntax 'Lean.Parser.Term.app' has been deprecated\n")
+    );
+}
+
+#[test]
 fn syntax_only_libraries_export_notation_term_macros_and_tactic_macros() {
     let base = engine();
     let before = base.logical_root(&KVMap::new());

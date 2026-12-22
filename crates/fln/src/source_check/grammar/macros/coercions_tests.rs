@@ -51,18 +51,15 @@ fn fixture() -> Option<&'static Engine> {
                     &[
                         OleanModuleInput {
                             name: &prelude,
-                            artifact: include_bytes!(concat!(
-                                env!("CARGO_MANIFEST_DIR"),
-                                "/../fln-conformance/fixtures/tag_attributes/prelude.olean"
+                            artifact: include_bytes!(
+                                "../../../../../fln-conformance/fixtures/tag_attributes/prelude.olean"
+                            ),
+                            server_artifact: Some(include_bytes!(
+                                "../../../../../fln-conformance/fixtures/tag_attributes/prelude.olean.server"
                             )),
-                            server_artifact: Some(include_bytes!(concat!(
-                                env!("CARGO_MANIFEST_DIR"),
-                                "/../fln-conformance/fixtures/tag_attributes/prelude.olean.server"
-                            ))),
-                            private_artifact: Some(include_bytes!(concat!(
-                                env!("CARGO_MANIFEST_DIR"),
-                                "/../fln-conformance/fixtures/tag_attributes/prelude.olean.private"
-                            ))),
+                            private_artifact: Some(include_bytes!(
+                                "../../../../../fln-conformance/fixtures/tag_attributes/prelude.olean.private"
+                            )),
                         },
                         OleanModuleInput {
                             name: &coe,

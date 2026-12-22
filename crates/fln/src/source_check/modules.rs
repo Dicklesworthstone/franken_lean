@@ -8,6 +8,7 @@ use crate::SourceModuleInput;
 use std::collections::BTreeMap;
 
 pub(crate) mod artifacts;
+mod base_image_cache;
 mod cache;
 mod contexts;
 pub mod execution;
@@ -23,6 +24,7 @@ pub use artifacts::{
     SourceModuleArtifact, SourceModuleBuild, SourceModuleBuildError, SourceModuleCompanions,
     SourceModuleIrError, SourceModuleIrLimits, empty_ir_sig_bytes,
 };
+pub(in crate::source_check) use cache::OriginPrefix;
 pub use cache::{SourceModuleCacheLimits, SourceModuleSession, SourceModuleSessionCheck};
 pub use fln_parse::command_scope::imports::{SourceHeader, parse_source_header};
 pub use imported_macros::{
@@ -138,7 +140,7 @@ pub fn entry_declaration_facts(
         return facts;
     }
     let owned: std::collections::BTreeSet<&Name> = entry_declarations.iter().collect();
-    if let Ok(registry) = fln_elab::instances::InstanceRegistry::read(environment) {
+    if let Ok(registry) = fln_elab::instances::InstanceRegistry::read_arc(environment) {
         for name in entry_declarations {
             if registry.is_instance(name) {
                 facts.instance_names.insert(name.clone());

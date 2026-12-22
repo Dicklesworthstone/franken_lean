@@ -66,8 +66,11 @@ fn live_pinned_quotation_patterns_preserve_hygiene_shapes_metadata_and_state() {
         String::from_utf8_lossy(&emitted.stdout),
         String::from_utf8_lossy(&emitted.stderr)
     );
-    let module = fln::decode_ir_artifact(
+    // Even a module with no exported signatures can reference the shared
+    // header in its signature region. Require the actual emitted pair.
+    let module = fln::imported_ir::decode_ir_artifact_with_sig(
         &std::fs::read(dir.join("PatternMacroModule.ir")).unwrap(),
+        Some(&std::fs::read(dir.join("PatternMacroModule.ir.sig")).unwrap()),
         32 * 1024 * 1024,
     )
     .unwrap();

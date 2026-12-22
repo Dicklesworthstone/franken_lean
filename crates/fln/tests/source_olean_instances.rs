@@ -564,23 +564,24 @@ fn limits_and_final_cancellation_preserve_the_original_engine() {
 #[test]
 fn metadata_keeps_a_bound_import_engine_usable_for_source_artifact_builds() {
     let empty = Engine::from_environment(Environment::new());
+    let axiom = |name, type_, is_unsafe| {
+        ConstantInfo::Axiom(AxiomVal {
+            base: ConstantVal {
+                name: n(name),
+                level_params: vec![],
+                type_,
+            },
+            is_unsafe,
+        })
+    };
+    // `Class` is opaque to the code generator, so the pin compiles `use` only beside the marker
+    // axioms (otherwise "Unknown constant `lcAny`").
     let constants = [
-        ConstantInfo::Axiom(AxiomVal {
-            base: ConstantVal {
-                name: n("Class"),
-                level_params: vec![],
-                type_: Expr::sort(Level::one()),
-            },
-            is_unsafe: false,
-        }),
-        ConstantInfo::Axiom(AxiomVal {
-            base: ConstantVal {
-                name: n("dictionary"),
-                level_params: vec![],
-                type_: Expr::const_(n("Class"), vec![]),
-            },
-            is_unsafe: false,
-        }),
+        axiom("lcErased", Expr::sort(Level::one()), true),
+        axiom("lcAny", Expr::sort(Level::one()), true),
+        axiom("lcVoid", Expr::sort(Level::one()), true),
+        axiom("Class", Expr::sort(Level::one()), false),
+        axiom("dictionary", Expr::const_(n("Class"), vec![]), false),
     ];
     let bytes = encoded(
         &constants,

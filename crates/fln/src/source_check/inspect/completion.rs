@@ -384,7 +384,7 @@ impl SourceModuleSession {
                 }
             }
         }
-        for (index, (name, _)) in environment.constants().enumerate() {
+        for (index, name) in environment.constant_names().enumerate() {
             if index >= limits.max_candidates {
                 // Do not expose an arbitrary prefix of an implementation-defined
                 // map walk as a complete, schedule-independent answer.

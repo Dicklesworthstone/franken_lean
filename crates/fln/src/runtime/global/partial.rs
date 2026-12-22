@@ -222,7 +222,10 @@ impl Preparation<'_> {
             else {
                 return Ok(None);
             };
-            if binder_type != domain || domain.has_loose_bvars() || result.has_loose_bvars() {
+            if !binder_type.is_alpha_equiv(domain)
+                || domain.has_loose_bvars()
+                || result.has_loose_bvars()
+            {
                 return Ok(None);
             }
             self.producer_depth(parameters.len().saturating_add(1))?;

@@ -3,7 +3,7 @@
 use fln::source_check::modules::imported::SourceOleanImportLimits;
 use fln::{
     Budget, ClosedVmValue, ConstantInfo, Declaration, Engine, EngineAdmissionLimits,
-    EngineExecutionLimits, Environment, Expr, ExprNode, KVMap, Name, OleanCheckLimits,
+    EngineExecutionLimits, Environment, Expr, ExprNode, KVMap, Mode, Name, OleanCheckLimits,
     OleanModuleInput,
 };
 use std::{
@@ -19,12 +19,18 @@ const STACK: usize = 256 * 1024 * 1024;
 const COUNT: &str = "def count : List Nat -> Nat\n | [] => 0\n | [_] => 1\n | _ :: _ :: t => count t + 2\ntermination_by structural xs => xs\n";
 const SPIN: &str = "partial def spin (n : Nat) : Nat := spin n\n";
 
-fn with_native_fixture(test: impl FnOnce(&Engine, &Path) + Send + 'static) {
+fn with_native_fixture(mode: Mode, test: impl FnOnce(&Engine, &Path) + Send + 'static) {
     std::thread::Builder::new()
         .stack_size(STACK)
         .spawn(move || {
-            static FIXTURE: OnceLock<Option<(Engine, PathBuf)>> = OnceLock::new();
-            let fixture = FIXTURE.get_or_init(|| {
+            static SOUND: OnceLock<Option<(Engine, PathBuf)>> = OnceLock::new();
+            static FRONTIER: OnceLock<Option<(Engine, PathBuf)>> = OnceLock::new();
+            let cache = match mode {
+                Mode::Sound => &SOUND,
+                Mode::Frontier => &FRONTIER,
+                Mode::Faithful => unreachable!("no faithful fixture requested"),
+            };
+            let fixture = cache.get_or_init(|| {
                 let row = include_str!("../../../SUITE.lock")
                     .lines()
                     .find(|line| line.starts_with("reference leanprover/lean4 "))
@@ -67,7 +73,9 @@ fn with_native_fixture(test: impl FnOnce(&Engine, &Path) + Send + 'static) {
                     server_artifact: Some(&parts[1]),
                     private_artifact: Some(&parts[2]),
                 }];
-                let engine = Engine::from_environment(Environment::new())
+                let engine = Engine::builder()
+                    .mode(mode)
+                    .build_from_environment(Environment::new())
                     .import_olean_modules_for_source(
                         &inputs,
                         std::slice::from_ref(&module),
@@ -84,6 +92,7 @@ fn with_native_fixture(test: impl FnOnce(&Engine, &Path) + Send + 'static) {
                 Some((engine, compiler))
             });
             if let Some((engine, compiler)) = fixture {
+                assert_eq!(engine.mode(), mode);
                 test(engine, compiler);
             }
         })
@@ -93,7 +102,7 @@ fn with_native_fixture(test: impl FnOnce(&Engine, &Path) + Send + 'static) {
 }
 
 fn with_fixture(test: impl FnOnce(&Engine, &Path) + Send + 'static) {
-    with_native_fixture(move |engine, compiler| {
+    with_native_fixture(Mode::Sound, move |engine, compiler| {
         static VERIFIED: OnceLock<()> = OnceLock::new();
         VERIFIED.get_or_init(|| {
             let row = include_str!("../../../SUITE.lock")
@@ -118,13 +127,17 @@ fn with_fixture(test: impl FnOnce(&Engine, &Path) + Send + 'static) {
     });
 }
 
-fn reference(compiler: &Path, source: &str, expected: Option<&str>) {
+fn reference_output(compiler: &Path, source: &str) -> std::process::Output {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let directory = std::env::temp_dir().join(format!("fln-list-course-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
     let path = directory.join(format!("{}.lean", NEXT.fetch_add(1, Ordering::Relaxed)));
     std::fs::write(&path, source).unwrap();
-    let result = Command::new(compiler).arg(path).output().unwrap();
+    Command::new(compiler).arg(path).output().unwrap()
+}
+
+fn reference(compiler: &Path, source: &str, expected: Option<&str>) {
+    let result = reference_output(compiler, source);
     assert_eq!(
         result.status.success(),
         expected.is_some(),
@@ -182,88 +195,150 @@ fn execute(engine: &Engine, compiler: &Path, source: &str, expected: ClosedVmVal
 
 #[test]
 fn unfolded_pinned_list_history_runs_through_the_public_engine() {
-    with_native_fixture(|engine, _| {
-        let name = |label: &str| Name::from_components(label.split('.'));
-        let Some(ConstantInfo::Defn(go)) = engine.environment().find(&name("List.brecOn.go"))
-        else {
-            panic!("admitted pinned List.brecOn.go")
-        };
-        let Some(ConstantInfo::Defn(brec)) = engine.environment().find(&name("List.brecOn")) else {
-            panic!("admitted pinned List.brecOn")
-        };
-        // Reuse the actual imported body at its original universes. Moving
-        // its first projection under the four leading lambdas reproduces the
-        // unfolded scaffold without a private compiler API or a model copy.
-        assert_eq!(go.base.level_params, brec.base.level_params);
-        let mut body = go.value.clone();
-        let mut binders = Vec::new();
-        for _ in 0..4 {
-            let ExprNode::Lam {
-                binder_name,
-                binder_type,
-                body: inner,
-                binder_info,
-            } = body.node()
+    // A directly written List.rec is an explicit frontier capability.
+    // Check the same admitted scaffold at both doors before testing replay.
+    for mode in [Mode::Sound, Mode::Frontier] {
+        with_native_fixture(mode, move |engine, _| {
+            let name = |label: &str| Name::from_components(label.split('.'));
+            let Some(ConstantInfo::Defn(go)) = engine.environment().find(&name("List.brecOn.go"))
             else {
-                panic!("pinned List.brecOn.go parameter telescope")
+                panic!("admitted pinned List.brecOn.go")
             };
-            binders.push((binder_name.clone(), binder_type.clone(), *binder_info));
-            body = inner.clone();
-        }
-        body = Expr::proj(name("PProd"), 0, body);
-        for (binder, type_, info) in binders.into_iter().rev() {
-            body = Expr::lam(binder, type_, body, info);
-        }
-        let mut unfolded = brec.clone();
-        unfolded.base.name = name("nativeUnfoldedList");
-        unfolded.all = vec![unfolded.base.name.clone()];
-        unfolded.value = body;
-        let options = KVMap::new();
-        let engine = engine
-            .admit_declaration(
-                Declaration::Defn(unfolded),
-                &options,
-                EngineAdmissionLimits::new(Budget::for_stack_bytes(STACK)),
-            )
-            .unwrap()
-            .into_complete()
-            .unwrap()
-            .engine;
-        let root = engine.logical_root(&options);
-        let source = b"def fromUnfolded (base : Nat) (xs : List Nat) : Nat :=\n\
+            let Some(ConstantInfo::Defn(brec)) = engine.environment().find(&name("List.brecOn"))
+            else {
+                panic!("admitted pinned List.brecOn")
+            };
+            // Reuse the actual imported body at its original universes. Moving
+            // its first projection under the four leading lambdas reproduces the
+            // unfolded scaffold without a private compiler API or a model copy.
+            assert_eq!(go.base.level_params, brec.base.level_params);
+            let mut body = go.value.clone();
+            let mut binders = Vec::new();
+            for _ in 0..4 {
+                let ExprNode::Lam {
+                    binder_name,
+                    binder_type,
+                    body: inner,
+                    binder_info,
+                } = body.node()
+                else {
+                    panic!("pinned List.brecOn.go parameter telescope")
+                };
+                binders.push((binder_name.clone(), binder_type.clone(), *binder_info));
+                body = inner.clone();
+            }
+            body = Expr::proj(name("PProd"), 0, body);
+            for (binder, type_, info) in binders.into_iter().rev() {
+                body = Expr::lam(binder, type_, body, info);
+            }
+            let mut unfolded = brec.clone();
+            unfolded.base.name = name("nativeUnfoldedList");
+            unfolded.all = vec![unfolded.base.name.clone()];
+            unfolded.value = body;
+            let options = KVMap::new();
+            let engine = engine
+                .admit_declaration(
+                    Declaration::Defn(unfolded),
+                    &options,
+                    EngineAdmissionLimits::new(Budget::for_stack_bytes(STACK)),
+                )
+                .unwrap()
+                .into_complete()
+                .unwrap()
+                .engine;
+            let root = engine.logical_root(&options);
+            let source = b"def fromUnfolded (base : Nat) (xs : List Nat) : Nat :=\n\
             @nativeUnfoldedList Nat (fun _ => Nat) xs (fun ys h =>\n\
               List.rec (motive := fun zs => @List.below Nat (fun _ => Nat) zs -> Nat)\n\
                 (fun _ => base) (fun _ _ _ previous => Nat.succ previous.1) ys h)\n\
             #eval fromUnfolded 7 []\n\
             #eval fromUnfolded 40 [10, 20]\n\
             #eval fromUnfolded 39 [10, 20, 30]\n";
-        let run = engine
-            .execute_source_commands_with_checks(
+            let result = engine.execute_source_commands_with_checks(
                 source,
                 &options,
                 EngineExecutionLimits::new(Budget::for_stack_bytes(STACK)),
-            )
+            );
+            if mode == Mode::Sound {
+                let Err(error) = result else {
+                    panic!("direct List.rec must be refused in sound mode");
+                };
+                assert!(
+                    error
+                        .to_string()
+                        .contains("code generator does not support recursor `List.rec`"),
+                    "{error}"
+                );
+                assert_eq!(engine.logical_root(&options), root);
+                return;
+            }
+            let run = result.unwrap().into_complete().unwrap();
+            assert_eq!(run.batch.engine.mode(), Mode::Frontier);
+            assert_eq!(run.batch.source_evaluation_indices.len(), 3);
+            for (index, expected) in run.batch.source_evaluation_indices.iter().zip([7, 42, 42]) {
+                let execution = &run.batch.executions[*index];
+                assert_eq!(
+                    fln::closed_vm_value(&execution.exit).unwrap(),
+                    Some(ClosedVmValue::Scalar(expected))
+                );
+                let replay = fln::execute_flbc_artifact(
+                    &execution.flbc_artifact,
+                    &options,
+                    Default::default(),
+                )
+                .unwrap()
+                .into_complete()
+                .unwrap();
+                assert_eq!(
+                    fln::closed_vm_value(&replay).unwrap(),
+                    Some(ClosedVmValue::Scalar(expected))
+                );
+            }
+            assert_eq!(engine.logical_root(&options), root);
+        });
+    }
+}
+
+#[test]
+fn projected_addition_dictionaries_preserve_recursive_sharing() {
+    // Imported HAdd uses a method projected from a dictionary containing
+    // another dictionary. Both applications must stay visible to the optimizer.
+    with_fixture(|engine, compiler| {
+        let source = "def make (n : Nat) : List Nat := match n with
+  | Nat.zero => List.nil
+  | Nat.succ k => List.cons n (make k)
+def triple (xs : List Nat) : Nat := match xs with
+  | List.nil => 1
+  | List.cons _ tail => triple tail + triple tail + triple tail
+#eval triple (make 42)";
+        let expected = "109418989131512359209";
+        reference(compiler, source, Some(expected));
+        let options = KVMap::new();
+        let mut limits = EngineExecutionLimits::new(Budget::for_stack_bytes(STACK));
+        limits.vm.max_steps = 30_000;
+        let result = engine
+            .execute_source_commands_with_checks(source.as_bytes(), &options, limits)
             .unwrap()
             .into_complete()
             .unwrap();
-        assert_eq!(run.batch.source_evaluation_indices.len(), 3);
-        for (index, expected) in run.batch.source_evaluation_indices.iter().zip([7, 42, 42]) {
-            let execution = &run.batch.executions[*index];
+        let execution = result.batch.executions.last().unwrap();
+        let replay = fln::execute_flbc_artifact(
+            &execution.flbc_artifact,
+            &options,
+            fln::FlbcExecutionLimits {
+                vm: limits.vm,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap();
+        for exit in [&execution.exit, &replay] {
             assert_eq!(
-                fln::closed_vm_value(&execution.exit).unwrap(),
-                Some(ClosedVmValue::Scalar(expected))
-            );
-            let replay =
-                fln::execute_flbc_artifact(&execution.flbc_artifact, &options, Default::default())
-                    .unwrap()
-                    .into_complete()
-                    .unwrap();
-            assert_eq!(
-                fln::closed_vm_value(&replay).unwrap(),
-                Some(ClosedVmValue::Scalar(expected))
+                fln::closed_vm_value(exit).unwrap(),
+                Some(ClosedVmValue::NonnegativeMpz(expected.to_owned()))
             );
         }
-        assert_eq!(engine.logical_root(&options), root);
     });
 }
 
@@ -384,22 +459,66 @@ fn live_divergence_remains_a_typed_stop_and_does_not_publish() {
     with_fixture(|engine, compiler| {
         let options = KVMap::new();
         let root = engine.logical_root(&options);
-        for query in ["[1]", "[1,2]"] {
-            let source = format!(
-                "{SPIN}def live : List Nat -> Nat\n | [] => 0\n | [_] => spin 0\n | _ :: _ :: t => let unused := spin 0; live t + 2\ntermination_by structural xs => xs\n#eval live {query}\n"
-            );
-            let result = engine.execute_source_commands_with_checks(
-                source.as_bytes(),
-                &options,
-                EngineExecutionLimits::new(Budget::for_stack_bytes(STACK)),
-            );
+        let program = |body: &str, query: &str| {
+            format!(
+                "{SPIN}def live : List Nat -> Nat\n | [] => 0\n | [_] => spin 0\n | _ :: _ :: t => {body}\ntermination_by structural xs => xs\n#eval live {query}\n"
+            )
+        };
+        let unused = "let unused := spin 0; live t + 2";
+        for source in [
+            program(unused, "[1]"),
+            program("let used := spin 0; live t + used", "[1,2]"),
+        ] {
+            let result = engine
+                .execute_source_commands_with_checks(
+                    source.as_bytes(),
+                    &options,
+                    EngineExecutionLimits::new(Budget::for_stack_bytes(STACK)),
+                )
+                .unwrap();
+            let fln::Outcome::Inconclusive(stop) = result else {
+                panic!("expected a bounded stop for the live recursive call in {source}");
+            };
             assert!(
-                matches!(result, Ok(fln::Outcome::Inconclusive(_))),
-                "{result:?}"
+                matches!(&stop.cause,
+                    fln_core::outcome::InconclusiveCause::ResourceExhausted { usage }
+                        if usage.reason == fln_core::diag::ResourceReason::ExecutionSteps
+                ),
+                "{stop:?}"
             );
-            assert!(format!("{result:?}").contains("ExecutionSteps"));
             assert_eq!(engine.logical_root(&options), root);
         }
+        // The pin logs an unused-variable warning, then returns 2. Keep the
+        // original source bytes and check the selected branch and its replay.
+        let dead = program(unused, "[1,2]");
+        let oracle = reference_output(compiler, &dead);
+        assert!(oracle.status.success(), "{oracle:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&oracle.stdout).lines().last(),
+            Some("2")
+        );
+        let run = engine
+            .execute_source_commands_with_checks(
+                dead.as_bytes(),
+                &options,
+                EngineExecutionLimits::new(Budget::for_stack_bytes(STACK)),
+            )
+            .unwrap()
+            .into_complete()
+            .unwrap();
+        let execution = run.batch.executions.last().unwrap();
+        let replay =
+            fln::execute_flbc_artifact(&execution.flbc_artifact, &options, Default::default())
+                .unwrap()
+                .into_complete()
+                .unwrap();
+        for exit in [&execution.exit, &replay] {
+            assert_eq!(
+                fln::closed_vm_value(exit).unwrap(),
+                Some(ClosedVmValue::Scalar(2))
+            );
+        }
+        assert_eq!(engine.logical_root(&options), root);
         execute(
             engine,
             compiler,

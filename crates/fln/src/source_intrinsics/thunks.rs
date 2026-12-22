@@ -16,9 +16,13 @@ pub(crate) enum Operation {
 
 impl Operation {
     pub(crate) fn from_name(requested: &Name) -> Option<Self> {
-        [Self::New, Self::Pure, Self::Get]
-            .into_iter()
-            .find(|operation| requested == &model::name(operation.label()))
+        static NAMES: std::sync::OnceLock<[(Name, Operation); 3]> = std::sync::OnceLock::new();
+        let table = NAMES.get_or_init(|| {
+            [Self::New, Self::Pure, Self::Get].map(|op| (model::name(op.label()), op))
+        });
+        table
+            .iter()
+            .find_map(|(name, op)| (requested == name).then_some(*op))
     }
 
     pub(crate) fn label(self) -> &'static str {

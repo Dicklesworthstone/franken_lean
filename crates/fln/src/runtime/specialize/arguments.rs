@@ -36,6 +36,9 @@ struct PreparedArguments {
     type_: Expr,
     value: Expr,
     static_arguments: Vec<(usize, Expr)>,
+    /// The same positions with the values the specialized body receives, and whether each is a
+    /// type.
+    static_values: Vec<(usize, Expr, bool)>,
     runtime_arguments: Vec<Expr>,
 }
 
@@ -187,6 +190,7 @@ impl Preparation<'_> {
         let mut type_base_closed = !type_.has_loose_bvars();
         let mut value_base_closed = !value.has_loose_bvars();
         let mut static_arguments = Vec::new();
+        let mut static_values = Vec::new();
         let mut last_static = None;
         for (index, argument) in args.iter().enumerate() {
             self.tick()?;
@@ -336,6 +340,8 @@ impl Preparation<'_> {
                 // Hidden-type arguments use their verified closed form, never
                 // context-relative receiver indices in a global key. Ordinary
                 // dictionaries and callbacks retain their original cache identity.
+                reserve(&mut static_values, self.limits.max_application_args)?;
+                static_values.push((index, selected.clone(), type_argument));
                 static_arguments.push((
                     index,
                     if is_proposition || type_argument {
@@ -482,6 +488,7 @@ impl Preparation<'_> {
             type_,
             value,
             static_arguments,
+            static_values,
             runtime_arguments,
         })
     }
@@ -560,8 +567,42 @@ impl Preparation<'_> {
             levels.clone(),
             prepared.static_arguments,
         );
-        let name = if let Some(name) = self.specializations.instances.get(&key) {
-            name.clone()
+        let known = match self.specializations.instances.get(&key) {
+            Some(name) => Some(name),
+            None => self.specializations.spellings.get(&key),
+        };
+        if let Some(name) = known {
+            return Ok(Some(application(
+                Expr::const_(name.clone(), vec![]),
+                prepared.runtime_arguments,
+            )));
+        }
+        // A recursive call spells its caller's arguments as the prepared body does: `Monad.mk ..`
+        // for `Id.instMonad`, with `Id σ` reduced to `σ` in its types. That call is to the same
+        // specialization. Compare in that form, so a body never asks for another copy of itself.
+        let mut values = Vec::new();
+        for (position, value, is_type) in prepared.static_values {
+            reserve(&mut values, self.limits.max_application_args)?;
+            values.push((
+                position,
+                if is_type {
+                    self.normalize_type(&value)?
+                } else {
+                    self.erase_proofs(&value, None)?
+                },
+            ));
+        }
+        let value_key = (key.0.clone(), key.1.clone(), values);
+        self.specializations.spellings.try_reserve(1).map_err(|_| {
+            IngressError::AllocationFailure {
+                resource: IngressResource::ProgramTables,
+                requested: self.specializations.spellings.len().saturating_add(1),
+            }
+        })?;
+        let known = self.specializations.spellings.get(&value_key).cloned();
+        let name = if let Some(name) = known {
+            self.specializations.spellings.insert(key, name.clone());
+            name
         } else {
             let count = self.specializations.definitions.len();
             if count >= self.limits.fir.max_functions {
@@ -591,6 +632,9 @@ impl Preparation<'_> {
                     requested: count.saturating_add(1),
                 }
             })?;
+            self.specializations
+                .spellings
+                .insert(value_key, name.clone());
             self.specializations.instances.insert(key, name.clone());
             self.specializations
                 .definitions

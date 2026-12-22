@@ -310,15 +310,7 @@ fn exact_pin_agrees_on_constructor_lookup_and_reads_native_protected_tags() {
         return;
     };
     on_stack(|| {
-        let directory = std::env::temp_dir().join(format!(
-            "fln-protected-constructors-pin-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-        ));
-        std::fs::create_dir(&directory).unwrap();
+        let directory = fln_core::scratch::ScratchRoot::suite("protected-constructors").unwrap();
         pin_check(&compiler, &directory, "source_info", SOURCE_INFO, true);
         pin_check(
             &compiler,
@@ -362,7 +354,7 @@ fn exact_pin_agrees_on_constructor_lookup_and_reads_native_protected_tags() {
             .parent()
             .unwrap()
             .join("lib/lean");
-        let lean_path = std::env::join_paths([directory.as_path(), library.as_path()]).unwrap();
+        let lean_path = std::env::join_paths([directory.path(), library.as_path()]).unwrap();
         for (label, source, success) in std::iter::once(("accepted".to_owned(), USE_TOKEN, true))
             .chain(
                 ATOMIC_USES

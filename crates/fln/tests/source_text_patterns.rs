@@ -176,7 +176,7 @@ def letter : Option Char -> Nat
 def first (bias : Nat) (s : String) : Nat :=
   match s with
   | "yes" => bias
-  | _ => bias + 1
+  | _ => Nat.succ bias
 def use (f : String -> Nat) : Nat := f "no"
 #eval text (.some "yes")
 #eval text (.some "no")
@@ -208,7 +208,7 @@ def decide (p : Prop) [Decidable p] : Bool := false
 def word (decide : Nat) (s : String) : Nat :=
   match s with
   | "yes" => decide
-  | _ => decide + 1
+  | _ => Nat.succ decide
 def letter : Char -> Nat
   | 'y' => 1
   | _ => 2
@@ -317,10 +317,17 @@ struct TextRecursorProblem {
 }
 
 fn recursor_problem(text: &str, function_valued: bool) -> TextRecursorProblem {
+    recursor_problem_with(text, function_valued, fln_elab::mvar::MetavarKind::Natural)
+}
+
+fn recursor_problem_with(
+    text: &str,
+    function_valued: bool,
+    kind: fln_elab::mvar::MetavarKind,
+) -> TextRecursorProblem {
     use fln_core::expr::{BinderInfo, Expr, Literal, MVarId, NatLit};
     use fln_core::level::Level;
     use fln_elab::constraint::unify::{UnificationBudget, UnificationTransparency};
-    use fln_elab::mvar::MetavarKind;
     use fln_elab::txn::ElabTxn;
     let constant = |text: &str| Expr::const_(name(text), vec![]);
     let lam = |label: &str, domain, body| Expr::lam(name(label), domain, body, BinderInfo::Default);
@@ -332,7 +339,7 @@ fn recursor_problem(text: &str, function_valued: bool) -> TextRecursorProblem {
         id.0.clone(),
         nat.clone(),
         txn.lctx.clone(),
-        MetavarKind::Natural,
+        kind,
         0,
         None,
     );
@@ -507,15 +514,35 @@ fn unchanged_transaction(actual: &fln_elab::txn::ElabTxn, before: &fln_elab::txn
 fn string_inference_stops_without_publishing_speculative_assignments() {
     on_stack(|| {
         use fln_core::expr::{Expr, Literal, NatLit};
-        use fln_elab::constraint::unify::{UnificationError, UnificationTransparency};
+        use fln_elab::constraint::unify::{
+            UnificationDeferred, UnificationError, UnificationTransparency,
+        };
+        use fln_elab::mvar::MetavarKind;
+        // The pin unfolds nothing at `TransparencyMode.none` and still solves this: its structure
+        // eta turns the literal into a constructor application, so `isDefEq` answers `true` with
+        // `?m := 37`.
         let mut problem = recursor_problem("x", false);
+        problem.budget.transparency = UnificationTransparency::None;
+        let report = problem
+            .txn
+            .unify(&problem.call, &problem.answer, problem.budget)
+            .unwrap();
+        assert_eq!(report.expression_assignments, vec![problem.id.clone()]);
+        assert_eq!(
+            problem.txn.mvars.get_assigned_expr(&problem.id),
+            Some(&problem.answer)
+        );
+
+        // With `?m` synthetic opaque the pin is stuck and leaves `?m` unassigned.
+        let mut problem = recursor_problem_with("x", false, MetavarKind::SyntheticOpaque);
         let before = problem.txn.clone();
         problem.budget.transparency = UnificationTransparency::None;
         assert!(matches!(
             problem
                 .txn
                 .unify(&problem.call, &problem.answer, problem.budget),
-            Err(UnificationError::Deferred(_))
+            Err(UnificationError::Deferred(UnificationDeferred::OpaqueMetavariable(id)))
+                if id == problem.id
         ));
         unchanged_transaction(&problem.txn, &before);
 

@@ -422,6 +422,57 @@ macro "pass_command " c:command : command => `($c:command)
 }
 
 #[test]
+fn command_macro_checks_run_only_in_programs_and_cannot_publish() {
+    let limits = EngineExecutionLimits::new(Budget::for_stack_bytes(2 * 1024 * 1024));
+    let engine = Engine::with_source_seed(EngineAdmissionLimits::new(limits.kernel))
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    let options = KVMap::new();
+    let root = engine.logical_root(&options);
+    let source = r#"
+syntax "myDepCmd " : command
+macro_rules | `(myDepCmd) => `(#check 42)
+deprecated_syntax commandMyDepCmd "use #check" (since := "v1")
+myDepCmd
+syntax "myWrapperCmd " : command
+macro_rules | `(myWrapperCmd) => `(myDepCmd)
+myWrapperCmd
+set_option linter.deprecated.syntax false in
+myDepCmd
+"#;
+    let commands = engine
+        .execute_source_commands_with_checks(source.as_bytes(), &options, limits)
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    assert_eq!(commands.checks.len(), 3);
+    assert!(commands.batch.executions.is_empty());
+    assert!(commands.batch.source_admissions.is_empty());
+    assert_eq!(commands.warnings.len(), 2, "{:?}", commands.warnings);
+    for (warning, token) in commands.warnings.iter().zip(["myDepCmd", "myWrapperCmd"]) {
+        assert!(source[warning.at.0..].starts_with(token));
+        assert!(warning.message.contains("commandMyDepCmd"));
+    }
+    for checked in &commands.checks {
+        assert_eq!(checked.parsed.kind(), fln_parse::SourceCommandKind::Check);
+        assert!(checked.parsed.query_term_normalized().is_none());
+    }
+    assert!(check(source).is_err());
+    for invalid in [
+        "macro \"badQuery\" : command => `(#check (True : Nat))\nbadQuery\n",
+        "macro \"notAQuery\" : command => `(#eval 42)\nnotAQuery\n",
+    ] {
+        assert!(
+            engine
+                .execute_source_commands_with_checks(invalid.as_bytes(), &options, limits)
+                .is_err()
+        );
+    }
+    assert_eq!(engine.logical_root(&options), root);
+}
+
+#[test]
 fn command_macros_cannot_bypass_elaboration_or_admit_the_wrong_command_kind() {
     for source in [
         "macro \"bad_decl\" : command => `(def broken : Nat := True)\nbad_decl\n",

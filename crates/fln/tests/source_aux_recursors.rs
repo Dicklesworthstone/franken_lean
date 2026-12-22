@@ -99,7 +99,11 @@ fn generated_tags_cross_artifact_diamonds_and_warm_replay_once() {
     let files = [
         (
             n("Base"),
+            // The polymorphic projections need the pin's abstract carrier,
+            // and identity also erases a type argument. Supply both compiler
+            // markers in the checked source closure, as Init.Prelude does.
             "prelude\nimport Primitives\n\
+             unsafe axiom lcAny : Type\nunsafe axiom lcErased : Type\n\
              inductive Flag : Type where | off | on\n\
              structure Prod (A B : Type) where\n  fst : A\n  snd : B\n\
              inductive Tick : Type where | stop | step : Tick -> Tick\n\

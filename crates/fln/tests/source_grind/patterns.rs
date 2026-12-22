@@ -261,9 +261,7 @@ fn registered_patterns_match_the_live_pin() {
             let version = Command::new(&compiler).arg("--version").output().unwrap();
             assert!(version.status.success());
             assert!(String::from_utf8_lossy(&version.stdout).contains(fln::OLEAN_PIN_COMMIT));
-            let directory =
-                std::env::temp_dir().join(format!("fln-grind-patterns-{}", std::process::id()));
-            std::fs::create_dir_all(&directory).unwrap();
+            let directory = fln_core::scratch::ScratchRoot::suite("grind-patterns").unwrap();
             for (success, cases) in [(true, ACCEPT), (false, REFUSE)] {
                 for (label, source) in cases {
                     let path = directory.join(format!("{label}.lean"));

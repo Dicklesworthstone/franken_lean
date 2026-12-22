@@ -394,23 +394,85 @@ def run (suffix : String) : Nat :=
 }
 
 #[test]
-fn unused_partial_case_results_preserve_selected_callback_prefix_work() {
-    let source = |input: &str, cost: u64| {
+fn partial_case_results_discard_dead_work_and_preserve_live_callback_prefixes() {
+    let source = |input: &str, cost: u64, body: &str| {
         format!(
             r#"{DEFINITIONS}
-#eval let next : Nat -> Nat := (match ({input}) with | .nil => fun (callback : Bool -> Nat -> Nat) => callback false | .cons head tail => fun (callback : Bool -> Nat -> Nat) (n : Nat) => n) (fun (_ : Bool) => let paid := spend {cost}; fun (n : Nat) => n + paid); 42
+#eval let next : Nat -> Nat := (match ({input}) with | .nil => fun (callback : Bool -> Nat -> Nat) => callback false | .cons head tail => fun (callback : Bool -> Nat -> Nat) (n : Nat) => n) (fun (_ : Bool) => let paid := spend {cost}; fun (n : Nat) => n + paid); {body}
 "#
         )
     };
-    let idle = execute(&source("Chain.nil", 0), 42);
-    let busy = execute(&source("Chain.nil", 30), 42);
+    // The pin's generated _eval for the unused binding contains just
+    // the result 42. Neither the case nor its callback reaches the VM.
+    let literal = execute(&format!("{DEFINITIONS}\n#eval 42"), 42);
+    for input in ["Chain.nil", "Chain.cons 7 Chain.nil"] {
+        for cost in [0, 30] {
+            assert_eq!(execute(&source(input, cost, "42"), 42), literal);
+        }
+    }
+
+    let idle = execute(&source("Chain.nil", 0, "next 42"), 42);
+    let live = source("Chain.nil", 30, "next 42");
+    let busy = execute(&live, 72);
     assert!(
         busy > idle + 30,
         "partial callback prefix was discarded: {idle} / {busy}"
     );
-    let idle = execute(&source("Chain.cons 7 Chain.nil", 0), 42);
-    let busy = execute(&source("Chain.cons 7 Chain.nil", 30), 42);
+    let base = engine();
+    let options = KVMap::new();
+    let root = base.logical_root(&options);
+    let mut bounded = limits();
+    bounded.vm.max_steps = idle;
+    assert!(matches!(
+        base.execute_source_definitions(&[live.as_bytes()], &options, bounded)
+            .unwrap(),
+        Outcome::Inconclusive(_)
+    ));
+    assert_eq!(base.logical_root(&options), root);
+    let idle = execute(&source("Chain.cons 7 Chain.nil", 0, "next 42"), 42);
+    let busy = execute(&source("Chain.cons 7 Chain.nil", 30, "next 42"), 42);
     assert_eq!(idle, busy, "unselected callback prefix executed");
+}
+
+#[test]
+fn profiling_respects_the_callers_ingress_budget() {
+    // Isolate the environment switch from the rest of the test process.
+    const CHILD: &str = "FLN_CALLBACK_PROFILE_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let base = engine();
+        let options = KVMap::new();
+        let root = base.logical_root(&options);
+        let source = program("Chain.nil", 1);
+        let mut tiny = limits();
+        tiny.ingress.max_nodes = 1;
+        assert!(
+            base.execute_source_definitions(&[source.as_bytes()], &options, tiny)
+                .is_err()
+        );
+        assert_eq!(base.logical_root(&options), root);
+        let run = base
+            .execute_source_definitions(&[source.as_bytes()], &options, limits())
+            .unwrap()
+            .into_complete()
+            .unwrap();
+        returned(&run.executions.last().unwrap().exit, 42);
+        println!("callback budget checked");
+        return;
+    }
+    for value in ["1", "10000000"] {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "profiling_respects_the_callers_ingress_budget",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("FLN_DIAG_PROF", value)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stdout).contains("callback budget checked"));
+    }
 }
 
 #[test]

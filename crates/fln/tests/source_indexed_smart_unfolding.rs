@@ -38,6 +38,10 @@ fn selected_unfolding_keeps_the_child_call_available_to_the_induction_hypothesis
         })
         .map(|(name, _)| name.clone())
         .collect();
+    // The pin adds nine. It has none of the match proofs, because it applies `copyTrace.match_1`
+    // where we inline the match. Its other five are `Trace.brecOn.eq`, `Trace.step.inj`,
+    // `Trace.step.injEq` and both `sizeOf_spec`, which it generates only where `Eq.propIntro`,
+    // `SizeOf` and `Prod` exist; the source seed has none of these.
     assert_eq!(
         added,
         std::collections::HashSet::from([
@@ -45,6 +49,19 @@ fn selected_unfolding_keeps_the_child_call_available_to_the_induction_hypothesis
             Name::from_components(["copy_step"]),
             Name::from_components(["copyTrace", "_proof_1"]),
             Name::from_components(["copyTrace", "_proof_2"]),
+            Name::from_components(["copyTrace", "_proof_3"]),
+            Name::from_components(["copyTrace", "_proof_4"]),
+            Name::from_components(["copyTrace", "_proof_5"]),
+            Name::from_components(["copyTrace", "_proof_6"]),
+            Name::from_components(["copyTrace", "_proof_7"]),
+            Name::from_components(["copyTrace", "_proof_8"]),
+            Name::from_components(["copyTrace", "_proof_9"]),
+            Name::from_components(["copyTrace", "_proof_10"]),
+            Name::from_components(["copyTrace", "_proof_11"]),
+            Name::from_components(["copyTrace", "_proof_12"]),
+            Name::from_components(["copyTrace", "_proof_13"]),
+            Name::from_components(["copyTrace", "_proof_14"]),
+            Name::from_components(["copyTrace", "_proof_15"]),
             Name::from_components(["copyTrace", "eq_1"]),
             Name::from_components(["copyTrace", "eq_2"]),
         ])

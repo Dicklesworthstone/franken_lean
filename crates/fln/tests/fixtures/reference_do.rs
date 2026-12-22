@@ -6,12 +6,11 @@ macro_rules! registered_do {
     ($case:ident, $base:ident $(,)?) => {
         #[test]
         fn $case() {
-            let file = include_str!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/tests/fixtures/reference_do/",
-                stringify!($case),
-                ".lean"
-            ));
+            let path = fln_core::checked_manifest_dir!()
+                .join("tests/fixtures/reference_do")
+                .join(concat!(stringify!($case), ".lean"));
+            let file = std::fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
             let (_, body) = file
                 .split_once("\n-- Test body")
                 .expect("registered source needs a test body");

@@ -64,6 +64,23 @@ fn missing(source: &str, marker: &str) {
     );
 }
 
+/// Lean 4.36 emits the reduced entry before its wrapper. When every
+/// argument disappears, the reduced entry has a dummy lcVoid argument.
+/// Exercise the original input, the wrapper alone and both together.
+fn reduced_constant(prefix: &str, declaration: &str, wrapper: &[&str]) {
+    let source = |markers: &str| format!("prelude\n{prefix}{markers}{declaration}");
+    const VOID: &str = "axiom lcVoid : Type\n";
+    const ERASED: &str = "axiom lcErased : Type\n";
+    missing(&source(""), "lcVoid");
+    missing(&source(ERASED), "lcVoid");
+    let mut markers = VOID.to_owned();
+    for marker in wrapper {
+        missing(&source(&markers), marker);
+        markers.push_str(&format!("axiom {marker} : Type\n"));
+    }
+    accepted(&source(&markers));
+}
+
 #[test]
 fn lean_module_checks_marker_references_before_any_evaluation() {
     let base =
@@ -100,13 +117,11 @@ fn executable_polymorphism_requires_each_actual_marker() {
     missing(&format!("prelude\naxiom lcAny : Type\n{POLY}"), "lcErased");
     missing(&format!("prelude\naxiom lcErased : Type\n{POLY}"), "lcAny");
     accepted(&format!("prelude\n{MARKERS}{POLY}"));
-    missing(
-        &format!("prelude\n{ENUM}def f (A : Type) : E := E.a\n"),
-        "lcErased",
-    );
-    missing(
-        &format!("prelude\n{ENUM}axiom A : Type\ndef f (a : A) : E := E.a\n"),
-        "lcAny",
+    reduced_constant(ENUM, "def f (A : Type) : E := E.a\n", &["lcErased"]);
+    reduced_constant(
+        ENUM,
+        "axiom A : Type\ndef f (a : A) : E := E.a\n",
+        &["lcAny"],
     );
 }
 
@@ -207,10 +222,14 @@ fn proof_typeformer_and_ignored_polymorphic_parameters_require_erasure() {
     for declaration in [
         "axiom P : Prop\ndef f (p : P) : E := E.a\n",
         "def f (g : E → Type) : E := E.a\n",
-        "universe u\ndef f (A : Type u) (x : A) : E := E.a\n",
     ] {
-        missing(&format!("prelude\n{ENUM}{declaration}"), "lcErased");
+        reduced_constant(ENUM, declaration, &["lcErased"]);
     }
+    reduced_constant(
+        ENUM,
+        "universe u\ndef f (A : Type u) (x : A) : E := E.a\n",
+        &["lcErased", "lcAny"],
+    );
 }
 
 #[test]
@@ -220,6 +239,22 @@ fn only_generated_recursor_metadata_exempts_auxiliary_wrappers() {
         "prelude\nuniverse u\nnamespace User\ndef recOn (A : Type u) (x : A) : A := x\nend User\n",
         "lcAny",
     );
+}
+
+#[test]
+fn only_generated_field_defaults_skip_reduced_entry_prerequisites() {
+    // An unused record parameter would require an lcVoid entry if the
+    // elaborator scheduled the default as an ordinary executable definition.
+    for header in ["prelude", "module\nprelude\npublic section"] {
+        let prefix = format!(
+            "{header}\n{MARKERS}def id.{{u}} {{A : Sort u}} (x : A) : A := x\n\
+             {ENUM}structure User (e : E) where\n  value : E"
+        );
+        accepted(&format!("{prefix} := E.a\n"));
+        let written = format!("{prefix}\ndef User.value._default {{e : E}} : E := E.a\n");
+        missing(&written, "lcVoid");
+        accepted(&written.replace(MARKERS, &format!("{MARKERS}axiom lcVoid : Type\n")));
+    }
 }
 
 #[test]
@@ -250,7 +285,6 @@ fn compiler_type_aliases_preserve_concrete_carriers_and_erased_parameters() {
     for declaration in [
         "@[irreducible] def Data : Type := E\ndef ident (x : Data) : Data := x\n",
         "unsafe def Data : Type := E\nunsafe def ident (x : Data) : Data := x\n",
-        "unsafe def Callback : Type := E → E\nunsafe def ignore (f : Callback) : E := E.a\n",
         "unsafe def Callback : Type := E → E\nunsafe def ident (f : Callback) : Callback := f\n",
         "universe u\nunsafe def Carrier (A : Type u) : Type u := A\nunsafe def ident (x : Carrier E) : Carrier E := x\n",
         "axiom Q : Prop\nunsafe def P : Prop := Q\nunsafe def ident (p : P) : P := p\n",
@@ -259,12 +293,14 @@ fn compiler_type_aliases_preserve_concrete_carriers_and_erased_parameters() {
         accepted(&format!("prelude\n{ENUM}{declaration}"));
     }
 
+    reduced_constant(
+        ENUM,
+        "unsafe def Callback : Type := E → E\nunsafe def ignore (f : Callback) : E := E.a\n",
+        &[],
+    );
     let predicate =
         "unsafe def Predicate : Type 1 := E → Type\nunsafe def ignore (p : Predicate) : E := E.a\n";
-    missing(&format!("prelude\n{ENUM}{predicate}"), "lcErased");
-    accepted(&format!(
-        "prelude\n{ENUM}axiom lcErased : Type\n{predicate}"
-    ));
+    reduced_constant(ENUM, predicate, &["lcErased"]);
 
     let abstract_alias =
         "axiom A : Type\nunsafe def Data : Type := A\nunsafe def ident (x : Data) : Data := x\n";
@@ -307,9 +343,18 @@ fn macro_inline_bodies_are_checked_when_a_runtime_caller_uses_them() {
 
 #[test]
 fn macro_inline_recursors_follow_surviving_runtime_terms() {
-    let base = "prelude\ninductive N where | zero | succ (n : N)\n";
+    // The pin emits a reduced entry whose only argument is erased with a dummy `lcVoid`
+    // one, so `discard` below needs that constant.
+    let family = "inductive N where | zero | succ (n : N)\n";
+    let base = format!("prelude\nunsafe axiom lcVoid : Type\n{family}");
     let recursor = "N.rec (motive := fun _ => N) N.zero (fun _ ih => ih) n";
     let fold = format!("@[macro_inline] def fold (n : N) : N := {recursor}\n");
+    missing(
+        &format!(
+            "prelude\n{family}{fold}@[macro_inline] def discard (_ : N) : N := N.zero\ndef use (n : N) : N := discard (fold n)\n"
+        ),
+        "lcVoid",
+    );
     for declaration in [
         fold.clone(),
         format!(
@@ -657,9 +702,13 @@ fn inductive_constructor_fields_and_trivial_structure_unboxing_require_markers()
         "prelude\ninductive E | a\ninductive Dep (P : E → Prop) : Type | mk (h : (e : E) → P e)\n",
         "prelude\nuniverse u\ninductive Exist | mk (A : Type u) (x : A)\n",
         "prelude\naxiom lcAny : Type\ninductive Wrap (A : Type 1) | mk (x : A)\ninductive Hold | mk (w : Wrap Type)\n",
-        "prelude\naxiom lcAny : Type\ninductive E | a\ninductive Wrap (A : Type 1) | mk (x : A)\ndef f (w : Wrap Type) : E := E.a\n",
         "prelude\nuniverse u\naxiom lcAny : Type\nstructure A (T : Type u) where x : T\nstructure B (T : Type u) extends A T where y : T\nstructure C (T : Type u) extends A T where z : T\nstructure D (T : Type u) extends B T, C T where w : T\n",
     ] {
         missing(source, "lcErased");
     }
+    reduced_constant(
+        "axiom lcAny : Type\ninductive E | a\ninductive Wrap (A : Type 1) | mk (x : A)\n",
+        "def f (w : Wrap Type) : E := E.a\n",
+        &["lcErased"],
+    );
 }

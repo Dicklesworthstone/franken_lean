@@ -89,11 +89,7 @@ impl Preparation<'_> {
         // #3=Char head. Preparing this helper directly selects the checked
         // primitive used to implement `lean_string_mk`; it is not a call to a
         // separately replaceable logical helper from the original definition.
-        let pushed = self
-            .string_push_call(&c("String.push"), &[b(0)?, b(3)?])?
-            .ok_or_else(|| {
-                unsupported("lean_string_mk requires the checked String.push primitive")
-            })?;
+        let pushed = self.push_list_character(b(0)?, b(3)?)?;
         self.string_from_list.verified[root.index()] = true;
 
         let list = Expr::app(Expr::const_(name("List"), vec![Level::zero()]), c("Char"));

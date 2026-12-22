@@ -59,15 +59,53 @@ impl Preparation<'_> {
         head: &Expr,
         args: &[Expr],
     ) -> Result<Option<Expr>, IngressError> {
+        let prof_on = std::env::var_os("FLN_DIAG_PROF").is_some();
+        let gp0 = self.visited;
         if let Some(replacement) = self.implemented_by_call(head, args)? {
             return Ok(Some(replacement));
         }
+        let gp1 = self.visited;
         if let Some(specialized) = self.specialize_staged_callback(head, args)? {
+            if prof_on && self.visited - gp1 >= 100_000 {
+                eprintln!(
+                    "[GP_PROF] staged_callback hit head={:?} ticks={} args={}",
+                    head,
+                    self.visited - gp1,
+                    args.len()
+                );
+            }
             return Ok(Some(specialized));
+        }
+        let gp2 = self.visited;
+        if prof_on && gp2 - gp1 >= 100_000 {
+            eprintln!(
+                "[GP_PROF] staged_callback MISS head={:?} ticks={} args={}",
+                head,
+                gp2 - gp1,
+                args.len()
+            );
         }
         if let Some(specialized) = self.specialize_computed_callback(head, args)? {
+            if prof_on && self.visited - gp2 >= 100_000 {
+                eprintln!(
+                    "[GP_PROF] computed_callback hit head={:?} ticks={} args={}",
+                    head,
+                    self.visited - gp2,
+                    args.len()
+                );
+            }
             return Ok(Some(specialized));
         }
+        let gp3 = self.visited;
+        if prof_on && gp3 - gp2 >= 100_000 {
+            eprintln!(
+                "[GP_PROF] computed_callback MISS head={:?} ticks={} args={}",
+                head,
+                gp3 - gp2,
+                args.len()
+            );
+        }
+        let _ = gp0;
         let ExprNode::Const { name, levels } = head.node() else {
             return Ok(None);
         };
@@ -165,7 +203,10 @@ impl Preparation<'_> {
             else {
                 return Ok(None);
             };
-            if binder_type != domain || domain.has_loose_bvars() || result.has_loose_bvars() {
+            if !binder_type.is_alpha_equiv(domain)
+                || domain.has_loose_bvars()
+                || result.has_loose_bvars()
+            {
                 return Ok(None);
             }
             let offset = self.producer_depth(bindings.len())?;

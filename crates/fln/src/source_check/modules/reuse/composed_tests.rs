@@ -907,29 +907,65 @@ fn a_cached_sibling_repeat_keeps_its_own_proof_in_a_smaller_import_world() {
     });
 }
 
+fn repeated_proof() -> Artifacts {
+    vec![
+        raw_module(
+            "Fixture.A",
+            &[
+                axiom("Fixture.P", Expr::sort(Level::zero())),
+                axiom("Fixture.p", constant("Fixture.P")),
+            ],
+            &[],
+        ),
+        raw_module(
+            "Fixture.B",
+            &[theorem("Fixture.s", constant("Fixture.p"))],
+            &["Fixture.A"],
+        ),
+        raw_module(
+            "Fixture.C",
+            &[theorem("Fixture.s", constant("Fixture.p"))],
+            &["Fixture.B"],
+        ),
+    ]
+}
+
+#[test]
+fn sealed_image_counts_the_repeated_proof_in_each_module() {
+    on_import_stack(|| {
+        let artifacts = repeated_proof();
+        let store = super::tests::Images::new();
+        let checker = identity("sealed repeated proof");
+        let roots = [n("Fixture.C")];
+        let (cold, write) = import_with(&inputs(&artifacts), &roots, reuse(checker, &store));
+        assert_eq!(write.record_write, RecordWrite::Stored);
+        let (warm, hit) = import_with(&inputs(&artifacts), &roots, reuse(checker, &store));
+        assert_eq!(hit.admission, ImportAdmission::Reused);
+        assert!(warm.engine.environment().has_base_layer());
+        assert_eq!(cold.imported_declaration_count(), 4);
+        assert_eq!(warm.engine.environment().len(), 3);
+        assert_eq!(
+            warm.imported_declaration_count(),
+            cold.imported_declaration_count()
+        );
+
+        // Dropping the repeated proof leaves the same logical roots. The
+        // image still has to agree with the record's per-module row counts.
+        let key = hit.key.unwrap();
+        let mut record = ImportReuseRecord::parse(&store.load(key).unwrap().unwrap()).unwrap();
+        record.modules.last_mut().unwrap().rows.pop().unwrap();
+        store.save(key, &record.to_bytes()).unwrap();
+        let (rebuilt, _) = import_with(&inputs(&artifacts), &roots, reuse(checker, &store));
+        assert!(!rebuilt.engine.environment().has_base_layer());
+        assert_eq!(rebuilt.imported_declaration_count(), 4);
+        assert_eq!(rebuilt.result_logical_root, cold.result_logical_root);
+    });
+}
+
 #[test]
 fn a_resealed_record_cannot_hide_a_changed_subsumed_proof() {
     on_import_stack(|| {
-        let artifacts = vec![
-            raw_module(
-                "Fixture.A",
-                &[
-                    axiom("Fixture.P", Expr::sort(Level::zero())),
-                    axiom("Fixture.p", constant("Fixture.P")),
-                ],
-                &[],
-            ),
-            raw_module(
-                "Fixture.B",
-                &[theorem("Fixture.s", constant("Fixture.p"))],
-                &["Fixture.A"],
-            ),
-            raw_module(
-                "Fixture.C",
-                &[theorem("Fixture.s", constant("Fixture.p"))],
-                &["Fixture.B"],
-            ),
-        ];
+        let artifacts = repeated_proof();
         let store = Memory::default();
         let checker = identity("composed raw repeated proof");
         let roots = [n("Fixture.C")];

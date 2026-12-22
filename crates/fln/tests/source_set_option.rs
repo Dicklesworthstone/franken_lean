@@ -59,6 +59,7 @@ fn lift_definition(body: &str) -> String {
 const ELABORATION: (&str, bool, u8) = ("elaboration", false, 1);
 const INPUT: (&str, bool, u8) = ("input", false, 1);
 const CAPABILITY: (&str, bool, u8) = ("capability", false, 5);
+const RESOURCE: (&str, bool, u8) = ("resource", false, 3);
 
 /// `source` is refused with `disposition`, and the engine is unchanged.
 fn refusal(base: &Engine, source: &str, disposition: (&str, bool, u8)) -> String {
@@ -528,4 +529,37 @@ fn options_reach_golem_through_the_execution_path() {
         "{refused:?}"
     );
     assert!(refused.to_string().contains("`pp.analyze`"), "{refused}");
+}
+
+/// `maxHeartbeats` sets what a command may spend, `0` lifts the limit, and `... in` covers one
+/// command only. The pinned `lean` accepts each of these programs, the first one too.
+#[test]
+fn max_heartbeats_decides_how_much_work_one_command_may_do() {
+    // The front doors' seed: with its coercions, each failed `exact h` also searches for one.
+    let base = Engine::with_coercion_seed(limits().admission)
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    let heavy = |name: &str| {
+        format!(
+            "theorem {name} (p : Prop) (h : p) : {} := by\n  repeat (first | exact h | constructor)\n",
+            vec!["p"; 140].join(" ∧ ")
+        )
+    };
+    let stops = |source: &str| {
+        let error = refusal(&base, source, RESOURCE);
+        assert!(error.contains("heartbeat limit"), "{error}");
+    };
+    stops(&heavy("t"));
+    for limit in ["800000", "0"] {
+        let raised = format!("set_option maxHeartbeats {limit} in\n{}", heavy("t"));
+        assert_eq!(run(&base, &raised).unwrap().theorems, 1, "{limit}");
+        stops(&format!("{raised}{}", heavy("after")));
+    }
+    let section = format!(
+        "section\nset_option maxHeartbeats 800000\n{}end\n",
+        heavy("t")
+    );
+    run(&base, &section).unwrap();
+    stops(&format!("{section}{}", heavy("after")));
 }

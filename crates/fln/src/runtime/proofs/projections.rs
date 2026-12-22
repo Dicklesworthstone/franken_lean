@@ -81,6 +81,79 @@ impl Preparation<'_> {
         self.inline_generated_projection_with_barrier(head, arguments, true)
     }
 
+    /// Imported homogeneous instances can implement a heterogeneous operator
+    /// by forwarding both arguments through a second class projection. Resolve
+    /// only the closed method, never the two caller expressions. The scoped
+    /// factory checks every discarded operand and respects executable overrides.
+    fn forwarded_nat_method(
+        &mut self,
+        head: &Expr,
+        arguments: &[Expr],
+    ) -> Result<Option<Expr>, IngressError> {
+        let [a, b, result, _, left, right] = arguments else {
+            return Ok(None);
+        };
+        let ExprNode::Const { name: operator, .. } = head.node() else {
+            return Ok(None);
+        };
+        if !matches!(a.node(), ExprNode::Const { name: ty, levels }
+            if levels.is_empty() && *ty == name("Nat"))
+            || a != b
+            || a != result
+        {
+            return Ok(None);
+        }
+        let Some((_, primitive)) = [
+            ("HAdd.hAdd", "Nat.add"),
+            ("HSub.hSub", "Nat.sub"),
+            ("HMul.hMul", "Nat.mul"),
+        ]
+        .into_iter()
+        .find(|(class, _)| *operator == name(class)) else {
+            return Ok(None);
+        };
+        let prefix = arguments[..4].iter().cloned().fold(head.clone(), Expr::app);
+        if !specialize::closed(&prefix) {
+            return Ok(None);
+        }
+        let Some(method) = self.scoped_instance_factory_value(&prefix)? else {
+            return Ok(None);
+        };
+        // Only eta-contract (fun x y => f x y) with closed f. A permutation,
+        // duplication, computed argument or capture must keep its own body.
+        let ExprNode::Lam { body, .. } = method.node() else {
+            return Ok(None);
+        };
+        let ExprNode::Lam { body, .. } = body.node() else {
+            return Ok(None);
+        };
+        let ExprNode::App { f, a: y } = body.node() else {
+            return Ok(None);
+        };
+        let ExprNode::App { f, a: x } = f.node() else {
+            return Ok(None);
+        };
+        if !matches!(x.node(), ExprNode::BVar { idx: 1 })
+            || !matches!(y.node(), ExprNode::BVar { idx: 0 })
+            || !specialize::closed(f)
+        {
+            return Ok(None);
+        }
+        let Some(target) = self.scoped_instance_factory_value(f)? else {
+            return Ok(None);
+        };
+        if !matches!(target.node(), ExprNode::Const { name: callee, levels }
+            if levels.is_empty() && *callee == name(primitive))
+            || !self.inert_native_function(&target)?
+        {
+            return Ok(None);
+        }
+        Ok(Some(Expr::app(
+            Expr::app(target, left.clone()),
+            right.clone(),
+        )))
+    }
+
     fn inline_generated_projection_with_barrier(
         &mut self,
         head: &Expr,
@@ -96,6 +169,9 @@ impl Preparation<'_> {
         };
         if arguments.is_empty() || definition.base.level_params.len() != levels.len() {
             return Ok(None);
+        }
+        if let Some(call) = self.forwarded_nat_method(head, arguments)? {
+            return Ok(Some(call));
         }
         let Some(parameters) =
             fln_elab::records::generated_projection_parameters(environment, definition, || {

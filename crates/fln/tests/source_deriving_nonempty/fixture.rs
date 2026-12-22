@@ -96,7 +96,7 @@ fn key(key: metadata::DiscrTreeKey) -> instances::discr_tree::Key {
     }
 }
 
-pub(super) fn admitted(library: &Path) -> Engine {
+pub(super) fn admitted(library: &Path, proof_roots: &[&str]) -> Engine {
     let path = library.join("Init/Prelude.olean");
     let public = std::fs::read(&path).unwrap();
     let server = std::fs::read(path.with_extension("olean.server")).unwrap();
@@ -140,6 +140,7 @@ pub(super) fn admitted(library: &Path) -> Engine {
     ]
     .map(name)
     .into_iter()
+    .chain(proof_roots.iter().copied().map(name))
     .collect();
     let mut selected = BTreeSet::new();
     while let Some(label) = pending.pop_first() {

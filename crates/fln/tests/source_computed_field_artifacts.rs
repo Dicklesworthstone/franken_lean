@@ -3,7 +3,9 @@
 #![forbid(unsafe_code)]
 
 use fln::source_check::modules::imported::SourceOleanImportLimits;
-use fln::source_check::modules::{SourceModuleBuild, SourceModuleCheckLimits};
+use fln::source_check::modules::{
+    SourceModuleBuild, SourceModuleBuildError, SourceModuleCheckError, SourceModuleCheckLimits,
+};
 use fln::*;
 use fln_elab::computed_fields::tags as computed_fields;
 use fln_elab::implemented_by::ImplementedByTable;
@@ -17,7 +19,10 @@ mod work;
 
 const STACK: usize = 16 << 20;
 const CAST: &str = "unsafe axiom unsafeCast.{u, v} {A : Sort u} {B : Sort v} (a : A) : B\n";
-const PRIMITIVES: &str = "inductive PUnit where | unit\ninductive Bool where | false | true\n";
+// A standalone module has no Prelude to supply the compiler markers used
+// by the generated adapters. No runtime implementation is attached here.
+const PRIMITIVES: &str = "unsafe axiom lcAny : Type\nunsafe axiom lcErased : Type\n\
+    inductive PUnit where | unit\ninductive Bool where | false | true\n";
 const TREE: &str = r#"inductive Tree where
   | leaf
   | branch (value : Nat) (tail : Tree)
@@ -288,25 +293,55 @@ fn incomplete_fields_name_collisions_and_resource_stops_publish_nothing() {
     });
 }
 
-fn build(source: &str) -> SourceModuleBuild {
+fn try_build(source: &str) -> Result<Outcome<SourceModuleBuild>, SourceModuleBuildError> {
     let initial = Engine::builder().build_empty();
     let module = name("Computed");
-    let result = initial
-        .compile_source_modules(
-            &[SourceModuleInput {
-                name: &module,
-                source: source.as_bytes(),
-            }],
-            &module,
-            &KVMap::new(),
-            SourceModuleCheckLimits::new(SourceCheckLimits::new(limits())),
-            OleanWriteBudget::default(),
-        )
-        .unwrap_or_else(|error| panic!("{source}\n{error:?}"))
-        .into_complete()
-        .unwrap();
+    let result = initial.compile_source_modules(
+        &[SourceModuleInput {
+            name: &module,
+            source: source.as_bytes(),
+        }],
+        &module,
+        &KVMap::new(),
+        SourceModuleCheckLimits::new(SourceCheckLimits::new(limits())),
+        OleanWriteBudget::default(),
+    );
     assert!(initial.environment().is_empty());
     result
+}
+
+fn build(source: &str) -> SourceModuleBuild {
+    try_build(source)
+        .unwrap_or_else(|error| panic!("{source}\n{error:?}"))
+        .into_complete()
+        .unwrap()
+}
+
+#[test]
+fn computed_adapters_require_compiler_markers_in_the_source_world() {
+    on_stack(|| {
+        for header in ["prelude\n", "module\nprelude\npublic section\n"] {
+            let source = format!("{header}{PRIMITIVES}{CAST}{FLAG}");
+            let partial = source.replace("unsafe axiom lcErased : Type\n", "");
+            let original = partial.replace("unsafe axiom lcAny : Type\n", "");
+            for (input, missing) in [(original, "lcAny"), (partial, "lcErased")] {
+                let failure = try_build(&input).unwrap_err();
+                assert_eq!(failure.disposition(), ("compilation", false, 1));
+                let SourceModuleBuildError::Check(SourceModuleCheckError::Source {
+                    error: SourceCheckError::Command { error, .. },
+                    ..
+                }) = &failure
+                else {
+                    panic!("{failure:?}");
+                };
+                assert!(matches!(
+                    error.as_ref(),
+                    EngineExecutionError::MissingCompilerConstant { name: marker }
+                        if *marker == name(missing)
+                ));
+            }
+        }
+    });
 }
 
 #[test]

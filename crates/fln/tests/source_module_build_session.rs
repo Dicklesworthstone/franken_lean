@@ -159,8 +159,11 @@ fn warm_build_emits_all_byte_identical_artifacts_without_reelaboration_or_replay
 #[test]
 fn edits_invalidate_the_dependency_cone_and_preserve_cold_artifact_identity() {
     let mut session = session();
-    build(&mut session, &GRAPH);
     let mut files = GRAPH;
+    // Both edited branches compile executable polymorphic definitions.
+    // Introduce their shared compiler prerequisites before warming the cache.
+    files[3].1 = "prelude\ndef base (P : Prop) (h : P) : P := h\nunsafe axiom lcAny : Type\nunsafe axiom lcErased : Type";
+    let mut prior = build(&mut session, &files);
     for (index, source, expected) in [
         (
             0,
@@ -174,7 +177,7 @@ fn edits_invalidate_the_dependency_cone_and_preserve_cold_artifact_identity() {
         ),
         (
             3,
-            "prelude\ndef base (P : Prop) (h : P) : P := h\ndef extraBase (A : Type) (a : A) : A := a",
+            "prelude\ndef base (P : Prop) (h : P) : P := h\nunsafe axiom lcAny : Type\nunsafe axiom lcErased : Type\ndef extraBase (A : Type) (a : A) : A := a",
             (0, 4),
         ),
     ] {
@@ -198,6 +201,22 @@ fn edits_invalidate_the_dependency_cone_and_preserve_cold_artifact_identity() {
             .into_complete()
             .unwrap();
         assert_eq!(products(&incremental), products(&cold));
+        let identities = |build: &SourceModuleBuild| {
+            build
+                .artifacts
+                .iter()
+                .map(|artifact| (artifact.name.clone(), artifact.compiler_input_identity()))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let previous = identities(&prior);
+        let independent = identities(&cold);
+        let mut shared = 0;
+        for (name, input) in identities(&incremental) {
+            assert!(input != independent[&name]);
+            shared += usize::from(input == previous[&name]);
+        }
+        assert_eq!(shared, expected.0);
+        prior = incremental;
     }
 }
 
@@ -206,8 +225,7 @@ fn failed_source_and_late_writer_failure_do_not_replace_the_successful_cache() {
     let mut session = session();
     let good = build(&mut session, &GRAPH);
     let mut changed = GRAPH;
-    changed[3].1 =
-        "prelude\ndef base (P : Prop) (h : P) : P := h\ndef added (A : Type) (a : A) : A := a";
+    changed[3].1 = "prelude\ndef base (P : Prop) (h : P) : P := h\nunsafe axiom lcAny : Type\nunsafe axiom lcErased : Type\ndef added (A : Type) (a : A) : A := a";
     changed[0].1 = "prelude\nimport Left\nimport Right\ntheorem bad (P : Prop) : P := by rfl";
     assert!(compile(&mut session, &changed, OleanWriteBudget::default(), None).is_err());
     assert_eq!(build(&mut session, &GRAPH).reused_modules, 4);
@@ -455,7 +473,7 @@ fn module_companions_consume_aggregate_writer_budgets_on_cold_and_warm_builds() 
         ),
         (
             "Lib",
-            "module\nprelude\ndef libraryIdentity.{u} {A : Sort u} (x : A) : A := x",
+            "module\nprelude\npublic unsafe axiom lcAny : Type\npublic unsafe axiom lcErased : Type\ndef libraryIdentity.{u} {A : Sort u} (x : A) : A := x",
         ),
     ];
     let mut retained = session();
@@ -471,6 +489,18 @@ fn module_companions_consume_aggregate_writer_budgets_on_cold_and_warm_builds() 
             + companions.server_report.runtime_objects
             + companions.private_report.runtime_objects;
     }
+    // Caller-owned regions and reports may have been edited or replaced by
+    // compilation. None of those edits may affect the next logical build.
+    let mut edited = build(&mut retained, &files);
+    for artifact in &mut edited.artifacts {
+        artifact.bytes.fill(0);
+        artifact.report.file_bytes = 0;
+        let companions = artifact.companions.as_mut().unwrap();
+        companions.private.fill(1);
+        companions.server.fill(2);
+        companions.private_report.runtime_objects = 0;
+        companions.server_report.file_bytes = 0;
+    }
     for budget in [
         OleanWriteBudget {
             max_bytes: bytes - 1,
@@ -482,12 +512,12 @@ fn module_companions_consume_aggregate_writer_budgets_on_cold_and_warm_builds() 
         },
     ] {
         let mut cold = session();
-        for current in [&mut cold, &mut retained] {
-            assert!(matches!(
-                compile(current, &files, budget, None),
-                Err(SourceModuleBuildError::Encode { .. })
-            ));
-        }
+        let error = |current: &mut SourceModuleSession| {
+            let error = compile(current, &files, budget, None).unwrap_err();
+            assert!(matches!(error, SourceModuleBuildError::Encode { .. }));
+            format!("{error:?}")
+        };
+        assert_eq!(error(&mut cold), error(&mut retained));
         assert_eq!(cold.retained_modules(), 0);
         assert_eq!(retained.retained_modules(), 2);
     }
@@ -506,9 +536,12 @@ fn module_companions_consume_aggregate_writer_budgets_on_cold_and_warm_builds() 
     assert_eq!(exact.reused_modules, 2);
     for (expected, actual) in good.artifacts.iter().zip(&exact.artifacts) {
         assert_eq!(actual.bytes, expected.bytes);
+        assert_eq!(actual.report, expected.report);
         let expected = expected.companions.as_ref().unwrap();
         let actual = actual.companions.as_ref().unwrap();
         assert_eq!(actual.server, expected.server);
         assert_eq!(actual.private, expected.private);
+        assert_eq!(actual.server_report, expected.server_report);
+        assert_eq!(actual.private_report, expected.private_report);
     }
 }

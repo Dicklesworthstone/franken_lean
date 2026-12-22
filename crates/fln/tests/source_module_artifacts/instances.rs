@@ -374,7 +374,7 @@ fn instance_artifacts_are_byte_stable_and_writer_exhaustion_preserves_reusable_m
 #[test]
 fn generic_instance_prerequisites_keep_absolute_telescope_positions() {
     let source = format!(
-        "{CLASS}\naxiom lcAny : Type\naxiom lcErased : Type\n\
+        "{CLASS}\naxiom lcAny : Type\naxiom lcErased : Type\naxiom lcVoid : Type\n\
          instance mapperId (A : Type) : Mapper A := Mapper.mk (fun x => x)\nclass Adapter (A : Type) where\n  apply : A -> A\ninstance adapter (A : Type) [d : Mapper A] : Adapter A := Adapter.mk (fun x => Mapper.apply x)"
     );
     let built = compiled(&[("Main", &source)]);
@@ -636,7 +636,7 @@ instance combined {{A B : Type}} [ready : Ready B]
 #[test]
 fn generic_and_specific_paths_preserve_selection_across_the_compiled_boundary() {
     let source = format!(
-        "{PICK}\naxiom lcAny : Type\naxiom lcErased : Type\n\
+        "{PICK}\naxiom lcAny : Type\naxiom lcErased : Type\naxiom lcVoid : Type\n\
          class Mark (A : Type) where\n  apply : A -> Token\ninstance specific : Mark Token := Mark.mk (fun x => Token.right)\ninstance generic (A : Type) : Mark A := Mark.mk (fun x => Token.left)"
     );
     let built = compiled(&[("Main", &source)]);

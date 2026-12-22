@@ -180,7 +180,7 @@ fn activate(
     activation
 }
 
-pub(super) fn admitted(library: &Path) -> Engine {
+pub(super) fn admitted(library: &Path, proof_roots: &[&str]) -> Engine {
     let limits = SourceOleanImportLimits::new(OleanCheckLimits::new(BYTES, admission().kernel));
     let mut modules = Vec::new();
     let mut journals = Vec::new();
@@ -245,6 +245,7 @@ pub(super) fn admitted(library: &Path) -> Engine {
     ]
     .map(name)
     .into_iter()
+    .chain(proof_roots.iter().copied().map(name))
     .collect();
     let mut selected = BTreeSet::new();
     while let Some(label) = pending.pop_first() {

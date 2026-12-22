@@ -29,7 +29,8 @@ fn limits() -> SourceModuleCheckLimits {
     )))
 }
 
-const BASE: &str = "module\nprelude\n@[expose] public section\ninductive Token where\n| left\n| right\n| extra\nclass Pick (A : Type) where\n  value : A\ndef chosen {A : Type} [p : Pick A] : A := p.value\n";
+// Pick and chosen compile polymorphic carriers in an otherwise empty Prelude.
+const BASE: &str = "module\nprelude\n@[expose] public section\nunsafe axiom lcAny : Type\nunsafe axiom lcErased : Type\ninductive Token where\n| left\n| right\n| extra\nclass Pick (A : Type) where\n  value : A\ndef chosen {A : Type} [p : Pick A] : A := p.value\n";
 const SECRET: &str =
     "module\nprelude\npublic import Base\npublic def transitive : Token := Token.extra\n";
 const PRODUCER: &str = "module\nprelude\npublic import Base\nimport Secret\nprivate def privateValue : Token := Token.left\npublic def hidden : Token := privateValue\npublic def indirect : Token := transitive\n@[expose] public def exposed : Token := Token.right\npublic instance visible : Pick Token := Pick.mk Token.left\nprivate instance privateChoice : Pick Token := Pick.mk Token.right\n";
@@ -639,6 +640,8 @@ fn evaluate_token(engine: &Engine, constant: &str) {
 #[test]
 fn evaluation_checks_real_imported_axiom_closures_even_under_library_names() {
     const LIBRARY: &str = r#"prelude
+unsafe axiom lcVoid : Type
+unsafe axiom lcErased : Type
 inductive Bool where
 | false
 | true
@@ -699,6 +702,8 @@ fn evaluation_reads_checked_private_proofs_without_exposing_them_to_source() {
     const BASE: &str = r#"module
 prelude
 @[expose] public section
+unsafe axiom lcVoid : Type
+unsafe axiom lcErased : Type
 inductive Bool where
 | false
 | true
@@ -767,6 +772,8 @@ def eraseEvidence (_ : Claim) : Token := Token.left
 #[test]
 fn forced_evaluation_ignores_only_sorry_and_keeps_ordinary_queries_guarded() {
     let source = r#"prelude
+unsafe axiom lcVoid : Type
+unsafe axiom lcErased : Type
 inductive Bool where
 | false
 | true

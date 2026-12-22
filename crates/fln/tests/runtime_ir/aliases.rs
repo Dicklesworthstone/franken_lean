@@ -351,15 +351,7 @@ fn the_pin_executes_alias_exports_with_heap_callbacks_and_reduced_entries() {
     );
     let base = alias_base();
     for (index, case) in alias_cases().into_iter().enumerate() {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "fln-alias-ir-{}-{nonce}-{index}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = fln_core::scratch::ScratchRoot::suite(&format!("alias-ir-{index}")).unwrap();
         std::fs::write(dir.join("heap-input.txt"), "boxed heap payload").unwrap();
         std::fs::write(dir.join("heap-nat.txt"), "184467440737095516160").unwrap();
         let source = format!("def compiled : {} := {}", case.ty, case.body);
@@ -635,12 +627,7 @@ fn check_alias_module(lib: PathBuf) {
         String::from_utf8(identity.stdout).unwrap().trim(),
         fln::OLEAN_PIN_COMMIT
     );
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("fln-alias-module-{}-{nonce}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = fln_core::scratch::ScratchRoot::suite("alias-module").unwrap();
     std::fs::write(dir.join("AliasExport.olean"), &artifact.bytes).unwrap();
     std::fs::write(dir.join("AliasExport.olean.server"), &companions.server).unwrap();
     std::fs::write(dir.join("AliasExport.olean.private"), &companions.private).unwrap();

@@ -3,7 +3,7 @@
 //! declarations. A sibling's imports are never an ambient source environment.
 use super::*;
 use fln_env::environment::EnvironmentEntry;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 #[derive(Debug)]
 struct PublicModule {
@@ -20,7 +20,8 @@ struct ExternalModule {
     is_module: bool,
     companion_parts_loaded: bool,
     entries: Vec<EnvironmentEntry>,
-    unavailable: bool,
+    // Positions of subsumed proofs absent from the exact entry stream.
+    omitted_entries: Vec<usize>,
     before: Environment,
     after: Environment,
     public: Option<PublicModule>,
@@ -36,22 +37,148 @@ struct ForeignPrivate<'s> {
     imported_entries: Option<BTreeMap<&'s Name, &'s ConstantInfo>>,
 }
 
+/// Lightweight module-graph descriptor serialized into Section 8 (`FLNMETA1`)
+/// of a sealed `fln.baseimg/1` base image (bead `fln-rc1218-bridge-program-gtxv.13`).
+#[derive(Debug, Clone)]
+pub(super) struct BaseImageModuleMeta {
+    pub(super) name: Name,
+    pub(super) is_module: bool,
+    pub(super) companion_parts_loaded: bool,
+    pub(super) import_specs: Vec<OleanModuleImport>,
+}
+
 /// Private provenance, independent of the public, caller-editable import report.
 #[derive(Debug)]
 pub(super) struct ImportContexts {
+    // Keep receipts distinct even when every module name and digest agrees.
+    identity: Arc<()>,
+    // Only the owner requesting a second pass opts into retaining a world.
+    pub(super) session_seed: Option<OnceLock<Arc<DeclarationProjection>>>,
     origin: Engine,
     declarations: Engine,
     pub(super) complete: Engine,
     modules: BTreeMap<Name, ExternalModule>,
     declaration_order: Vec<Name>,
     complete_order: Vec<Name>,
+    image_replay: Option<ImageReplay>,
     check_limits: Option<OleanCheckLimits>,
 }
 
-#[derive(Debug, Clone)]
+/// Per-module replay can interleave extension entries differently from
+/// whole-world activation (for example, activating one named simp set at a time).
+#[derive(Debug)]
+pub(super) struct ImageReplay {
+    pub(super) costs: Vec<ImageReplayCost>,
+    pub(super) extensions: Vec<fln_env::extensions::ExtensionState>,
+    pub(super) owners: super::base_image_cache::LazyBaseImageOwners,
+}
+
+/// One module's observations during the validated private journal replay.
+/// The enclosing traversal owns the separate before-import checkpoint.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ImageReplayCost {
+    pub(super) work: usize,
+    pub(super) bytes: usize,
+    pub(super) extension_polls: usize,
+    pub(super) declaration_polls: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Step {
     Source(usize, bool),
     External(Name, bool),
+}
+
+/// Name lookup follows the checked closure, including later upgrades of an
+/// earlier import. Legacy roots load implementations without gaining access
+/// to their private names.
+pub(super) fn import_all_modules(
+    module_system: bool,
+    steps: &[Step],
+    modules: &[SourceModuleInput<'_>],
+) -> Vec<Name> {
+    if !module_system {
+        return Vec::new();
+    }
+    steps
+        .iter()
+        .filter_map(|step| match step {
+            Step::Source(dependency, true) => Some(modules[*dependency].name.clone()),
+            Step::External(name, true) => Some(name.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The public pass still has to match the entire local plan.
+pub(super) struct LocalDeclarations<'a> {
+    steps: &'a [Step],
+    pub(super) projection: Arc<DeclarationProjection>,
+}
+
+/// Only external declarations, before any source declarations, journals
+/// or private metadata are replayed. A session retains at most one.
+#[derive(Debug)]
+pub(super) struct DeclarationProjection {
+    receipt: Arc<()>,
+    external: Vec<(Name, bool)>,
+    options: KVMap,
+    admission: EngineAdmissionLimits,
+    // Excludes the initial charge for the current mixed plan's length.
+    work: usize,
+    bytes: usize,
+    polls: Option<Vec<std::ops::RangeInclusive<usize>>>,
+    engine: Engine,
+}
+
+fn external_steps(steps: &[Step]) -> impl Iterator<Item = (&Name, bool)> {
+    steps.iter().filter_map(|step| match step {
+        Step::External(name, private) => Some((name, *private)),
+        Step::Source(..) => None,
+    })
+}
+
+impl DeclarationProjection {
+    fn replay(
+        &self,
+        contexts: &ImportContexts,
+        steps: &[Step],
+        options: &KVMap,
+        meter: &mut Meter,
+        cancellation: Option<&dyn CancellationProbe>,
+    ) -> Result<Option<Outcome<Engine>>, SourceModuleCheckError> {
+        let Some(work) = self.work.checked_add(steps.len()) else {
+            return Ok(None);
+        };
+        // Fall back before charging anything if a partial charge might fail.
+        // The original projection then determines which stop wins.
+        if !Arc::ptr_eq(&self.receipt, &contexts.identity)
+            || &self.options != options
+            || self.admission != meter.limits.source.admission
+            || work > meter.limits.max_work.saturating_sub(meter.work)
+            || self.bytes > meter.limits.max_extension_bytes.saturating_sub(meter.bytes)
+            || (cancellation.is_some() && (self.polls.is_none() || self.bytes != 0))
+            || !external_steps(steps).eq(self.external.iter().map(|(name, all)| (name, *all)))
+        {
+            return Ok(None);
+        }
+        meter.work(steps.len())?;
+        let mut charged = 0;
+        if let (Some(probe), Some(ranges)) = (cancellation, &self.polls) {
+            for offset in ranges.iter().cloned().flatten() {
+                meter.work(offset - charged)?;
+                charged = offset;
+                if probe.is_cancelled() {
+                    return Ok(Some(Outcome::Inconclusive(Inconclusive::cancelled(
+                        "source-modules/project-import",
+                    ))));
+                }
+            }
+        }
+        meter.work(self.work - charged)?;
+        meter.bytes(self.bytes)?;
+        Ok(Some(Outcome::Complete(self.engine.clone())))
+    }
 }
 
 /// The data part of the pin's import lattice. A later edge can upgrade a
@@ -270,40 +397,208 @@ fn order_in(
     Ok(selected)
 }
 
-/// Inputs already validated by the source graph. The implementation closure
-/// is separate from logical visibility and never contributes lookup constants.
+/// One run over a validated graph. Indices identify immutable source exports
+/// within this plan only. No prefix survives a session boundary or a new plan.
 pub(super) struct ImportReplay<'a> {
     pub(super) base: &'a Engine,
     pub(super) contexts: Option<&'a ImportContexts>,
-    pub(super) index: usize,
     pub(super) plan: &'a graph::Plan,
     pub(super) modules: &'a [SourceModuleInput<'a>],
     pub(super) options: &'a KVMap,
     pub(super) cancellation: Option<&'a dyn CancellationProbe>,
-    pub(super) exported_roots: bool,
+    exports: BTreeMap<usize, Arc<replay::Export>>,
+    // Logical and implementation traversals alternate. Keep at most one
+    // prefix for each visibility of the first dependency.
+    prefixes: [Option<Box<SourcePrefix>>; 2],
+}
+
+struct SourcePrefix {
+    base: Environment,
+    external: Vec<(Name, bool)>,
+    sources: Vec<(usize, bool)>,
+    admission: EngineAdmissionLimits,
+    declarations: usize,
+    engine: Engine,
+    from_record: bool,
+}
+
+impl<'a> ImportReplay<'a> {
+    pub(super) fn new(
+        base: &'a Engine,
+        contexts: Option<&'a ImportContexts>,
+        plan: &'a graph::Plan,
+        modules: &'a [SourceModuleInput<'a>],
+        options: &'a KVMap,
+        cancellation: Option<&'a dyn CancellationProbe>,
+    ) -> Self {
+        Self {
+            base,
+            contexts,
+            plan,
+            modules,
+            options,
+            cancellation,
+            exports: BTreeMap::new(),
+            prefixes: [None, None],
+        }
+    }
+
+    pub(super) fn insert(&mut self, index: usize, export: Arc<replay::Export>) {
+        if self.exports.insert(index, export).is_some() {
+            self.prefixes = [None, None];
+        }
+    }
+
+    /// Only a completed record can seed the two visibility slots. Never
+    /// evict an existing prefix for an unrelated import-free sibling.
+    pub(super) fn insert_record(&mut self, index: usize, hit: &mut persisted::RecordHit) {
+        self.insert(index, Arc::clone(&hit.export));
+        for (view, slot) in self.prefixes.iter_mut().enumerate() {
+            if slot.is_some() {
+                continue;
+            }
+            let Some(seed) = hit.prefixes[view].take() else {
+                continue;
+            };
+            let private = view != 0;
+            *slot = Some(Box::new(SourcePrefix {
+                base: seed.base,
+                external: Vec::new(),
+                sources: vec![(index, private)],
+                admission: seed.admission,
+                declarations: hit.export.for_import(private).declarations.len(),
+                engine: seed.engine,
+                from_record: true,
+            }));
+        }
+    }
+
+    pub(super) fn export(&self, index: usize) -> &replay::Export {
+        &self.exports[&index]
+    }
+
+    /// Replay in graph postorder, after external projection and before any
+    /// metadata. Every reader recomputes its visibility and journal order.
+    /// Only the exact checked declaration prefix can be shared. The runtime
+    /// view requests implementations even for ordinary public imports.
+    pub(super) fn declarations(
+        &mut self,
+        mut engine: Engine,
+        steps: &[Step],
+        runtime: bool,
+        meter: &mut Meter,
+    ) -> Result<Outcome<(Engine, usize)>, SourceModuleCheckError> {
+        let views: BTreeMap<_, _> = steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::Source(index, private) => Some((*index, runtime || *private)),
+                Step::External(..) => None,
+            })
+            .collect();
+        let sources: Vec<_> = self
+            .plan
+            .order
+            .iter()
+            .filter_map(|index| views.get(index).map(|private| (*index, *private)))
+            .collect();
+        let Some(&(_, private)) = sources.first() else {
+            return Ok(Outcome::Complete((engine, 0)));
+        };
+        let slot = &mut self.prefixes[usize::from(private)];
+        let base = engine.environment.clone();
+        let admission = meter.limits.source.admission;
+        let mut start = 0;
+        let mut prior = 0;
+        if let Some(saved) = slot.as_ref()
+            && saved.admission == admission
+            && saved.base.has_same_snapshot(&base)
+            && (!saved.from_record
+                || (engine.checker_environment.is_none() && saved.engine.options == *self.options))
+            && sources.starts_with(&saved.sources)
+            && external_steps(steps).eq(saved.external.iter().map(|(name, all)| (name, *all)))
+        {
+            for _ in 0..saved.declarations {
+                if let Some(reason) = replay::declaration_checkpoint(meter, self.cancellation)? {
+                    return Ok(Outcome::Inconclusive(reason));
+                }
+            }
+            if saved.from_record {
+                // Non-opaque declaration admission changes only these fields.
+                // Keep the consumer's own import and runtime provenance.
+                engine.environment = saved.engine.environment.clone();
+                engine.checker_environment = saved.engine.checker_environment.clone();
+                engine.options = saved.engine.options.clone();
+            } else {
+                engine = saved.engine.clone();
+            }
+            start = saved.sources.len();
+            prior = saved.declarations;
+            if start == sources.len() {
+                return Ok(Outcome::Complete((engine, 0)));
+            }
+        }
+        let mut replayed = 0;
+        for &(index, private) in &sources[start..] {
+            let export = self.exports[&index].for_import(private);
+            engine = match export.replay_declarations(
+                engine,
+                self.modules[index].name,
+                self.options,
+                meter,
+                self.cancellation,
+            )? {
+                Outcome::Complete(engine) => engine,
+                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+            };
+            replayed += export.declarations.len();
+        }
+        // A mixed local view is followed by a runtime walk with all source
+        // implementations. Its public suffix would evict the private prefix
+        // just reused here, yet could never match that walk. Keep the prefix
+        // in its original slot. The runtime walk still checks the full key
+        // and charges each declaration before reusing anything.
+        let keep_private_prefix = !runtime
+            && start > 0
+            && sources[..start].iter().all(|&(_, private)| private)
+            && sources[start..].iter().any(|&(_, private)| !private);
+        if prior + replayed > 0 && !keep_private_prefix {
+            *slot = Some(Box::new(SourcePrefix {
+                base,
+                external: external_steps(steps)
+                    .map(|(name, private)| (name.clone(), private))
+                    .collect(),
+                sources,
+                admission,
+                declarations: prior + replayed,
+                engine: engine.clone(),
+                from_record: false,
+            }));
+        }
+        Ok(Outcome::Complete((engine, replayed)))
+    }
 }
 
 /// Retain the checked implementation and metadata-validation contexts after
 /// exact logical import replay. Both use the same selected source root, never
 /// the unrelated union of roots present in an artifact receipt.
-pub(super) fn finish_imports<'e>(
+pub(super) fn finish_imports(
     mut logical: Engine,
-    request: ImportReplay<'_>,
-    export: impl Fn(usize) -> &'e replay::Export,
+    request: &mut ImportReplay<'_>,
+    index: usize,
+    exported_roots: bool,
     meter: &mut Meter,
 ) -> Result<Outcome<Engine>, SourceModuleCheckError> {
-    if !request.plan.headers[request.index].module_system {
+    if !request.plan.headers[index].module_system {
         return Ok(Outcome::Complete(logical));
     }
     let steps = order_in(
         request.contexts,
-        request.index,
+        index,
         request.plan,
         request.modules,
         meter,
-        Projection::Runtime {
-            exported_roots: request.exported_roots,
-        },
+        Projection::Runtime { exported_roots },
     )?;
     if steps.is_empty() {
         return Ok(Outcome::Complete(logical));
@@ -322,39 +617,22 @@ pub(super) fn finish_imports<'e>(
         None => (request.base.clone(), false),
     };
     if !complete_external_replayed {
-        let sources: BTreeSet<_> = steps
-            .iter()
-            .filter_map(|step| match step {
-                Step::Source(dependency, _) => Some(*dependency),
-                Step::External(_, _) => None,
-            })
-            .collect();
-        for &dependency in &request.plan.order {
-            if !sources.contains(&dependency) {
-                continue;
-            }
-            private = match export(dependency).for_import(true).replay_declarations(
-                private,
-                request.modules[dependency].name,
-                request.options,
-                meter,
-                request.cancellation,
-            )? {
-                Outcome::Complete(engine) => engine,
-                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-            };
-        }
+        private = match request.declarations(private, &steps, true, meter)? {
+            Outcome::Complete((engine, _)) => engine,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        };
         for step in &steps {
             let replayed = match step {
-                Step::Source(dependency, _) => {
-                    export(*dependency).for_import(true).replay_metadata(
+                Step::Source(dependency, _) => request
+                    .export(*dependency)
+                    .for_import(true)
+                    .replay_metadata(
                         private,
                         request.modules[*dependency].name,
                         meter,
                         request.cancellation,
-                    )?
-                }
+                    )?,
                 Step::External(name, _) => request
                     .contexts
                     .expect("external runtime imports have checked provenance")
@@ -683,7 +961,7 @@ impl ImportContexts {
     /// Declaration ownership from retained checked entries, never from the
     /// caller-editable diagnostic report or a namespace-prefix heuristic.
     pub(super) fn declaration_owners(&self) -> impl Iterator<Item = (&Name, &Name)> {
-        self.declaration_order.iter().flat_map(|module| {
+        let retained = self.declaration_order.iter().flat_map(|module| {
             self.modules
                 .get(module)
                 .into_iter()
@@ -693,7 +971,21 @@ impl ImportContexts {
                         .iter()
                         .map(move |entry| (entry.declaration().name(), module))
                 })
-        })
+        });
+        // Sealed modules have no retained entries. Preserve the council's
+        // first-owner order, which can differ from journal replay order.
+        retained.chain(
+            self.image_replay
+                .iter()
+                .flat_map(|image| image.owners.declaration_owners()),
+        )
+    }
+
+    pub(super) fn omitted_entries(&self, name: &Name) -> Result<&[usize], String> {
+        self.modules
+            .get(name)
+            .map(|module| module.omitted_entries.as_slice())
+            .ok_or_else(|| "missing checked owner module".to_owned())
     }
 
     pub(super) fn has_inherited_imports(&self) -> bool {
@@ -705,7 +997,7 @@ impl ImportContexts {
     /// graph captured at admission, before consulting any report fields.
     pub(super) fn retains_checked_module(&self, checked: &CheckedOleanModule) -> bool {
         self.modules.get(&checked.name).is_some_and(|module| {
-            !module.unavailable
+            module.omitted_entries.is_empty()
                 && module.is_module == checked.decoded.module.is_module
                 && module.companion_parts_loaded == checked.decoded.companion_parts_loaded
                 && module.import_specs == checked.decoded.module.imports
@@ -730,13 +1022,13 @@ impl ImportContexts {
             .iter()
             .map(|module| {
                 let mut entries = Vec::new();
-                let mut unavailable = false;
-                for constant in &module.decoded.constants {
+                let mut omitted_entries = Vec::new();
+                for (index, constant) in module.decoded.constants.iter().enumerate() {
                     match checked.engine.environment.entry(constant.name()) {
                         Some(entry) if entry.declaration() == constant => entries.push(entry),
                         // A subsuming repeat can have a different proof. Never take
                         // an unrelated module's proof just because its name agrees.
-                        _ => unavailable = true,
+                        _ => omitted_entries.push(index),
                     }
                 }
                 let (before, after) = journals
@@ -756,7 +1048,7 @@ impl ImportContexts {
                         is_module: module.decoded.module.is_module,
                         companion_parts_loaded: module.decoded.companion_parts_loaded,
                         entries,
-                        unavailable,
+                        omitted_entries,
                         before,
                         after,
                         public: None,
@@ -765,6 +1057,8 @@ impl ImportContexts {
             })
             .collect();
         Self {
+            identity: Arc::new(()),
+            session_seed: None,
             origin: origin.clone(),
             declarations: checked.engine.clone(),
             complete: complete.clone(),
@@ -778,6 +1072,200 @@ impl ImportContexts {
                 .iter()
                 .map(|&index| checked.modules[index].name.clone())
                 .collect(),
+            image_replay: None,
+            check_limits: None,
+        }
+    }
+
+    /// Export the compact complete-closure module metadata for embedding into
+    /// Section 8 (`FLNMETA1`) of a sealed `fln.baseimg/1` base image.
+    pub(super) fn export_base_image_modules(&self) -> (Vec<Name>, Vec<BaseImageModuleMeta>) {
+        let metas = self
+            .complete_order
+            .iter()
+            .filter_map(|name| {
+                let m = self.modules.get(name)?;
+                Some(BaseImageModuleMeta {
+                    name: name.clone(),
+                    is_module: m.is_module,
+                    companion_parts_loaded: m.companion_parts_loaded,
+                    import_specs: m.import_specs.clone(),
+                })
+            })
+            .collect();
+        (self.complete_order.clone(), metas)
+    }
+
+    /// A complete image omits the intermediate snapshots used for a mixed
+    /// source graph. Run the ordinary replay once before discarding them.
+    /// Only a byte-identical prefix can replace those journals on a hit.
+    pub(super) fn measure_image_replay(
+        &self,
+        admission: EngineAdmissionLimits,
+    ) -> Result<ImageReplay, String> {
+        struct Count(std::cell::Cell<usize>);
+        impl CancellationProbe for Count {
+            fn is_cancelled(&self) -> bool {
+                self.0.set(self.0.get() + 1);
+                false
+            }
+        }
+        let mut engine = self.declarations.clone();
+        if engine.environment.extensions().next().is_some()
+            || !engine.executable_opaques.is_empty()
+            || !engine.runtime_initializers.is_empty()
+        {
+            return Err("image declaration layer already contains metadata".into());
+        }
+        let mut costs = Vec::with_capacity(self.complete_order.len());
+        let limits = SourceModuleCheckLimits::new(SourceCheckLimits::new(admission));
+        for name in &self.complete_order {
+            let module = self
+                .modules
+                .get(name)
+                .ok_or("missing checked image module")?;
+            let mut meter = Meter::for_imports(limits);
+            let count = Count(std::cell::Cell::new(0));
+            engine = self
+                .replay_metadata(name, true, engine, &mut meter, Some(&count))
+                .map_err(|error| error.to_string())?
+                .into_complete()
+                .map_err(|_| "incomplete image metadata replay")?;
+            let declaration_polls = module.entries.len();
+            let extension_polls = count
+                .0
+                .get()
+                .checked_sub(declaration_polls)
+                .ok_or("incomplete image declaration replay")?;
+            costs.push(ImageReplayCost {
+                work: meter.work,
+                bytes: meter.bytes,
+                extension_polls,
+                declaration_polls,
+            });
+        }
+        if engine.executable_opaques != self.complete.executable_opaques
+            || engine.runtime_initializers != self.complete.runtime_initializers
+        {
+            return Err("replay differs from the complete import metadata".into());
+        }
+        Ok(ImageReplay {
+            costs,
+            owners: Default::default(),
+            extensions: engine
+                .environment
+                .extensions()
+                .map(|(_, state)| state.clone())
+                .collect(),
+        })
+    }
+
+    /// Source declarations are already checked against the declaration-only
+    /// layer. Install the proven metadata over them, leaving the source suffix
+    /// for the ordinary loop. This meter observes imports, not local budgets.
+    pub(super) fn replay_image_prefix(
+        &self,
+        steps: &[Step],
+        engine: &mut Engine,
+        meter: &mut Meter,
+        cancellation: Option<&dyn CancellationProbe>,
+    ) -> Result<Outcome<usize>, SourceModuleCheckError> {
+        let Some(replay) = &self.image_replay else {
+            return Ok(Outcome::Complete(0));
+        };
+        let count = self.complete_order.len();
+        if count == 0 {
+            return Ok(Outcome::Complete(0));
+        }
+        let invalid = || {
+            unavailable(
+                &self.complete_order[0],
+                "a sealed image requires the complete private import prefix",
+            )
+        };
+        if steps.len() < count
+            || !steps
+                .iter()
+                .zip(&self.complete_order)
+                .all(|(step, name)| matches!(step, Step::External(actual, true) if actual == name))
+            || steps[count..]
+                .iter()
+                .any(|s| !matches!(s, Step::Source(..)))
+        {
+            return Err(invalid());
+        }
+        for cost in &replay.costs {
+            if let Some(probe) = cancellation {
+                for (polls, phase) in [
+                    (1, "source-modules/before-import"),
+                    (cost.extension_polls, "source-modules/replay-extension"),
+                    (
+                        cost.declaration_polls,
+                        "source-modules/replay-executable-metadata",
+                    ),
+                ] {
+                    if (0..polls).any(|_| probe.is_cancelled()) {
+                        return Ok(Outcome::Inconclusive(Inconclusive::cancelled(phase)));
+                    }
+                }
+            }
+            meter.work(cost.work)?;
+            meter.bytes(cost.bytes)?;
+        }
+        engine.environment = engine
+            .environment
+            .with_extensions_bulk(replay.extensions.iter().cloned())
+            .map_err(|_| invalid())?;
+        Arc::make_mut(&mut engine.executable_opaques)
+            .extend(self.complete.executable_opaques.iter().cloned());
+        Arc::make_mut(&mut engine.runtime_initializers)
+            .extend(self.complete.runtime_initializers.iter().cloned());
+        Ok(Outcome::Complete(count))
+    }
+
+    /// Reconstruct an `ImportContexts` directly from a cryptographically sealed
+    /// `fln.baseimg/1` snapshot. `project_complete` serves ordinary single-file
+    /// imports in O(1) directly from `complete`.
+    pub(super) fn from_base_image_complete(
+        origin: &Engine,
+        declarations: &Engine,
+        complete: &Engine,
+        complete_order: Vec<Name>,
+        module_metas: Vec<BaseImageModuleMeta>,
+        image_replay: ImageReplay,
+    ) -> Self {
+        let mut modules = BTreeMap::new();
+        for meta in module_metas {
+            let imports = meta
+                .import_specs
+                .iter()
+                .map(|spec| spec.module.clone())
+                .collect();
+            modules.insert(
+                meta.name,
+                ExternalModule {
+                    imports,
+                    import_specs: meta.import_specs,
+                    is_module: meta.is_module,
+                    companion_parts_loaded: meta.companion_parts_loaded,
+                    entries: Vec::new(),
+                    omitted_entries: Vec::new(),
+                    before: Environment::new(),
+                    after: Environment::new(),
+                    public: None,
+                },
+            );
+        }
+        Self {
+            identity: Arc::new(()),
+            session_seed: None,
+            origin: origin.clone(),
+            declarations: declarations.clone(),
+            complete: complete.clone(),
+            modules,
+            declaration_order: complete_order.clone(),
+            complete_order,
+            image_replay: Some(image_replay),
             check_limits: None,
         }
     }
@@ -794,6 +1282,7 @@ impl ImportContexts {
         if exported.is_empty() && public.is_none() {
             return Ok(());
         }
+        self.identity = Arc::new(());
         let (mut public, same_syntax) =
             public.ok_or(imported::SourceOleanImportError::Internal(
                 "exported artifacts have no matching metadata capture",
@@ -922,7 +1411,7 @@ impl ImportContexts {
             );
             assert!(left.entries == right.entries, "{what}: {module}: entries");
             assert_eq!(
-                left.unavailable, right.unavailable,
+                left.omitted_entries, right.omitted_entries,
                 "{what}: {module}: availability"
             );
             assert!(left.before == right.before, "{what}: {module}: before");
@@ -1795,6 +2284,109 @@ impl ImportContexts {
         Ok(Some(Outcome::Complete(self.complete.clone())))
     }
 
+    /// The declaration pass reads only external steps. Source dependencies
+    /// still replay independently, in their own plan's order and visibility.
+    pub(super) fn project_for_session<'a>(
+        &'a self,
+        steps: &'a [Step],
+        options: &'a KVMap,
+        meter: &mut Meter,
+        cancellation: Option<&dyn CancellationProbe>,
+        previous: &mut Option<Arc<DeclarationProjection>>,
+    ) -> Result<Outcome<(Engine, Option<LocalDeclarations<'a>>)>, SourceModuleCheckError> {
+        if let Some(projection) = previous.as_ref()
+            && let Some(hit) = projection.replay(self, steps, options, meter, cancellation)?
+        {
+            return Ok(hit.map_complete(|engine| {
+                let local = LocalDeclarations {
+                    steps,
+                    projection: Arc::clone(projection),
+                };
+                (engine, Some(local))
+            }));
+        }
+        let checked = self.project_local(steps, options, meter, cancellation)?;
+        if let Outcome::Complete((_, Some(local))) = &checked {
+            *previous = Some(Arc::clone(&local.projection));
+        }
+        Ok(checked)
+    }
+
+    /// Keep the pre-replay snapshot for the exported world of this module.
+    /// Lake supplies a cancellation probe. Record where it was sampled so
+    /// the exported pass can poll the caller again at the same work offsets.
+    /// Consecutive entry polls occupy a single range per imported module.
+    pub(super) fn project_local<'a>(
+        &'a self,
+        steps: &'a [Step],
+        options: &'a KVMap,
+        meter: &mut Meter,
+        cancellation: Option<&dyn CancellationProbe>,
+    ) -> Result<Outcome<(Engine, Option<LocalDeclarations<'a>>)>, SourceModuleCheckError> {
+        let (work, bytes) = (meter.work, meter.bytes);
+        let retain = steps
+            .iter()
+            .any(|step| matches!(step, Step::External(_, false)));
+        let mut polls =
+            (retain && cancellation.is_some()).then(Vec::<std::ops::RangeInclusive<usize>>::new);
+        let result = self.project_polling(steps, options, meter, |at| {
+            if let Some(ranges) = &mut polls {
+                let offset = at - work - steps.len();
+                if let Some(last) = ranges.last_mut()
+                    && last.end().checked_add(1) == Some(offset)
+                {
+                    *last = *last.start()..=offset;
+                } else if ranges.try_reserve(1).is_ok() {
+                    ranges.push(offset..=offset);
+                } else {
+                    // The optimization is optional. Fall back to a fresh
+                    // projection if we cannot retain every checkpoint.
+                    polls = None;
+                }
+            }
+            cancellation.is_some_and(CancellationProbe::is_cancelled)
+        })?;
+        Ok(result.map_complete(|engine| {
+            let local = retain.then(|| LocalDeclarations {
+                steps,
+                projection: Arc::new(DeclarationProjection {
+                    receipt: Arc::clone(&self.identity),
+                    external: external_steps(steps)
+                        .map(|(name, private)| (name.clone(), private))
+                        .collect(),
+                    options: options.clone(),
+                    admission: meter.limits.source.admission,
+                    work: meter.work - work - steps.len(),
+                    bytes: meter.bytes - bytes,
+                    polls,
+                    engine: engine.clone(),
+                }),
+            });
+            (engine, local)
+        }))
+    }
+
+    /// The independently derived exported steps must match in full, including
+    /// every visibility upgrade. Never reuse the local world's final engine.
+    pub(super) fn project_public(
+        &self,
+        steps: &[Step],
+        options: &KVMap,
+        meter: &mut Meter,
+        cancellation: Option<&dyn CancellationProbe>,
+        local: Option<LocalDeclarations<'_>>,
+    ) -> Result<Outcome<Engine>, SourceModuleCheckError> {
+        if let Some(local) = local
+            && local.steps == steps
+            && let Some(hit) = local
+                .projection
+                .replay(self, steps, options, meter, cancellation)?
+        {
+            return Ok(hit);
+        }
+        self.project(steps, options, meter, cancellation)
+    }
+
     pub(super) fn project(
         &self,
         steps: &[Step],
@@ -1802,14 +2394,20 @@ impl ImportContexts {
         meter: &mut Meter,
         cancellation: Option<&dyn CancellationProbe>,
     ) -> Result<Outcome<Engine>, SourceModuleCheckError> {
+        self.project_polling(steps, options, meter, |_| {
+            cancellation.is_some_and(CancellationProbe::is_cancelled)
+        })
+    }
+
+    fn project_polling(
+        &self,
+        steps: &[Step],
+        options: &KVMap,
+        meter: &mut Meter,
+        mut cancelled: impl FnMut(usize) -> bool,
+    ) -> Result<Outcome<Engine>, SourceModuleCheckError> {
         meter.work(steps.len())?;
-        let selected: BTreeMap<_, _> = steps
-            .iter()
-            .filter_map(|step| match step {
-                Step::External(name, private) => Some((name, *private)),
-                Step::Source(_, _) => None,
-            })
-            .collect();
+        let selected: BTreeMap<_, _> = external_steps(steps).collect();
         // Preserve the complete council projection, including subsumed proof
         // representatives, only for the exact full private declaration set.
         if selected.len() == self.modules.len()
@@ -1817,7 +2415,7 @@ impl ImportContexts {
                 .iter()
                 .all(|(name, private)| *private || !self.modules[*name].is_module)
         {
-            if cancellation.is_some_and(CancellationProbe::is_cancelled) {
+            if cancelled(meter.work) {
                 return Ok(Outcome::Inconclusive(Inconclusive::cancelled(
                     "source-modules/project-import",
                 )));
@@ -1836,7 +2434,7 @@ impl ImportContexts {
                 continue;
             };
             let module = &self.modules[name];
-            if cancellation.is_some_and(CancellationProbe::is_cancelled) {
+            if cancelled(meter.work) {
                 return Ok(Outcome::Inconclusive(Inconclusive::cancelled(
                     "source-modules/project-import",
                 )));
@@ -1899,7 +2497,7 @@ impl ImportContexts {
                         },
                     };
             } else {
-                if module.unavailable {
+                if !module.omitted_entries.is_empty() {
                     return Err(unavailable(
                         name,
                         "an exact checked declaration snapshot for this import is unavailable",
@@ -1907,7 +2505,7 @@ impl ImportContexts {
                 }
                 for entry in &module.entries {
                     meter.work(1)?;
-                    if cancellation.is_some_and(CancellationProbe::is_cancelled) {
+                    if cancelled(meter.work) {
                         return Ok(Outcome::Inconclusive(Inconclusive::cancelled(
                             "source-modules/project-import",
                         )));
@@ -1979,6 +2577,14 @@ impl ImportContexts {
 }
 
 impl imported::SourceOleanImport {
+    /// Retain the entry's checked external declarations for a subsequent
+    /// SourceModuleSession that consumes this receipt. The session still
+    /// checks its own plan, charges the full work and replays all metadata.
+    /// A shared receipt retains at most one successful execution's projection.
+    pub fn retain_projection_for_session(&mut self) {
+        self.contexts.session_seed = Some(OnceLock::new());
+    }
+
     /// Check each source module in its own declared import world. The retained
     /// import receipt, not caller-mutated public report fields, owns the bases.
     /// Modern modules require a receipt whose origin has no inherited imports
@@ -2437,6 +3043,471 @@ mod tests {
         ));
     }
 
+    fn checked_export(labels: &[&str], meter: &mut Meter) -> replay::Export {
+        let base = Engine::builder().build_empty();
+        let declarations: Vec<_> = labels
+            .iter()
+            .map(|label| {
+                Declaration::Axiom(fln_env::constants::AxiomVal {
+                    base: ConstantVal {
+                        name: name(label),
+                        level_params: Vec::new(),
+                        type_: Expr::sort(fln_core::level::Level::one()),
+                    },
+                    is_unsafe: false,
+                })
+            })
+            .collect();
+        let result = base
+            .admit_declarations(&declarations, &KVMap::new(), meter.limits.source.admission)
+            .unwrap()
+            .into_complete()
+            .unwrap();
+        replay::Export::capture(
+            &name("Fixture"),
+            base.environment(),
+            result.engine.environment(),
+            declarations,
+            meter,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn source_prefixes_obey_postorder_visibility_and_exact_external_inputs() {
+        let base = Engine::builder().build_empty();
+        let options = KVMap::new();
+        let limits = SourceModuleCheckLimits::new(SourceCheckLimits::new(
+            EngineAdmissionLimits::new(Budget::for_stack_bytes(2 * 1024 * 1024)),
+        ));
+        let mut meter = Meter::for_imports(limits);
+        let names = [name("Client"), name("Provider")];
+        let modules = [
+            SourceModuleInput {
+                name: &names[0],
+                source: b"prelude\nimport Provider",
+            },
+            SourceModuleInput {
+                name: &names[1],
+                source: b"prelude",
+            },
+        ];
+        let plan =
+            graph::Plan::new(&modules, &names[0], base.imported_modules(), &mut meter).unwrap();
+        assert_eq!(plan.order, [1, 0]);
+        let mut run = ImportReplay::new(&base, None, &plan, &modules, &options, None);
+        let provider = checked_export(&["p"], &mut meter)
+            .with_private(checked_export(&["p", "secret"], &mut meter));
+        let client = checked_export(&["c"], &mut meter)
+            .with_private(checked_export(&["c", "hidden"], &mut meter));
+        run.insert(1, Arc::new(provider));
+        run.insert(0, Arc::new(client));
+        let public = [Step::Source(1, false)];
+        let both = [Step::Source(0, false), Step::Source(1, false)];
+        let check = |run: &mut ImportReplay<'_>, steps: &[Step], runtime| {
+            run.declarations(
+                base.clone(),
+                steps,
+                runtime,
+                &mut Meter::for_imports(limits),
+            )
+            .unwrap()
+            .into_complete()
+            .unwrap()
+        };
+        let (first, work) = check(&mut run, &public, false);
+        assert_eq!(work, 1);
+        let (private, work) = check(&mut run, &public, true);
+        assert_eq!(work, 2);
+        assert!(private.environment.contains(&name("secret")));
+        // The logical walk extends the private provider with a public client.
+        // The runtime walk must replay only the client's two declarations.
+        let mixed = [Step::Source(0, false), Step::Source(1, true)];
+        let (logical, work) = check(&mut run, &mixed, false);
+        assert_eq!(work, 1);
+        assert!(logical.environment.contains(&name("secret")));
+        assert!(!logical.environment.contains(&name("hidden")));
+        let runtime = [Step::Source(1, true), Step::Source(0, true)];
+        let (implementation, work) = check(&mut run, &runtime, true);
+        assert_eq!(work, 2);
+        assert!(implementation.environment.contains(&name("hidden")));
+        assert_eq!(check(&mut run, &mixed, true).1, 0);
+        // Changing the external projection still forces a full replay.
+        let other = [
+            Step::External(name("A"), true),
+            Step::Source(0, true),
+            Step::Source(1, true),
+        ];
+        assert_eq!(check(&mut run, &other, true).1, 4);
+        let (hit, work) = check(&mut run, &public, false);
+        assert_eq!(work, 0);
+        assert!(hit.environment.has_same_snapshot(first.environment()));
+        assert!(!hit.environment.contains(&name("secret")));
+        let (extended, work) = check(&mut run, &both, false);
+        assert_eq!(work, 1);
+        assert!(extended.environment.contains(&name("p")));
+        assert!(extended.environment.contains(&name("c")));
+        assert_eq!(check(&mut run, &both, false).1, 0);
+        let (shorter, work) = check(&mut run, &public, false);
+        assert_eq!(work, 1);
+        assert!(!shorter.environment.contains(&name("c")));
+        // The same source prefix cannot cover even one changed external view.
+        for private in [false, true] {
+            let mixed = [Step::External(name("A"), private), Step::Source(1, false)];
+            assert_eq!(check(&mut run, &mixed, false).1, 1);
+            assert_eq!(check(&mut run, &mixed, false).1, 0);
+        }
+        // A duplicate declaration in the suffix must fail on every attempt.
+        run.insert(0, Arc::new(checked_export(&["p"], &mut meter)));
+        assert_eq!(check(&mut run, &public, false).1, 1);
+        for _ in 0..2 {
+            assert!(matches!(
+                run.declarations(base.clone(), &both, false, &mut meter),
+                Err(SourceModuleCheckError::Replay { module, .. }) if module == names[0]
+            ));
+            assert_eq!(check(&mut run, &public, false).1, 0);
+        }
+    }
+
+    #[test]
+    fn exported_declarations_reuse_only_an_identical_local_projection() {
+        let receipt = receipt();
+        let contexts = &receipt.contexts;
+        let steps = [
+            Step::External(name("Original"), false),
+            Step::External(name("Consumer"), false),
+        ];
+        let options = KVMap::new();
+        let limits = SourceModuleCheckLimits::new(SourceCheckLimits::new(
+            EngineAdmissionLimits::new(Budget::for_stack_bytes(2 * 1024 * 1024)),
+        ));
+        let prepare = || {
+            let mut meter = Meter::for_imports(limits);
+            meter.work(11).unwrap();
+            let (engine, local) = contexts
+                .project_local(&steps, &options, &mut meter, None)
+                .unwrap()
+                .into_complete()
+                .unwrap();
+            (engine, local.unwrap(), meter.work - 11)
+        };
+        let (engine, local, work) = prepare();
+        let mut meter = Meter::for_imports(limits);
+        let public = contexts
+            .project_public(&steps, &options, &mut meter, None, Some(local))
+            .unwrap()
+            .into_complete()
+            .unwrap();
+        assert!(public.environment.has_same_snapshot(&engine.environment));
+        assert_eq!(meter.work, work);
+        assert!(work > steps.len());
+        assert!(public.environment.contains(&name("Consumer.owner")));
+        assert!(!public.environment.contains(&name("Sibling.helper")));
+
+        // Private-only imports must disappear from the exported declaration world.
+        let mut meter = Meter::for_imports(limits);
+        let subset = contexts
+            .project_public(&steps[..1], &options, &mut meter, None, Some(prepare().1))
+            .unwrap()
+            .into_complete()
+            .unwrap();
+        assert!(subset.environment.contains(&name("Original.helper")));
+        assert!(!subset.environment.contains(&name("Consumer.owner")));
+        let mut changed_options = options.clone();
+        changed_options.insert(name("pp.all"), fln_core::options::DataValue::OfBool(true));
+        let mut changed_limits = limits;
+        changed_limits.source.admission.high_risk_k1_steps ^= 1;
+        let mut upgraded = steps.clone();
+        upgraded[1] = Step::External(name("Consumer"), true);
+        for (requested, opts, budget) in [
+            (&upgraded, &options, limits),
+            (&steps, &changed_options, limits),
+            (&steps, &options, changed_limits),
+        ] {
+            let (original, local, _) = prepare();
+            let checked = contexts
+                .project_public(
+                    requested,
+                    opts,
+                    &mut Meter::for_imports(budget),
+                    None,
+                    Some(local),
+                )
+                .unwrap()
+                .into_complete()
+                .unwrap();
+            assert_eq!(original.logical_root(opts), checked.logical_root(opts));
+            assert!(!original.environment.has_same_snapshot(&checked.environment));
+        }
+        let mut tight = Meter::for_imports(limits);
+        tight.limits.max_work = work - 1;
+        assert!(matches!(
+            contexts.project_public(&steps, &options, &mut tight, None, Some(prepare().1)),
+            Err(SourceModuleCheckError::Limit {
+                resource: "module work",
+                ..
+            })
+        ));
+        struct Cancel;
+        impl CancellationProbe for Cancel {
+            fn is_cancelled(&self) -> bool {
+                true
+            }
+        }
+        assert!(matches!(
+            contexts.project_public(
+                &steps,
+                &options,
+                &mut meter,
+                Some(&Cancel),
+                Some(prepare().1)
+            ),
+            Ok(Outcome::Inconclusive(_))
+        ));
+    }
+
+    #[test]
+    fn session_reuses_only_the_external_part_of_the_same_receipt() {
+        let first = receipt();
+        let second = receipt();
+        let contexts = &first.contexts;
+        let options = KVMap::new();
+        let limits = SourceModuleCheckLimits::new(SourceCheckLimits::new(
+            EngineAdmissionLimits::new(Budget::for_stack_bytes(2 * 1024 * 1024)),
+        ));
+        let steps = [
+            Step::External(name("Original"), false),
+            Step::External(name("Consumer"), false),
+        ];
+        let mut saved = None;
+        let mut meter = Meter::for_imports(limits);
+        let (engine, _) = contexts
+            .project_for_session(&steps, &options, &mut meter, None, &mut saved)
+            .unwrap()
+            .into_complete()
+            .unwrap();
+        let work = meter.work;
+        let stored = saved.clone().unwrap();
+        let mixed = [
+            Step::Source(7, false),
+            steps[0].clone(),
+            Step::Source(3, true),
+            steps[1].clone(),
+        ];
+        let mut replay = Meter::for_imports(limits);
+        let (other, local) = contexts
+            .project_for_session(&mixed, &options, &mut replay, None, &mut saved)
+            .unwrap()
+            .into_complete()
+            .unwrap();
+        assert!(engine.environment.has_same_snapshot(&other.environment));
+        assert!(Arc::ptr_eq(&stored, saved.as_ref().unwrap()));
+        assert_eq!(replay.work, work + 2);
+        assert_eq!(local.unwrap().steps, mixed);
+
+        let mut private = steps.clone();
+        private[0] = Step::External(name("Original"), true);
+        let reversed = [steps[1].clone(), steps[0].clone()];
+        for (receipt, requested) in [
+            (&second.contexts, &steps[..]),
+            (contexts, &steps[..1]),
+            (contexts, &private),
+            (contexts, &reversed),
+        ] {
+            let mut meter = Meter::for_imports(limits);
+            assert!(
+                stored
+                    .replay(receipt, requested, &options, &mut meter, None)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!((meter.work, meter.bytes), (0, 0));
+        }
+        let (subset, _) = contexts
+            .project_for_session(&steps[..1], &options, &mut meter, None, &mut saved)
+            .unwrap()
+            .into_complete()
+            .unwrap();
+        assert!(!subset.environment.contains(&name("Consumer.owner")));
+        assert!(!Arc::ptr_eq(&stored, saved.as_ref().unwrap()));
+    }
+
+    #[test]
+    fn source_prefix_hits_charge_and_poll_at_each_original_declaration() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Countdown(AtomicUsize);
+        impl CancellationProbe for Countdown {
+            fn is_cancelled(&self) -> bool {
+                self.0.fetch_add(1, Ordering::Relaxed) == 3
+            }
+        }
+        let base = Engine::builder().build_empty();
+        let options = KVMap::new();
+        let limits = SourceModuleCheckLimits::new(SourceCheckLimits::new(
+            EngineAdmissionLimits::new(Budget::for_stack_bytes(2 * 1024 * 1024)),
+        ));
+        let mut meter = Meter::for_imports(limits);
+        let owner = name("Provider");
+        let modules = [SourceModuleInput {
+            name: &owner,
+            source: b"prelude",
+        }];
+        let plan = graph::Plan::new(&modules, &owner, base.imported_modules(), &mut meter).unwrap();
+        let steps = [Step::Source(0, false)];
+        let export = Arc::new(checked_export(&["a", "b", "c"], &mut meter));
+        let probe = Countdown(AtomicUsize::new(0));
+        let mut run = ImportReplay::new(&base, None, &plan, &modules, &options, Some(&probe));
+        run.insert(0, Arc::clone(&export));
+        let (checked, count) = run
+            .declarations(base.clone(), &steps, false, &mut meter)
+            .unwrap()
+            .into_complete()
+            .unwrap();
+        assert_eq!(count, 3);
+        // A different starting snapshot already contains these declarations.
+        probe.0.store(0, Ordering::Relaxed);
+        assert!(matches!(
+            run.declarations(checked, &steps, false, &mut meter),
+            Err(SourceModuleCheckError::Replay { .. })
+        ));
+        for budget in 0..=3 {
+            for stop in 0..=3 {
+                let mut compare = |hit: bool| {
+                    let mut meter = Meter::for_imports(limits);
+                    meter.limits.max_work = budget;
+                    probe.0.store(3 - stop, Ordering::Relaxed);
+                    let outcome = if hit {
+                        run.declarations(base.clone(), &steps, false, &mut meter)
+                            .map(|outcome| {
+                                outcome.map_complete(|(engine, replayed)| {
+                                    assert_eq!(replayed, 0);
+                                    engine
+                                })
+                            })
+                    } else {
+                        export.replay_declarations(
+                            base.clone(),
+                            &owner,
+                            &options,
+                            &mut meter,
+                            Some(&probe),
+                        )
+                    };
+                    let result = match outcome {
+                        Ok(Outcome::Complete(engine)) => Ok(Some(engine.logical_root(&options))),
+                        Ok(Outcome::Inconclusive(reason)) => Err(reason),
+                        Err(SourceModuleCheckError::Limit {
+                            resource: "module work",
+                            limit,
+                        }) if limit == budget => Ok(None),
+                        other => panic!("unexpected replay result {other:?}"),
+                    };
+                    (result, meter.work, probe.0.load(Ordering::Relaxed))
+                };
+                assert_eq!(
+                    compare(true),
+                    compare(false),
+                    "budget {budget}, stop {stop}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cancellable_projection_replays_each_checkpoint_and_the_same_work() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct StopAt {
+            poll: usize,
+            count: AtomicUsize,
+        }
+        impl CancellationProbe for StopAt {
+            fn is_cancelled(&self) -> bool {
+                self.count.fetch_add(1, Ordering::Relaxed) == self.poll
+            }
+        }
+        let probe = |poll| StopAt {
+            poll,
+            count: AtomicUsize::new(0),
+        };
+        let receipt = receipt();
+        let contexts = &receipt.contexts;
+        let steps = [
+            Step::External(name("Original"), false),
+            Step::External(name("Consumer"), false),
+        ];
+        let options = KVMap::new();
+        let limits = SourceModuleCheckLimits::new(SourceCheckLimits::new(
+            EngineAdmissionLimits::new(Budget::for_stack_bytes(2 * 1024 * 1024)),
+        ));
+        let prepare = || {
+            let mut meter = Meter::for_imports(limits);
+            meter.work(37).unwrap();
+            let never = probe(usize::MAX);
+            let (engine, local) = contexts
+                .project_local(&steps, &options, &mut meter, Some(&never))
+                .unwrap()
+                .into_complete()
+                .unwrap();
+            (engine, local.unwrap(), never.count.load(Ordering::Relaxed))
+        };
+        let (_, _, polls) = prepare();
+        assert!(polls > steps.len(), "exercise both module and entry polls");
+        for stop in 0..=polls {
+            let (engine, local, _) = prepare();
+            let compare = |cached| {
+                let mut meter = Meter::for_imports(limits);
+                meter.work(13).unwrap();
+                let cancel = probe(stop);
+                let result = contexts
+                    .project_public(&steps, &options, &mut meter, Some(&cancel), cached)
+                    .unwrap();
+                assert_eq!(cancel.count.load(Ordering::Relaxed), (stop + 1).min(polls));
+                (result, meter.work, meter.bytes)
+            };
+            let (direct, work, bytes) = compare(None);
+            let mut prior = Some(Arc::clone(&local.projection));
+            let mut mixed = steps.to_vec();
+            mixed.insert(1, Step::Source(9, true));
+            let mut session_meter = Meter::for_imports(limits);
+            session_meter.work(13).unwrap();
+            let cancel = probe(stop);
+            let reused = contexts
+                .project_for_session(
+                    &mixed,
+                    &options,
+                    &mut session_meter,
+                    Some(&cancel),
+                    &mut prior,
+                )
+                .unwrap();
+            assert_eq!((session_meter.work, session_meter.bytes), (work + 1, bytes));
+            assert_eq!(cancel.count.load(Ordering::Relaxed), (stop + 1).min(polls));
+            assert!(Arc::ptr_eq(prior.as_ref().unwrap(), &local.projection));
+            if stop == polls {
+                let (hit, _) = reused.into_complete().unwrap();
+                assert!(hit.environment.has_same_snapshot(&engine.environment));
+            } else {
+                assert!(matches!((&direct, reused),
+                    (Outcome::Inconclusive(a), Outcome::Inconclusive(b)) if *a == b));
+            }
+            let (cached, actual_work, actual_bytes) = compare(Some(local));
+            assert_eq!((work, bytes), (actual_work, actual_bytes));
+            if stop == polls {
+                let public = cached.into_complete().unwrap();
+                assert!(public.environment.has_same_snapshot(&engine.environment));
+                assert_eq!(
+                    public.logical_root(&options),
+                    direct.into_complete().unwrap().logical_root(&options)
+                );
+            } else {
+                assert!(matches!((direct, cached),
+                    (Outcome::Inconclusive(a), Outcome::Inconclusive(b)) if a == b));
+            }
+        }
+    }
+
     #[test]
     fn complete_context_fast_path_matches_incremental_replay_and_enforces_guards() {
         use fln_env::extensions::{
@@ -2474,7 +3545,7 @@ mod tests {
             is_module,
             companion_parts_loaded: false,
             entries: Vec::new(),
-            unavailable: false,
+            omitted_entries: Vec::new(),
             before: if sym == "A" {
                 env0.clone()
             } else {
@@ -2491,12 +3562,15 @@ mod tests {
         modules.insert(n("A"), mk_mod("A", false));
         modules.insert(n("B"), mk_mod("B", true));
         let contexts = ImportContexts {
+            identity: Arc::new(()),
+            session_seed: None,
             origin: origin.clone(),
             declarations: Engine::from_environment(Environment::new()),
             complete: complete.clone(),
             modules,
             declaration_order: vec![n("A"), n("B")],
             complete_order: vec![n("A"), n("B")],
+            image_replay: None,
             check_limits: None,
         };
         let mut limits = SourceModuleCheckLimits::new(SourceCheckLimits::new(
@@ -2553,6 +3627,53 @@ mod tests {
         );
         assert!(inc_meter.work > limits.max_work);
 
+        let replay = contexts
+            .measure_image_replay(limits.source.admission)
+            .unwrap();
+        let (order, metas) = contexts.export_base_image_modules();
+        let sealed = ImportContexts::from_base_image_complete(
+            &origin,
+            &contexts.declarations,
+            &complete,
+            order,
+            metas,
+            replay,
+        );
+        let mut mixed = full_steps.clone();
+        mixed.push(Step::Source(0, true));
+        struct Countdown(std::cell::Cell<usize>);
+        impl CancellationProbe for Countdown {
+            fn is_cancelled(&self) -> bool {
+                let left = self.0.get();
+                self.0.set(left.saturating_sub(1));
+                left == 0
+            }
+        }
+        // One before-import and forty journal polls per external module.
+        for stop in 0..=82 {
+            let mut meter = Meter::for_imports(limits);
+            let mut engine = sealed.declarations.clone();
+            let probe = Countdown(std::cell::Cell::new(stop));
+            let result = sealed
+                .replay_image_prefix(&mixed, &mut engine, &mut meter, Some(&probe))
+                .unwrap();
+            if stop == 82 {
+                assert!(matches!(result, Outcome::Complete(2)));
+                assert_eq!(meter.work + full_steps.len(), inc_meter.work);
+                assert_eq!(meter.bytes, inc_meter.bytes);
+                assert!(engine.environment == inc_engine.environment);
+            } else {
+                let phase = if stop % 41 == 0 {
+                    "source-modules/before-import"
+                } else {
+                    "source-modules/replay-extension"
+                };
+                assert!(matches!(result, Outcome::Inconclusive(reason)
+                    if reason == Inconclusive::cancelled(phase)));
+                assert!(engine.environment == sealed.declarations.environment);
+            }
+        }
+
         // Negative guards: partial subset, reordered steps, public-only module-system import,
         // and source step must all return Ok(None) so exact per-module replay runs.
         for non_match in [
@@ -2572,6 +3693,11 @@ mod tests {
                     .expect("non-match check")
                     .is_none(),
                 "non-matching steps must not trigger complete fast path: {non_match:?}"
+            );
+            assert!(
+                sealed
+                    .replay_image_prefix(&non_match, &mut sealed.declarations.clone(), &mut m, None)
+                    .is_err()
             );
             assert_eq!(m.work, 0);
         }

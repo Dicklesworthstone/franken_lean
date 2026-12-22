@@ -261,7 +261,7 @@ impl<'a> Printer<'a> {
         let Some(ConstantInfo::Ctor(ctor_info)) = self.env.find(ctor) else {
             return Err(Unsupported("a structure without its constructor"));
         };
-        let instances = InstanceRegistry::read(self.env)
+        let instances = InstanceRegistry::read_arc(self.env)
             .map_err(|_| Unsupported("an unreadable instance registry"))?;
         let defaults = RecordDefaults::read(self.env)
             .map_err(|_| Unsupported("an unreadable record defaults journal"))?;

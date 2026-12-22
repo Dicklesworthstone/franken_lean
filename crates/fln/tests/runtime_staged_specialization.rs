@@ -35,6 +35,30 @@ fn run(source: &str, expected: &str) -> u64 {
 const EXPENSIVE: &str =
     "def expensive (n : Nat) : Nat := Nat.rec (motive := fun _ => Nat) 0 (fun k ih => ih) n\n";
 const STAGED: &str = "def staged (cost : Nat) : {A : Type} -> A -> A := by let paid := expensive cost; intro A x; exact x\n";
+const SPEND: &str =
+    "def spend (n : Nat) : Nat := match n with | .zero => 0 | .succ k => spend k + 1\n";
+const PICK: &str = "def pick (cost : Nat) : {A : Type} -> A -> A -> A := by let paid := spend cost; intro A x y; exact if paid == 0 then x else y\n";
+const VIA: &str = "def via (cost : Nat) : (A : Type) -> A -> A -> A := let saved : (A : Type) -> A -> A -> A := (by let paid := spend cost; intro A x y; exact if paid == 0 then x else y); saved\n";
+
+fn assert_shared_capture(declaration: &str, specialize: &str) {
+    // Calibrate with two nonzero inputs so the branch and its result are
+    // identical. Zero separately proves that paid controls the selection.
+    let direct = |n| run(&format!("{SPEND}#eval spend {n}"), &format!("{n}"));
+    let work = direct(101) - direct(1);
+    assert!(work > 100);
+    for body in ["saved 41 42", "saved 20 21 + saved 21 21"] {
+        let source = format!(
+            "{SPEND}{declaration}def use (cost : Nat) : Nat := let saved : Nat -> Nat -> Nat := {specialize}; {body}\n"
+        );
+        let measure = |n, expected| run(&format!("{source}#eval use {n}"), expected);
+        measure(0, "41");
+        assert_eq!(
+            measure(101, "42") - measure(1, "42"),
+            work,
+            "a live initializer must run exactly once: {source}"
+        );
+    }
+}
 
 #[test]
 fn concrete_types_after_strict_initializers_execute_and_capture_outer_values() {
@@ -69,13 +93,20 @@ fn owned_initializers_are_captured_without_crossing_the_type_telescope() {
 }
 
 #[test]
-fn discarding_the_specialized_callback_does_not_discard_its_initializer() {
+fn unused_specializations_skip_even_an_otherwise_live_initializer() {
     let source = format!(
         "{EXPENSIVE}{STAGED}def use (cost : Nat) : Nat := let saved : Nat -> Nat := @staged cost Nat; 42\n"
     );
     let cheap = run(&format!("{source}#eval use 0"), "42");
     let costly = run(&format!("{source}#eval use 100"), "42");
-    assert!(costly > cheap + 100, "the strict initializer was erased");
+    assert_eq!(costly, cheap);
+    let unused = format!(
+        "{SPEND}{PICK}def use (cost : Nat) : Nat := let saved : Nat -> Nat -> Nat := @pick cost Nat; 42\n"
+    );
+    assert_eq!(
+        run(&format!("{unused}#eval use 0"), "42"),
+        run(&format!("{unused}#eval use 100000"), "42")
+    );
 }
 
 #[test]
@@ -88,8 +119,9 @@ fn repeated_calls_share_the_completed_stage_and_uncalled_lambdas_remain_lazy() {
         - run(&format!("{definitions}#eval use 0"), "42");
     let twice_delta =
         run(&format!("{twice}#eval use 100"), "42") - run(&format!("{twice}#eval use 0"), "42");
-    assert!(once_delta > 100);
-    assert_eq!(once_delta, twice_delta, "the initializer was duplicated");
+    // In staged, paid is unused even when the returned function is called.
+    assert_eq!((once_delta, twice_delta), (0, 0));
+    assert_shared_capture(PICK, "@pick cost Nat");
 
     let lazy = format!(
         "{EXPENSIVE}{STAGED}def use (cost : Nat) : Nat := let later : Nat -> Nat := fun n => @staged cost Nat n; 42\n"
@@ -121,7 +153,18 @@ fn failed_admission_and_resource_stops_leave_deterministic_clean_retries() {
     let mut bounded = limits();
     bounded.vm.max_steps = 2000;
     bounded.vm.max_stack_depth = 256;
-    let costly = source.replace("@staged 5", "@staged 100000");
+    let erased = source.replace("@staged 5", "@staged 100000");
+    let completed = base
+        .execute_source_definitions(&[erased.as_bytes()], &options, bounded)
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    assert_eq!(
+        fln::closed_vm_value(&completed.executions.last().unwrap().exit).unwrap(),
+        Some(fln::ClosedVmValue::Scalar(42))
+    );
+    let source = format!("{SPEND}{PICK}#eval @pick 5 Nat 41 42");
+    let costly = source.replace("@pick 5", "@pick 100000");
     assert!(matches!(
         base.execute_source_definitions(&[costly.as_bytes()], &options, bounded)
             .unwrap(),
@@ -136,6 +179,10 @@ fn failed_admission_and_resource_stops_leave_deterministic_clean_retries() {
     };
     let first = execute();
     let second = execute();
+    assert_eq!(
+        fln::closed_vm_value(&first.executions.last().unwrap().exit).unwrap(),
+        Some(fln::ClosedVmValue::Scalar(42))
+    );
     assert_eq!(
         first.executions.last().unwrap().flbc_artifact,
         second.executions.last().unwrap().flbc_artifact
@@ -165,7 +212,7 @@ fn returning_an_initialized_alias_keeps_strictness_and_shared_callback_work() {
     );
     let once_delta = run(&format!("{definitions}#eval use 100"), "42")
         - run(&format!("{definitions}#eval use 0"), "42");
-    assert!(once_delta > 100, "the returned initializer was erased");
+    assert_eq!(once_delta, 0, "the unused alias prefix was evaluated");
     for source in [
         definitions.replace("saved 42", "saved 20 + saved 22"),
         definitions.replace("saved 42", "42"),
@@ -174,4 +221,9 @@ fn returning_an_initialized_alias_keeps_strictness_and_shared_callback_work() {
             - run(&format!("{source}#eval use 0"), "42");
         assert_eq!(delta, once_delta, "return aliases changed initialization");
     }
+    assert_shared_capture(VIA, "via cost Nat");
+    run(
+        &format!("{SPEND}{VIA}#eval String.length (via 100 String \"bad\" \"ok\")"),
+        "2",
+    );
 }

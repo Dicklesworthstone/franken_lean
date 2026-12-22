@@ -79,6 +79,127 @@ fn executable_identity_requires_compiler_markers_at_the_artifact_boundary() {
 }
 
 #[test]
+fn arity_reduction_preserves_a_dummy_for_an_erased_function() {
+    let initial = Engine::builder().build_empty();
+    let prefix =
+        "prelude\ninductive Claim : Prop where | proof\ninductive Token where | left | right\n";
+    let compile = |markers: &str, body: &str| {
+        let source = format!("{prefix}{markers}{body}");
+        build(&initial, &[("Main", &source)], OleanWriteBudget::default())
+    };
+    for body in [
+        "def erased (_ : Claim) : Token := Token.left",
+        "def erased (_ : Type) : Token := Token.left",
+        "def erased (_ _ : Claim) : Token := Token.left",
+        "def erased (_ : Token) (_ : Claim) : Token := Token.left",
+    ] {
+        for (markers, missing) in [
+            ("", "lcVoid"),
+            (
+                "unsafe axiom lcAny : Type\nunsafe axiom lcErased : Type\n",
+                "lcVoid",
+            ),
+            ("unsafe axiom lcVoid : Type\n", "lcErased"),
+        ] {
+            let error = compile(markers, body).unwrap_err();
+            assert_eq!(error.disposition(), ("compilation", false, 1));
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("Unknown constant `{missing}`")),
+                "{error}"
+            );
+        }
+        compile(
+            "unsafe axiom lcVoid : Type\nunsafe axiom lcErased : Type\n",
+            body,
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    }
+    // The wrapper of a discarded polymorphic argument still carries its
+    // abstract domain after the reduced entry gets its dummy.
+    let poly = "def drop (A : Type) (_ : A) : Token := Token.left";
+    for (markers, missing) in [
+        ("", "lcVoid"),
+        ("unsafe axiom lcVoid : Type\n", "lcErased"),
+        (
+            "unsafe axiom lcVoid : Type\nunsafe axiom lcErased : Type\n",
+            "lcAny",
+        ),
+    ] {
+        let error = compile(markers, poly).unwrap_err();
+        assert_eq!(error.disposition(), ("compilation", false, 1));
+        assert!(
+            error
+                .to_string()
+                .contains(&format!("Unknown constant `{missing}`")),
+            "{error}"
+        );
+    }
+    compile(
+        "unsafe axiom lcVoid : Type\nunsafe axiom lcErased : Type\nunsafe axiom lcAny : Type\n",
+        poly,
+    )
+    .unwrap()
+    .into_complete()
+    .unwrap();
+    compile("", "def fixed : Token := Token.left")
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    compile(
+        "unsafe axiom lcErased : Type\n",
+        "def keep (_ : Claim) (x : Token) : Token := x",
+    )
+    .unwrap()
+    .into_complete()
+    .unwrap();
+}
+
+#[test]
+fn arity_reduction_distinguishes_closed_bodies_from_used_parameters() {
+    let initial = Engine::builder().build_empty();
+    let compile = |markers: &str, body: &str| {
+        let source = format!(
+            "prelude\ninductive Token where | left | right\n{markers}\n\
+             def keep (x : Token) : Token := x\n{body}"
+        );
+        build(&initial, &[("Main", &source)], OleanWriteBudget::default())
+    };
+    for body in [
+        "def drop (_ : Token) : Token := Token.left",
+        "def dropBoth (_ _ : Token) : Token := Token.left",
+        "def closed (_ : Token) : Token → Token := fun _ => Token.left",
+        "opaque op (_ : Token) : Token := Token.left",
+    ] {
+        let error = compile(
+            "unsafe axiom lcAny : Type\nunsafe axiom lcErased : Type",
+            body,
+        )
+        .unwrap_err();
+        assert_eq!(error.disposition(), ("compilation", false, 1));
+        assert!(
+            error.to_string().contains("Unknown constant `lcVoid`"),
+            "{error}"
+        );
+        compile("unsafe axiom lcVoid : Type", body)
+            .unwrap()
+            .into_complete()
+            .unwrap();
+    }
+    for body in [
+        "def keepLast (_ x : Token) : Token := x",
+        "def keepFirst (x : Token) : Token → Token := fun _ => x",
+        "def asFun (_ : Token) : Token → Token := keep",
+        "@[extern \"forward\"] opaque external (_ : Token) : Token := Token.left",
+    ] {
+        compile("", body).unwrap().into_complete().unwrap();
+    }
+}
+
+#[test]
 fn artifacts_are_separate_importable_deltas_rechecked_by_both_engines() {
     let initial = Engine::builder().build_empty();
     let result = build(

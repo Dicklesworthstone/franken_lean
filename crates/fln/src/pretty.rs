@@ -51,6 +51,16 @@ struct Infix {
     right: bool,
 }
 
+/// `scoped syntax:25 term:26 " ⊢ₛ " term:25`, printed by `unexpandEntails`
+/// (`Std/Do/SPred/Notation.lean:25,70-77`).
+const SPRED_ENTAILS: Infix = Infix {
+    function: "Std.Do.SPred.entails",
+    arity: 3,
+    symbol: "⊢ₛ",
+    precedence: 25,
+    right: true,
+};
+
 const INFIXES: &[Infix] = &[
     Infix {
         function: "HAdd.hAdd",
@@ -848,17 +858,17 @@ impl Resolution {
     /// of an `export` alias of `name`, then of `_root_.name`, that resolves to exactly `name` in
     /// `scope`, so `Option.some` prints `some` and, under `open Nat`, `Nat.add` prints `add`.
     /// A candidate must also avoid local names, including a local prefix interpreted as
-    /// field notation (`unresolveNameGlobalAvoidingLocals?`). A name with macro scopes,
-    /// or one no suffix reaches, keeps its source spelling.
+    /// field notation (`unresolveNameGlobalAvoidingLocals?`). `None` for a name with macro
+    /// scopes, or one no suffix reaches.
     fn unresolve(
         &self,
         env: &Environment,
         scope: &fln_elab::source::scope::SourceScope,
         name: &Name,
         local_names: &[String],
-    ) -> Name {
+    ) -> Option<Name> {
         if name.has_macro_scopes() {
-            return scope.user_name(name);
+            return None;
         }
         let root = Name::from_components(["_root_"]).append_core(name);
         let aliases = self.reverse.get(name).map_or(&[][..], Vec::as_slice);
@@ -908,11 +918,11 @@ impl Resolution {
                 if matches!(resolved, Ok(Some(found)) if found == *name)
                     && !resolves_local_name(&candidate, local_names)
                 {
-                    return candidate;
+                    return Some(candidate);
                 }
             }
         }
-        scope.user_name(name)
+        None
     }
 }
 
@@ -1113,10 +1123,21 @@ impl<'a> Printer<'a> {
         }
         match (self.scope, &self.resolution) {
             (Some(scope), Some(resolution)) => {
-                escaped_name(&resolution.unresolve(self.env, scope, name, &self.names))
+                let shown = resolution.unresolve(self.env, scope, name, &self.names);
+                escaped_name(&shown.unwrap_or_else(|| scope.user_name(name)))
             }
             _ => self.full_name(name),
         }
+    }
+
+    /// The text that refers to `name` in this scope (`unresolveNameGlobalAvoidingLocals?`), if
+    /// any does.
+    pub(crate) fn reference_name(&self, name: &Name) -> Option<String> {
+        self.resolution
+            .as_ref()?
+            .unresolve(self.env, self.scope?, name, &self.names)
+            .as_ref()
+            .map(message_name)
     }
 
     /// `MessageData.ofConstName` (`unresolveNameGlobal` without local-variable avoidance), used
@@ -1127,7 +1148,8 @@ impl<'a> Printer<'a> {
         }
         match (self.scope, &self.resolution) {
             (Some(scope), Some(resolution)) => {
-                escaped_name(&resolution.unresolve(self.env, scope, name, &[]))
+                let shown = resolution.unresolve(self.env, scope, name, &[]);
+                escaped_name(&shown.unwrap_or_else(|| scope.user_name(name)))
             }
             _ => self.full_name(name),
         }
@@ -2655,12 +2677,55 @@ impl<'a> Printer<'a> {
             if text == "List.nil" && args.len() == 1 && unexpanding && self.registered("List.nil") {
                 return Ok(Format::text("[]"));
             }
+            // `unexpandPure` and the `⌜True⌝` case of `unexpandEntails`
+            // (`Std/Do/SPred/Notation.lean:61-77`). `SPred`'s connectives print inside
+            // `spred(…)`, which is not reproduced: they stay refused below.
+            let spred = unexpanding && self.imported_tags && self.unexpander_in_force(name);
+            if spred && text == "Std.Do.SPred.pure" && args.len() >= 2 {
+                let inner = self.with_trailing(false, |printer| printer.doc(&args[1], 0))?;
+                let mut shown = node(Format::text("⌜").then(inner).then(Format::text("⌝")));
+                if args.len() == 2 {
+                    return Ok(shown);
+                }
+                let mut open = false;
+                for (index, arg) in args.iter().enumerate().skip(2) {
+                    let (printed, bare) = self.argument(arg, index + 1 == args.len())?;
+                    shown = shown.then(Format::Line).then(printed);
+                    open = bare;
+                }
+                return Ok(self.applied(node(shown), open, outer));
+            }
+            if spred
+                && text == SPRED_ENTAILS.function
+                && let [_, premise, conclusion] = args.as_slice()
+                && let (head, premise_args) = spine(premise)
+                && let ExprNode::Const { name: pure, .. } = head.node()
+                && pure.to_display_string() == "Std.Do.SPred.pure"
+                && let [_, proposition] = premise_args.as_slice()
+                && let ExprNode::Const { name: truth, .. } = strip_mdata(proposition).node()
+                && truth.to_display_string() == "True"
+            {
+                let trailing = self.trailing && SPRED_ENTAILS.precedence >= outer;
+                let conclusion = self.with_trailing(trailing, |printer| {
+                    printer.doc(conclusion, SPRED_ENTAILS.precedence)
+                })?;
+                let doc = node(
+                    Format::text(SPRED_ENTAILS.symbol)
+                        .then(Format::Line)
+                        .then(conclusion),
+                );
+                return Ok(paren_doc(doc, SPRED_ENTAILS.precedence, outer));
+            }
             // Each operator is an `infixl`/`infixr`/`notation` of `Init.Notation`, which registers
             // its unexpander: without that import the pin prints the application.
             if let Some(infix) = INFIXES
                 .iter()
                 .find(|infix| infix.function == text && infix.arity == args.len())
                 .filter(|infix| unexpanding && self.registered(infix.function))
+                .or_else(|| {
+                    (spred && text == SPRED_ENTAILS.function && args.len() == SPRED_ENTAILS.arity)
+                        .then_some(&SPRED_ENTAILS)
+                })
                 && let [.., a, b] = args.as_slice()
             {
                 // `notation:50 a:50 " ∈ " b:50 => Membership.mem b a` (Init.Notation).
@@ -2745,9 +2810,11 @@ impl<'a> Printer<'a> {
             // (`GetElem.getElem` as `xs[i]`, …) runs code this door does not reproduce:
             // its application is refused rather than printed as an application. Where no
             // unexpander runs, the application prints as one. `ite`'s unexpander is
-            // reproduced above; a partial application prints as an ordinary application.
-            if text != "ite" && unexpanding && self.imported_tags && self.unexpander_in_force(name)
-            {
+            // reproduced above; a partial application prints as an ordinary application, as
+            // one of `SPred.entails` does: its unexpander wants both sides.
+            let declined = text == "ite"
+                || (text == SPRED_ENTAILS.function && args.len() < SPRED_ENTAILS.arity);
+            if !declined && unexpanding && self.imported_tags && self.unexpander_in_force(name) {
                 return Err(Unsupported("an application an `@[app_unexpander]` prints"));
             }
             let kinds = if self
@@ -3252,7 +3319,42 @@ impl<'a> Printer<'a> {
         if literal {
             return None;
         }
+        // `isAppOfBaseName (← inferType args[i])`: the receiver's own type must name the
+        // namespace as written. An alias of it does not (`x : α` under `let α := Nat`). A
+        // structure's own field is read after unfolding instead (`testAppOf`), so it is kept.
+        if !self.is_own_field(&namespace, field)
+            && let Ok(type_) = self.infer_type(arg)
+            && let Ok(type_) = beta_reduce(&type_)
+            && !matches!(spine(strip_mdata(&type_)).0.node(),
+                ExprNode::Const { name: head, .. } if *head == namespace)
+        {
+            return None;
+        }
         Some((receiver, escaped_part(field, false)))
+    }
+
+    /// Whether `field` is a constructor field of the one-constructor type `namespace`.
+    fn is_own_field(&self, namespace: &Name, field: &str) -> bool {
+        let Some(ConstantInfo::Induct(family)) = self.env.find(namespace) else {
+            return false;
+        };
+        let [ctor] = family.ctors.as_slice() else {
+            return false;
+        };
+        let Some(ctor) = self.env.find(ctor) else {
+            return false;
+        };
+        let mut type_ = &ctor.constant_val().type_;
+        while let ExprNode::ForallE {
+            binder_name, body, ..
+        } = type_.node()
+        {
+            if matches!(binder_name.leaf_view(), LeafView::Str(part) if part == field) {
+                return true;
+            }
+            type_ = body;
+        }
+        false
     }
 
     /// A bare constant, as the pin's application delaborator prints it with no arguments: `@c`

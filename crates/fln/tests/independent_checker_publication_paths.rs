@@ -28,7 +28,6 @@ use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use fln::capsule::{
     CapsuleError, CapsuleLimits, CapsuleVerification, PINNED_EPOCH, seal_olean_capsule,
@@ -81,7 +80,6 @@ use fln_verdict::{BoolExpr, BvDecideRequest};
 
 const STACK_BYTES: usize = 8 * 1024 * 1024;
 const STDLIB_STACK_BYTES: usize = 32 * 1024 * 1024;
-static NEXT_SCRATCH: AtomicU64 = AtomicU64::new(0);
 
 fn n(dotted: &str) -> Name {
     Name::from_components(dotted.split('.'))
@@ -106,11 +104,8 @@ fn on_stack<R: Send>(stack_bytes: usize, body: impl FnOnce() -> R + Send) -> R {
     })
 }
 
-fn make_scratch_dir(tag: &str) -> PathBuf {
-    let seq = NEXT_SCRATCH.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("fln-issue8-{tag}-{}-{seq}", std::process::id()));
-    fs::create_dir_all(&dir).expect("create test scratch directory");
-    dir
+fn make_scratch_dir(tag: &str) -> fln_core::scratch::ScratchRoot {
+    fln_core::scratch::ScratchRoot::suite(tag).expect("create test scratch directory")
 }
 
 fn bv_request(proposition: BoolExpr, name: &str) -> BvDecideRequest {

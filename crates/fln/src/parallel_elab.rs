@@ -452,15 +452,39 @@ pub fn check_source_definitions_parallel(
     worker_threads: usize,
     limits: EngineAdmissionLimits,
 ) -> Result<Outcome<ParallelSourceCheck>, ParallelElabError> {
-    check_source_definitions_parallel_with_declarations(
+    match check_source_definitions_parallel_with_declarations(
         engine,
         sources,
         options,
         worker_threads,
         limits,
-    )
-    .map(|outcome| outcome.map_complete(|(checked, _)| checked))
+    )? {
+        Outcome::Complete(Some((checked, _))) => Ok(Outcome::Complete(checked)),
+        Outcome::Complete(None) => {
+            check_in_source_order(engine, sources, options, worker_threads, limits)
+        }
+        Outcome::Inconclusive(stop) => Ok(Outcome::Inconclusive(stop)),
+        Outcome::InternalFault(fault) => Ok(Outcome::InternalFault(fault)),
+    }
 }
+
+/// What a unit answers when its command has an effect the scheduler cannot carry. No elaborator
+/// message starts with a NUL.
+const NEEDS_SOURCE_ORDER: &str = "\0needs source order";
+
+/// Whether admitting `elaborated` takes more than its one declaration, as when a proof inside a
+/// definition's body became `<name>._proof_1`. Only elaborating the body can tell.
+fn needs_source_order(elaborated: &fln_elab::source::ElaboratedDeclaration) -> bool {
+    !elaborated.auxiliary_declarations.is_empty()
+        || !elaborated.matchers.is_empty()
+        || !elaborated.local_functions.is_empty()
+        || elaborated.equation_info.is_some()
+        || elaborated.irreducible
+        || elaborated.noncomputable
+}
+
+/// A checked batch and its declarations, or `None` when a command in it needs source order.
+type CheckedBatch = Option<(ParallelSourceCheck, Vec<Declaration>)>;
 
 pub(crate) fn check_source_definitions_parallel_with_declarations(
     engine: &Engine,
@@ -468,7 +492,7 @@ pub(crate) fn check_source_definitions_parallel_with_declarations(
     options: &KVMap,
     worker_threads: usize,
     limits: EngineAdmissionLimits,
-) -> Result<Outcome<(ParallelSourceCheck, Vec<Declaration>)>, ParallelElabError> {
+) -> Result<Outcome<CheckedBatch>, ParallelElabError> {
     if sources.is_empty() {
         return Err(ParallelElabError::EmptyBatch);
     }
@@ -490,8 +514,7 @@ pub(crate) fn check_source_definitions_parallel_with_declarations(
         .iter()
         .any(|parsed| !uses_declaration_only_path(parsed.syntax()))
     {
-        return check_in_source_order(engine, sources, options, worker_threads, limits)
-            .map(|outcome| outcome.map_complete(|checked| (checked, Vec::new())));
+        return Ok(Outcome::Complete(None));
     }
 
     for (index, parsed) in parsed.into_iter().enumerate() {
@@ -518,14 +541,17 @@ pub(crate) fn check_source_definitions_parallel_with_declarations(
                   _budget: &ElabBudget|
                   -> Outcome<Result<ElabUnitProduct, String>> {
                 let decl = match source_outcome(crate::source_records::elaboration_outcome(
-                    fln_elab::elaborate_definition_in_scope_with_budget(
+                    fln_elab::elaborate_definition_with_effects_in_scope_with_budget(
                         &syntax,
                         env,
                         kernel_budget,
                         &scope,
                     ),
                 )) {
-                    Outcome::Complete(Ok(decl)) => decl,
+                    Outcome::Complete(Ok(elaborated)) if needs_source_order(&elaborated) => {
+                        return Outcome::Complete(Err(NEEDS_SOURCE_ORDER.to_owned()));
+                    }
+                    Outcome::Complete(Ok(elaborated)) => elaborated.declaration,
                     Outcome::Complete(Err(error)) => {
                         return Outcome::Complete(Err(error.to_string()));
                     }
@@ -572,6 +598,10 @@ pub(crate) fn check_source_definitions_parallel_with_declarations(
 
     let scheduled = match DeterministicScheduler::execute(&graph, engine.environment(), &config) {
         Outcome::Complete(Ok(output)) => output,
+        // The scheduler answers with the first refusal in source order, at any width.
+        Outcome::Complete(Err(detail)) if detail == NEEDS_SOURCE_ORDER => {
+            return Ok(Outcome::Complete(None));
+        }
         Outcome::Complete(Err(detail)) => return Err(ParallelElabError::Scheduler(detail)),
         Outcome::Inconclusive(stop) => return Ok(Outcome::Inconclusive(stop)),
         Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
@@ -644,7 +674,7 @@ pub(crate) fn check_source_definitions_parallel_with_declarations(
         };
     }
 
-    Ok(Outcome::Complete((
+    Ok(Outcome::Complete(Some((
         ParallelSourceCheck {
             result_logical_root: result_engine.logical_root(options),
             engine: result_engine,
@@ -655,7 +685,7 @@ pub(crate) fn check_source_definitions_parallel_with_declarations(
             strategy: ParallelSourceStrategy::Dataflow,
         },
         declarations,
-    )))
+    ))))
 }
 
 #[cfg(test)]

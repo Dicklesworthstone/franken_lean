@@ -167,8 +167,7 @@ fn simp_abbreviations_drive_checked_proofs_and_match_the_pin() {
     } else {
         eprintln!("SKIP: pinned Reference absent; native abbreviation controls still run");
     }
-    let root = std::env::temp_dir().join(format!("fln-simp-abbrev-{}", std::process::id()));
-    std::fs::create_dir_all(&root).unwrap();
+    let root = fln_core::scratch::ScratchRoot::suite("simp-abbrev").unwrap();
     let law = "axiom mystery : Nat → Nat\naxiom law (n : Nat) : mystery n = n\n";
     let fact = "abbrev fact (n : Nat) : mystery n = n := law n\n";
     let proof = "theorem works (n : Nat) : mystery n = n := by simp\n";
@@ -1054,17 +1053,37 @@ fn registry_resource_stops_are_nonanswers_not_successful_fallbacks() {
     );
 }
 
-/// The parser keeps every attribute the pin parses in the declaration's tree. The elaborator
-/// implements one global `simp`, `@[deprecated]` and the code generator hints (`inline`,
-/// `specialize`, …), which change no checked meaning, and `macro_inline` and `extern`, recorded
-/// for the runtime, and refuses the rest. So no attribute is dropped and none is admitted without
-/// its meaning.
+/// The name remains available after the section closes. Automatic rewriting stops.
+#[test]
+fn inline_local_simp_stays_in_the_declaring_section() {
+    let base = engine();
+    checked(
+        &base,
+        &["@[local simp] theorem t : (0 : Nat) = 0 := by rfl"],
+    );
+    let result = checked(
+        &base,
+        &["axiom f : Nat → Nat
+axiom f_id (n : Nat) : f n = n
+section
+@[local simp] theorem local_id (n : Nat) : f n = n := f_id n
+example (n : Nat) : f (f n) = n := by simp
+end"],
+    );
+    assert!(simp::read(result.engine.environment()).unwrap().is_empty());
+    refused(&result.engine, "example (n : Nat) : f (f n) = n := by simp");
+    checked(
+        &result.engine,
+        &["example (n : Nat) : f (f n) = n := by simp only [local_id]"],
+    );
+}
+
+/// Attributes retained by the parser must have their checked meaning or be refused.
 #[test]
 fn attributes_the_elaborator_does_not_implement_are_refused_after_parsing() {
     let base = engine();
     for source in [
         "@[simp, inline] theorem t : (0 : Nat) = 0 := by rfl",
-        "@[local simp] theorem t : (0 : Nat) = 0 := by rfl",
         "@[scoped simp] theorem t : (0 : Nat) = 0 := by rfl",
         "@[grind =] axiom t : (0 : Nat) = 0",
         "@[simp 4294967296] theorem t : (0 : Nat) = 0 := by rfl",
@@ -1325,8 +1344,7 @@ fn named_simp_sets_drive_checked_proofs_with_pinned_selection_semantics() {
     } else {
         eprintln!("SKIP: pinned Reference absent; native named simp controls still run");
     }
-    let root = std::env::temp_dir().join(format!("fln-named-simp-{}", std::process::id()));
-    std::fs::create_dir_all(&root).unwrap();
+    let root = fln_core::scratch::ScratchRoot::suite("named-simp").unwrap();
     let both_rules = "axiom mystery : Nat → Nat\n\
         axiom law (n : Nat) : mystery n = n\n\
         @[simp, method_specs_simp] theorem unwrap (n : Nat) : mystery n = n := law n\n";

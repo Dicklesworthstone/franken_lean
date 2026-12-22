@@ -15,6 +15,23 @@ use fln_comp::ingress::ConstructorBinding;
 use fln_core::level::Level;
 use fln_env::constants::RecursorVal;
 
+// Keep diagnostic inspection off the metered preparation path. An application
+// can have a large spine, but logging only needs the head name and arity.
+fn profile_head(mut source: &Expr) -> (Option<&Name>, usize) {
+    let mut arity = 0;
+    loop {
+        match source.node() {
+            ExprNode::App { f, .. } => {
+                source = f;
+                arity += 1;
+            }
+            ExprNode::MData { expr, .. } => source = expr,
+            ExprNode::Const { name, .. } => return (Some(name), arity),
+            _ => return (None, arity),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Shape {
     pub source: Expr,
@@ -357,6 +374,8 @@ impl Preparation<'_> {
     /// record may contain closures whose arguments/results contain more data;
     /// alternating those types must not alternate recursive Rust calls.
     pub(super) fn value_type(&mut self, source: &Expr) -> Result<Option<ValueType>, IngressError> {
+        let prof_on = std::env::var_os("FLN_DIAG_PROF").is_some();
+        let vt0 = self.visited;
         self.tick()?;
         // These exact keys already passed representation discovery. Repeated
         // capture sites need not re-erase the same registered telescope. Keep
@@ -368,17 +387,41 @@ impl Preparation<'_> {
         if self.value_types.records.contains(source) {
             return Ok(Some(ValueType::Constructor));
         }
+        let original = source;
         let source = self.erase_data_indices(source)?;
+        let vt1 = self.visited;
         self.array_value_type(&source)?;
         self.thunk_value_type(&source)?;
         self.task_value_type(&source)?;
         if let Some((value, _)) = executable_value_type(&source, &self.value_types) {
+            if prof_on && self.visited - vt0 >= 50_000 {
+                eprintln!(
+                    "[VT_PROF] hit_after_erase total={} erase={} head={:?}",
+                    self.visited - vt0,
+                    vt1 - vt0,
+                    profile_head(original).0,
+                );
+            }
             return Ok(Some(value));
         }
         let first_interface = self.interfaces.len();
         let first_constructor = self.constructors.len();
         let mut added_records = Vec::new();
-        let result = self.discover_value_type(source, &mut added_records);
+        let result = self.discover_value_type(source.clone(), &mut added_records);
+        let vt2 = self.visited;
+        if prof_on && vt2 - vt0 >= 50_000 {
+            let (head, arity) = profile_head(&source);
+            eprintln!(
+                "[VT_PROF] discover total={} erase={} disc={} res={:?} head={:?} nargs={} added_rec={}",
+                vt2 - vt0,
+                vt1 - vt0,
+                vt2 - vt1,
+                result,
+                head,
+                arity,
+                added_records.len(),
+            );
+        }
         if !matches!(result, Ok(Some(_))) {
             // Data anchors let a callback return its enclosing family without
             // recursively reentering discovery. They are not valid bindings

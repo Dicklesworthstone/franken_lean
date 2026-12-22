@@ -304,6 +304,68 @@ theorem proofDefault (P : Prop) (witness : P) : P := ({} : Evidence P witness).h
 }
 
 #[test]
+fn ir_omits_only_generated_record_defaults_and_keeps_their_callers() {
+    use super::executable::{decode_executable_ir, executable_ir_limits};
+
+    // Exercise ordinary replay and the separate private implementation needed
+    // for a proof projection. A field's user-written namesake is executable.
+    let records = r#"axiom lcErased : Type
+inductive Token where | left | right
+inductive Witness : Prop where | intro
+structure Parent where
+  value : Token := Token.left
+  copy : Token := value
+structure Child extends Parent where
+  value := Token.right
+structure Verified where
+  value : Token := Token.right
+  proof : Witness
+structure Manual where
+  value : Token
+def Manual.value._default : Token := Token.left
+def selected : Token := ({} : Child).copy
+def verified : Token := ({ proof := Witness.intro } : Verified).value
+def manual : Token := ({} : Manual).value
+"#;
+    for header in ["prelude", "module\nprelude\npublic section"] {
+        let source = format!("{header}\n{records}");
+        let mut built = compiled(&[("Main", &source)]);
+        let artifact = &mut built.artifacts[0];
+        let module = if artifact.companions.is_some() {
+            let ir = artifact
+                .compile_ir(executable_ir_limits())
+                .unwrap()
+                .into_complete()
+                .unwrap();
+            decode_executable_ir(&ir.bytes)
+        } else {
+            artifact
+                .compile_embedded_ir(executable_ir_limits())
+                .unwrap()
+                .into_complete()
+                .unwrap();
+            decode_executable_ir(&artifact.bytes)
+        };
+        let emitted: std::collections::BTreeSet<_> =
+            module.decls.iter().map(|decl| decl.name()).collect();
+        for helper in [
+            "Parent.value._default",
+            "Parent.copy._default",
+            "Child.value._default",
+            "Child.copy._inherited_default",
+            "Verified.value._default",
+        ] {
+            let helper = name(helper);
+            assert!(built.checked.checked.engine.environment().contains(&helper));
+            assert!(!emitted.contains(&helper), "{header}: {emitted:?}");
+        }
+        for entry in ["Manual.value._default", "manual", "selected", "verified"] {
+            assert!(emitted.contains(&name(entry)), "{header}: {emitted:?}");
+        }
+    }
+}
+
+#[test]
 fn checked_named_defaults_follow_the_pin_after_a_physical_import() {
     let built = compiled(&[(
         "Main",

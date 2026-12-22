@@ -363,24 +363,271 @@ fn path_changing_instance_reregistration_is_an_atomic_capability_refusal() {
     assert_eq!(engine.logical_root(&KVMap::new()), root);
 }
 
-#[test]
-fn an_unsupported_alias_index_cannot_be_repaired_by_later_reducibility() {
-    let prefix = r#"prelude
+const HIGHER: &str = r#"prelude
 inductive Token where
   | left
   | right
 class Higher (F : Type -> Type) where
   value : Token
-abbrev IdentityType (A : Type) := A
-set_option allowUnsafeReducibility true
 "#;
-    let declaration = "instance higher : Higher IdentityType := Higher.mk Token.right\n";
-    let change = "attribute [irreducible] IdentityType\n";
+const HIGHER_INSTANCE: &str = "instance higher : Higher IdentityType := Higher.mk Token.right\n";
+const FOLD_IDENTITY: &str = "attribute [irreducible] IdentityType\n";
+
+#[test]
+fn lambda_alias_indices_keep_the_registration_time_key_after_import() {
+    // The pin indexes an unapplied lambda as Other. If the alias was already
+    // irreducible at registration, its constant is the key instead.
+    let prefix = format!(
+        "{HIGHER}abbrev IdentityType (A : Type) := A\nset_option allowUnsafeReducibility true\n"
+    );
+    let query = "theorem correct (P : Token -> Prop) (h : P Token.right) : P (Higher.value (F := IdentityType)) := h";
+    let unfold = "set_option allowUnsafeReducibility true\nattribute [reducible] IdentityType\n";
+    for (suffix, key, registered_folded) in [
+        (
+            format!("{HIGHER_INSTANCE}{FOLD_IDENTITY}"),
+            Key::Other,
+            false,
+        ),
+        (
+            format!("{FOLD_IDENTITY}{HIGHER_INSTANCE}"),
+            Key::Const(name("IdentityType"), 0),
+            true,
+        ),
+    ] {
+        let source = format!("{prefix}{suffix}");
+        let built = compiled(&[("Main", &source)]);
+        let rows = metadata(&built.artifacts[0].bytes).instances;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].keys, [Key::Const(name("Higher"), 1), key]);
+        let receipt = imported(&built);
+        let root = receipt.engine.logical_root(&KVMap::new());
+        for (change, folded) in [("", true), (unfold, false)] {
+            let consumer = format!("{change}{query}");
+            let result = receipt.engine.check_source_files(
+                &[consumer.as_bytes()],
+                &KVMap::new(),
+                limits().source,
+            );
+            let matches = folded == registered_folded;
+            if matches {
+                result.unwrap().into_complete().unwrap();
+            } else {
+                let fln::SourceCheckError::Command { error, .. } = result.unwrap_err() else {
+                    panic!("expected a failed instance lookup")
+                };
+                assert!(matches!(
+                    error.lean_diagnostic(),
+                    Some(("error(lean.synthInstanceFailed)", message))
+                        if message.contains("Higher IdentityType")
+                ));
+            }
+            assert_eq!(receipt.engine.logical_root(&KVMap::new()), root);
+            aliases::reference_import(
+                &built,
+                &format!("prelude\nimport Main\n{consumer}"),
+                matches,
+            );
+        }
+    }
+}
+
+/// `Init/Grind/Module/Envelope.lean` registers `Std.Associative (· + · : α → α → α)`. The operator
+/// is an eta expansion of `HAdd.hAdd`, whose result type is an `outParam` of its class.
+const OPERATORS: &str = r#"prelude
+axiom lcAny : Type
+axiom lcErased : Type
+axiom lcVoid : Type
+universe u v w
+inductive Token where
+  | left
+  | right
+@[reducible] def outParam (A : Sort u) : Sort u := A
+class HPlus (A : Type u) (B : Type v) (C : outParam (Type w)) where
+  hPlus : A -> B -> C
+class Plus (A : Type u) where
+  plus : A -> A -> A
+instance instHPlus {A : Type u} [Plus A] : HPlus A A A := HPlus.mk Plus.plus
+class C (A : Type u) extends Plus A where
+  unit : A
+class Combines {A : Type u} (op : A -> A -> A) where
+  value : Token
+inductive Box (A : Type) : Type where
+  | box
+def pick {A : Type} {x : Box A} (a b : A) : A := a
+def apply {A : Type} {f : A -> A} (a b : A) : A := a
+"#;
+
+#[test]
+fn an_instance_over_an_eta_expanded_operator_is_keyed_and_found_by_the_operator() {
+    let source = format!(
+        "{OPERATORS}\
+         instance summed {{A : Type u}} [C A] : Combines (fun a b : A => HPlus.hPlus a b) := Combines.mk Token.right\n\
+         instance added {{A : Type u}} [C A] : Combines (fun a b : A => Plus.plus a b) := Combines.mk Token.left\n\
+         instance flipped {{A : Type u}} [C A] : Combines (fun a b : A => HPlus.hPlus b a) := Combines.mk Token.left\n\
+         instance picked (x : Box Token) : Combines (fun a b : Token => pick (x := x) a b) := Combines.mk Token.right\n\
+         instance applied (f : Token -> Token) : Combines (fun a b : Token => apply (f := f) a b) := Combines.mk Token.left\n"
+    );
+    let built = compiled(&[("Main", &source)]);
+    let rows = metadata(&built.artifacts[0].bytes).instances;
+    let of = |text: &str, arity| Key::Const(name(text), arity);
+    let star = || Key::Star;
+    for (declaration, carrier, operator, order) in [
+        (
+            "summed",
+            star(),
+            vec![of("HPlus.hPlus", 4), star(), star(), star(), star()],
+            vec![1],
+        ),
+        (
+            "added",
+            star(),
+            vec![of("Plus.plus", 2), star(), star()],
+            vec![1],
+        ),
+        // Its arguments are exchanged, so this one is not an eta expansion.
+        ("flipped", star(), vec![Key::Other], vec![1]),
+        // An implicit argument that is not a type is a wildcard.
+        (
+            "picked",
+            of("Token", 0),
+            vec![of("pick", 2), of("Token", 0), star()],
+            vec![],
+        ),
+        (
+            "applied",
+            of("Token", 0),
+            vec![of("apply", 2), of("Token", 0), star()],
+            vec![],
+        ),
+    ] {
+        let row = rows
+            .iter()
+            .find(|row| row.declaration == name(declaration))
+            .unwrap();
+        assert_eq!(
+            row.keys,
+            [vec![of("Combines", 2), carrier], operator].concat(),
+            "{declaration}"
+        );
+        assert_eq!(row.synth_order, order, "{declaration}");
+    }
+    if let Some(pin) = aliases::pinned_lean() {
+        let root = fln_core::scratch::ScratchRoot::suite("operator-instances").unwrap();
+        std::fs::write(root.join("Main.lean"), &source).unwrap();
+        let run = std::process::Command::new(pin)
+            .current_dir(root.path())
+            .args(["-o", "Main.olean", "Main.lean"])
+            .output()
+            .unwrap();
+        assert!(run.status.success(), "{run:?}");
+        let reference = metadata(&std::fs::read(root.join("Main.olean")).unwrap()).instances;
+        assert_eq!(
+            rows, reference,
+            "stored instance rows differ from the pin's"
+        );
+    }
+    let receipt = imported(&built);
+    for (operator, selected, wrong) in [
+        ("(fun a b : A => HPlus.hPlus a b)", "right", "left"),
+        ("(HPlus.hPlus : A -> A -> A)", "right", "left"),
+        ("(fun a b : A => Plus.plus a b)", "left", "right"),
+        ("(fun a b : A => HPlus.hPlus b a)", "left", "right"),
+        ("(pick (x := Box.box (A := Token)))", "right", "left"),
+        ("(apply (f := fun t : Token => t))", "left", "right"),
+    ] {
+        for (token, accepted) in [(selected, true), (wrong, false)] {
+            let consumer = format!(
+                "theorem found (A : Type) [C A] (P : Token -> Prop) (h : P Token.{token}) : P (Combines.value {operator}) := h"
+            );
+            for engine in [&built.checked.checked.engine, &receipt.engine] {
+                let result = engine.check_source_files(
+                    &[consumer.as_bytes()],
+                    &KVMap::new(),
+                    limits().source,
+                );
+                assert_eq!(
+                    result.is_ok_and(|outcome| outcome.into_complete().is_ok()),
+                    accepted,
+                    "{consumer}"
+                );
+            }
+            aliases::reference_import(
+                &built,
+                &format!("prelude\nimport Main\n{consumer}"),
+                accepted,
+            );
+        }
+    }
+}
+
+#[test]
+fn a_local_instance_over_an_eta_expanded_operator_is_found_until_its_section_ends() {
+    let section = "section\nvariable (A : Type u)\nvariable [C A]\n\
+         local instance summed : Combines (fun a b : A => HPlus.hPlus a b) := Combines.mk Token.right\n\
+         local instance added : Combines (fun a b : A => Plus.plus a b) := Combines.mk Token.left\n\
+         theorem lambda (P : Token -> Prop) (h : P Token.right) : P (Combines.value (fun a b : A => HPlus.hPlus a b)) := h\n\
+         theorem folded (P : Token -> Prop) (h : P Token.right) : P (Combines.value (HPlus.hPlus : A -> A -> A)) := h\n\
+         theorem other (P : Token -> Prop) (h : P Token.left) : P (Combines.value (fun a b : A => Plus.plus a b)) := h\n\
+         end\n";
+    let after = "theorem ended (A : Type) [C A] (P : Token -> Prop) (h : P Token.right) : P (Combines.value (fun a b : A => HPlus.hPlus a b)) := h";
     let initial = Engine::builder().build_empty();
     let root = initial.logical_root(&KVMap::new());
-    // An unapplied reducible alias requires lambda indexing, which this
-    // fragment does not support. A later folded shape cannot rewrite its past.
-    let unsupported = format!("{prefix}{declaration}{change}");
+    let scratch = fln_core::scratch::ScratchRoot::suite("local-operator-instances").unwrap();
+    for (source, accepted) in [
+        (format!("{OPERATORS}{section}"), true),
+        (format!("{OPERATORS}{section}{after}"), false),
+    ] {
+        let result = initial.check_source_files(
+            &[source.strip_prefix("prelude\n").unwrap().as_bytes()],
+            &KVMap::new(),
+            limits().source,
+        );
+        if accepted {
+            result.unwrap().into_complete().unwrap();
+        } else {
+            let fln::SourceCheckError::Command { error, .. } = result.unwrap_err() else {
+                panic!("expected a failed instance lookup")
+            };
+            assert!(
+                matches!(
+                    error.lean_diagnostic(),
+                    Some(("error(lean.synthInstanceFailed)", message))
+                        if message.contains("Combines fun a b => HPlus.hPlus a b")
+                ),
+                "{error:?}"
+            );
+        }
+        assert_eq!(initial.logical_root(&KVMap::new()), root);
+        if let Some(pin) = aliases::pinned_lean() {
+            std::fs::write(scratch.join("Main.lean"), &source).unwrap();
+            let run = std::process::Command::new(pin)
+                .current_dir(scratch.path())
+                .arg("Main.lean")
+                .output()
+                .unwrap();
+            assert_eq!(run.status.success(), accepted, "{run:?}");
+            assert_eq!(
+                String::from_utf8_lossy(&run.stdout).contains(
+                    "error(lean.synthInstanceFailed): failed to synthesize instance of type class\n  Combines fun a b => HPlus.hPlus a b\n"
+                ),
+                !accepted,
+                "{run:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_unsupported_alias_index_cannot_be_repaired_by_later_reducibility() {
+    let prefix = format!(
+        "{HIGHER}opaque Hidden : Type -> Type := fun A => A\nabbrev IdentityType := Hidden\n\
+         set_option allowUnsafeReducibility true\n"
+    );
+    let initial = Engine::builder().build_empty();
+    let root = initial.logical_root(&KVMap::new());
+    // The unfolded head is opaque, outside the indexer's supported fragment.
+    // A later folded shape cannot rewrite the unsupported registration.
+    let unsupported = format!("{prefix}{HIGHER_INSTANCE}{FOLD_IDENTITY}");
     initial
         .check_source_files(
             &[unsupported.strip_prefix("prelude\n").unwrap().as_bytes()],
@@ -402,7 +649,7 @@ set_option allowUnsafeReducibility true
             if extension == name("FrankenLean.sourceInstances.v1")
     ));
     assert_eq!(initial.logical_root(&KVMap::new()), root);
-    let supported = format!("{prefix}{change}{declaration}");
+    let supported = format!("{prefix}{FOLD_IDENTITY}{HIGHER_INSTANCE}");
     let built = compiled(&[("Main", &supported)]);
     let rows = metadata(&built.artifacts[0].bytes).instances;
     assert_eq!(rows.len(), 1);

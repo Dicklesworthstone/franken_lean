@@ -152,10 +152,16 @@ fn indexed_fields_and_indices_have_independent_telescope_scopes() {
         "inductive Bad : forall n : Nat, Type where | intro : Bad n\n\
         def bad_seven : Bad 7 := Bad.intro",
     );
+    // It auto-binds `missing` in an index too: `Bad.intro : {missing : Nat} -> Nat -> Bad missing`.
+    // A dotted name is never auto-bound.
+    check(
+        "inductive Bad : Nat -> Type where | intro (n : Nat) : Bad missing\n\
+        def bad_seven : Bad 7 := Bad.intro 0",
+    );
     for bad in [
         "set_option autoImplicit false in\n\
         inductive Bad : forall n : Nat, Type where | intro : Bad n",
-        "inductive Bad : Nat -> Type where | intro (n : Nat) : Bad missing",
+        "inductive Bad : Nat -> Type where | intro (n : Nat) : Bad Nat.missing",
         "inductive Bad : Nat -> Type where | intro (n : Nat) (n : Bool) : Bad n",
     ] {
         assert!(
@@ -169,5 +175,46 @@ fn indexed_fields_and_indices_have_independent_telescope_scopes() {
             ),
             "{bad}"
         );
+    }
+}
+
+/// The pin splits these functions into one equation per arm, over the arm's own variables, whether
+/// the index is matched by a pattern, fixed by the parameter's type, or a parameter itself. Without
+/// the split, `simp only [f]` rewrites `f` by its whole body and never stops.
+#[test]
+fn matches_on_indexed_families_get_one_equation_per_arm() {
+    for source in [
+        r"inductive Vec (A : Type) : Nat -> Type where
+  | nil : Vec A 0
+  | cons (n : Nat) (head : A) (tail : Vec A n) : Vec A (Nat.succ n)
+def f : (n : Nat) -> Vec Nat n -> Nat
+  | _, .nil => 0
+  | _, .cons k _ tail => Nat.succ (f k tail)
+theorem first : f 0 Vec.nil = 0 := f.eq_1
+theorem second (k x : Nat) (tail : Vec Nat k) :
+  f (Nat.succ k) (Vec.cons k x tail) = Nat.succ (f k tail) := f.eq_2 k x tail
+theorem unfolded (k x : Nat) (tail : Vec Nat k) :
+  f (Nat.succ k) (Vec.cons k x tail) = Nat.succ (f k tail) := by simp only [f]
+theorem stuck (n : Nat) (v : Vec Nat n) : f n v = f n v := by simp only [f]",
+        r"inductive Loop : Nat -> Type where
+  | seed (n : Nat) : Loop n
+  | step (n : Nat) (rest : Loop n) : Loop n
+def f (x : Loop 7) : Loop 7 := match x with
+  | .seed _ => Loop.seed 7
+  | .step _ rest => Loop.step 7 (f rest)
+theorem first : f (Loop.seed 7) = Loop.seed 7 := f.eq_1
+theorem second (rest : Loop 7) : f (Loop.step 7 rest) = Loop.step 7 (f rest) := f.eq_2 rest
+theorem unfolded (rest : Loop 7) : f (Loop.step 7 rest) = Loop.step 7 (f rest) := by simp only [f]",
+        r"inductive Loop : Nat -> Type where
+  | seed (n : Nat) : Loop n
+  | step (n : Nat) (rest : Loop n) : Loop n
+def f (n : Nat) (x : Loop n) : Loop n := match x with
+  | .seed _ => Loop.seed n
+  | .step _ rest => Loop.step n (f n rest)
+theorem first (n : Nat) : f n (Loop.seed n) = Loop.seed n := f.eq_1 n
+theorem second (n : Nat) (rest : Loop n) : f n (Loop.step n rest) = Loop.step n (f n rest) := f.eq_2 n rest
+theorem unfolded (n : Nat) (rest : Loop n) : f n (Loop.step n rest) = Loop.step n (f n rest) := by simp only [f]",
+    ] {
+        check(source);
     }
 }

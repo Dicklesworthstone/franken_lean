@@ -1348,6 +1348,22 @@ fn export_cases() -> [(
     ]
 }
 
+// One-based IR variable selected by the bare object projections in export_cases.
+fn projected_input(index: usize) -> Option<u64> {
+    match index {
+        2..=4 | 7 | 8 => Some(1),
+        10..=12 => Some(2),
+        _ => None,
+    }
+}
+
+// Cases whose reduced entry holds the projection itself, as at the pin, and calls no full
+// body. The pin's own IR of case 34, `fun x _ => x` at `Bool`, is
+// `def compiled._redArg (x_1 : u8) : u8 := ret x_1`.
+fn reduced_projection(index: usize) -> bool {
+    projected_input(index).is_some() || index == 34
+}
+
 fn erased_positions(index: usize) -> &'static [usize] {
     match index {
         13 | 21 => &[1],
@@ -1940,11 +1956,105 @@ fn source_exports_keep_source_arguments_and_compile_without_execution() {
             .iter()
             .find(|d| d.name() == &name("compiled"))
             .unwrap();
-        let IrDecl::Function { params, result, .. } = public else {
+        let IrDecl::Function {
+            params,
+            result,
+            body,
+            ..
+        } = public
+        else {
             panic!("source function entry")
         };
         assert_eq!(params.len(), arity, "{source}");
-        assert!(params.iter().all(|p| !p.borrow));
+        // At the pin, projections and the two direct add-one cases borrow
+        // their inputs. Only the projection must retain its return value.
+        let projected = projected_input(index);
+        let add_one = matches!(index, 40 | 41);
+        assert_eq!(add_one, expression == "fun n => n + 1", "{source}");
+        let borrowed = projected.is_some() || add_one;
+        assert!(params.iter().all(|p| p.borrow == borrowed), "{source}");
+        if let Some(x) = projected {
+            assert_eq!(*body.terminal, IrTerminal::Ret(IrArg::Var(x)), "{source}");
+            assert_eq!(
+                body.stmts,
+                [IrStmt::Inc {
+                    x,
+                    n: 1,
+                    checked: result_type == "Nat",
+                    persistent: false,
+                }],
+                "{source}",
+            );
+        }
+        if add_one {
+            assert_eq!(params[0].ty, IrType::TObject);
+            assert_eq!(*body.terminal, IrTerminal::Ret(IrArg::Var(3)));
+            assert_eq!(
+                body.stmts,
+                [
+                    IrStmt::VDecl {
+                        x: 2,
+                        ty: IrType::Tagged,
+                        expr: IrExpr::Lit(IrLit::Num(IrNat::Small(1))),
+                    },
+                    IrStmt::VDecl {
+                        x: 3,
+                        ty: IrType::TObject,
+                        expr: IrExpr::Fap {
+                            function: name("Nat.add"),
+                            args: vec![IrArg::Var(1), IrArg::Var(2)],
+                        },
+                    },
+                ],
+                "{source}"
+            );
+        }
+        if borrowed {
+            let boxed = compiled
+                .module
+                .decls
+                .iter()
+                .find(|d| d.name() == &name("compiled._boxed"))
+                .expect("borrowed function needs an owned adapter");
+            let IrDecl::Function {
+                params: owned,
+                body,
+                ..
+            } = boxed
+            else {
+                panic!("expected an owned adapter for {source}");
+            };
+            assert_eq!(owned.len(), arity, "{source}");
+            assert!(owned.iter().all(|p| !p.borrow), "{source}");
+            assert_eq!(body.stmts.len(), arity + 1, "{source}");
+            if add_one {
+                assert_eq!(owned[0].ty, IrType::TObject);
+                assert_eq!(*body.terminal, IrTerminal::Ret(IrArg::Var(2)));
+                assert_eq!(
+                    body.stmts[0],
+                    IrStmt::VDecl {
+                        x: 2,
+                        ty: IrType::TObject,
+                        expr: IrExpr::Fap {
+                            function: name("compiled"),
+                            args: vec![IrArg::Var(1)],
+                        },
+                    },
+                );
+            }
+            for (release, param) in body.stmts[1..].iter().zip(owned.iter().rev()) {
+                assert_eq!(
+                    *release,
+                    IrStmt::Dec {
+                        x: param.x,
+                        n: 1,
+                        checked: param.ty == IrType::TObject,
+                        persistent: false,
+                    },
+                    "{source}",
+                );
+            }
+        }
         assert_eq!(
             params
                 .iter()
@@ -2737,6 +2847,54 @@ fn source_exports_track_native_call_and_let_dependencies() {
     }
 }
 
+#[test]
+fn native_binary_exports_map_operand_ownership_back_to_source_positions() {
+    let base = base();
+    for (ty, body, borrowed) in [
+        ("Nat", "Nat.add x y", [true, true]),
+        ("Nat", "y + x", [true, true]),
+        ("Nat", "Nat.mul x y", [true, true]),
+        ("String", "String.append x y", [false, true]),
+        ("String", "String.append y x", [true, false]),
+        ("String", "String.append x x", [false, true]),
+    ] {
+        let source = format!("def compiled (x y : {ty}) : {ty} := {body}");
+        let (declaration, _) = checked_definition(&base, &source);
+        let compiled = ir::compile_source_definition(
+            &base,
+            declaration,
+            &KVMap::new(),
+            limits(),
+            CompileLimits::default(),
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap();
+        let params_for = |entry| {
+            compiled
+                .module
+                .decls
+                .iter()
+                .find_map(|row| match row {
+                    IrDecl::Function {
+                        name: label,
+                        params,
+                        ..
+                    } if *label == name(entry) => {
+                        Some(params.iter().map(|p| p.borrow).collect::<Vec<_>>())
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert_eq!(params_for("compiled"), borrowed, "{source}");
+        assert_eq!(params_for("compiled._boxed"), [false, false], "{source}");
+        if body == "String.append x x" {
+            assert_eq!(params_for("compiled._redArg"), [false]);
+        }
+    }
+}
+
 /// Boolean-producing native comparisons also need the exact source telescope:
 /// both operands must remain live after the pin's literal folding and ReduceArity.
 #[test]
@@ -2791,7 +2949,7 @@ fn natural_comparison_exports_keep_both_source_arguments_and_execute_native_ir()
         assert!(
             params
                 .iter()
-                .all(|param| param.ty == IrType::TObject && !param.borrow)
+                .all(|param| param.ty == IrType::TObject && param.borrow)
         );
         assert_eq!(*result, IrType::UInt8);
         assert!(
@@ -2871,6 +3029,34 @@ fn natural_comparison_exports_keep_both_source_arguments_and_execute_native_ir()
             "",
         );
         let original = ReferenceIr::read(&dir);
+        let view =
+            OleanView::parse_with_dependencies(&original.bytes, &[&original.signature]).unwrap();
+        let blocks = view
+            .extension_payloads(WalkBudget::default(), 64 << 20)
+            .unwrap();
+        let pinned = fln_olean::ir::decode_ir(&blocks, Default::default()).unwrap();
+        for entry in ["compiled", "compiled._boxed"] {
+            let header = |module: &fln_olean::ir::IrModule| {
+                module
+                    .decls
+                    .iter()
+                    .find_map(|row| match row {
+                        IrDecl::Function {
+                            name: label,
+                            params,
+                            result,
+                            ..
+                        } if *label == name(entry) => Some((params.clone(), result.clone())),
+                        _ => None,
+                    })
+                    .unwrap()
+            };
+            assert_eq!(
+                header(&compiled.module),
+                header(&pinned),
+                "{operator} {entry}"
+            );
+        }
         let application = format!(
             "(compiled {} {}, compiled {} {})",
             examples[0].0, examples[0].1, examples[1].0, examples[1].1,
@@ -5057,6 +5243,40 @@ fn check_pin_source_exports(case_indices: std::ops::Range<usize>) {
             &changed_output,
         );
         if let Some(probe) = &reduced_probe {
+            if reduced_projection(index) {
+                // As at the pin, these reduced projections are independent
+                // definitions. Changing the full body must leave them intact.
+                assert_probe(
+                    consume_ir(&lean, &dir, "reduced", probe),
+                    &dir,
+                    "runtime-reduced-public-mutant",
+                    &expected_output,
+                );
+                // Mutate only the reduced entry and observe both directions.
+                let mut reduced = compiled.module.clone();
+                let entry = reduced
+                    .decls
+                    .iter_mut()
+                    .find(|d| d.name() == &name("compiled._redArg"))
+                    .expect("reduced projection");
+                let IrDecl::Function { params, body, .. } = entry else {
+                    panic!("reduced projection function")
+                };
+                if result_type == "Bool" {
+                    replace_boolean_result(params, body, IrType::UInt8, expected == "false");
+                } else {
+                    replace_result(params, body, result_type);
+                }
+                let bytes = encode(&reduced, &original);
+                std::fs::write(dir.join("reduced-mutant.ir"), &bytes).unwrap();
+                std::fs::write(dir.join("NativeIrCase.ir"), bytes).unwrap();
+                assert_probe(
+                    consume_ir(&lean, &dir, "full", &full_probe),
+                    &dir,
+                    "runtime-public-reduced-mutant",
+                    &expected_output,
+                );
+            }
             assert_probe(
                 consume_ir(&lean, &dir, "reduced", probe),
                 &dir,

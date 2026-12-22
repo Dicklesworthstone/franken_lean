@@ -274,16 +274,16 @@ fn read_metadata(parts: &Parts) -> metadata::SourceExtensions {
         .extension_payloads(limits.capture, limits.max_capture_bytes)
         .unwrap();
     let wanted = [
-        metadata::CLASS_EXTENSION,
-        metadata::INSTANCE_EXTENSION,
-        metadata::DEFAULT_EXTENSION,
-        metadata::ALIAS_EXTENSION,
-        metadata::PROTECTED_EXTENSION,
-        metadata::REDUCIBILITY_EXTENSION,
-        metadata::EXTERN_EXTENSION,
-        metadata::IMPLEMENTED_BY_EXTENSION,
-    ]
-    .map(name);
+        name(metadata::CLASS_EXTENSION),
+        name(metadata::INSTANCE_EXTENSION),
+        name(metadata::DEFAULT_EXTENSION),
+        name(metadata::ALIAS_EXTENSION),
+        name(metadata::PROTECTED_EXTENSION),
+        name(metadata::REDUCIBILITY_EXTENSION),
+        name(metadata::EXTERN_EXTENSION),
+        name(metadata::IMPLEMENTED_BY_EXTENSION),
+        metadata::structure_extension_name(),
+    ];
     blocks.retain(|block| wanted.contains(&block.name));
     metadata::decode(&blocks, limits.metadata).unwrap()
 }
@@ -434,7 +434,13 @@ fn activate(
             .register_implemented_by(&row.declaration, &row.implementation)
             .unwrap();
     }
-    activation
+    let structures: Vec<_> = data
+        .structures
+        .into_iter()
+        .filter(|row| selected.contains(&row.name))
+        .map(actual::structure_entry)
+        .collect();
+    activation.register_structures(&structures).unwrap()
 }
 
 pub(super) fn admitted(library: &Path) -> Engine {
@@ -514,6 +520,21 @@ pub(super) fn admitted(library: &Path) -> Engine {
                     && !walked.contains(&row.implementation)
                 {
                     pending.insert(row.implementation.clone());
+                }
+            }
+            // A structure row names its projections and parents; each must be admitted too.
+            for row in &data.structures {
+                if selected.contains(&row.name) {
+                    pending.extend(
+                        row.fields
+                            .iter()
+                            .map(|field| &field.projection)
+                            .chain(row.parents.iter().flat_map(|p| [&p.name, &p.projection]))
+                            .filter(|label| {
+                                !engine.environment().contains(label) && !walked.contains(*label)
+                            })
+                            .cloned(),
+                    );
                 }
             }
         }

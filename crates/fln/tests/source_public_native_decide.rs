@@ -247,21 +247,37 @@ public theorem useExposedData : exposedData.val = 41 := by rfl
             ));
             assert!(!client.environment().contains(&private("Api", "privateValue")));
 
-            for (owner, hidden, expected) in [
-                ("hidden", true, 1),
-                ("viaDecide", true, 1),
-                ("hiddenData", true, 2),
-                ("exposedData", false, 1),
-                ("witness", false, 1),
-                ("finInhabited", false, 1),
+            // The pin's Api.olean: every native axiom is private to the module
+            // (`_private.Api.0.exposedData._native.native_decide.ax_1`), and an exposed
+            // body cites it through a public `_proof_2`, which the client sees as an axiom.
+            for (owner, expected, public_proof) in [
+                ("hidden", 1, None),
+                ("viaDecide", 1, None),
+                ("hiddenData", 2, None),
+                ("exposedData", 1, Some("exposedData._proof_2")),
+                ("witness", 1, Some("witness._proof_2")),
+                ("finInhabited", 1, None),
             ] {
-                let prefix = if hidden {
-                    private("Api", owner)
-                } else {
-                    n(owner)
-                };
+                let prefix = private("Api", owner);
+                assert!(native_axioms(&local.engine, &n(owner)).is_empty(), "{owner}");
                 let axioms = native_axioms(&local.engine, &prefix);
                 assert_eq!(axioms.len(), expected, "{owner}: {axioms:?}");
+                if let Some(proof) = public_proof {
+                    assert!(
+                        matches!(
+                            local.engine.environment().find(&n(proof)),
+                            Some(ConstantInfo::Thm(_))
+                        ),
+                        "{proof}"
+                    );
+                    assert!(
+                        matches!(
+                            client.environment().find(&n(proof)),
+                            Some(ConstantInfo::Axiom(_))
+                        ),
+                        "{proof}"
+                    );
+                }
                 for axiom in axioms {
                     let Some(ConstantInfo::Axiom(accepted)) =
                         local.engine.environment().find(&axiom)
@@ -279,14 +295,7 @@ public theorem useExposedData : exposedData.val = 41 := by rfl
                         .collect();
                     assert_eq!(receipts.len(), 1, "{axiom:?}");
                     assert_eq!(receipts[0].declaration, Declaration::Axiom(accepted.clone()));
-                    if hidden {
-                        assert!(!client.environment().contains(&axiom), "{axiom:?}");
-                    } else {
-                        assert_eq!(
-                            client.environment().find(&axiom),
-                            Some(&ConstantInfo::Axiom(accepted.clone()))
-                        );
-                    }
+                    assert!(!client.environment().contains(&axiom), "{axiom:?}");
                 }
                 let native = prefix.append_core(&n("_native"));
                 assert!(
@@ -316,8 +325,9 @@ public theorem useExposedData : exposedData.val = 41 := by rfl
                 assert_eq!(imported.engine.logical_root(&options), before);
             }
 
-            // The native provider can execute private implementations, but an
-            // exposed body's instance search still uses only public entries.
+            // A `by` block proves a proposition in the module's private scope, so
+            // the native provider and its dictionary may be private even in an
+            // exposed body. Any other instance search there uses only public entries.
             let dictionary_prefix = format!(
                 "{HEADER}public inductive NativeTruth : Prop where
 | make
@@ -334,13 +344,57 @@ private instance secretDecision : Decidable NativeTruth := Decidable.isTrue Nati
             let private_dictionary = format!(
                 "{dictionary_prefix}@[expose] public instance publicLaw : NativeLaw := NativeLaw.mk (by native_decide)"
             );
-            let error = execute(&imported, &[("Api", &private_dictionary)], STACK).unwrap_err();
-            assert!(
-                matches!(source_inference(&error),
-                    Some(fln_elab::source::SourceInferenceError::InstanceSynthesisRequired(_))),
-                "{error:?}"
-            );
-            assert_eq!(imported.engine.logical_root(&options), before);
+            let use_law = "module
+prelude
+public import Api
+public theorem useLaw : NativeTruth := @NativeLaw.proof publicLaw
+";
+            let result = execute(
+                &imported,
+                &[("Main", use_law), ("Api", &private_dictionary)],
+                STACK,
+            )
+            .unwrap()
+            .into_complete()
+            .unwrap();
+            assert_eq!(result.modules[0].module, n("Api"));
+            let api = &result.modules[0].commands.batch.engine;
+            let client = &result.modules.last().unwrap().commands.batch.engine;
+            // The pin's Api.olean: a client sees the statements of `publicLaw` and
+            // `publicLaw._proof_2`, and neither the dictionary nor
+            // `_private.Api.0.publicLaw._native.native_decide.ax_1`.
+            for name in ["publicLaw", "publicLaw._proof_2"].map(n) {
+                assert!(
+                    matches!(api.environment().find(&name), Some(ConstantInfo::Thm(_))),
+                    "{name:?}"
+                );
+                assert!(
+                    matches!(
+                        client.environment().find(&name),
+                        Some(ConstantInfo::Axiom(_))
+                    ),
+                    "{name:?}"
+                );
+            }
+            let axioms = native_axioms(api, &private("Api", "publicLaw"));
+            assert_eq!(axioms.len(), 1, "{axioms:?}");
+            for name in [&axioms[0], &private("Api", "secretDecision")] {
+                assert!(api.environment().contains(name), "{name:?}");
+                assert!(!client.environment().contains(name), "{name:?}");
+            }
+            for body in [
+                "viaInfer : Decidable NativeTruth := inferInstance",
+                "viaDecide : Bool := decide NativeTruth",
+            ] {
+                let source = format!("{dictionary_prefix}@[expose] public def {body}");
+                let error = execute(&imported, &[("Api", &source)], STACK).unwrap_err();
+                assert!(
+                    matches!(source_inference(&error),
+                        Some(fln_elab::source::SourceInferenceError::InstanceSynthesisRequired(_))),
+                    "{body}: {error:?}"
+                );
+                assert_eq!(imported.engine.logical_root(&options), before);
+            }
 
             // Real syntax and dictionaries do not grant a checking-only API
             // the capability to execute a native proof.

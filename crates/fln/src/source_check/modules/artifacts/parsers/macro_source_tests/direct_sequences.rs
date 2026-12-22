@@ -24,6 +24,8 @@ macro_rules
   | `(directSemiRead![]) => `(0)
   | `(directSemiRead![$_xs;*]) => `(7)
 macro (name := directMany) "directMany![" xs:term:max* "]" : term => `(directManyRead![$xs*])
+macro (name := directRef) tk:"directRef![" xs:term:max* closeTk:"]" : term =>
+  Lean.withRef closeTk `(directManyRead![%$tk $xs* ]%$closeTk)
 macro (name := directMany1) "directMany1![" xs:many1((ppSpace term:max)) "]" : term => `(directManyRead![$xs*])
 macro (name := directSep) "directSep![" xs:term,* "]" : term => `(directSepRead![$xs,*])
 macro (name := directSep1) "directSep1![" xs:term,+ "]" : term => `(directSepRead![$xs,*])
@@ -42,6 +44,9 @@ public section
 theorem directManyEmpty : Eq (directMany![]) 0 := Eq.refl 0
 theorem directManyTwo : Eq (directMany![4 2]) 6 := Eq.refl 6
 theorem directManyOne : Eq (directMany![4]) 7 := Eq.refl 7
+theorem directRefEmpty : Eq (directRef![]) 0 := Eq.refl 0
+theorem directRefTwo : Eq (directRef![40 2]) 42 := Eq.refl 42
+theorem directRefLocal (x : Nat) : Eq (directRef![x 3]) (Nat.add x 3) := Eq.refl (Nat.add x 3)
 theorem directManyRequired : Eq (directMany1![4 2]) 6 := Eq.refl 6
 theorem directSepEmpty : Eq (directSep![]) 0 := Eq.refl 0
 theorem directSepTwo : Eq (directSep![4, 2]) 6 := Eq.refl 6
@@ -62,6 +67,7 @@ const KINDS: &[&str] = &[
     "sepRead",
     "semiRead",
     "directMany",
+    "directRef",
     "directMany1",
     "directSep",
     "directSep1",
@@ -112,6 +118,7 @@ fn direct_macro_sequences_execute_after_physical_reimport_and_in_the_pin() {
             }
 
             let refusals = [
+                "theorem wrongRef : Eq (directRef![40 2]) 43 := Eq.refl 43",
                 "theorem wrongValue : Eq (directSep![4, 2]) 7 := Eq.refl 7",
                 "theorem missingMany : Eq (directMany1![]) 0 := Eq.refl 0",
                 "theorem missingSeparated : Eq (directSep1![]) 0 := Eq.refl 0",
@@ -151,6 +158,7 @@ fn direct_macro_sequences_execute_after_physical_reimport_and_in_the_pin() {
             let executed = executed.outcome.into_complete().unwrap().unwrap();
             let batch = &executed.modules.last().unwrap().commands.batch;
             for theorem in ["directManyEmpty", "directManyTwo", "directManyOne", "directManyRequired",
+                "directRefEmpty", "directRefTwo", "directRefLocal",
                 "directSepEmpty", "directSepTwo", "directSepOne", "directSepRequired", "directPosition",
                 "directSeparator", "directNested", "directCallerScope", "directCommandResult", "directScopedResult"] {
                 assert!(matches!(batch.engine.environment().find(&name(theorem)), Some(ConstantInfo::Thm(_))));

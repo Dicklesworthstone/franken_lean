@@ -114,6 +114,90 @@ fn empty_and_trailing_comma_literals_have_exact_constructor_arity() {
         "structure EmptyRecord\nstructure Point where\n  x : Nat\ndef empty : EmptyRecord := {}\ndef point : Point := { x := 8, }\ntheorem empty_ok : empty = EmptyRecord.mk := by rfl",
     );
 }
+/// Declarations under which `{}` has a second reading, `EmptyCollection.emptyCollection`.
+const EMPTY_COLLECTION: &str = "universe u\nclass EmptyCollection (A : Type u) where\n  emptyCollection : A\ninductive Bag where\n  | nil : Bag\n  | cons (head : Nat) (tail : Bag) : Bag\ninstance bags : EmptyCollection Bag := { emptyCollection := Bag.nil }\nstructure Filled where\n  size : Nat := 3\nstructure Held where\n  bag : Bag\nstructure Bare where\n  bag : Bag\ninstance helds : EmptyCollection Held := { emptyCollection := Held.mk Bag.nil }\n";
+fn refusal(base: &Engine, source: &str) -> String {
+    let root = base.logical_root(&KVMap::new());
+    let Err(error) = base.check_source_files(
+        &[source.as_bytes()],
+        &KVMap::new(),
+        SourceCheckLimits::new(limits()),
+    ) else {
+        panic!("accepted {source}");
+    };
+    assert_eq!(error.disposition(), ("elaboration", false, 1), "{error:?}");
+    assert_eq!(base.logical_root(&KVMap::new()), root);
+    error.to_string()
+}
+/// At the pin `{}` is a choice between the empty structure instance and `∅`. Whichever one
+/// elaborates is the term, wherever the expected type becomes known.
+#[test]
+fn empty_braces_take_whichever_reading_elaborates() {
+    let base = check(&engine(), EMPTY_COLLECTION).engine;
+    for source in [
+        // Only `∅`: the type is not a structure, or a field has no value.
+        "def b : Bag := {}\ntheorem ok : b = Bag.nil := by rfl",
+        "def h : Held := {}\ntheorem ok : h = Held.mk Bag.nil := by rfl",
+        // Only the structure instance: there is no `EmptyCollection Filled`.
+        "def f : Filled := {}\ntheorem ok : f.size = 3 := by rfl",
+        // The type comes from a parameter, a field, or an ascription.
+        "def keep (n : Nat) (b : Bag) : Bag := Bag.cons n b\ndef k : Bag := keep 4 {}\ntheorem ok : k = Bag.cons 4 Bag.nil := by rfl",
+        "def n : Bare := { bag := {} }\ntheorem ok : n = Bare.mk Bag.nil := by rfl",
+        "theorem ok : ({} : Bag) = Bag.nil := by rfl",
+        "def l : Bag := let b : Bag := {}; Bag.cons 1 b\ntheorem ok : l = Bag.cons 1 Bag.nil := by rfl",
+    ] {
+        check(&base, source);
+    }
+}
+/// Neither the first reading's failure nor the second's success may change what is proved.
+#[test]
+fn empty_braces_refuse_both_readings_neither_reading_and_false_statements() {
+    let base = check(&engine(), EMPTY_COLLECTION).engine;
+    let both = check(
+        &base,
+        "instance filled : EmptyCollection Filled := { emptyCollection := Filled.mk 9 }",
+    )
+    .engine;
+    let text = refusal(&both, "def f : Filled := {}");
+    assert!(text.contains("Ambiguous term"), "{text}");
+    let text = refusal(&base, "def b : Bare := {}");
+    assert!(text.contains("overloaded, errors"), "{text}");
+    assert!(text.contains("missing record field bag"), "{text}");
+    refusal(
+        &base,
+        "theorem no : ({} : Bag) = Bag.cons 1 Bag.nil := by rfl",
+    );
+    // A written field, however wrong, is no longer `{}`.
+    let text = refusal(&base, "def h : Held := { bag := 4 }");
+    assert!(!text.contains("overloaded, errors"), "{text}");
+    let text = refusal(&base, "def h : Held := { size := 4 }");
+    assert!(!text.contains("overloaded, errors"), "{text}");
+}
+/// Running out of budget in one reading says nothing about it, so the other is not taken.
+#[test]
+fn a_budget_stop_in_empty_braces_is_not_a_failed_reading() {
+    let base = check(&engine(), EMPTY_COLLECTION).engine;
+    let mut limited = limits();
+    limited.kernel = limited.kernel.narrowed(0, limited.kernel.depth);
+    for source in [
+        "def f : Filled := {}",
+        "def h : Held := {}",
+        "def b : Bag := {}",
+    ] {
+        let root = base.logical_root(&KVMap::new());
+        let result = base.check_source_files(
+            &[source.as_bytes()],
+            &KVMap::new(),
+            SourceCheckLimits::new(limited),
+        );
+        assert!(
+            matches!(result, Ok(Outcome::Inconclusive(_))),
+            "{source}: {result:?}"
+        );
+        assert_eq!(base.logical_root(&KVMap::new()), root);
+        check(&base, source);
+    }
+}
 #[test]
 fn incomplete_unknown_duplicate_and_wrong_typed_fields_cannot_publish() {
     let base = check(&engine(), "structure Point where\n  x : Nat\n  y : Nat").engine;

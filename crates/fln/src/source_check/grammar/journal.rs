@@ -14,7 +14,7 @@ use std::sync::Arc;
 pub(super) mod artifacts;
 mod descriptions;
 
-const MAGIC: &[u8] = b"FLNSOURCEGRAMMAR\x08";
+const MAGIC: &[u8] = b"FLNSOURCEGRAMMAR\x09";
 const MAX_ROWS: usize = 4096;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ROW_BYTES: usize = 4 * 1024 * 1024;
@@ -294,8 +294,16 @@ fn decode_macro_program(row: &Syntax) -> Result<NotationRule, EngineExecutionErr
     Ok(head)
 }
 
-fn decode_macro(header: &Syntax) -> Result<super::SourceMacroDefinition, EngineExecutionError> {
-    let fields = children(header, "moduleMacro")?;
+fn decode_macro(
+    header: &Syntax,
+) -> Result<(super::SourceMacroDefinition, u32), EngineExecutionError> {
+    let [height, fields @ ..] = children(header, "moduleMacro")? else {
+        return Err(malformed());
+    };
+    let height = as_u32(height)?;
+    if height == 0 {
+        return Err(malformed());
+    }
     let (module, declaration, key, scope, coercions, raw, rule, key_module) = match fields {
         [
             module,
@@ -343,7 +351,7 @@ fn decode_macro(header: &Syntax) -> Result<super::SourceMacroDefinition, EngineE
         }
         None => module.clone(),
     };
-    Ok(super::SourceMacroDefinition {
+    let definition = super::SourceMacroDefinition {
         module,
         key_module,
         declaration: as_name(declaration)?,
@@ -352,7 +360,28 @@ fn decode_macro(header: &Syntax) -> Result<super::SourceMacroDefinition, EngineE
         uses_scalar_coercions: as_bool(coercions)?,
         uses_raw_coercions: raw.map(as_bool).transpose()?.unwrap_or(false),
         rule: Arc::new(decode_macro_program(rule)?),
-    })
+    };
+    Ok((definition, height))
+}
+
+fn macro_payload(
+    definition: &super::SourceMacroDefinition,
+    height: u32,
+) -> Result<Arc<[u8]>, EngineExecutionError> {
+    let mut fields = vec![
+        atom(height),
+        ident(&definition.module),
+        ident(&definition.declaration),
+        ident(&definition.key),
+        optional_name(definition.scope.as_ref()),
+        atom(definition.uses_scalar_coercions),
+        atom(definition.uses_raw_coercions),
+        encode_macro_program(&definition.rule)?,
+    ];
+    if definition.key_module != definition.module {
+        fields.push(ident(&definition.key_module));
+    }
+    encode(node("moduleMacro", fields), &[], &[])
 }
 
 /// Append checked executable producers after this module's pure parser rows.
@@ -360,6 +389,7 @@ fn decode_macro(header: &Syntax) -> Result<super::SourceMacroDefinition, EngineE
 /// replace it with an unrelated same-typed implementation.
 pub(super) fn publish_macros(
     environment: &Environment,
+    private: &Environment,
     definitions: &[super::SourceMacroDefinition],
 ) -> Result<Environment, EngineExecutionError> {
     if definitions.is_empty() {
@@ -379,21 +409,8 @@ pub(super) fn publish_macros(
     }
     let mut payloads = Vec::new();
     for definition in definitions {
-        let rule = encode_macro_program(&definition.rule)?;
-        let mut fields = vec![
-            ident(&definition.module),
-            ident(&definition.declaration),
-            ident(&definition.key),
-            optional_name(definition.scope.as_ref()),
-            atom(definition.uses_scalar_coercions),
-            atom(definition.uses_raw_coercions),
-            rule,
-        ];
-        if definition.key_module != definition.module {
-            fields.push(ident(&definition.key_module));
-        }
-        let header = node("moduleMacro", fields);
-        let payload = encode(header, &[], &[])?;
+        let height = super::macros::producer_height(private, definition)?;
+        let payload = macro_payload(definition, height)?;
         bytes = bytes
             .checked_add(payload.len())
             .filter(|bytes| *bytes <= MAX_BYTES)
@@ -667,6 +684,9 @@ pub(super) fn load_with_meta(
     }
     let mut total = 0usize;
     let mut parser_owners = BTreeMap::new();
+    // Category rows are sorted ahead of parser rows and carry no module
+    // name. Replay each with its own checked quotation, in source order.
+    let mut pending_categories = BTreeMap::new();
     let mut segment_owner = None;
     let mut module_marker = false;
     let mut macro_limits = super::MacroDeclarationLimits::default();
@@ -692,7 +712,7 @@ pub(super) fn load_with_meta(
             return Err(malformed());
         }
         if let Ok(usage) = children(&trees.header, "usage") {
-            if !trees.commands.is_empty() {
+            if !trees.commands.is_empty() || !pending_categories.is_empty() {
                 return Err(malformed());
             }
             let (local_meta, complete) = match usage {
@@ -726,7 +746,7 @@ pub(super) fn load_with_meta(
             if !source.is_empty() || !trees.commands.is_empty() {
                 return Err(malformed());
             }
-            let definition = decode_macro(&trees.header)?;
+            let (definition, height) = decode_macro(&trees.header)?;
             let physical_key =
                 physical.and_then(|projection| projection.rule_keys().get(&definition.key));
             let key_owner = if let Some(key) = physical_key {
@@ -748,7 +768,8 @@ pub(super) fn load_with_meta(
                 return Err(malformed());
             }
             segment_owner = Some(definition.module.clone());
-            let usage = super::macros::validate_imported(&definition, environment, macro_limits)?;
+            let usage =
+                super::macros::validate_imported(&definition, height, environment, macro_limits)?;
             macro_limits.max_nodes = macro_limits
                 .max_nodes
                 .checked_sub(usage.work)
@@ -799,9 +820,13 @@ pub(super) fn load_with_meta(
                     Some(fln_env::constants::ConstantInfo::Defn(value)) => *value == expected,
                     _ => false,
                 };
-                if !valid || !meta_parsers.insert(expected.base.name) {
+                if !valid
+                    || !module_marker
+                    || pending_categories.insert(category, behavior).is_some()
+                {
                     return Err(malformed());
                 }
+                continue;
             }
             module.categories.insert(category, behavior);
         } else if let Ok([kind, rules]) = children(&trees.header, "macroRules") {
@@ -860,6 +885,15 @@ pub(super) fn load_with_meta(
         }
         if module_parser {
             SourceGrammar::check_module_export(&module)?;
+            for declaration in &module.declarations {
+                if let Some(category) = super::categories::quotation_category(declaration) {
+                    let behavior = pending_categories.remove(&category).ok_or_else(malformed)?;
+                    if !meta_parsers.insert(super::categories::owner(&category)) {
+                        return Err(malformed());
+                    }
+                    module.categories.insert(category, behavior);
+                }
+            }
             if !export::parser_dependencies(&module)?.is_subset(&meta_parsers) {
                 return Err(malformed());
             }
@@ -908,6 +942,9 @@ pub(super) fn load_with_meta(
         }
         file.import_native(&module)
             .map_err(SourceGrammar::parser_data_error)?;
+    }
+    if !pending_categories.is_empty() {
+        return Err(malformed());
     }
     Ok(meta_parsers)
 }
@@ -1232,6 +1269,7 @@ mod tests {
         let legacy_header = node(
             "moduleMacro",
             vec![
+                atom(7),
                 ident(&Name::from_components(["Provider"])),
                 ident(&Name::from_components(["Provider", "macro"])),
                 ident(&Name::from_components(["ownedKind"])),
@@ -1240,7 +1278,8 @@ mod tests {
                 legacy.clone(),
             ],
         );
-        let restored = decode_macro(&legacy_header).unwrap();
+        let (restored, height) = decode_macro(&legacy_header).unwrap();
+        assert_eq!(height, 7);
         assert_eq!(restored.key_module, restored.module);
         assert!(!restored.uses_raw_coercions);
         assert_eq!(*restored.rule, head);
@@ -1278,6 +1317,8 @@ mod tests {
             Arc::from(b"FLNSOURCEGRAMMAR\x04".as_slice()),
             Arc::from(b"FLNSOURCEGRAMMAR\x05".as_slice()),
             Arc::from(b"FLNSOURCEGRAMMAR\x06".as_slice()),
+            Arc::from(b"FLNSOURCEGRAMMAR\x07".as_slice()),
+            Arc::from(b"FLNSOURCEGRAMMAR\x08".as_slice()),
         ] {
             let env = Environment::new()
                 .register_extension(descriptor())

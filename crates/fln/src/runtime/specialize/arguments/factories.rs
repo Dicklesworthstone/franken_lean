@@ -127,6 +127,28 @@ impl Preparation<'_> {
                         // value. Keep it on the ordinary runtime path instead
                         // of substituting either body into the type telescope.
                         if self.has_implementation(name)? {
+                            // A recursive declaration may also own the selected
+                            // native extern. Keep just the function reference
+                            // when ordinary executable selection validates the
+                            // companion but retains its native parent. Never
+                            // unfold either body or evaluate a primitive here.
+                            if allow_bound_locals
+                                && arguments.is_empty()
+                                && levels.is_empty()
+                                && self.has_recursive_companion(name)?
+                                && !self
+                                    .runtime_initializers
+                                    .is_some_and(|set| set.contains(name))
+                                && self.has_extern_attribute(name)?
+                                && self.executable_replacement(name)?.is_none()
+                                && self
+                                    .native_intrinsic_binding(name)?
+                                    .is_some_and(|binding| !binding.arguments.is_empty())
+                                && self.recursive_companion_target(name)?.is_none()
+                            {
+                                values.push(expression);
+                                continue;
+                            }
                             return Ok(None);
                         }
                         // Native Array values own runtime storage. Keep
@@ -204,7 +226,8 @@ impl Preparation<'_> {
                                     && levels.len() == constructor.base.level_params.len() =>
                             {
                                 if allow_bound_locals
-                                    && (self.st_ref_record_forbidden(&constructor.induct)?
+                                    && (self.has_extern_attribute(name)?
+                                        || self.st_ref_record_forbidden(&constructor.induct)?
                                         || self.array_record_forbidden(&constructor.induct)?
                                         || self.thunk_record_forbidden(&constructor.induct)?
                                         || self.task_record_forbidden(&constructor.induct)?)

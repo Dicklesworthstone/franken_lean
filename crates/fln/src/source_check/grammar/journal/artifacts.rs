@@ -36,9 +36,15 @@ pub(in crate::source_check) struct ArtifactParserData {
     /// inlining silently differ from the imported implementation.
     pub imported_code_dependencies: BTreeMap<Name, BTreeSet<Name>>,
     pub all_meta_names: BTreeSet<Name>,
-    /// Journal byte visits, prefix comparisons and structural description work.
+    /// Work and bytes attributable to the owned suffix. The full scan, including
+    /// predecessor comparisons and physical imports, is independently bounded.
     pub work: usize,
-    /// Complete retained journal payload bytes decoded by this collector.
+    pub bytes: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::source_check) struct ParserArtifactLimits {
+    pub work: usize,
     pub bytes: usize,
 }
 
@@ -70,6 +76,15 @@ impl Meter {
             .filter(|work| *work <= self.max_work)
             .ok_or_else(|| limit("source parser artifact work", self.max_work))?;
         Ok(())
+    }
+
+    /// The owned suffix must fit both the rest of this scan and the remaining
+    /// source graph budget. Never debit the graph for scanning imports again.
+    fn owned_suffix(&self, remaining: ParserArtifactLimits) -> Self {
+        Self::new(
+            remaining.work.min(self.max_work - self.work),
+            remaining.bytes.min(self.max_bytes - self.bytes),
+        )
     }
 
     fn payload(&mut self, size: usize) -> Result<(), EngineExecutionError> {
@@ -223,7 +238,7 @@ enum Row {
         category: Name,
         behavior: IdentBehavior,
     },
-    Macro(super::super::SourceMacroDefinition),
+    Macro(super::super::SourceMacroDefinition, u32),
     Other,
 }
 
@@ -313,10 +328,10 @@ fn row(payload: &[u8], meter: &mut Meter) -> Result<Row, EngineExecutionError> {
         if !source.is_empty() {
             return Err(malformed());
         }
-        let definition = decode_macro(&trees.header)?;
+        let (definition, height) = decode_macro(&trees.header)?;
         let usage = super::super::macros::validate_shape(&definition, meter.macro_limits())?;
         meter.macro_usage(usage)?;
-        return Ok(Row::Macro(definition));
+        return Ok(Row::Macro(definition, height));
     }
     let module = trees.header.kind() == Some(&Name::str(name(), "moduleParser"));
     if module || trees.header.kind() == Some(&Name::str(name(), "declaration")) {
@@ -466,6 +481,10 @@ fn root_is_valid(declaration: &SyntaxDecl) -> bool {
         }
         (None, true, Descr::NodeWithAntiquot(_, kind, _)) => {
             declaration.scope.is_none() && kind == &declaration.decl
+        }
+        (None, true, choice) => {
+            declaration.scope.is_none()
+                && (choice.is_parser_choice(false) || choice.is_parser_choice(true))
         }
         _ => false,
     }
@@ -697,7 +716,7 @@ pub(in crate::source_check) fn supports_artifact_journal<'a>(
                 }
                 own.declarations.push(Arc::new(declaration));
             }
-            Row::Macro(definition) if complete => {
+            Row::Macro(definition, _) if complete => {
                 if owner
                     .as_ref()
                     .is_some_and(|owner| owner != &definition.module)
@@ -737,14 +756,14 @@ pub(in crate::source_check) fn artifact_export(
     private: &Environment,
     public: Option<&Environment>,
     physical_imports: Option<&crate::imported_parsers::SourceParserProjection>,
-    max_work: usize,
-    max_bytes: usize,
+    scan: ParserArtifactLimits,
+    remaining: ParserArtifactLimits,
 ) -> Result<ArtifactParserData, EngineExecutionError> {
     if module.is_anonymous() {
         return Err(unsupported("an unnamed source parser artifact module"));
     }
     let mut result = ArtifactParserData::default();
-    let mut meter = Meter::new(max_work, max_bytes);
+    let mut meter = Meter::new(scan.work, scan.bytes);
     physical_categories(
         physical_imports.map(crate::imported_parsers::SourceParserProjection::syntax),
         base,
@@ -759,8 +778,6 @@ pub(in crate::source_check) fn artifact_export(
         if base_state.is_some() {
             return Err(malformed());
         }
-        result.work = meter.work;
-        result.bytes = meter.bytes;
         return Ok(result);
     };
     if state.descriptor != descriptor()
@@ -785,6 +802,7 @@ pub(in crate::source_check) fn artifact_export(
         let imported = index < base_len;
         if index == base_len {
             categories.complete()?;
+            meter = meter.owned_suffix(remaining);
             // A predecessor marker cannot certify this module's own suffix.
             module_phase = false;
             complete = false;
@@ -889,7 +907,7 @@ pub(in crate::source_check) fn artifact_export(
                     result.own.declarations.push(Arc::new(declaration));
                 }
             }
-            Row::Macro(definition) => {
+            Row::Macro(definition, height) => {
                 let physical_key =
                     physical_imports.and_then(|physical| physical.rule_keys().get(&definition.key));
                 let key_owner = if let Some(key) = physical_key {
@@ -931,17 +949,22 @@ pub(in crate::source_check) fn artifact_export(
                 if imported {
                     let usage = super::super::macros::validate_imported(
                         &definition,
+                        height,
                         base,
                         meter.macro_limits(),
                     )?;
                     meter.macro_usage(usage)?;
                     let usage = super::super::macros::validate_imported(
                         &definition,
+                        height,
                         private,
                         meter.macro_limits(),
                     )?;
                     meter.macro_usage(usage)?;
                 } else {
+                    if super::super::macros::producer_height(private, &definition)? != height {
+                        return Err(malformed());
+                    }
                     let usage = super::super::validate_source_macro(
                         &definition,
                         private,
@@ -977,8 +1000,10 @@ pub(in crate::source_check) fn artifact_export(
         )?;
         meter.charge(usage)?;
     }
-    result.work = meter.work;
-    result.bytes = meter.bytes;
+    if state.len() > base_len {
+        result.work = meter.work;
+        result.bytes = meter.bytes;
+    }
     Ok(result)
 }
 

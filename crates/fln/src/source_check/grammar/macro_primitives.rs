@@ -2,6 +2,315 @@
 use super::*;
 
 #[test]
+fn deprecated_syntax_resolves_registered_kinds_and_rolls_back_overrides() {
+    let module = Name::from_components(["Demo"]);
+    let mut grammar = SourceGrammar::for_header(Some(&module), false, false, &[]);
+    grammar.observe(&ScopeCommand::Namespace(module.clone()));
+    assert!(
+        grammar
+            .preflight_declaration(br#"syntax (name := old) "oldVal" : term"#)
+            .unwrap()
+    );
+    grammar.observe(&ScopeCommand::Namespace(Name::from_components(["Inner"])));
+    let first = r#"deprecated_syntax old "use \"λ\"" (since := "v1")"#;
+    assert!(grammar.preflight_declaration(first.as_bytes()).unwrap());
+    assert!(grammar.missing_deprecation_version().is_none());
+    assert_eq!(
+        grammar.syntax_deprecations,
+        [SyntaxDeprecation {
+            kind: Name::from_components(["Demo", "old"]),
+            text: Some("use \"λ\"".to_owned()),
+            since: Some("v1".to_owned()),
+        }]
+    );
+    let update = b"deprecated_syntax Demo.old";
+    let snapshot = grammar.snapshot_if_declaring(update).unwrap();
+    assert!(grammar.preflight_declaration(update).unwrap());
+    assert!(grammar.missing_deprecation_version().is_some());
+    let query = grammar.file.parse_source_command(b"#check oldVal").unwrap();
+    let warnings = grammar
+        .deprecated_uses(query.syntax(), &KVMap::new())
+        .unwrap();
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0].at, 7);
+    assert!(!warnings[0].message.contains("use \""));
+    grammar.restore(snapshot);
+    let warnings = grammar
+        .deprecated_uses(query.syntax(), &KVMap::new())
+        .unwrap();
+    assert_eq!(warnings.len(), 1);
+    assert!(
+        warnings[0]
+            .message
+            .starts_with("syntax 'Demo.old' has been deprecated: use \"λ\"")
+    );
+    let mut options = KVMap::new();
+    options.insert(
+        Name::from_components(["linter", "deprecated", "syntax"]),
+        fln_core::options::DataValue::OfBool(false),
+    );
+    assert!(
+        grammar
+            .deprecated_uses(query.syntax(), &options)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(matches!(
+        grammar.declare(
+            b"deprecated_syntax Nat",
+            |_| Resolution::Unchecked,
+            |_| true
+        ),
+        Err(EngineExecutionError::ScopeTransition { .. })
+    ));
+    assert!(!matches!(
+        grammar.preflight_declaration(b"deprecated_syntax old (since := 42)"),
+        Ok(true)
+    ));
+    let env = grammar.record_deprecations(&Environment::new()).unwrap();
+    let client = SourceGrammar::for_environment(&env, None, false).unwrap();
+    assert_eq!(
+        client
+            .deprecated_uses(query.syntax(), &KVMap::new())
+            .unwrap(),
+        warnings
+    );
+    assert_eq!(
+        deprecations::read_syntax(&client.record_deprecations(&env).unwrap()).unwrap(),
+        grammar.syntax_deprecations
+    );
+}
+
+#[test]
+fn keyword_arguments_only_coerce_at_raw_syntax_slots() {
+    let module = Name::from_components(["RawInputs"]);
+    let imports = [Name::from_components(["Init", "Notation"])];
+    let mut grammar = SourceGrammar::for_header(Some(&module), true, true, &imports);
+    for source in [
+        r#"syntax (name := useRaw) "useRaw! " rawStx " thenRaw " term : term"#,
+        r#"macro tk:"stepRaw! " x:term : term => `(useRaw! $tk thenRaw $x)"#,
+    ] {
+        assert!(grammar.preflight_declaration(source.as_bytes()).unwrap());
+    }
+    assert!(grammar.pending_raw_input);
+    assert!(grammar.pending_raw_results.is_empty());
+    assert!(grammar.preflight_macros[0].uses_raw_coercions);
+    assert!(
+        grammar
+            .preflight_declaration(
+                br#"macro tk:"refOnly! " x:term : term => Lean.withRef tk `(Nat.succ $x)"#
+            )
+            .unwrap()
+    );
+    assert!(!grammar.pending_raw_input);
+    assert!(!grammar.preflight_macros[1].uses_raw_coercions);
+    assert!(
+        grammar
+            .preflight_declaration(br#"macro tk:"bad! " : term => `($tk)"#)
+            .is_err()
+    );
+    assert_eq!(grammar.preflight_macros.len(), 2);
+}
+
+#[test]
+fn scoped_quotations_reject_shadowing_and_mixed_capture_families() {
+    let module = Name::from_components(["Reference"]);
+    let imports = [Name::from_components(["Init", "Notation"])];
+    let grammar = || {
+        let mut grammar = SourceGrammar::for_header(Some(&module), true, true, &imports);
+        assert!(
+            grammar
+                .preflight_declaration(br#"syntax (name := anchor) "anchor! " term : term"#)
+                .unwrap()
+        );
+        grammar
+    };
+    let valid = b"macro_rules | `(anchor! $x) => Lean.withRef x `(?m)";
+    let mut checked = grammar();
+    assert!(checked.preflight_declaration(valid).unwrap());
+    assert!(checked.preflight_macros[0].uses_raw_coercions);
+    let mut shadowed = grammar();
+    assert!(
+        shadowed
+            .declare(
+                valid,
+                |_| Resolution::Global(Name::from_components(["Other", "withRef"])),
+                |_| false
+            )
+            .is_err()
+    );
+    assert!(shadowed.pending_macros.is_empty());
+    for command in [
+        "macro_rules | `(anchor! $withRef) => withRef withRef `(1)",
+        "macro_rules | `(anchor! $x) => Lean.withRef x x",
+        "macro_rules | `(anchor! $x) => Lean.withRef y `(1)",
+        "macro_rules | `(anchor! $x) => `(fun _%$x => $x)",
+        "macro_rules | `(anchor!%$k $x) => `($k)",
+        "macro_rules | `(anchor!%$x $x) => `(1)",
+        "macro_rules | `(anchor! $x) => do\n  let y ← `(1)\n  Lean.withRef x `(Nat.succ $y)",
+    ] {
+        let mut rejected = grammar();
+        assert!(
+            rejected.preflight_declaration(command.as_bytes()).is_err(),
+            "{command}"
+        );
+        assert!(rejected.preflight_macros.is_empty());
+    }
+}
+
+#[test]
+fn prechecked_macro_rules_validate_free_names_per_clause() {
+    let module = Name::from_components(["Precheck"]);
+    let imports = [Name::from_components(["Init", "Notation"])];
+    let grammar = || {
+        let mut grammar = SourceGrammar::for_header(Some(&module), true, true, &imports);
+        grammar
+            .preflight_declaration(br#"syntax (name := anchor) "anchor! " term : term"#)
+            .unwrap();
+        grammar
+    };
+    let mut accepted = grammar();
+    let clauses =
+        b"macro_rules | `(anchor! $x:num) => ``(fun y => $x) | `(anchor! $x) => `(unknown $x)";
+    assert!(
+        accepted
+            .declare(clauses, |_| Resolution::Nothing, |_| false)
+            .unwrap()
+    );
+    let rule = &accepted.pending_macros[0].rule;
+    assert!(rule.prechecked);
+    assert!(!rule.is_notation());
+    assert!(!rule.fallbacks[0].prechecked);
+
+    // Normalization normally discards patterns without guards. Doing so
+    // here would let an arbitrary macro enter a notation composition.
+    let mut plain = grammar();
+    assert!(
+        plain
+            .declare(
+                b"macro_rules | `(anchor! $x) => ``($x)",
+                |_| Resolution::Nothing,
+                |_| false,
+            )
+            .unwrap()
+    );
+    let unconditional = &plain.pending_macros[0].rule;
+    assert!(unconditional.prechecked);
+    assert!(!unconditional.is_notation());
+
+    let mut rejected = grammar();
+    let bad = b"macro_rules | `(anchor! $x:num) => `($x) | `(anchor! $x) => ``(unknown $x)";
+    assert!(matches!(
+        rejected.declare(bad, |_| Resolution::Nothing, |_| false),
+        Err(EngineExecutionError::ScopeTransition { message }) if message.contains("unknown identifier 'unknown'")
+    ));
+    assert!(rejected.pending_macros.is_empty());
+}
+
+#[test]
+fn missing_syntax_conditions_check_both_arms_and_the_capture_before_registration() {
+    let module = Name::from_components(["Conditions"]);
+    let imports = [Name::from_components(["Init", "Notation"])];
+    let grammar = || {
+        let mut grammar = SourceGrammar::for_header(Some(&module), true, true, &imports);
+        grammar
+            .preflight_declaration(br#"syntax (name := anchor) "anchor! " term : term"#)
+            .unwrap();
+        grammar
+    };
+    let valid = b"macro_rules | `(anchor! $x) => if x.raw.isMissing then `(0) else `($x)";
+    assert!(grammar().preflight_declaration(valid).unwrap());
+    let mut shadowed = grammar();
+    assert!(
+        shadowed
+            .declare(
+                valid,
+                |_| Resolution::Global(Name::from_components(["Other", "isMissing"])),
+                |_| false,
+            )
+            .is_err()
+    );
+    assert!(shadowed.pending_macros.is_empty());
+    for command in [
+        "macro_rules | `(anchor! $x) => if y.raw.isMissing then `(0) else `($x)",
+        "macro_rules | `(anchor! $x) => if x.raw.isIdent then `(0) else `($x)",
+        "macro_rules | `(anchor! $x) => if x.raw.isMissing then `($y) else `($x)",
+        "macro_rules | `(anchor! $x) => if x.raw.isMissing then `(0) else `($y)",
+        "macro_rules | `(anchor!%$t $x) => if t.raw.isMissing then `(0) else `($x)",
+        "macro_rules | `(anchor! $x) => if x.raw.isMissing then x else `($x)",
+    ] {
+        let mut rejected = grammar();
+        assert!(
+            rejected.preflight_declaration(command.as_bytes()).is_err(),
+            "{command}"
+        );
+        assert!(rejected.preflight_macros.is_empty());
+    }
+}
+
+#[test]
+fn explicit_parser_doc_targets_are_checked_before_installing_syntax_or_macros() {
+    let module = Name::from_components(["DocSource"]);
+    let imports = [Name::from_components(["Init", "Coe"])];
+    let mut grammar = SourceGrammar::for_header(Some(&module), true, true, &imports);
+    let scope = SourceScope {
+        expose_definitions: true,
+        ..SourceScope::default()
+    };
+    let parser = br#"@[inherit_doc Nat.zero] syntax (name := docId) "docId!" term : term"#;
+    let rules = b"@[inherit_doc Nat.succ] macro_rules | `(docId! $x) => `($x)";
+    for (command, target, count) in [
+        (parser.as_slice(), "zero", 0),
+        (rules.as_slice(), "succ", 1),
+    ] {
+        let expected = Name::from_components(["Nat", target]);
+        let missing = grammar.declare(command, |_| Resolution::Nothing, |_| false);
+        assert!(
+            matches!(
+                &missing,
+                Err(EngineExecutionError::ScopeTransition { message })
+                    if message.contains(&expected.to_display_string())
+            ),
+            "{target}: {missing:?}"
+        );
+        assert!(matches!(
+            grammar.declare(
+                command,
+                |_| Resolution::Overloaded(vec![
+                    expected.clone(),
+                    Name::from_components(["other"])
+                ]),
+                |_| false,
+            ),
+            Err(EngineExecutionError::NotImplemented { .. })
+        ));
+        assert_eq!(grammar.export_native().unwrap().declarations.len(), count);
+        assert!(grammar.pending_macros.is_empty());
+        assert!(
+            grammar
+                .declare(
+                    command,
+                    |name| {
+                        if *name != expected {
+                            Resolution::Nothing
+                        } else if target == "zero" {
+                            Resolution::Constructor(name.clone())
+                        } else {
+                            Resolution::Global(name.clone())
+                        }
+                    },
+                    |_| false,
+                )
+                .unwrap()
+        );
+        assert!(!grammar.parser_scope(&scope).unwrap().expose_definitions);
+        assert!(scope.expose_definitions);
+    }
+    assert_eq!(grammar.pending_macros.len(), 1);
+    assert_eq!(grammar.pending_macros[0].rule.cases().count(), 1);
+}
+
+#[test]
 fn module_mixfix_preflight_tracks_each_registration_without_exporting_code() {
     let module = Name::from_components(["Mix"]);
     let imports = [Name::from_components(["Init", "Notation"])];

@@ -173,6 +173,9 @@ fn list_polymorphism_is_not_specialized_to_nat_or_one_universe() {
             List.map f (List.cons a tail) = List.cons (f a) (List.map f tail) := by rfl
         theorem append_cons.{u} {A : Type u} (a : A) (as bs : List A) :
             List.append (List.cons a as) bs = List.cons a (List.append as bs) := by rfl
+        theorem cons_append_reverse.{u} {A : Type u} (a : A) (as bs : List A) :
+            List.cons a (List.append as bs) = List.append (List.cons a as) bs :=
+              Eq.refl (List.cons a (List.append as bs))
         theorem length_cons.{u} {A : Type u} (a : A) (tail : List A) :
             List.length (List.cons a tail) = Nat.succ (List.length tail) := by rfl
         theorem tail_cons.{u} {A : Type u} (a : A) (tail : List A) :
@@ -235,6 +238,7 @@ fn list_false_results_wrong_payloads_and_poisoned_tails_are_refused() {
     let before = engine.logical_root(&KVMap::new());
     for source in [
         "theorem invalid : List.length (List.cons 1 List.nil) = 0 := by rfl",
+        "theorem invalid (xs ys zs : List Nat) : List.append (List.cons 1 xs) zs = List.cons 1 (List.append ys zs) := by rfl",
         "theorem invalid : List.head? (List.nil : List Nat) = Option.some 0 := by rfl",
         "theorem invalid : List.reverse (List.cons 1 (List.cons 2 List.nil)) = List.cons 1 (List.cons 2 List.nil) := by rfl",
         "theorem invalid : List.foldl Nat.sub 10 (List.cons 5 (List.cons 2 List.nil)) = 5 := by rfl",

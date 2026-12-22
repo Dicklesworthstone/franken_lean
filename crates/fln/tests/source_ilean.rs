@@ -107,9 +107,479 @@ fn fieldless_inductives_record_type_and_constructor_definitions() {
             .keys()
             .any(|key| matches!(key, IleanRefIdent::Const { name, .. } if name == "N.Flag.rec"))
     );
-    let unsupported = "prelude\ninductive Data (T : Type) where | item (value : T)\n";
-    let error = metadata(&[("Fields", unsupported)], "Fields", Default::default()).unwrap_err();
-    assert_eq!(error.disposition().2, 5, "{error}");
+}
+
+const RECORDS: &str = concat!(
+    "module\r\nprelude\r\npublic section\r\nnamespace N\r\n",
+    "axiom T : Type\r\n",
+    "structure Pair where\r\n  first : T\r\n  «two😀» : T\r\n",
+    "structure Named (T : Type) where\r\n  build ::\r\n  value : T\r\n",
+    "def both (t : T) : Pair := Pair.mk t t\r\nend N\r\n",
+);
+
+#[test]
+fn record_fields_have_definition_sites_and_implicit_constructors_only_have_uses() {
+    let data = complete(&[("Records", RECORDS)], "Records");
+    let site = |name: &str| {
+        &data.references[&IleanRefIdent::Const {
+            module: "Records".into(),
+            name: name.into(),
+        }]
+    };
+    let implicit = site("N.Pair.mk");
+    assert!(implicit.definition.is_none());
+    assert_eq!(implicit.usages.len(), 1);
+    assert_eq!(implicit.usages[0].parent_decl.as_deref(), Some("N.both"));
+    for (name, owner) in [
+        ("N.Pair.first", "N.Pair"),
+        ("N.Pair.«two😀»", "N.Pair"),
+        ("N.Named.build", "N.Named"),
+        ("N.Named.value", "N.Named"),
+    ] {
+        assert_eq!(
+            site(name)
+                .definition
+                .as_ref()
+                .unwrap()
+                .parent_decl
+                .as_deref(),
+            Some(owner)
+        );
+        assert!(!data.decls.contains_key(name));
+    }
+    assert_eq!(site("N.T").usages.len(), 3);
+
+    let bounded = [(
+        "Bounded",
+        "prelude\nstructure Box (T : Type) where\n  val : T\n",
+    )];
+    for (limit, complete) in [(1, false), (2, true)] {
+        let result = metadata(
+            &bounded,
+            "Bounded",
+            SourceIleanLimits {
+                max_references: limit,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            matches!(result, Ok(Outcome::Complete(_))),
+            complete,
+            "{result:?}"
+        );
+    }
+}
+
+const TREES: &str = concat!(
+    "module\r\nprelude\r\npublic section\r\nnamespace N\r\n",
+    "inductive Flag where | off | on\r\n",
+    "inductive Tree (α : Type) : Type where\r\n",
+    "  | «end😀» (tag : Flag)\r\n",
+    "  | more (value : α) (rest : Tree α)\r\n",
+    "def first (x : Tree Flag) : Flag := match x with\r\n",
+    "  | .«end😀» x => x\r\n",
+    "  | Tree.more flag _ => flag\r\n",
+    "end N\r\n"
+);
+
+#[test]
+fn constructor_fields_and_match_heads_use_checked_names_and_original_ranges() {
+    let plain = "prelude\ninductive Data (T : Type) where | item (value : T)\n";
+    let fields = complete(&[("Fields", plain)], "Fields");
+    assert_eq!(fields.references.len(), 2);
+    let data = complete(&[("Trees", TREES)], "Trees");
+    let uses = |name: &str| {
+        &data.references[&IleanRefIdent::Const {
+            module: "Trees".into(),
+            name: name.into(),
+        }]
+            .usages
+    };
+    assert_eq!(uses("N.Tree").len(), 2);
+    assert_eq!(uses("N.Tree")[0].parent_decl.as_deref(), Some("N.Tree"));
+    assert_eq!(uses("N.Flag").len(), 3);
+    assert_eq!(uses("N.Tree.more").len(), 1);
+    let head = &uses("N.Tree.«end😀»")[0];
+    assert_eq!(
+        (head.start_line, head.start_character, head.end_character),
+        (9, 4, 12)
+    );
+    assert_eq!(head.parent_decl.as_deref(), Some("N.first"));
+    let count = data
+        .references
+        .values()
+        .map(|r| r.usages.len() + 1)
+        .sum::<usize>();
+    let bounded = |max_references| {
+        metadata(
+            &[("Trees", TREES)],
+            "Trees",
+            SourceIleanLimits {
+                max_references,
+                ..Default::default()
+            },
+        )
+    };
+    assert_eq!(bounded(count).unwrap().into_complete().unwrap(), data);
+    assert!(!matches!(bounded(count - 1), Ok(Outcome::Complete(_))));
+}
+
+const ORDERED: &str = concat!(
+    "prelude\naxiom T : Type\naxiom witness : T\nnamespace N\n",
+    "noncomputable def earlier : T := witness\n",
+    "axiom witness : T\nnoncomputable def later : T := witness\nend N\n",
+    "noncomputable def outside : T := witness\n",
+);
+
+#[test]
+fn command_order_resolves_shadowing_and_keeps_the_complete_module_warm() {
+    let name = Name::from_components(["Ordered"]);
+    let inputs = [SourceModuleInput {
+        name: &name,
+        source: ORDERED.as_bytes(),
+    }];
+    let admission = fln::EngineAdmissionLimits::new(fln::Budget::for_stack_bytes(2 * 1024 * 1024));
+    let mut session = SourceModuleSession::from_lean_imports(
+        SourceOleanImport::empty(&fln::KVMap::new()),
+        fln::KVMap::new(),
+        SourceModuleCheckLimits::new(fln::SourceCheckLimits::new(admission)),
+        SourceModuleCacheLimits::default(),
+    );
+    let mut previous = None;
+    for _ in 0..2 {
+        let metadata = session
+            .ilean(&inputs, &name, SourceIleanLimits::default())
+            .unwrap()
+            .into_complete()
+            .unwrap();
+        let users = |name: &str| {
+            metadata.references[&IleanRefIdent::Const {
+                module: "Ordered".into(),
+                name: name.into(),
+            }]
+                .usages
+                .iter()
+                .map(|usage| usage.parent_decl.as_deref().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(users("witness"), ["N.earlier", "outside"]);
+        assert_eq!(users("N.witness"), ["N.later"]);
+        if let Some(prior) = previous.replace(metadata) {
+            assert_eq!(previous.as_ref(), Some(&prior));
+        }
+        let warm = session
+            .check(&inputs, &name)
+            .unwrap()
+            .into_complete()
+            .unwrap();
+        assert_eq!((warm.reused_modules, warm.elaborated_modules), (1, 0));
+    }
+}
+
+#[test]
+fn cold_prefixes_and_warm_replay_preserve_bytes_and_error_precedence() {
+    let name = Name::from_components(["Main"]);
+    let inputs = [SourceModuleInput {
+        name: &name,
+        source: b"module\r\nprelude\r\npublic axiom P : Prop\r\nprivate axiom hidden : P\r\npublic theorem checked : P := hidden\r\n",
+    }];
+    let admission = fln::EngineAdmissionLimits::new(fln::Budget::for_stack_bytes(2 * 1024 * 1024));
+    let base = SourceModuleSession::from_lean_imports(
+        SourceOleanImport::empty(&fln::KVMap::new()),
+        fln::KVMap::new(),
+        SourceModuleCheckLimits::new(fln::SourceCheckLimits::new(admission)),
+        SourceModuleCacheLimits::default(),
+    );
+    let mut warm = base.editor_session();
+    warm.check(&inputs, &name).unwrap().into_complete().unwrap();
+    let encode = |session: &mut SourceModuleSession| {
+        let metadata = session
+            .ilean(&inputs, &name, Default::default())
+            .unwrap()
+            .into_complete()
+            .unwrap();
+        assert!(metadata.decls.contains_key("checked"));
+        fln::encode_ilean(&metadata, Default::default()).unwrap()
+    };
+    assert_eq!(encode(&mut base.editor_session()), encode(&mut warm));
+
+    // A zero reference budget stops observation at the first axiom. Its
+    // checked origin and parent name both take precedence over that stop.
+    let references = SourceIleanLimits {
+        max_references: 0,
+        ..Default::default()
+    };
+    let mut syntax = references;
+    syntax.source.max_syntax_nodes = 1;
+    let names = SourceIleanLimits {
+        max_name_bytes: "Main".len(),
+        ..references
+    };
+    for (limits, expected) in [
+        (references, "ilean references"),
+        (names, "ilean name bytes"),
+        (syntax, "document symbol syntax"),
+    ] {
+        for session in [&mut base.editor_session(), &mut warm] {
+            assert!(matches!(
+                session.ilean(&inputs, &name, limits),
+                Err(SourceModuleCheckError::Limit { resource, .. }) if resource == expected
+            ));
+            let check = session
+                .check(&inputs, &name)
+                .unwrap()
+                .into_complete()
+                .unwrap();
+            assert_eq!((check.reused_modules, check.elaborated_modules), (1, 0));
+        }
+    }
+    // In an axiom signature autoImplicit binds Missing. The same identifier
+    // in a definition body must fail admission before metadata limits apply.
+    let implicit = [SourceModuleInput {
+        name: &name,
+        source: b"prelude\naxiom P : Prop\naxiom bad : Missing\n",
+    }];
+    let invalid = [SourceModuleInput {
+        name: &name,
+        source: b"prelude\naxiom P : Prop\ndef bad : Prop := Missing\n",
+    }];
+    for session in [&mut base.editor_session(), &mut warm] {
+        let metadata = session
+            .ilean(&implicit, &name, Default::default())
+            .unwrap()
+            .into_complete()
+            .unwrap();
+        assert!(metadata.decls.contains_key("bad"));
+        assert!(matches!(
+            session.ilean(&implicit, &name, names),
+            Err(SourceModuleCheckError::Limit {
+                resource: "ilean name bytes",
+                limit,
+            }) if limit == names.max_name_bytes
+        ));
+        assert!(matches!(
+            session.ilean(&invalid, &name, names),
+            Err(SourceModuleCheckError::Source {
+                error: fln::source_check::SourceCheckError::Command { command: 1, .. },
+                ..
+            })
+        ));
+    }
+}
+
+#[test]
+fn cold_origin_projection_preserves_constructor_charges_and_original_spans() {
+    use fln_syntax::tree::Syntax;
+    let commands = [
+        "public inductive T where\r\n  | left\r\n  | right",
+        "private def hidden (x : T) : T := x",
+        "@[expose] public def «keep😀» (x : T) : T :=\r\n  x",
+    ];
+    // The reference pass visits each node once. The origin pass additionally
+    // visits each written constructor for its own definition range. A budget
+    // one below this total still admits the entire speculative observation.
+    let ctor = Name::from_components(["Lean", "Parser", "Command", "ctor"]);
+    let mut nodes = 0;
+    let mut children = 0;
+    for command in commands {
+        let parsed = fln_parse::parse_source_command(command.as_bytes()).unwrap();
+        let mut stack = vec![(parsed.syntax(), false)];
+        while let Some((node, inside)) = stack.pop() {
+            let inside = inside || node.kind() == Some(&ctor);
+            nodes += 1;
+            children += usize::from(inside);
+            if let Syntax::Node { args, .. } = node {
+                stack.extend(args.iter().map(|child| (child, inside)));
+            }
+        }
+    }
+    assert!(children > 1);
+    let source = format!("module\r\nprelude\r\n{}\r\n", commands.join("\r\n"));
+    let name = Name::from_components(["Spans"]);
+    let inputs = [SourceModuleInput {
+        name: &name,
+        source: source.as_bytes(),
+    }];
+    let admission = fln::EngineAdmissionLimits::new(fln::Budget::for_stack_bytes(2 * 1024 * 1024));
+    let base = SourceModuleSession::from_lean_imports(
+        SourceOleanImport::empty(&fln::KVMap::new()),
+        fln::KVMap::new(),
+        SourceModuleCheckLimits::new(fln::SourceCheckLimits::new(admission)),
+        SourceModuleCacheLimits::default(),
+    );
+    let mut replay = base.editor_session();
+    replay
+        .check(&inputs, &name)
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    let mut limits = SourceIleanLimits::default();
+    limits.source.max_syntax_nodes = nodes + children;
+    let read = |session: &mut SourceModuleSession| {
+        session
+            .ilean(&inputs, &name, limits)
+            .unwrap()
+            .into_complete()
+            .unwrap()
+    };
+    let cold = read(&mut base.editor_session());
+    assert_eq!(cold, read(&mut replay));
+    let span = cold.decls["«keep😀»"];
+    assert_eq!((span.selection_start_line, span.selection_end_line), (6, 6));
+    assert_eq!(
+        (span.selection_start_character, span.selection_end_character),
+        (21, 29)
+    );
+    assert_eq!((span.range_end_line, span.range_end_character), (7, 3));
+    limits.source.max_syntax_nodes -= 1;
+    for session in [&mut base.editor_session(), &mut replay] {
+        assert!(matches!(
+            session.ilean(&inputs, &name, limits),
+            Err(SourceModuleCheckError::Limit {
+                resource: "document symbol syntax",
+                limit,
+            }) if limit == nodes + children - 1
+        ));
+    }
+}
+
+#[test]
+fn editor_batch_preserves_visible_origin_costs_and_command_limit_order() {
+    fn nodes(tree: &fln_syntax::tree::Syntax) -> usize {
+        match tree {
+            fln_syntax::tree::Syntax::Node { args, .. } => {
+                1 + args.iter().map(nodes).sum::<usize>()
+            }
+            _ => 1,
+        }
+    }
+    let base = Name::from_components(["Base"]);
+    let top = Name::from_components(["Top"]);
+    let inputs = [
+        SourceModuleInput {
+            name: &base,
+            source: b"module\r\nprelude\r\npublic axiom T : Type\r\nprivate axiom hidden : T\r\n",
+        },
+        SourceModuleInput {
+            name: &top,
+            source: b"module\r\nprelude\r\npublic import Base\r\npublic axiom first : T\r\n",
+        },
+    ];
+    // All three commands count. Only the two visible declarations contribute
+    // syntax to the outline of Top, measured directly on the parser's trees.
+    let visible = [
+        b"public axiom T : Type".as_slice(),
+        b"public axiom first : T",
+    ]
+    .iter()
+    .map(|command| nodes(fln_parse::parse_source_command(command).unwrap().syntax()))
+    .sum::<usize>();
+    let admission = fln::EngineAdmissionLimits::new(fln::Budget::for_stack_bytes(2 * 1024 * 1024));
+    let mut ordinary = SourceModuleSession::from_lean_imports(
+        SourceOleanImport::empty(&fln::KVMap::new()),
+        fln::KVMap::new(),
+        SourceModuleCheckLimits::new(fln::SourceCheckLimits::new(admission)),
+        SourceModuleCacheLimits::default(),
+    );
+    let mut editor = ordinary.editor_session();
+    let mut limits = SourceIleanLimits::default();
+    limits.source.max_commands = 3;
+    limits.source.max_syntax_nodes = visible;
+    // A checked entry hit has no observations, so its origin walk must parse
+    // every command. Compare the cold imported projection with that replay.
+    let mut replay = ordinary.editor_session();
+    replay
+        .check(&inputs, &top)
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    let expected = replay
+        .ilean(&inputs, &top, limits)
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    assert_eq!(
+        ordinary
+            .ilean(&inputs, &top, limits)
+            .unwrap()
+            .into_complete()
+            .unwrap(),
+        expected
+    );
+    let use_site = &expected.references[&IleanRefIdent::Const {
+        module: "Base".into(),
+        name: "T".into(),
+    }]
+        .usages[0];
+    assert_eq!((use_site.start_line, use_site.start_character), (3, 21));
+    assert_eq!(
+        editor
+            .ilean(&inputs, &top, limits)
+            .unwrap()
+            .into_complete()
+            .unwrap(),
+        expected
+    );
+    limits.source.max_syntax_nodes -= 1;
+    let mut cold = ordinary.editor_session();
+    for session in [&mut ordinary, &mut editor, &mut cold] {
+        assert!(matches!(
+            session.ilean(&inputs, &top, limits),
+            Err(SourceModuleCheckError::Limit {
+                resource: "document symbol syntax",
+                limit,
+            }) if limit == visible - 1
+        ));
+        let mut both = limits;
+        both.source.max_commands = 2;
+        assert!(matches!(
+            session.ilean(&inputs, &top, both),
+            Err(SourceModuleCheckError::Limit {
+                resource: "document symbol commands",
+                limit: 2,
+            })
+        ));
+    }
+}
+
+#[test]
+fn origin_limit_does_not_replace_checked_dependencies_with_header_prefixes() {
+    let dep = Name::from_components(["Dep"]);
+    let entry = Name::from_components(["Main"]);
+    let inputs = [
+        SourceModuleInput {
+            name: &dep,
+            source: b"prelude\naxiom T : Type\naxiom source : T\n",
+        },
+        SourceModuleInput {
+            name: &entry,
+            source: b"prelude\nimport Dep\nnoncomputable def copy : T := source\n",
+        },
+    ];
+    let admission = fln::EngineAdmissionLimits::new(fln::Budget::for_stack_bytes(2 * 1024 * 1024));
+    let mut session = SourceModuleSession::from_lean_imports(
+        SourceOleanImport::empty(&fln::KVMap::new()),
+        fln::KVMap::new(),
+        SourceModuleCheckLimits::new(fln::SourceCheckLimits::new(admission)),
+        SourceModuleCacheLimits::default(),
+    );
+    let mut limits = SourceIleanLimits::default();
+    // Refuse during the dependency's origin walk, before the final observation
+    // could re-elaborate the rest of the closure and mask a cache eviction.
+    limits.source.max_commands = 0;
+    assert!(matches!(
+        session.ilean(&inputs, &entry, limits),
+        Err(SourceModuleCheckError::Limit {
+            resource: "document symbol commands",
+            limit: 0
+        })
+    ));
+    let warm = session
+        .check(&inputs, &entry)
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    assert_eq!((warm.reused_modules, warm.elaborated_modules), (2, 0));
 }
 
 #[test]
@@ -183,6 +653,27 @@ fn assert_tactic_references_exclude_local_hypotheses(data: &Ilean) {
         &fln::decode_ilean(&encoded, IleanBudget::default()).unwrap(),
         data
     );
+}
+
+#[test]
+fn local_let_references_distinguish_global_values_from_shadowing_binders() {
+    let source = concat!(
+        "prelude\naxiom T : Type\naxiom seed : T\n",
+        "noncomputable def copy : T := let seed : T := seed; seed\n",
+        "noncomputable def nested : T := let x := copy; let seed := x; seed\n",
+    );
+    let data = complete(&[("Bindings", source)], "Bindings");
+    for (name, parent) in [("seed", "copy"), ("copy", "nested")] {
+        let references = &data.references[&IleanRefIdent::Const {
+            module: "Bindings".into(),
+            name: name.into(),
+        }];
+        assert_eq!(references.usages.len(), 1, "{name}");
+        assert_eq!(references.usages[0].parent_decl.as_deref(), Some(parent));
+    }
+    if let Some(reference) = reference() {
+        assert_eq!(data, Fixture::new().oracle(&reference, "Bindings", source));
+    }
 }
 
 #[test]
@@ -290,6 +781,8 @@ fn actual_reference_metadata_matches_native_positions_names_and_source_imports()
     let fixture = Fixture::new();
     for (name, source) in [
         ("Native", BASIC),
+        ("OnlyHeader", "prelude\n"),
+        ("Ordered", ORDERED),
         (
             "Unicode",
             "prelude\r\naxiom «a.b» : Type\r\naxiom «c😀» : «a.b»\r\nnoncomputable def «δ😀» : «a.b» := «c😀»\r\n",
@@ -326,6 +819,15 @@ fn actual_reference_metadata_matches_native_positions_names_and_source_imports()
         String::from_utf8_lossy(&compiled.stdout),
         String::from_utf8_lossy(&compiled.stderr)
     );
+    let root = "-- Library root\r\nprelude\r\nimport Dep\r\n";
+    assert_eq!(
+        complete(&[("Facade", root), ("Dep", dependency)], "Facade"),
+        fixture.oracle(&reference, "Facade", root),
+    );
+    assert!(matches!(
+        metadata(&[("Facade", root)], "Facade", SourceIleanLimits::default()),
+        Err(SourceModuleCheckError::MissingModule { .. })
+    ));
     let entry = "prelude\nimport Dep\nnoncomputable def copy : T := source\n";
     assert_eq!(
         complete(&[("Main", entry), ("Dep", dependency)], "Main"),
@@ -441,6 +943,20 @@ fn actual_reference_tactic_metadata_matches_checked_imports_and_private_proofs()
                 session.ilean(&inputs, &Name::from_components([entry]), limits)
             };
             let fixture = Fixture::new();
+            // Lean's generated match declarations require PProd and lcAny.
+            let trees = TREES.replace("public section", "public import Init.Prelude\r\npublic section");
+            let actual = native(&[("Trees", &trees)], "Trees", SourceIleanLimits::default())
+                .unwrap()
+                .into_complete()
+                .unwrap();
+            assert_eq!(actual, fixture.oracle(&reference, "Trees", &trees));
+            // Lean needs lcAny when compiling the generated projections.
+            let records = RECORDS.replace("public section", "public import Init.Prelude\r\npublic section");
+            let actual = native(&[("Records", &records)], "Records", SourceIleanLimits::default())
+                .unwrap()
+                .into_complete()
+                .unwrap();
+            assert_eq!(actual, fixture.oracle(&reference, "Records", &records));
             let tactics = native(&[("Tactics", TACTICS)], "Tactics", SourceIleanLimits::default())
                 .unwrap()
                 .into_complete()

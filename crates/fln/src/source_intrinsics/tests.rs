@@ -35,6 +35,10 @@ fn renamed(expr: &Expr) -> Expr {
 }
 
 fn admitted(change_helper: bool, annotations: bool) -> Engine {
+    admitted_model(change_helper, annotations, false)
+}
+
+fn admitted_model(change_helper: bool, annotations: bool, direct: bool) -> Engine {
     let mut engine = Engine::from_environment(Environment::new());
     let limits = EngineAdmissionLimits::new(Budget::for_stack_bytes(2 * 1024 * 1024));
     for mut declaration in std::iter::once(fln_elab::seed::nat_inductive_seed_declaration())
@@ -42,6 +46,38 @@ fn admitted(change_helper: bool, annotations: bool) -> Engine {
         .chain(std::iter::once(fln_elab::seed::nat_add_seed_declaration()))
     {
         if let Declaration::Defn(value) = &mut declaration {
+            if direct && value.base.name == name("Nat.add._f") {
+                let Declaration::Defn(rec) = fln_elab::seed::nat_add_recursor_functional() else {
+                    unreachable!()
+                };
+                *value = rec;
+            }
+            if direct && value.base.name == name("Nat.add") {
+                let ExprNode::Lam {
+                    binder_name,
+                    binder_type,
+                    binder_info,
+                    body,
+                } = value.value.node()
+                else {
+                    unreachable!()
+                };
+                // Refer to an alias of the outer argument under the inner
+                // lambda. Losing the de Bruijn shift would turn x + y into y + y.
+                let alias = Expr::let_e(
+                    name("left"),
+                    binder_type.clone(),
+                    Expr::bvar(0).unwrap(),
+                    body.clone(),
+                    false,
+                );
+                value.value = Expr::lam(
+                    binder_name.clone(),
+                    binder_type.clone(),
+                    alias,
+                    *binder_info,
+                );
+            }
             if annotations {
                 value.base.type_ = renamed(&value.base.type_);
                 value.value = renamed(&value.value);
@@ -96,6 +132,31 @@ fn labels_and_metadata_preserve_the_complete_admitted_addition_model() {
         Some(ClosedVmValue::Scalar(42))
     );
     assert_eq!(root, engine.logical_root(&KVMap::new()));
+}
+
+#[test]
+fn direct_nat_recursor_checks_alias_scope_and_rejects_a_changed_functional() {
+    let valid = admitted_model(false, true, true);
+    let altered = admitted_model(true, true, true);
+    assert_eq!(
+        valid.environment().find(&name("Nat.add")),
+        altered.environment().find(&name("Nat.add"))
+    );
+    assert!(nat_add_matches(valid.environment(), &mut 0, IngressLimits::default()).unwrap());
+    assert!(!nat_add_matches(altered.environment(), &mut 0, IngressLimits::default()).unwrap());
+    let run = valid
+        .execute_source_commands_with_checks(
+            b"#eval Nat.add 19 23",
+            &KVMap::new(),
+            EngineExecutionLimits::new(Budget::for_stack_bytes(2 * 1024 * 1024)),
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    assert_eq!(
+        closed_vm_value(&run.batch.executions.last().unwrap().exit).unwrap(),
+        Some(ClosedVmValue::Scalar(42))
+    );
 }
 
 #[test]

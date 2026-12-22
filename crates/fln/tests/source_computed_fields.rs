@@ -24,10 +24,7 @@ use fln_elab::implemented_by::ImplementedByTable;
 use fln_env::constants::{ConstantInfo, DefinitionSafety};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{
-    OnceLock,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::sync::OnceLock;
 
 #[path = "source_computed_fields/ir.rs"]
 mod ir;
@@ -190,11 +187,8 @@ fn with_fixture(test: impl FnOnce(&Fixture) + Send + 'static) {
 }
 
 fn reference(compiler: &Path, source: &str, expected: Option<&str>) -> String {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let directory =
-        std::env::temp_dir().join(format!("fln-computed-fields-{}", std::process::id()));
-    std::fs::create_dir_all(&directory).unwrap();
-    let path = directory.join(format!("{}.lean", NEXT.fetch_add(1, Ordering::Relaxed)));
+    let directory = fln_core::scratch::ScratchRoot::suite("computed-fields").unwrap();
+    let path = directory.join("Source.lean");
     std::fs::write(&path, source).unwrap();
     let output = Command::new(compiler)
         .arg("-j1")
@@ -857,7 +851,7 @@ fn assert_computed_ir_boundary(artifact: &mut SourceModuleArtifact, family: &str
     let before = ir::logical_artifacts(artifact);
     let error = artifact
         .compile_ir(SourceModuleIrLimits::new(limits()))
-        .expect_err("logical computed artifacts do not claim an implemented pinned IR ABI");
+        .expect_err("a word layout must stop the entire executable export");
     assert!(
         matches!(&error, SourceModuleIrError::Unsupported {
         module, declaration, reason,
@@ -904,17 +898,9 @@ fn physical_module_roundtrip_recovers_cached_execution_and_scalar_field_order() 
             .into_complete()
             .unwrap();
         assert_eq!(built.artifacts.len(), 1);
-        assert_computed_ir_boundary(&mut built.artifacts[0], "Cache");
+        assert_computed_ir_boundary(&mut built.artifacts[0], "Digest");
 
-        let directory = std::env::temp_dir().join(format!(
-            "fln-computed-roundtrip-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-        ));
-        std::fs::create_dir_all(&directory).unwrap();
+        let directory = fln_core::scratch::ScratchRoot::suite("computed-roundtrip").unwrap();
         let artifact = &built.artifacts[0];
         let companions = artifact
             .companions
@@ -1051,7 +1037,7 @@ run_cmd do
             .current_dir(&directory)
             .env(
                 "LEAN_PATH",
-                std::env::join_paths([&directory, &fixture.library]).unwrap(),
+                std::env::join_paths([directory.path(), &fixture.library]).unwrap(),
             )
             .args(["-j1", "Inspect.lean"])
             .output()
@@ -1084,7 +1070,7 @@ run_cmd do
             .into_complete()
             .unwrap();
         assert_eq!(consumer_build.artifacts.len(), 1);
-        ir::assert_inherited_ir_boundary(&mut consumer_build.artifacts[0], "payload");
+        ir::assert_cached_entry(&mut consumer_build.artifacts[0], "payload");
         assert_eq!(fixture.imported.engine.logical_root(&options), before);
     });
 }

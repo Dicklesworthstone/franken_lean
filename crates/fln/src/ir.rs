@@ -7,13 +7,15 @@
 //! of kernel admission or faithful byte identity. Module publication must bind
 //! the entry and additional names to its own checked declaration/ABI contract.
 //! `compile_source_definition` additionally exports closed Nat/String/Bool/Float/Float32,
-//! fieldless enums and closed data with Nat/String/Bool or direct self fields, under
+//! fieldless enums, Unit and closed data with Nat/String/Bool or direct self fields, under
 //! their source names and the pin's object/scalar conventions. Boolean fields
 //! use the same packed-byte layout as their persisted compiler metadata.
 //! Single-field wrappers erase to their primitive field in a singleton-layout
 //! profile, including values passed through higher-order source parameters.
 //! For closed values of parameterized wrappers the checked private entry
 //! projects the sole field before lowering to the concrete result ABI.
+//! Uniform sums with a leading nullary constructor can use boxed parameter
+//! fields and direct recursion at closed Nat, String and Bool instantiations.
 //! Type-dependent runtime carriers remain unsupported. Acyclic control flow preserves
 //! reachable branches and their ownership cleanup; expansion is work/depth bounded.
 //! Type/proof slots retain their original source positions.
@@ -35,10 +37,14 @@ use fln_olean::ir::{
 };
 use fln_olean::write::source::CompilerData;
 
+pub(crate) mod computed;
 mod constructor_flow;
+mod field_forwarding;
+pub(crate) use field_forwarding::indexed_nat_identity;
 mod native_scalars;
 mod recursive_signatures;
 pub(crate) mod source_macros;
+pub(crate) mod uniform_sums;
 
 #[derive(Debug, Clone, Copy)]
 pub struct CompileLimits {
@@ -218,6 +224,9 @@ fn native_signature(row: &str) -> Result<(&'static [fir::ValueType], fir::ValueT
         | "extern:Nat.shiftLeft"
         | "extern:Nat.shiftRight" => Ok((&[Nat, Nat], Nat)),
         "extern:Nat.pred" | "extern:Nat.log2" => Ok((&[Nat], Nat)),
+        // fs_platform_bits_call verifies the fieldless Unit constructor and
+        // rebuilds the checked Subtype around the native Nat after the call.
+        "extern:System.Platform.getNumBits" => Ok((&[fir::ValueType::Constructor], Nat)),
         // Preparation has already checked the decision models and adapts
         // their scalar ABI tags to its private Decidable representation. At
         // the pin all three raw decision entries return UInt8, just like beq
@@ -246,6 +255,24 @@ fn native_consumes_borrowed_strings(row: &str) -> bool {
         row,
         "extern:String.Internal.isEmpty" | "extern:String.Internal.isPrefixOf"
     )
+}
+
+fn native_argument_policies(
+    operation: &str,
+    arity: usize,
+    meter: &mut Budget,
+) -> Result<Vec<fln_vm::extern_row::ArgumentOwnership>> {
+    meter.charge(fln_vm::extern_table_generated::EXTERN_ROWS.len())?;
+    let row = fln_vm::extern_table_generated::EXTERN_ROWS
+        .iter()
+        .find(|row| row.name == operation)
+        .ok_or_else(|| invariant("source ownership native row"))?;
+    meter.charge(row.ownership.len())?;
+    let contract = fln_vm::extern_row::Ownership::parse(row.ownership)
+        .map_err(|_| invariant("source native ownership contract"))?;
+    contract
+        .argument_ownership(arity)
+        .map_err(|_| invariant("source native argument ownership"))
 }
 
 fn native_name(row: &str) -> Result<Name> {
@@ -330,6 +357,9 @@ struct InternalConstructors {
     layouts: std::collections::BTreeMap<(u8, u16), u8>,
     packed: std::collections::BTreeMap<u8, PackedConstructor>,
     unboxed: bool,
+    /// A generated replacement's record parameters all belong to this
+    /// family. The unpacked word records added later are private.
+    word_family: Option<ConstructorTags>,
     tags: ConstructorTags,
 }
 
@@ -337,6 +367,7 @@ struct InternalConstructors {
 enum ConstructorField {
     Object(u16),
     Bool(u16),
+    Word(u16),
 }
 
 struct PackedConstructor {
@@ -348,13 +379,22 @@ struct PackedConstructor {
 impl PackedConstructor {
     fn from_fields(fields: &[IrType], meter: &mut Budget) -> Result<Option<Self>> {
         meter.charge(fields.len())?;
-        if !fields.contains(&IrType::UInt8) {
+        if !fields.contains(&IrType::UInt8) && !fields.contains(&IrType::UInt64) {
             return Ok(None);
         }
+        // ToImpureType groups scalars by decreasing width, preserving the
+        // source order within each group. Object indices are independent.
+        meter.charge(fields.len())?;
+        let width = u16::try_from(u64::BITS / u8::BITS).map_err(|_| CompileError::Limit)?;
+        let mut word = 0_u16;
+        let bytes = u16::try_from(fields.iter().filter(|ty| **ty == IrType::UInt64).count())
+            .ok()
+            .and_then(|count| count.checked_mul(width))
+            .ok_or(CompileError::Limit)?;
         let mut layout = Self {
             fields: Vec::new(),
             objects: 0,
-            bytes: 0,
+            bytes,
         };
         layout
             .fields
@@ -364,6 +404,10 @@ impl PackedConstructor {
             let field = if *ty == IrType::UInt8 {
                 let field = ConstructorField::Bool(layout.bytes);
                 layout.bytes = layout.bytes.checked_add(1).ok_or(CompileError::Limit)?;
+                field
+            } else if *ty == IrType::UInt64 {
+                let field = ConstructorField::Word(word);
+                word = word.checked_add(width).ok_or(CompileError::Limit)?;
                 field
             } else {
                 let field = ConstructorField::Object(layout.objects);
@@ -597,7 +641,12 @@ impl Function<'_> {
             }
         }
         let constant = args.is_empty();
-        let result = self.bind(result, IrExpr::Fap { function, args })?;
+        let call = if native_arguments.is_some() && self.constructors.word_family.is_some() {
+            computed::word_call(function, args, self.meter)?
+        } else {
+            IrExpr::Fap { function, args }
+        };
+        let result = self.bind(result, call)?;
         // A nullary FAP loads a borrowed value from the interpreter's
         // constant cache. FLBC calls return an owned value instead.
         if constant {
@@ -805,7 +854,19 @@ fn compile_body(
                                 ConstructorField::Bool(offset) => {
                                     let value =
                                         out.bind(IrType::UInt8, IrExpr::Unbox { x: value.index })?;
-                                    scalars.push((offset, value.index));
+                                    scalars.push((offset, value.index, IrType::UInt8));
+                                }
+                                ConstructorField::Word(offset) => {
+                                    let value = out.bind(
+                                        IrType::UInt64,
+                                        IrExpr::Fap {
+                                            function: computed::pack_name(
+                                                &out.constructors.type_name,
+                                            ),
+                                            args: vec![IrArg::Var(value.index)],
+                                        },
+                                    )?;
+                                    scalars.push((offset, value.index, IrType::UInt64));
                                 }
                             }
                         }
@@ -819,13 +880,13 @@ fn compile_body(
                             },
                             IrExpr::Ctor { info, args },
                         )?;
-                        for (offset, y) in scalars {
+                        for (offset, y, ty) in scalars {
                             out.emit(IrStmt::SSet {
                                 x: value.index,
                                 i: object_count,
                                 offset: u64::from(offset),
                                 y,
-                                ty: IrType::UInt8,
+                                ty,
                             })?;
                         }
                         value
@@ -917,6 +978,7 @@ fn compile_body(
                     // IR projection borrows the field. The FLBC instruction
                     // returns an owner, which must survive releasing its parent
                     // or replacing the source register with the field itself.
+                    let mut borrowed = true;
                     let value = if out.constructors.unboxed {
                         // The only constructor is erased to its field. The
                         // checked singleton domain also removes every tag
@@ -952,9 +1014,33 @@ fn compile_body(
                                     },
                                 )?
                             }
+                            ConstructorField::Word(offset) => {
+                                let value = out.bind(
+                                    IrType::UInt64,
+                                    IrExpr::SProj {
+                                        n: out.constructors.info(tag, *expected_fields).size,
+                                        offset: u64::from(offset),
+                                        x: source.index,
+                                    },
+                                )?;
+                                // Rebuilding the logical UInt64 creates a new
+                                // owner, unlike borrowing an object field.
+                                borrowed = false;
+                                out.bind(
+                                    IrType::Object,
+                                    IrExpr::Fap {
+                                        function: computed::unpack_name(
+                                            &out.constructors.type_name,
+                                        ),
+                                        args: vec![IrArg::Var(value.index)],
+                                    },
+                                )?
+                            }
                         }
                     };
-                    out.retain(value)?;
+                    if borrowed {
+                        out.retain(value)?;
+                    }
                     out.set(*dst, value)?;
                     if let Some(prefix) = prefix {
                         let body = compile_body(function, out, pc + 1, active, depth + 1)?;
@@ -1173,7 +1259,7 @@ fn compile_body(
 fn source_scalar_box(ty: &IrType) -> Option<IrType> {
     match ty {
         IrType::UInt8 => Some(IrType::Tagged),
-        IrType::Float | IrType::Float32 => Some(IrType::Object),
+        IrType::Float | IrType::Float32 | IrType::UInt64 => Some(IrType::Object),
         _ => None,
     }
 }
@@ -1197,8 +1283,12 @@ fn boxed_wrapper(declaration: &IrDecl, meter: &mut Budget) -> Result<IrDecl> {
     let mut next = params.len() as u64 + 1;
     let mut stmts = Vec::new();
     let mut args = Vec::new();
+    // Extern adapters pass each boxed non-scalar slot through to the
+    // original telescope, including type parameters. Replacing a slot by
+    // erased and releasing its owner here changes the pin's adapter.
+    let external = matches!(declaration, IrDecl::Extern { .. });
     for p in params {
-        args.push(if p.ty == IrType::Erased {
+        args.push(if p.ty == IrType::Erased && !external {
             IrArg::Erased
         } else if source_scalar_box(&p.ty).is_some() {
             let x = next;
@@ -1223,14 +1313,19 @@ fn boxed_wrapper(declaration: &IrDecl, meter: &mut Budget) -> Result<IrDecl> {
             args,
         },
     });
-    for p in params {
+    // ExplicitRC releases borrowed call operands in reverse argument order.
+    // An Object is always a reference. A TObject may also be an immediate.
+    for p in params.iter().rev() {
         // The boxed adapter owns float inputs, while its native scalar callee
         // only reads their payloads. Release those owners after the call.
-        if p.borrow || p.ty == IrType::Erased || source_scalar_box(&p.ty) == Some(IrType::Object) {
+        if p.borrow
+            || (p.ty == IrType::Erased && !external)
+            || source_scalar_box(&p.ty) == Some(IrType::Object)
+        {
             stmts.push(IrStmt::Dec {
                 x: p.x,
                 n: 1,
-                checked: true,
+                checked: p.ty != IrType::Object,
                 persistent: false,
             });
         }
@@ -1311,6 +1406,7 @@ fn compile_module(
         layouts: std::collections::BTreeMap::new(),
         packed: std::collections::BTreeMap::new(),
         unboxed: false,
+        word_family: None,
         tags: ConstructorTags::default(),
     };
     if let Some(source) = source_exports {
@@ -1331,6 +1427,14 @@ fn compile_module(
                 constructors.packed.insert(tag, packed);
             }
             constructors.tags.insert(tag);
+        }
+        if constructors.packed.values().any(|layout| {
+            layout
+                .fields
+                .iter()
+                .any(|field| matches!(field, ConstructorField::Word(_)))
+        }) {
+            constructors.word_family = Some(constructors.tags);
         }
         for constructor in program.constructors() {
             meter.charge(constructor.fields.len().saturating_add(1))?;
@@ -1374,7 +1478,11 @@ fn compile_module(
                 // that collision before any packed constructor is emitted.
                 for (field, ty) in layout.fields.iter().zip(&constructor.fields) {
                     meter.charge(1)?;
-                    if matches!(field, ConstructorField::Bool(_)) && *ty != fir::ValueType::Bool {
+                    if match field {
+                        ConstructorField::Bool(_) => *ty != fir::ValueType::Bool,
+                        ConstructorField::Word(_) => *ty != fir::ValueType::Constructor,
+                        ConstructorField::Object(_) => false,
+                    } {
                         return Err(unsupported("conflicting source constructor layouts"));
                     }
                 }
@@ -1480,6 +1588,9 @@ fn compile_module(
         });
     }
     let mut declarations = Vec::new();
+    if constructors.word_family.is_some() {
+        computed::word_adapters(&constructors, &mut declarations, meter)?;
+    }
     for function in lowered.program().functions() {
         let parameters = match &constructor_parameters {
             Some(parameters) => Some(
@@ -1505,18 +1616,804 @@ fn compile_module(
     })
 }
 
-fn validate_module(module: &IrModule, meter: &Budget) -> Result<()> {
-    let externs: std::collections::BTreeMap<_, _> = fln_vm::extern_table_generated::EXTERN_ROWS
+/// ReduceArity may see constructors before executable preparation validates
+/// their generated overrides. Keep those assumptions attached to the pending
+/// export until the actual checked family can discharge each one.
+struct SourceExport {
+    signature: SourceSignature,
+    /// Only the module producer validates the finite bound and both
+    /// replacement interfaces. Ordinary inherited signatures lack that proof.
+    word_family: Option<Name>,
+    constructors: Vec<(usize, Name, Name)>,
+    /// A checked bare argument return or inlined cache slot that returns
+    /// the given input verbatim.
+    projection: Option<usize>,
+    /// Only the checked result family can supply public constructor names.
+    /// The private FIR tag table also includes unrelated intermediate types.
+    result_layout: Option<CompilerData>,
+}
+
+fn compile_source_module(
+    prepared: &crate::PreparedDefinition,
+    export: SourceExport,
+    limits: CompileLimits,
+    meter: &mut Budget,
+) -> Result<IrModule> {
+    let mut source = export.signature;
+    for (index, owner, target) in export.constructors {
+        meter.charge(1)?;
+        if !prepared
+            .computed_family
+            .as_ref()
+            .and_then(|family| family.constructors.get(index))
+            .is_some_and(|ctor| ctor.logical == owner && ctor.override_ == target)
+        {
+            return Err(unsupported("source constructor replacement"));
+        }
+    }
+    if let Some(owner) = &export.word_family {
+        let model = prepared
+            .computed_family
+            .as_ref()
+            .filter(|model| model.family == *owner)
+            .ok_or_else(|| unsupported("unproved computed word family"))?;
+        computed::validate_word_slots(model, &prepared.computed_bindings, meter)?;
+    }
+    if let Some(model) = &prepared.computed_family {
+        source.bind_computed_layout(
+            &prepared.runtime_type,
+            model,
+            export.word_family.is_some(),
+            meter,
+        )?;
+    }
+    if let Some(index) = export.projection {
+        return computed::emit_projection(source, index, meter);
+    }
+    let entry = Name::str(source.name.clone(), "_fln_value");
+    let mut module = compile_module(&prepared.fir, &entry, limits, Some(&source), meter)?;
+    if let Some(direct) = direct_object_call(
+        &module,
+        &source,
+        export
+            .result_layout
+            .as_ref()
+            .filter(|_| prepared.computed_family.is_none()),
+        &entry,
+        meter,
+    )? {
+        return Ok(direct);
+    }
+    if !export_tagged_literal(&mut module.decls, &entry, &source) {
+        module.decls.extend(export_source(source, &entry, meter)?);
+        module.decls.sort_by(|a, b| a.name().quick_cmp(b.name()));
+    }
+    Ok(module)
+}
+
+/// The C symbol for a checked, pure binary Nat call that borrows both
+/// arguments and returns an owned result. Both backends use the same census.
+pub fn borrowed_nat_binary_symbol(function: &Name) -> Option<&'static str> {
+    use fir::ValueType::Nat;
+    use fln_vm::extern_row::{ArgumentOwnership, Ownership, ResultOwnership};
+    use std::collections::BTreeMap;
+    static SYMBOLS: std::sync::LazyLock<BTreeMap<Name, &'static str>> =
+        std::sync::LazyLock::new(|| {
+            fln_vm::extern_table_generated::EXTERN_ROWS
+                .iter()
+                .filter_map(|row| {
+                    if row.effect != "pure"
+                        || row.entry_class != "standard"
+                        || row.entry_scope != "all"
+                        || row.arity != 2
+                        || row.symbol.is_empty()
+                        || !matches!(native_signature(row.id), Ok(([Nat, Nat], Nat)))
+                    {
+                        return None;
+                    }
+                    let ownership = Ownership::parse(row.ownership).ok()?;
+                    (ownership.argument_ownership(2).ok()? == [ArgumentOwnership::Borrowed; 2]
+                        && ownership.result_ownership().ok()? == ResultOwnership::Owned)
+                        .then(|| (Name::from_components(row.name.split('.')), row.symbol))
+                })
+                .collect()
+        });
+    SYMBOLS.get(function).copied()
+}
+
+/// Eliminate the private closure only after FIR preparation and ownership
+/// lowering have identified its actual callee. In particular, a source name
+/// by itself cannot establish the runtime implementation of a primitive.
+fn direct_object_call(
+    module: &IrModule,
+    source: &SourceSignature,
+    layout: Option<&CompilerData>,
+    entry: &Name,
+    meter: &mut Budget,
+) -> Result<Option<IrModule>> {
+    let arity = source.params.len();
+    let expected = if arity == 0 { 1 } else { 3 };
+    if source.reduced.is_some()
+        || (module.decls.len() != expected
+            && (layout.is_none() || module.decls.len() != expected + 1))
+    {
+        return Ok(None);
+    }
+    if layout.is_none()
+        && (arity == 0
+            || !source.constructor_fields.is_empty()
+            || source.result != IrType::TObject
+            || source.params.iter().any(|p| p.ty != IrType::TObject))
+    {
+        return Ok(None);
+    }
+    meter.charge(module.decls.len())?;
+    // A reference to a local value can introduce a private nullary producer
+    // next to the closure. Only fold it if its entire body passes the same
+    // ownership and constructor checks as the consumer.
+    let producer = if module.decls.len() != expected {
+        let Some(IrDecl::Function { name, body, .. }) = module.decls.iter().find(|decl| {
+            matches!(decl,
+                IrDecl::Function { name, params, result: IrType::TObject, sorry_dep: None, .. }
+                    if name != entry && params.is_empty()
+            )
+        }) else {
+            return Ok(None);
+        };
+        meter.charge(body.stmts.len().saturating_mul(6))?;
+        Some((name, body))
+    } else {
+        None
+    };
+    let find = |name: &Name| module.decls.iter().find(|decl| decl.name() == name);
+    let Some(IrDecl::Function {
+        params,
+        body,
+        result: IrType::TObject,
+        sorry_dep: None,
+        ..
+    }) = find(entry)
+    else {
+        return Ok(None);
+    };
+    if !params.is_empty() {
+        return Ok(None);
+    }
+    if arity == 0 {
+        meter.charge(body.stmts.len().saturating_mul(6))?;
+        return Ok(layout.and_then(|data| direct_constructors(source, data, entry, body, producer)));
+    }
+    let [
+        IrStmt::VDecl {
+            x,
+            ty: IrType::Object,
+            expr: IrExpr::Pap { function, args },
+        },
+    ] = body.stmts.as_slice()
+    else {
+        return Ok(None);
+    };
+    if !args.is_empty() || *body.terminal != IrTerminal::Ret(IrArg::Var(*x)) {
+        return Ok(None);
+    }
+    let Some(
+        worker @ IrDecl::Function {
+            params,
+            body,
+            result: IrType::TObject,
+            sorry_dep: None,
+            ..
+        },
+    ) = find(&function.parent())
+    else {
+        return Ok(None);
+    };
+    if params.len() != source.params.len()
+        || params
+            .iter()
+            .zip(&source.params)
+            .enumerate()
+            .any(|(i, (p, q))| {
+                !p.borrow || p.ty != IrType::TObject || p.x != q.x || p.x != i as u64 + 1
+            })
+        || find(function) != Some(&boxed_wrapper(worker, meter)?)
+    {
+        return Ok(None);
+    }
+    if let Some(data) = layout {
+        meter.charge(body.stmts.len().saturating_mul(6))?;
+        return Ok(direct_constructors(source, data, entry, body, producer));
+    }
+    meter.charge(body.stmts.len().saturating_mul(3))?;
+    let Some(body) = direct_nat_body(params.len(), body) else {
+        return Ok(None);
+    };
+    let direct = IrDecl::Function {
+        name: source.name.clone(),
+        params: params.clone(),
+        result: IrType::TObject,
+        body,
+        sorry_dep: None,
+    };
+    let mut decls = vec![boxed_wrapper(&direct, meter)?, direct];
+    decls.sort_by(|a, b| a.name().quick_cmp(b.name()));
+    Ok(Some(IrModule {
+        decls,
+        ..IrModule::default()
+    }))
+}
+
+/// Whether this constructor fits the runtime's ordinary object-only layout.
+/// Zero fields denote an immediate tag. This checks physical capacity only,
+/// not which family owns the tag or whether the operands are live.
+pub fn is_object_constructor(info: &IrCtorInfo, arity: usize) -> bool {
+    info.cidx <= u64::from(fln_rt::abi::TAG_MAX_CTOR_TAG)
+        && info.usize == 0
+        && info.ssize == 0
+        && info.size == arity as u64
+        && arity <= fln_rt::abi::MAX_CTOR_NUM_OBJS
+}
+
+/// Private workers borrow every argument, retain each field and release
+/// temporaries. The public constructor entry consumes its arguments. Check
+/// the original owner transfers before sharing equal constructor applications,
+/// then retain only the additional uses in the resulting graph.
+fn direct_constructors(
+    source: &SourceSignature,
+    layout: &CompilerData,
+    entry: &Name,
+    body: &IrBody,
+    producer: Option<(&Name, &IrBody)>,
+) -> Option<IrModule> {
+    let private = Name::str(entry.clone(), "_fln_data");
+    let constructors = layout.constructors().collect::<Vec<_>>();
+    let arity = source.params.len();
+    let mut types = vec![IrType::Erased];
+    types.extend(source.params.iter().map(|p| p.ty.clone()));
+    let mut uses = vec![0_u64; arity + 1];
+    let mut shared = std::collections::BTreeMap::new();
+    let mut steps = Vec::new();
+    let mut cached = None;
+    for (current, inputs_len) in producer
+        .map(|(_, producer)| (producer, 0))
+        .into_iter()
+        .chain(std::iter::once((body, arity)))
+    {
+        let mut bindings = (0..=inputs_len).map(Some).collect::<Vec<_>>();
+        bindings[0] = None;
+        let mut rest = current.stmts.as_slice();
+        while !rest.is_empty() {
+            if let [
+                IrStmt::VDecl {
+                    x,
+                    ty: IrType::TObject,
+                    expr: IrExpr::Fap { function, args },
+                },
+                IrStmt::Inc {
+                    x: retained,
+                    n: 1,
+                    checked: true,
+                    persistent: false,
+                },
+                tail @ ..,
+            ] = rest
+            {
+                let (name, slot) = cached?;
+                if *x != bindings.len() as u64
+                    || retained != x
+                    || function != name
+                    || !args.is_empty()
+                {
+                    return None;
+                }
+                bindings.push(Some(slot));
+                rest = tail;
+                continue;
+            }
+            if let [
+                IrStmt::Dec {
+                    x,
+                    n: 1,
+                    checked: true,
+                    persistent: false,
+                },
+                tail @ ..,
+            ] = rest
+            {
+                if *x <= inputs_len as u64 {
+                    return None;
+                }
+                bindings.get_mut(usize::try_from(*x).ok()?)?.take()?;
+                rest = tail;
+                continue;
+            }
+            let count = rest
+                .iter()
+                .take_while(|s| matches!(s, IrStmt::Inc { .. }))
+                .count();
+            let (retains, next) = rest.split_at(count);
+            let [
+                IrStmt::VDecl {
+                    x,
+                    ty,
+                    expr: IrExpr::Ctor { info, args },
+                },
+                tail @ ..,
+            ] = next
+            else {
+                return None;
+            };
+            rest = tail;
+            let (name, fields) = *constructors.get(usize::try_from(info.cidx).ok()?)?;
+            let expected = if count == 0 {
+                IrType::Tagged
+            } else {
+                IrType::Object
+            };
+            if *x != bindings.len() as u64
+                || *ty != expected
+                || !is_object_constructor(info, count)
+                || info.name != Name::num(private.clone(), info.cidx)
+                || fields.len() != count
+                || args.len() != count
+            {
+                return None;
+            }
+            let mut inputs = Vec::with_capacity(count);
+            for ((arg, retain), field) in args.iter().zip(retains).zip(fields) {
+                let IrArg::Var(v) = arg else { return None };
+                if !matches!(retain, IrStmt::Inc { x, n: 1, checked: true, persistent: false } if x == v)
+                {
+                    return None;
+                }
+                let slot = bindings.get(usize::try_from(*v).ok()?).copied().flatten()?;
+                // A nested allocation must be a direct self field. Primitive
+                // object fields come from parameters with their original ABI.
+                if slot <= arity {
+                    if types[slot] != *field {
+                        return None;
+                    }
+                } else if !layout.is_recursive() || field != layout.carrier() {
+                    return None;
+                }
+                inputs.push(slot);
+            }
+            let canonical = *shared
+                .entry((info.cidx, inputs.clone()))
+                .or_insert_with(|| {
+                    let slot = types.len();
+                    types.push(expected);
+                    uses.push(0);
+                    for &input in &inputs {
+                        uses[input] += 1;
+                    }
+                    let mut info = info.clone();
+                    info.name = name.clone();
+                    steps.push((info, inputs));
+                    slot
+                });
+            bindings.push(Some(canonical));
+        }
+        let IrTerminal::Ret(IrArg::Var(ret)) = current.terminal.as_ref() else {
+            return None;
+        };
+        let result = arity + steps.len();
+        if steps.is_empty()
+            || bindings.get_mut(usize::try_from(*ret).ok()?)?.take()? != result
+            || bindings[inputs_len + 1..].iter().any(Option::is_some)
+        {
+            return None;
+        }
+        cached = producer.map(|(name, _)| (name, result));
+    }
+    let result = arity + steps.len();
+    if uses[1..result].contains(&0)
+        || (types[result] == IrType::Tagged && source.result != IrType::TObject)
+    {
+        return None;
+    }
+    // A closed allocation becomes a nullary producer. Keep immediates local
+    // to each consumer. A field used only by a producer must not leave a
+    // dead load (or an extra owner) in the exported function.
+    let mut decls = Vec::new();
+    let mut closed = vec![None; types.len()];
+    for (i, (_, inputs)) in steps.iter().enumerate() {
+        let slot = arity + i + 1;
+        if inputs.is_empty()
+            || inputs
+                .iter()
+                .any(|&v| types[v] != IrType::Tagged && closed[v].is_none())
+        {
+            continue;
+        }
+        // These graphs bottom out at an immediate constructor of the same
+        // family. Its cached references must use the tagged-or-heap ABI.
+        if source.result != IrType::TObject {
+            return None;
+        }
+        let name = Name::str(source.name.clone(), format!("_closed_{}", decls.len()));
+        let body = closed_constructor(&steps, &closed, arity, slot)?;
+        for &v in inputs {
+            uses[v] -= 1;
+        }
+        closed[slot] = Some(name.clone());
+        decls.push(IrDecl::Function {
+            name,
+            params: Vec::new(),
+            result: source.result.clone(),
+            body,
+            sorry_dep: None,
+        });
+    }
+    let mut stmts = Vec::new();
+    let mut registers = (0..=arity as u64).collect::<Vec<_>>();
+    let mut next = arity as u64;
+    for (i, (info, inputs)) in steps.into_iter().enumerate() {
+        let slot = arity + i + 1;
+        if uses[slot] == 0 && slot != result {
+            registers.push(0);
+            continue;
+        }
+        next += 1;
+        registers.push(next);
+        if let Some(function) = &closed[slot] {
+            stmts.push(IrStmt::VDecl {
+                x: next,
+                ty: source.result.clone(),
+                expr: IrExpr::Fap {
+                    function: function.clone(),
+                    args: Vec::new(),
+                },
+            });
+            if slot == result {
+                stmts.push(IrStmt::Inc {
+                    x: next,
+                    n: 1,
+                    checked: true,
+                    persistent: true,
+                });
+            }
+            continue;
+        }
+        for &v in &inputs {
+            let persistent = closed[v].is_some();
+            let owned = u64::from(!persistent);
+            if uses[v] > owned && types[v] != IrType::Tagged {
+                stmts.push(IrStmt::Inc {
+                    x: registers[v],
+                    n: uses[v] - owned,
+                    checked: persistent || types[v] == IrType::TObject,
+                    persistent,
+                });
+                uses[v] = owned;
+            }
+        }
+        stmts.push(IrStmt::VDecl {
+            x: next,
+            ty: types[slot].clone(),
+            expr: IrExpr::Ctor {
+                info,
+                args: inputs
+                    .into_iter()
+                    .map(|v| IrArg::Var(registers[v]))
+                    .collect(),
+            },
+        });
+    }
+    let mut params = source.params.clone();
+    for param in &mut params {
+        param.borrow = false;
+    }
+    decls.push(IrDecl::Function {
+        name: source.name.clone(),
+        params,
+        result: source.result.clone(),
+        body: IrBody {
+            stmts,
+            terminal: Box::new(IrTerminal::Ret(IrArg::Var(next))),
+        },
+        sorry_dep: None,
+    });
+    decls.sort_by(|a, b| a.name().quick_cmp(b.name()));
+    Some(IrModule {
+        decls,
+        ..IrModule::default()
+    })
+}
+
+/// Construct one level of the closed graph. The slots are already in
+/// dependency order, so even deeply nested values need no recursive walk.
+fn closed_constructor(
+    steps: &[(IrCtorInfo, Vec<usize>)],
+    closed: &[Option<Name>],
+    arity: usize,
+    slot: usize,
+) -> Option<IrBody> {
+    use std::collections::BTreeMap;
+    let (info, inputs) = &steps[slot - arity - 1];
+    // The pin loads previously lifted values before introducing immediate
+    // tags. Remap the operand positions separately from the load order.
+    let order = |v: usize| (closed[v].is_none(), v);
+    let mut locals = BTreeMap::new();
+    for &v in inputs {
+        *locals.entry(order(v)).or_insert(0_u64) += 1;
+    }
+    let mut stmts = Vec::new();
+    let mut retains = Vec::new();
+    let mut x = 0_u64;
+    for (&(_, v), count) in &mut locals {
+        x += 1;
+        let (ty, expr) = if let Some(function) = &closed[v] {
+            retains.push(IrStmt::Inc {
+                x,
+                n: *count,
+                checked: true,
+                persistent: true,
+            });
+            (
+                IrType::TObject,
+                IrExpr::Fap {
+                    function: function.clone(),
+                    args: Vec::new(),
+                },
+            )
+        } else {
+            let (tag, fields) = steps.get(v.checked_sub(arity + 1)?)?;
+            if !fields.is_empty() {
+                return None;
+            }
+            (
+                IrType::Tagged,
+                IrExpr::Ctor {
+                    info: tag.clone(),
+                    args: Vec::new(),
+                },
+            )
+        };
+        stmts.push(IrStmt::VDecl { x, ty, expr });
+        *count = x;
+    }
+    stmts.extend(retains);
+    x += 1;
+    stmts.push(IrStmt::VDecl {
+        x,
+        ty: IrType::Object,
+        expr: IrExpr::Ctor {
+            info: info.clone(),
+            args: inputs
+                .iter()
+                .map(|&v| IrArg::Var(locals[&order(v)]))
+                .collect(),
+        },
+    });
+    Some(IrBody {
+        stmts,
+        terminal: Box::new(IrTerminal::Ret(IrArg::Var(x))),
+    })
+}
+
+/// Recognize the complete ownership-lowered worker before removing its
+/// closure. Each call borrows two live slots under matched retains. Temporary
+/// owners have a separate release, even for immediate literals. Keep these
+/// checks in the original register space when sharing pure subexpressions.
+fn direct_nat_body(arity: usize, body: &IrBody) -> Option<IrBody> {
+    #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+    enum Step {
+        Literal(u64),
+        Call(Name, usize, usize),
+    }
+    let mut bindings = (0..=arity).map(Some).collect::<Vec<_>>();
+    bindings[0] = None;
+    let mut shared = std::collections::BTreeMap::new();
+    let mut steps = Vec::new();
+    let mut rest = body.stmts.as_slice();
+    while !rest.is_empty() {
+        let (slot, step) = match rest {
+            [
+                IrStmt::VDecl {
+                    x,
+                    ty: IrType::TObject,
+                    expr: IrExpr::Lit(IrLit::Num(IrNat::Small(n))),
+                },
+                tail @ ..,
+            ] if *n <= (usize::MAX >> 1) as u64 => {
+                rest = tail;
+                (*x, Step::Literal(*n))
+            }
+            [
+                IrStmt::Inc {
+                    x: a,
+                    n: 1,
+                    checked: true,
+                    persistent: false,
+                },
+                IrStmt::Inc {
+                    x: b,
+                    n: 1,
+                    checked: true,
+                    persistent: false,
+                },
+                IrStmt::VDecl {
+                    x,
+                    ty: IrType::TObject,
+                    expr: IrExpr::Fap { function, args },
+                },
+                IrStmt::Dec {
+                    x: da,
+                    n: 1,
+                    checked: true,
+                    persistent: false,
+                },
+                IrStmt::Dec {
+                    x: db,
+                    n: 1,
+                    checked: true,
+                    persistent: false,
+                },
+                tail @ ..,
+            ] if a == da && b == db && args.as_slice() == [IrArg::Var(*a), IrArg::Var(*b)] => {
+                borrowed_nat_binary_symbol(function)?;
+                let left = bindings.get(usize::try_from(*a).ok()?).copied().flatten()?;
+                let right = bindings.get(usize::try_from(*b).ok()?).copied().flatten()?;
+                rest = tail;
+                (*x, Step::Call(function.clone(), left, right))
+            }
+            [
+                IrStmt::Dec {
+                    x,
+                    n: 1,
+                    checked: true,
+                    persistent: false,
+                },
+                tail @ ..,
+            ] if *x > arity as u64 => {
+                bindings.get_mut(usize::try_from(*x).ok()?)?.take()?;
+                rest = tail;
+                continue;
+            }
+            _ => return None,
+        };
+        if slot != bindings.len() as u64 {
+            return None;
+        }
+        let canonical = shared.entry(step.clone()).or_insert_with(|| {
+            steps.push(step);
+            arity + steps.len()
+        });
+        bindings.push(Some(*canonical));
+    }
+    let IrTerminal::Ret(IrArg::Var(ret)) = body.terminal.as_ref() else {
+        return None;
+    };
+    let result = arity + steps.len();
+    if !matches!(steps.last(), Some(Step::Call(..)))
+        || bindings.get_mut(usize::try_from(*ret).ok()?)?.take()? != result
+        || bindings[arity + 1..].iter().any(Option::is_some)
+    {
+        return None;
+    }
+
+    // Scan backwards to find each last borrow. Release right before left
+    // in forward order, once even when the operands alias. The caller owns
+    // parameters, tagged literals need no RC, and the result escapes.
+    let mut used = vec![false; result + 1];
+    used[result] = true;
+    let mut stmts = Vec::new();
+    for (index, step) in steps.iter().enumerate().rev() {
+        let x = (arity + index + 1) as u64;
+        let (ty, expr) = match step {
+            Step::Literal(n) => (IrType::Tagged, IrExpr::Lit(IrLit::Num(IrNat::Small(*n)))),
+            Step::Call(function, left, right) => {
+                for slot in [*left, *right] {
+                    if !used[slot]
+                        && slot > arity
+                        && matches!(steps[slot - arity - 1], Step::Call(..))
+                    {
+                        stmts.push(IrStmt::Dec {
+                            x: slot as u64,
+                            n: 1,
+                            checked: true,
+                            persistent: false,
+                        });
+                    }
+                    used[slot] = true;
+                }
+                (
+                    IrType::TObject,
+                    IrExpr::Fap {
+                        function: function.clone(),
+                        args: vec![IrArg::Var(*left as u64), IrArg::Var(*right as u64)],
+                    },
+                )
+            }
+        };
+        stmts.push(IrStmt::VDecl { x, ty, expr });
+    }
+    if used[1..].contains(&false) {
+        return None;
+    }
+    stmts.reverse();
+    Some(IrBody {
+        stmts,
+        terminal: Box::new(IrTerminal::Ret(IrArg::Var(result as u64))),
+    })
+}
+
+/// A single immediate literal has neither heap ownership nor a private
+/// dependency. Export the producer itself, avoiding a second constant cache,
+/// a call and a retain. Even one extra statement requires the ordinary path.
+fn export_tagged_literal(
+    declarations: &mut [IrDecl],
+    entry: &Name,
+    source: &SourceSignature,
+) -> bool {
+    if !source.params.is_empty() || source.result != IrType::TObject {
+        return false;
+    }
+    let [
+        IrDecl::Function {
+            name,
+            params,
+            result: IrType::TObject,
+            body,
+            sorry_dep: None,
+        },
+    ] = declarations
+    else {
+        return false;
+    };
+    let [
+        IrStmt::VDecl {
+            x,
+            ty,
+            expr: IrExpr::Lit(IrLit::Num(IrNat::Small(n))),
+        },
+    ] = body.stmts.as_mut_slice()
+    else {
+        return false;
+    };
+    if name != entry
+        || !params.is_empty()
+        || *ty != IrType::TObject
+        || *n > (usize::MAX >> 1) as u64
+        || *body.terminal != IrTerminal::Ret(IrArg::Var(*x))
+    {
+        return false;
+    }
+    *ty = IrType::Tagged;
+    *name = source.name.clone();
+    true
+}
+
+fn build_validation_externs() -> std::collections::BTreeMap<Name, usize> {
+    fln_vm::extern_table_generated::EXTERN_ROWS
         .iter()
         .filter_map(|row| {
+            if matches!(row.id, "extern:UInt64.ofNatLT" | "extern:UInt64.toBitVec") {
+                // IR keeps the erased proof suffix. The FIR signature table
+                // remains restricted to the actual native operands.
+                return Some((
+                    Name::from_components(row.name.split('.')),
+                    row.arity as usize,
+                ));
+            }
             native_signature(row.id)
                 .ok()
                 .map(|(arguments, _)| (Name::from_components(row.name.split('.')), arguments.len()))
         })
-        .collect();
+        .collect()
+}
+
+fn validate_module(module: &IrModule, meter: &Budget) -> Result<()> {
+    // Only the generated rows and native signatures determine these arities.
+    // Each export still validates its own declarations and pays the full
+    // census charge against its remaining work budget.
+    static EXTERNS: std::sync::OnceLock<std::collections::BTreeMap<Name, usize>> =
+        std::sync::OnceLock::new();
+    let externs = EXTERNS.get_or_init(build_validation_externs);
     fln_olean::ir_types::validate_ir_types(
         std::slice::from_ref(module),
-        &externs,
+        externs,
         fln_olean::ir_validate::IrValidationLimits {
             max_declarations: module
                 .decls
@@ -1567,6 +2464,108 @@ enum ReducedArgument {
     Literal(IrLit, IrType),
     Constructor(IrCtorInfo, Vec<(IrLit, IrType)>),
     Erased,
+}
+
+impl SourceSignature {
+    /// FIR uses the same augmented shape for logical matches and generated
+    /// constructors. Reserve that shape at the public ordinal before private
+    /// layouts receive tags. Only direct slots of a single regenerated family
+    /// are covered here. A callback or second family may require another
+    /// representation at the very same ordinal.
+    fn bind_computed_layout(
+        &mut self,
+        ty: &fln_core::expr::Expr,
+        model: &fln_elab::computed_fields::ComputedFamily,
+        word_cache: bool,
+        meter: &mut Budget,
+    ) -> Result<()> {
+        use fln_core::expr::ExprNode;
+        let unsupported_layout = || {
+            unsupported(
+                "computed-field source representation requires cached constructor and replacement ABI lowering",
+            )
+        };
+        let primitive = |ty: &fln_core::expr::Expr| match ty.node() {
+            ExprNode::Const { name, levels } if levels.is_empty() => {
+                if name == &Name::from_components(["Nat"]) {
+                    Some(IrType::TObject)
+                } else if name == &Name::from_components(["String"]) {
+                    Some(IrType::Object)
+                } else if name == &Name::from_components(["Bool"]) {
+                    Some(IrType::UInt8)
+                } else if word_cache && name == &Name::from_components(["UInt64"]) {
+                    Some(IrType::UInt64)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        let mut found = false;
+        let mut cursor = ty;
+        for index in 0..=self.params.len() {
+            meter.charge(1)?;
+            let current = source_without_metadata(cursor, meter)?;
+            let slot = if index == self.params.len() {
+                current
+            } else {
+                let ExprNode::ForallE {
+                    binder_type, body, ..
+                } = current.node()
+                else {
+                    return Err(unsupported_layout());
+                };
+                cursor = body;
+                source_without_metadata(binder_type, meter)?
+            };
+            if matches!(slot.node(), ExprNode::Const { name, levels }
+                if levels.is_empty() && name == &model.family)
+            {
+                // A discarded argument's dummy was built from the logical
+                // telescope, which does not supply the cache slots.
+                if let Some(argument) = self.reduced.as_ref().and_then(|args| args.get(index))
+                    && !matches!(argument, ReducedArgument::Parameter(_))
+                {
+                    return Err(unsupported_layout());
+                }
+                found = true;
+            } else if primitive(slot).is_none() {
+                return Err(unsupported_layout());
+            }
+        }
+        if !found || self.constructor_fields.len() != model.constructors.len() {
+            return Err(unsupported_layout());
+        }
+        meter.charge(model.fields.len())?;
+        let mut prefix = Vec::new();
+        prefix
+            .try_reserve_exact(model.fields.len())
+            .map_err(|_| CompileError::Allocation)?;
+        for field in &model.fields {
+            let result = source_without_metadata(&field.result_type, meter)?;
+            prefix.push(primitive(result).ok_or_else(unsupported_layout)?);
+        }
+        for (layout, ctor) in self.constructor_fields.iter_mut().zip(&model.constructors) {
+            meter.charge(1)?;
+            let SourceConstructor::Standard(fields) = layout else {
+                return Err(unsupported_layout());
+            };
+            if fields.len() != ctor.num_fields as usize {
+                return Err(unsupported_layout());
+            }
+            if ctor.cached {
+                meter.charge(prefix.len().saturating_add(fields.len()))?;
+                let mut stored = Vec::new();
+                stored
+                    .try_reserve_exact(prefix.len().saturating_add(fields.len()))
+                    .map_err(|_| CompileError::Allocation)?;
+                stored.extend_from_slice(&prefix);
+                stored.append(fields);
+                *fields = stored;
+            }
+        }
+        Ok(())
+    }
 }
 
 fn source_without_metadata<'a>(
@@ -1882,6 +2881,8 @@ struct SourceUses<'a, 'b> {
     arity: usize,
     ingress: fln_comp::ingress::IngressLimits,
     meter: &'b mut Budget,
+    constructors: Option<&'b mut Vec<(usize, Name, Name)>>,
+    direct_ownership: Option<Vec<bool>>,
     externs: Option<fln_elab::externs::ExternTable>,
     replacements: Option<fln_elab::implemented_by::ImplementedByTable>,
     natives: std::collections::BTreeSet<Name>,
@@ -2654,6 +3655,36 @@ impl SourceUses<'_, '_> {
                     return self.value(argument, locals, depth + 1);
                 }
                 if let Some(arguments) = self.binary_arguments(expression, locals)? {
+                    // Only a direct return of a validated binary operation on
+                    // original slots has exactly the callee's ownership needs.
+                    // An owned use dominates a borrowed use of the same slot.
+                    if depth == 0
+                        && locals.len() == self.arity
+                        && self.natives.len() == 1
+                        && let Some(operation) = self
+                            .natives
+                            .first()
+                            .and_then(recursive_signatures::primitive)
+                        && arguments
+                            .iter()
+                            .all(|a| matches!(a.node(), ExprNode::BVar { .. }))
+                    {
+                        use fln_vm::extern_row::ArgumentOwnership;
+                        let policies =
+                            native_argument_policies(operation, arguments.len(), self.meter)?;
+                        let mut owned = self.empty(false)?.parameters;
+                        for (argument, policy) in arguments.into_iter().zip(policies) {
+                            let index = self.original_parameter(argument, locals)?;
+                            match policy {
+                                ArgumentOwnership::Borrowed | ArgumentOwnership::Scalar => {}
+                                ArgumentOwnership::Owned => owned[index] = true,
+                                ArgumentOwnership::Unique => {
+                                    return Err(unsupported("source unique ownership"));
+                                }
+                            }
+                        }
+                        self.direct_ownership = Some(owned);
+                    }
                     let mut used = self.empty(true)?;
                     let mut discardable = true;
                     for argument in arguments {
@@ -2707,28 +3738,66 @@ impl SourceUses<'_, '_> {
                     return Ok(used);
                 }
                 if let ExprNode::Const { name, levels } = head.node()
-                    && levels.is_empty()
                     && let Some(fln_env::constants::ConstantInfo::Ctor(constructor)) =
                         self.environment.find(name)
                 {
-                    let Some(layout) =
-                        source_data_layout(&constructor.induct, self.environment, self.meter)?
-                    else {
-                        return Err(unsupported("specializable source call"));
-                    };
-                    if arguments.len() != constructor.num_fields as usize
-                        || layout
-                            .constructors()
-                            .nth(constructor.cidx as usize)
-                            .is_none_or(|(constructor, _)| constructor != name)
+                    let fields = constructor.num_fields as usize;
+                    if arguments.len().checked_sub(fields) != Some(constructor.num_params as usize)
+                        || levels.len() != constructor.base.level_params.len()
                     {
                         return Err(unsupported("source constructor arguments"));
                     }
-                    self.metadata()?;
-                    if self.externs.as_ref().unwrap().get(name).is_some()
-                        || self.replacements.as_ref().unwrap().get(name).is_some()
+                    let layout = if constructor.num_params == 0 && levels.is_empty() {
+                        source_data_layout(&constructor.induct, self.environment, self.meter)?
+                    } else {
+                        // The spine is reversed. Reconstruct the fully applied
+                        // family from the erased prefix and check the same
+                        // representation as the exported signature. Only the
+                        // payload can keep a runtime argument live.
+                        use fln_core::expr::Expr;
+                        self.meter.charge(levels.len())?;
+                        let mut ty = Expr::const_(constructor.induct.clone(), levels.clone());
+                        for parameter in arguments[fields..].iter().rev() {
+                            self.meter.charge(1)?;
+                            ty = Expr::app(ty, (*parameter).clone());
+                        }
+                        CompilerData::from_applied_sum(
+                            &ty,
+                            |name| self.environment.find(name),
+                            |work| self.meter.charge(work),
+                        )?
+                    };
+                    let Some(layout) = layout else {
+                        return Err(unsupported("specializable source call"));
+                    };
+                    if layout
+                        .constructors()
+                        .nth(constructor.cidx as usize)
+                        .is_none_or(|(constructor, _)| constructor != name)
                     {
+                        return Err(unsupported("source constructor arguments"));
+                    }
+                    arguments.truncate(fields);
+                    self.metadata()?;
+                    if self.externs.as_ref().unwrap().get(name).is_some() {
                         return Err(unsupported("source constructor replacement"));
+                    }
+                    if let Some(target) = self.replacements.as_ref().unwrap().get(name) {
+                        // Generated cache constructors retain every original
+                        // field after the computed prefix. A different target
+                        // could discard one, changing the public telescope.
+                        self.meter.charge(1)?;
+                        let Some(constructors) = &mut self.constructors else {
+                            return Err(unsupported("source constructor replacement"));
+                        };
+                        constructors
+                            .try_reserve(1)
+                            .map_err(|_| CompileError::Allocation)?;
+                        constructors.push((
+                            constructor.cidx as usize,
+                            name.clone(),
+                            target.clone(),
+                        ));
                     }
                     // Every supported field is relevant. Allocation and
                     // single-field wrapper erasure both preserve the field's
@@ -2863,29 +3932,43 @@ impl SourceUses<'_, '_> {
 
 fn source_parameter_uses(
     value: &fln_core::expr::Expr,
-    arity: usize,
+    params: &mut [IrParam],
     environment: &crate::Environment,
     ingress: fln_comp::ingress::IngressLimits,
     meter: &mut Budget,
-) -> Result<Vec<bool>> {
+    constructors: &mut Vec<(usize, Name, Name)>,
+) -> Result<(Vec<bool>, bool)> {
+    let arity = params.len();
     match simple_source_parameter_uses(value, arity, environment, ingress, meter) {
         Err(CompileError::Unsupported {
             what:
                 "specializable source call"
                 | "parameter-dependent source initializer"
                 | "specializable Boolean source case",
-        }) => SourceUses {
-            environment,
-            arity,
-            ingress,
-            meter,
-            externs: None,
-            replacements: None,
-            natives: std::collections::BTreeSet::new(),
-            float_model_checked: false,
+        }) => {
+            let mut checks = SourceUses {
+                environment,
+                arity,
+                ingress,
+                meter,
+                constructors: Some(constructors),
+                direct_ownership: None,
+                externs: None,
+                replacements: None,
+                natives: std::collections::BTreeSet::new(),
+                float_model_checked: false,
+            };
+            let used = checks.parameters(value)?;
+            if let Some(owned) = checks.direct_ownership {
+                for (param, owned) in params.iter_mut().zip(owned) {
+                    param.borrow = !owned && matches!(param.ty, IrType::Object | IrType::TObject);
+                }
+                Ok((used, true))
+            } else {
+                Ok((used, false))
+            }
         }
-        .parameters(value),
-        result => result,
+        result => result.map(|used| (used, false)),
     }
 }
 
@@ -3185,6 +4268,44 @@ fn source_carrier(
                 reserve_source_layout(&layout, constructor_fields, meter)?;
                 layout.carrier().clone()
             }
+            // Normalizing Unit unfolds its abbreviation to PUnit.{1}. A
+            // bare universe-polymorphic constant has no fixed runtime ABI.
+            // At Type, require the checked Sort singleton and its *empty*
+            // constructor before reserving the immediate tag for the caller.
+            ExprNode::Const { name, levels }
+                if levels.as_slice() == [fln_core::level::Level::one()] =>
+            {
+                let Some(fln_env::constants::ConstantInfo::Induct(family)) = environment.find(name)
+                else {
+                    return Err(unsupported("source export carrier"));
+                };
+                if family.base.level_params.len() != 1 || family.num_params != 0 {
+                    return Err(unsupported("source export carrier"));
+                }
+                let layout = CompilerData::from_inductive_metadata(
+                    family,
+                    |n| environment.find(n),
+                    |work| meter.charge(work),
+                )?
+                .filter(|layout| {
+                    layout.carrier() == &IrType::Tagged
+                        && layout.constructors().len() == 1
+                        && matches!(layout.constructors().next(), Some((_, [])))
+                })
+                .ok_or_else(|| unsupported("source export carrier"))?;
+                reserve_source_layout(&layout, constructor_fields, meter)?;
+                IrType::Tagged
+            }
+            ExprNode::App { .. } => {
+                let layout = CompilerData::from_applied_sum(
+                    ty,
+                    |name| environment.find(name),
+                    |work| meter.charge(work),
+                )?
+                .ok_or_else(|| unsupported("source export carrier"))?;
+                reserve_source_layout(&layout, constructor_fields, meter)?;
+                layout.carrier().clone()
+            }
             ExprNode::ForallE {
                 binder_type, body, ..
             } => {
@@ -3226,16 +4347,43 @@ fn unused_unary_argument(value: &fln_core::expr::Expr, meter: &mut Budget) -> Re
     Ok(!body.has_loose_bvar(0))
 }
 
+/// A complete lambda telescope followed by a bare bound variable needs no
+/// closure application. Do not look through lets, calls, or other operations
+/// that may evaluate even when they do not contribute to the result.
+fn returned_argument(
+    mut value: &fln_core::expr::Expr,
+    arity: usize,
+    meter: &mut Budget,
+) -> Result<Option<usize>> {
+    use fln_core::expr::ExprNode;
+    for _ in 0..arity {
+        meter.charge(1)?;
+        let ExprNode::Lam { body, .. } = source_without_metadata(value, meter)?.node() else {
+            return Ok(None);
+        };
+        value = body;
+    }
+    match source_without_metadata(value, meter)?.node() {
+        ExprNode::BVar { idx } => Ok(arity
+            .checked_sub(1)
+            .and_then(|last| last.checked_sub(*idx as usize))),
+        _ => Ok(None),
+    }
+}
+
 fn source_signature(
     definition: &fln_env::constants::DefinitionVal,
     normalized_type: &fln_core::expr::Expr,
     erasures: &[bool],
     recursive_parameters: Option<&recursive_signatures::Parameters>,
-    environment: &crate::Environment,
-    ingress: fln_comp::ingress::IngressLimits,
+    runtime: &crate::runtime_imports::RuntimeEnvironment,
+    execution: crate::EngineExecutionLimits,
     meter: &mut Budget,
-) -> Result<SourceSignature> {
+) -> Result<SourceExport> {
     use fln_core::expr::ExprNode;
+    let environment = &runtime.environment;
+    let ingress = execution.ingress;
+    let mut constructors = Vec::new();
     let mut params = Vec::new();
     let mut function_parameters = Vec::new();
     let mut parameter_types = Vec::new();
@@ -3311,6 +4459,9 @@ fn source_signature(
     // cannot synthesize a callback for a higher-order domain.
     let unused_unary = matches!(function_parameters.as_slice(), [false])
         && unused_unary_argument(&definition.value, meter)?;
+    let mut inferred_borrowing =
+        recursive_parameters.is_some_and(|parameters| parameters.owned.is_some());
+    let mut projection = None;
     let reduced = if params.len() > 1 || unused_unary {
         let mut used = if unused_unary {
             vec![false]
@@ -3326,7 +4477,48 @@ fn source_signature(
             copy.extend_from_slice(used);
             copy
         } else {
-            source_parameter_uses(&definition.value, params.len(), environment, ingress, meter)?
+            match source_parameter_uses(
+                &definition.value,
+                &mut params,
+                environment,
+                ingress,
+                meter,
+                &mut constructors,
+            ) {
+                Err(
+                    error @ CompileError::Unsupported {
+                        what: "specializable source call",
+                    },
+                ) if constructors.is_empty()
+                    && constructor_fields.is_empty()
+                    && !erasures.contains(&true)
+                    && !function_parameters.contains(&true) =>
+                {
+                    let Some(index) = computed::projected_parameter(
+                        &definition.value,
+                        params.len(),
+                        runtime,
+                        execution,
+                        meter,
+                    )?
+                    else {
+                        return Err(error);
+                    };
+                    let mut used = vec![false; params.len()];
+                    used[index] = true;
+                    projection = Some(index);
+                    for param in &mut params {
+                        param.borrow = matches!(param.ty, IrType::TObject | IrType::Object);
+                    }
+                    inferred_borrowing = true;
+                    used
+                }
+                result => {
+                    let (used, inferred) = result?;
+                    inferred_borrowing = inferred;
+                    used
+                }
+            }
         };
         for (used, erased) in used.iter_mut().zip(erasures) {
             *used &= !erased;
@@ -3334,7 +4526,7 @@ fn source_signature(
         let count = used.iter().filter(|used| **used).count();
         // Lean v4.36.0 ReduceArity: when all parameters are unused (`count == 0`),
         // emit `_redArg (x_1 : void)` instead of promoting the function to a constant.
-        if count < params.len() {
+        if projection.is_none() && count < params.len() {
             let mut args = Vec::new();
             args.try_reserve_exact(params.len())
                 .map_err(|_| CompileError::Allocation)?;
@@ -3380,14 +4572,63 @@ fn source_signature(
     } else {
         None
     };
-    Ok(SourceSignature {
-        name: definition.base.name.clone(),
-        params,
-        result,
-        reduced,
-        inferred_borrowing: recursive_parameters
-            .is_some_and(|parameters| parameters.owned.is_some()),
-        constructor_fields,
+    // Keep all of the usual erasure, layout and ReduceArity checks above.
+    // Returning a bare parameter never inspects its constructor fields, even
+    // when the validated carrier admits both scalar and heap constructors.
+    // Object projections borrow and retain. A telescope of small enums
+    // instead passes unboxed bytes and needs no reference-count operations.
+    if projection.is_none()
+        && recursive_parameters.is_none()
+        && !params.is_empty()
+        && params.len() <= fln_rt::abi::CLOSURE_MAX_ARGS
+        && !function_parameters.contains(&true)
+        && (params
+            .iter()
+            .all(|p| matches!(p.ty, IrType::Object | IrType::TObject))
+            || params.iter().all(|p| p.ty == IrType::UInt8))
+        && let Some(index) = returned_argument(&definition.value, params.len(), meter)?
+        && params[index].ty == result
+    {
+        projection = Some(index);
+        inferred_borrowing = true;
+        for param in &mut params {
+            param.borrow = param.ty != IrType::UInt8;
+        }
+    }
+    let result_layout = if !constructor_fields.is_empty()
+        && projection.is_none()
+        && reduced.is_none()
+        && recursive_parameters.is_none()
+        && constructors.is_empty()
+        && !function_parameters.contains(&true)
+        && params.len() <= fln_rt::abi::CLOSURE_MAX_ARGS
+        && params
+            .iter()
+            .all(|p| matches!(p.ty, IrType::Object | IrType::TObject))
+        && matches!(result, IrType::Object | IrType::TObject)
+        && let ExprNode::Const { name, levels } = ty.node()
+        && levels.is_empty()
+        && name != &Name::from_components(["Nat"])
+        && name != &Name::from_components(["String"])
+    {
+        source_data_layout(name, environment, meter)?
+            .filter(|data| data.unboxed_field().is_none() && data.carrier() == &result)
+    } else {
+        None
+    };
+    Ok(SourceExport {
+        constructors,
+        projection,
+        result_layout,
+        word_family: None,
+        signature: SourceSignature {
+            name: definition.base.name.clone(),
+            params,
+            result,
+            reduced,
+            inferred_borrowing,
+            constructor_fields,
+        },
     })
 }
 
@@ -3473,7 +4714,7 @@ fn export_source(
         next = next.checked_add(1).ok_or(CompileError::Limit)?;
         stmts.push(IrStmt::VDecl {
             x: result,
-            ty: if signature.result == IrType::UInt8 {
+            ty: if matches!(signature.result, IrType::UInt8 | IrType::UInt64) {
                 IrType::TObject
             } else {
                 source_scalar_box(&signature.result).unwrap_or_else(|| signature.result.clone())
@@ -3487,7 +4728,15 @@ fn export_source(
         stmts.push(IrStmt::VDecl {
             x: next,
             ty: signature.result.clone(),
-            expr: IrExpr::Unbox { x: returned },
+            // A computed word getter returns a logical record internally.
+            // Its physical scalar must be read through the checked adapter.
+            expr: match signature.result {
+                IrType::UInt64 => IrExpr::Fap {
+                    function: computed::pack_name(&Name::str(value_entry.clone(), "_fln_data")),
+                    args: vec![IrArg::Var(returned)],
+                },
+                _ => IrExpr::Unbox { x: returned },
+            },
         });
         if boxed == IrType::Object {
             meter.charge(1)?;
@@ -3736,7 +4985,7 @@ pub fn compile_source_definition(
 }
 
 fn checked_recursive_companion(
-    engine: &crate::Engine,
+    aliases: &SourceAliases<'_>,
     logical: &Name,
     engine_limits: crate::EngineExecutionLimits,
     meter: &mut Budget,
@@ -3749,17 +4998,18 @@ fn checked_recursive_companion(
     ingress.max_nodes = ingress
         .max_nodes
         .min(usize::try_from(meter.0).unwrap_or(usize::MAX));
-    let runtime = engine.runtime_environment(ingress).map_err(|error| {
-        DefinitionCompileError::Engine(crate::EngineExecutionError::Ingress(error))
-    })?;
-    let (companion, work) = crate::runtime::Preparation::new(&runtime.environment, ingress)
-        .with_kernel_budget(engine_limits.kernel)
-        .with_executable_opaques(&runtime.executable_opaques)
-        .with_runtime_initializers(&runtime.runtime_initializers)
-        .source_recursive_companion(logical)
+    let runtime = aliases
+        .runtime_environment(aliases.engine, ingress)
         .map_err(|error| {
             DefinitionCompileError::Engine(crate::EngineExecutionError::Ingress(error))
         })?;
+    let (companion, work) = crate::runtime::Preparation::source_recursive_companion(
+        &runtime,
+        logical,
+        ingress,
+        Some(engine_limits.kernel),
+    )
+    .map_err(|error| DefinitionCompileError::Engine(crate::EngineExecutionError::Ingress(error)))?;
     meter.charge(work).map_err(DefinitionCompileError::Ir)?;
     if companion
         .as_ref()
@@ -3792,8 +5042,9 @@ pub(crate) fn is_checked_recursive_companion(
         return Ok(false);
     }
     let mut meter = Budget(limits.max_work);
+    let aliases = SourceAliases::new(engine);
     Ok(
-        checked_recursive_companion(engine, &companion.parent(), engine_limits, &mut meter)?
+        checked_recursive_companion(&aliases, &companion.parent(), engine_limits, &mut meter)?
             .is_some_and(|(definition, _)| &definition.base.name == companion),
     )
 }
@@ -3867,8 +5118,19 @@ fn recursive_source_wrapper(
     }
     scalar(ty, meter)?;
     let arity = telescope.len();
+    definition.value = eta_expand(&definition.base.name, telescope, meter)?;
+    Ok(arity)
+}
+
+fn eta_expand(
+    name: &Name,
+    telescope: Vec<(Name, fln_core::expr::Expr, fln_core::expr::BinderInfo)>,
+    meter: &mut Budget,
+) -> Result<fln_core::expr::Expr> {
+    use fln_core::expr::Expr;
+    let arity = telescope.len();
     meter.charge(arity.saturating_mul(3).saturating_add(1))?;
-    let mut value = Expr::const_(definition.base.name.clone(), Vec::new());
+    let mut value = Expr::const_(name.clone(), Vec::new());
     for index in (0..arity).rev() {
         let index = u32::try_from(index).map_err(|_| CompileError::Limit)?;
         value = Expr::app(value, Expr::bvar(index).map_err(|_| CompileError::Limit)?);
@@ -3876,8 +5138,37 @@ fn recursive_source_wrapper(
     for (name, type_, info) in telescope.into_iter().rev() {
         value = Expr::lam(name, type_, value, info);
     }
-    definition.value = value;
-    Ok(arity)
+    Ok(value)
+}
+
+/// The type slot of a polymorphic observer is erased, but a value of that
+/// type crosses the extern boundary boxed. Match the original telescope,
+/// including the de Bruijn index, before assigning that carrier. In
+/// particular, a dependent application is not a bare type parameter.
+pub(crate) fn is_polymorphic_nat_observer(ty: &fln_core::expr::Expr) -> bool {
+    use fln_core::expr::ExprNode;
+    let ExprNode::ForallE {
+        binder_type, body, ..
+    } = ty.node()
+    else {
+        return false;
+    };
+    if !matches!(binder_type.node(), ExprNode::Sort { level } if !level.is_always_zero()) {
+        return false;
+    }
+    let ExprNode::ForallE {
+        binder_type, body, ..
+    } = body.node()
+    else {
+        return false;
+    };
+    let parameter = match binder_type.node() {
+        ExprNode::MData { expr, .. } => expr,
+        _ => binder_type,
+    };
+    matches!(parameter.node(), ExprNode::BVar { idx: 0 })
+        && matches!(body.node(), ExprNode::Const { name, levels }
+            if levels.is_empty() && name == &Name::from_components(["Nat"]))
 }
 
 /// Export an admitted extern's header without inspecting or compiling its
@@ -3891,9 +5182,8 @@ pub(crate) fn compile_checked_source_extern(
     options: &fln_core::options::KVMap,
     engine_limits: crate::EngineExecutionLimits,
     limits: CompileLimits,
-) -> std::result::Result<fln_core::outcome::Outcome<IrModule>, DefinitionCompileError> {
+) -> std::result::Result<(IrModule, usize), DefinitionCompileError> {
     use fln_core::expr::ExprNode;
-    use fln_core::outcome::Outcome;
     use fln_elab::externs::{
         ExternEntry, ExternError, ExternReadError, ExternTable, tagged_return,
     };
@@ -3955,6 +5245,7 @@ pub(crate) fn compile_checked_source_extern(
         ))
     })?;
     let original_type = &constant.constant_val().type_;
+    let observer = is_polymorphic_nat_observer(original_type);
     let normalized_type = normalized_source_type(
         original_type,
         environment,
@@ -4013,6 +5304,8 @@ pub(crate) fn compile_checked_source_extern(
                         && !ignore_borrow;
                     let ty = if erased {
                         IrType::Erased
+                    } else if observer && index == 1 && erasures.first() == Some(&true) {
+                        IrType::TObject
                     } else {
                         source_carrier(
                             binder_type,
@@ -4100,7 +5393,112 @@ pub(crate) fn compile_checked_source_extern(
         Ok(module)
     })()
     .map_err(DefinitionCompileError::Ir)?;
-    Ok(Outcome::Complete(compiled))
+    let work = usize::try_from(limits.max_work - meter.0)
+        .map_err(|_| DefinitionCompileError::Ir(CompileError::Limit))?;
+    Ok((compiled, work))
+}
+
+/// Private aliases in one module all start from this immutable predecessor.
+/// Share its checked runtime view and journal validity. A newly visible name
+/// can change the set of statuses, so a table computed here must never supply
+/// a successor's lookups.
+pub(crate) struct SourceAliases<'a> {
+    engine: &'a crate::Engine,
+    reducibility_valid: std::cell::OnceCell<bool>,
+    runtime: std::cell::OnceCell<(crate::runtime_imports::RuntimeEnvironment, usize, usize)>,
+}
+
+impl<'a> SourceAliases<'a> {
+    pub(crate) fn new(engine: &'a crate::Engine) -> Self {
+        Self {
+            engine,
+            reducibility_valid: std::cell::OnceCell::new(),
+            runtime: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// Only the exact predecessor has the same private imports, journals,
+    /// executable opaques and initializers. The overlay charges nodes and
+    /// bytes monotonically. Its final counts prove a new allowance suffices,
+    /// but only the original traversal can report the first overrun.
+    pub(super) fn runtime_environment(
+        &self,
+        engine: &crate::Engine,
+        limits: fln_comp::ingress::IngressLimits,
+    ) -> std::result::Result<
+        crate::runtime_imports::RuntimeEnvironment,
+        fln_comp::ingress::IngressError,
+    > {
+        if !std::ptr::eq(self.engine, engine) || !engine.has_checked_runtime_imports() {
+            return engine.runtime_environment(limits);
+        }
+        if let Some((runtime, nodes, bytes)) = self.runtime.get() {
+            if *nodes <= limits.max_nodes && *bytes <= limits.max_literal_bytes {
+                return Ok(runtime.clone());
+            }
+            return engine.runtime_environment(limits);
+        }
+        let overlay = engine.runtime_environment_with_usage(limits)?;
+        Ok(self.runtime.get_or_init(|| overlay).0.clone())
+    }
+
+    /// Called only after admitting one fresh definition. Admission preserves
+    /// every predecessor declaration, so each valid journal row stays valid
+    /// under the same imported validation context. A missing declaration in
+    /// the predecessor could be the alias itself. In that case the normal
+    /// successor read must still decide the outcome and report any error.
+    pub(super) fn validates_reducibility(
+        &self,
+        predecessor: &crate::Engine,
+        successor: &crate::Environment,
+    ) -> bool {
+        let base = self.engine.environment();
+        std::ptr::eq(self.engine, predecessor)
+            && base.has_same_extensions(successor)
+            && base.has_same_metadata_validation(successor)
+            && *self
+                .reducibility_valid
+                .get_or_init(|| fln_elab::reducibility::ReducibilityTable::read(base).is_ok())
+    }
+
+    fn prepare_alias(
+        &self,
+        alias: &fln_env::constants::DefinitionVal,
+        options: &fln_core::options::KVMap,
+        limits: crate::EngineExecutionLimits,
+    ) -> std::result::Result<
+        fln_core::outcome::Outcome<crate::PreparedDefinition>,
+        crate::EngineExecutionError,
+    > {
+        use fln_core::outcome::Outcome;
+
+        // Replay runs the same K1 and mandatory independent check on the
+        // exact input that a rooted source receipt would return. This alias
+        // and its successor are private, so no transition roots are needed.
+        let successor = match self.engine.admitted().replay_declaration(
+            crate::Declaration::Defn(alias.clone()),
+            options,
+            limits.admission(),
+        )? {
+            Outcome::Complete(admitted) => self.engine.with_admitted(admitted),
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        };
+        // No helpers or status updates. A missing journal target can be
+        // this fresh alias, so the successor still decides a cache miss.
+        if !self.validates_reducibility(self.engine, successor.environment()) {
+            successor.local_function_reducibilities()?;
+        }
+        self.engine
+            .prepare_checked_definition(
+                &successor,
+                alias,
+                crate::CheckedEntry::Alias(self),
+                options,
+                limits,
+            )
+            .map(Outcome::Complete)
+    }
 }
 
 /// Compile an exact safe or unsafe definition, or a safe opaque body, from a
@@ -4114,8 +5512,10 @@ pub(crate) fn compile_checked_source_extern(
 /// particular, naming an existing definition cannot replace its exported ABI
 /// with the nullary value entry used internally by the compiler.
 pub(crate) fn compile_checked_source_definition(
-    engine: &crate::Engine,
+    aliases: &SourceAliases<'_>,
     name: &Name,
+    layouts: &computed::SourceLayouts,
+    required: &mut Vec<IrDecl>,
     options: &fln_core::options::KVMap,
     engine_limits: crate::EngineExecutionLimits,
     limits: CompileLimits,
@@ -4124,6 +5524,7 @@ pub(crate) fn compile_checked_source_definition(
     use fln_env::constants::{ConstantInfo, DefinitionSafety, DefinitionVal, ReducibilityHints};
     use std::borrow::Cow;
 
+    let engine = aliases.engine;
     let mut meter = Budget(limits.max_work);
     meter.charge(1).map_err(DefinitionCompileError::Ir)?;
     let mut definition = match engine.environment().find(name) {
@@ -4232,8 +5633,9 @@ pub(crate) fn compile_checked_source_definition(
     )
     .map_err(DefinitionCompileError::Ir)?;
     let mut recursive_parameters = None;
+    let mut recursive = false;
     if let Some((companion, executable_environment)) =
-        checked_recursive_companion(engine, name, engine_limits, &mut meter)?
+        checked_recursive_companion(aliases, name, engine_limits, &mut meter)?
     {
         if noncomputable.contains(&companion.base.name) {
             return Err(DefinitionCompileError::Ir(unsupported(
@@ -4255,6 +5657,7 @@ pub(crate) fn compile_checked_source_definition(
             &mut meter,
         )
         .map_err(DefinitionCompileError::Ir)?;
+        recursive = true;
         // With several slots, the wrapper's syntactic uses are not the companion's:
         // unchanged self-call arguments are ignored by the pin's ReduceArity.
         if arity > 1 {
@@ -4270,14 +5673,49 @@ pub(crate) fn compile_checked_source_definition(
                 .map_err(DefinitionCompileError::Ir)?,
             );
         }
-    } else if let Some((family, field)) =
-        source_result_projection(&normalized_type, engine.environment(), &mut meter)
-            .map_err(DefinitionCompileError::Ir)?
-    {
-        let entry = definition.to_mut();
-        entry.value = fln_core::expr::Expr::proj(family, 0, entry.value.clone());
-        entry.base.type_ = field.clone();
-        normalized_type = field;
+    } else if matches!(normalized_type.node(), fln_core::expr::ExprNode::App { .. }) {
+        // The logical owner survived shouldGenerateCode. When the sole field
+        // erases only after instantiation, the pin still exports its name and
+        // nullary signature. No FIR value or scalar adapter exists in this case.
+        if definition.safety == DefinitionSafety::Safe {
+            let mut ingress = engine_limits.ingress;
+            ingress.max_nodes = ingress
+                .max_nodes
+                .min(usize::try_from(meter.0).unwrap_or(usize::MAX));
+            let (erased, work) = crate::runtime::Preparation::new(engine.environment(), ingress)
+                .with_kernel_budget(engine_limits.kernel)
+                .erased_constructor_entry(&normalized_type, &definition.value)
+                .map_err(|error| {
+                    DefinitionCompileError::Engine(crate::EngineExecutionError::Ingress(error))
+                })?;
+            meter.charge(work).map_err(DefinitionCompileError::Ir)?;
+            if erased {
+                let module = IrModule {
+                    decls: vec![IrDecl::Function {
+                        name: name.clone(),
+                        params: Vec::new(),
+                        result: IrType::Erased,
+                        body: IrBody {
+                            stmts: Vec::new(),
+                            terminal: Box::new(IrTerminal::Ret(IrArg::Erased)),
+                        },
+                        sorry_dep: None,
+                    }],
+                    ..IrModule::default()
+                };
+                validate_module(&module, &meter).map_err(DefinitionCompileError::Ir)?;
+                return Ok(Outcome::Complete(module));
+            }
+        }
+        if let Some((family, field)) =
+            source_result_projection(&normalized_type, engine.environment(), &mut meter)
+                .map_err(DefinitionCompileError::Ir)?
+        {
+            let entry = definition.to_mut();
+            entry.value = fln_core::expr::Expr::proj(family, 0, entry.value.clone());
+            entry.base.type_ = field.clone();
+            normalized_type = field;
+        }
     }
     let mut ingress = engine_limits.ingress;
     ingress.max_nodes = ingress
@@ -4293,36 +5731,132 @@ pub(crate) fn compile_checked_source_definition(
     // Imported public headers may hide the bodies that establish scalar and
     // operator contracts. Inspect only the existing checked runtime overlay;
     // source type normalization and erasure above stay in the logical world.
-    let signature_runtime = engine.runtime_environment(ingress).map_err(|error| {
-        DefinitionCompileError::Engine(crate::EngineExecutionError::Ingress(error))
-    })?;
-    let signature = source_signature(
+    let signature_runtime = aliases
+        .runtime_environment(engine, ingress)
+        .map_err(|error| {
+            DefinitionCompileError::Engine(crate::EngineExecutionError::Ingress(error))
+        })?;
+    if !recursive
+        && definition.safety == DefinitionSafety::Safe
+        && matches!(
+            erasures.as_slice(),
+            [false, false] | [false, false, false, false]
+        )
+        && let Some(module) = field_forwarding::record_call(
+            &definition,
+            erasures.len(),
+            engine.environment(),
+            &signature_runtime,
+            engine_limits,
+            &mut meter,
+        )
+        .map_err(DefinitionCompileError::Ir)?
+    {
+        return Ok(Outcome::Complete(module));
+    }
+    if !recursive
+        && definition.safety == DefinitionSafety::Safe
+        && (erasures.contains(&true) || erasures.len() <= 1)
+    {
+        if erasures == [false]
+            && let Some(module) = layouts
+                .record_projection(&definition, &normalized_type, &mut meter)
+                .map_err(DefinitionCompileError::Ir)?
+        {
+            return Ok(Outcome::Complete(module));
+        }
+        ingress.max_nodes = ingress
+            .max_nodes
+            .min(usize::try_from(meter.0).unwrap_or(usize::MAX));
+        let mut preparation =
+            crate::runtime::Preparation::new(&signature_runtime.environment, ingress)
+                .with_kernel_budget(engine_limits.kernel)
+                .with_runtime_initializers(&signature_runtime.runtime_initializers);
+        if let Some(module) = field_forwarding::compile(
+            &definition,
+            &normalized_type,
+            &erasures,
+            required,
+            &signature_runtime.environment,
+            &mut preparation,
+            &mut meter,
+        )
+        .map_err(DefinitionCompileError::Ir)?
+        {
+            return Ok(Outcome::Complete(module));
+        }
+    }
+    let (logical_ctor_idx, ctor_idx_work) =
+        crate::runtime::Preparation::checked_logical_ctor_idx_for_impl(name, || {
+            crate::runtime::Preparation::new(&signature_runtime.environment, ingress)
+                .with_runtime_initializers(&signature_runtime.runtime_initializers)
+        })
+        .map_err(|error| {
+            DefinitionCompileError::Engine(crate::EngineExecutionError::Ingress(error))
+        })?;
+    meter
+        .charge(ctor_idx_work)
+        .map_err(DefinitionCompileError::Ir)?;
+    if let Some(logical) = &logical_ctor_idx
+        && let Some(module) = uniform_sums::index(
+            name,
+            &logical.base.name.parent(),
+            &erasures,
+            &signature_runtime.environment,
+            &mut meter,
+        )
+        .map_err(DefinitionCompileError::Ir)?
+    {
+        return Ok(Outcome::Complete(module));
+    }
+    let mut signature = source_signature(
         &definition,
         &normalized_type,
         &erasures,
         recursive_parameters.as_ref(),
-        &signature_runtime.environment,
-        ingress,
+        &signature_runtime,
+        crate::EngineExecutionLimits {
+            ingress,
+            ..engine_limits
+        },
         &mut meter,
     )
     .map_err(DefinitionCompileError::Ir)?;
     let mut alias = definition.into_owned();
-    let (logical_ctor_idx, ctor_idx_work) =
-        crate::runtime::Preparation::new(&signature_runtime.environment, ingress)
-            .with_runtime_initializers(&signature_runtime.runtime_initializers)
-            .checked_logical_ctor_idx_for_impl(name)
-            .map_err(|error| {
-                DefinitionCompileError::Engine(crate::EngineExecutionError::Ingress(error))
-            })?;
-    meter
-        .charge(ctor_idx_work)
-        .map_err(DefinitionCompileError::Ir)?;
     if let Some(logical) = logical_ctor_idx {
+        // The checked ctorIdx replacement observes the same physical tags
+        // as casesOn. Require the defining module's complete layout witness.
+        let family = logical.base.name.parent();
+        if layouts.word_families.contains(&family) {
+            signature.word_family = Some(family);
+        }
         alias.value = logical.value;
         alias.safety = logical.safety;
         alias.hints = logical.hints;
     }
-    let alias_root = Name::str(name.clone(), "_fln_compile");
+    compile_alias(
+        aliases,
+        alias,
+        signature,
+        options,
+        engine_limits,
+        limits,
+        meter,
+    )
+}
+
+fn compile_alias(
+    aliases: &SourceAliases<'_>,
+    mut alias: fln_env::constants::DefinitionVal,
+    signature: SourceExport,
+    options: &fln_core::options::KVMap,
+    engine_limits: crate::EngineExecutionLimits,
+    limits: CompileLimits,
+    mut meter: Budget,
+) -> std::result::Result<fln_core::outcome::Outcome<IrModule>, DefinitionCompileError> {
+    use fln_core::outcome::Outcome;
+    let engine = aliases.engine;
+    let alias_root = Name::str(signature.signature.name.clone(), "_fln_compile");
     let mut ordinal = 0_u64;
     loop {
         meter.charge(1).map_err(DefinitionCompileError::Ir)?;
@@ -4335,38 +5869,16 @@ pub(crate) fn compile_checked_source_definition(
             .ok_or(DefinitionCompileError::Ir(CompileError::Limit))?;
     }
     alias.all = vec![alias.base.name.clone()];
-    let prepared = engine
-        .prepare_definition_entry_with_helpers(
-            crate::Declaration::Defn(alias),
-            &[],
-            options,
-            engine_limits,
-            crate::source_evaluation::Entry::SourceValue,
-        )
+    let prepared = aliases
+        .prepare_alias(&alias, options, engine_limits)
         .map_err(DefinitionCompileError::Engine)?;
     let prepared = match prepared {
         Outcome::Complete(prepared) => prepared,
         Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
         Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
     };
-    if prepared.computed_family.is_some() {
-        return Err(DefinitionCompileError::Ir(unsupported(
-            "computed-field source representation requires cached constructor and replacement ABI lowering",
-        )));
-    }
-    let value_entry = Name::str(name.clone(), "_fln_value");
-    let mut module = compile_module(
-        &prepared.fir,
-        &value_entry,
-        limits,
-        Some(&signature),
-        &mut meter,
-    )
-    .map_err(DefinitionCompileError::Ir)?;
-    module.decls.extend(
-        export_source(signature, &value_entry, &mut meter).map_err(DefinitionCompileError::Ir)?,
-    );
-    module.decls.sort_by(|a, b| a.name().quick_cmp(b.name()));
+    let module = compile_source_module(&prepared, signature, limits, &mut meter)
+        .map_err(DefinitionCompileError::Ir)?;
     validate_module(&module, &meter).map_err(DefinitionCompileError::Ir)?;
     Ok(Outcome::Complete(module))
 }
@@ -4414,8 +5926,11 @@ fn compile_definition_impl(
                     &normalized_type,
                     &erasures,
                     None,
-                    &signature_runtime.environment,
-                    ingress,
+                    &signature_runtime,
+                    crate::EngineExecutionLimits {
+                        ingress,
+                        ..engine_limits
+                    },
                     &mut meter,
                 )
                 .map_err(DefinitionCompileError::Ir)?,
@@ -4440,39 +5955,20 @@ fn compile_definition_impl(
     match prepared {
         Outcome::Inconclusive(reason) => Ok(Outcome::Inconclusive(reason)),
         Outcome::InternalFault(fault) => Ok(Outcome::InternalFault(fault)),
-        Outcome::Complete(prepared) => {
-            if signature.is_some() && prepared.computed_family.is_some() {
-                return Err(DefinitionCompileError::Ir(unsupported(
-                    "computed-field source representation requires cached constructor and replacement ABI lowering",
-                )));
-            }
-            let exported = signature.as_ref().map(|s| s.name.clone());
+        Outcome::Complete((admission, prepared)) => {
+            let exported = signature.as_ref().map(|s| s.signature.name.clone());
             let entry = entry.cloned().or(exported).ok_or_else(|| {
                 DefinitionCompileError::Ir(invariant("admitted source definition"))
             })?;
-            let value_entry = if signature.is_some() {
-                Name::str(entry.clone(), "_fln_value")
+            let module = if let Some(signature) = signature {
+                compile_source_module(&prepared, signature, limits, &mut meter)
             } else {
-                entry.clone()
-            };
-            let mut module = compile_module(
-                &prepared.fir,
-                &value_entry,
-                limits,
-                signature.as_ref(),
-                &mut meter,
-            )
-            .map_err(DefinitionCompileError::Ir)?;
-            if let Some(signature) = signature {
-                module.decls.extend(
-                    export_source(signature, &value_entry, &mut meter)
-                        .map_err(DefinitionCompileError::Ir)?,
-                );
-                module.decls.sort_by(|a, b| a.name().quick_cmp(b.name()));
+                compile_module(&prepared.fir, &entry, limits, None, &mut meter)
             }
+            .map_err(DefinitionCompileError::Ir)?;
             validate_module(&module, &meter).map_err(DefinitionCompileError::Ir)?;
             Ok(Outcome::Complete(DefinitionCompilation {
-                admission: prepared.admission,
+                admission,
                 runtime_type: prepared.runtime_type,
                 entry,
                 module,
@@ -4487,6 +5983,115 @@ mod recursion_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arithmetic_sharing_requires_matched_borrows_and_live_owners() {
+        let inc = |x| IrStmt::Inc {
+            x,
+            n: 1,
+            checked: true,
+            persistent: false,
+        };
+        let dec = |x| IrStmt::Dec {
+            x,
+            n: 1,
+            checked: true,
+            persistent: false,
+        };
+        let add = |x, a, b| IrStmt::VDecl {
+            x,
+            ty: IrType::TObject,
+            expr: IrExpr::Fap {
+                function: Name::from_components(["Nat", "add"]),
+                args: vec![IrArg::Var(a), IrArg::Var(b)],
+            },
+        };
+        // Two equal calls have separate owners in the input stream.
+        let body = IrBody {
+            stmts: vec![
+                inc(1),
+                inc(1),
+                add(2, 1, 1),
+                dec(1),
+                dec(1),
+                inc(1),
+                inc(1),
+                add(3, 1, 1),
+                dec(1),
+                dec(1),
+                inc(2),
+                inc(3),
+                add(4, 2, 3),
+                dec(2),
+                dec(3),
+                dec(2),
+                dec(3),
+            ],
+            terminal: Box::new(IrTerminal::Ret(IrArg::Var(4))),
+        };
+        let shared = direct_nat_body(1, &body).unwrap();
+        assert_eq!(shared.stmts, [add(2, 1, 1), add(3, 2, 2), dec(2)]);
+        assert_eq!(*shared.terminal, IrTerminal::Ret(IrArg::Var(3)));
+        for (index, bad) in [
+            (0, inc(2)),
+            (3, dec(2)),
+            (12, add(4, 2, 2)),
+            (15, dec(3)),
+            (16, dec(4)),
+            (16, dec(1)),
+        ] {
+            let mut changed = body.clone();
+            changed.stmts[index] = bad;
+            assert!(direct_nat_body(1, &changed).is_none(), "step {index}");
+        }
+        let mut missing = body.clone();
+        missing.stmts.pop();
+        assert!(direct_nat_body(1, &missing).is_none());
+        let mut expired = body;
+        expired.stmts[10..=15].rotate_right(1);
+        assert!(direct_nat_body(1, &expired).is_none());
+    }
+
+    #[test]
+    fn literal_export_stops_at_the_immediate_nat_boundary() {
+        let name = Name::from_components(["amount"]);
+        let entry = Name::str(name.clone(), "_fln_value");
+        let source = SourceSignature {
+            name,
+            params: vec![],
+            result: IrType::TObject,
+            reduced: None,
+            inferred_borrowing: false,
+            constructor_fields: vec![],
+        };
+        let max = (usize::MAX >> 1) as u64;
+        for (n, immediate) in [(0, true), (max, true), (max + 1, false)] {
+            let mut decls = [IrDecl::Function {
+                name: entry.clone(),
+                params: vec![],
+                result: IrType::TObject,
+                body: IrBody {
+                    stmts: vec![IrStmt::VDecl {
+                        x: 1,
+                        ty: IrType::TObject,
+                        expr: IrExpr::Lit(IrLit::Num(IrNat::Small(n))),
+                    }],
+                    terminal: Box::new(IrTerminal::Ret(IrArg::Var(1))),
+                },
+                sorry_dep: None,
+            }];
+            let original = decls.clone();
+            assert_eq!(
+                export_tagged_literal(&mut decls, &entry, &source),
+                immediate
+            );
+            if immediate {
+                assert_eq!(decls[0].name(), &source.name);
+            } else {
+                assert_eq!(decls, original);
+            }
+        }
+    }
 
     #[test]
     fn compiler_expands_shared_control_flow_and_refuses_cycles() {
@@ -4616,6 +6221,13 @@ mod tests {
                 "extern:Nat.add",
                 vec![Nat, Nat],
                 vec![Borrowed; 2],
+                Nat,
+                ResultOwnership::Owned,
+            ),
+            (
+                "extern:System.Platform.getNumBits",
+                vec![fir::ValueType::Constructor],
+                vec![Borrowed],
                 Nat,
                 ResultOwnership::Owned,
             ),
@@ -4925,6 +6537,27 @@ mod tests {
                 })
             ));
         }
+    }
+
+    #[test]
+    fn export_validation_charges_the_census_again_after_a_success() {
+        // An empty module costs one structural step before the first census row.
+        let module = IrModule::default();
+        validate_module(&module, &Budget(1_000)).unwrap();
+        assert!(matches!(
+            validate_module(&module, &Budget(1)),
+            Err(CompileError::Validation(
+                fln_olean::ir_types::IrTypeValidationError::Structural(
+                    fln_olean::ir_validate::IrValidationError {
+                        declaration: Some(_),
+                        kind: fln_olean::ir_validate::IrValidationErrorKind::Limit {
+                            resource: "work"
+                        },
+                    }
+                )
+            ))
+        ));
+        validate_module(&module, &Budget(1_000)).unwrap();
     }
 
     #[test]

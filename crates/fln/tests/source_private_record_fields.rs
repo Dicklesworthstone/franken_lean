@@ -546,15 +546,7 @@ def reveal (s : Secret) : Bool := s.hidden
             .into_complete()
             .unwrap();
         let companions = artifact.companions.as_ref().unwrap();
-        let directory = std::env::temp_dir().join(format!(
-            "fln-private-record-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-        ));
-        std::fs::create_dir_all(&directory).unwrap();
+        let directory = fln_core::scratch::ScratchRoot::suite("private-record").unwrap();
         let paths = [
             "PrivateRecords.olean",
             "PrivateRecords.olean.server",

@@ -178,12 +178,12 @@ pub struct MacroCompilationInputs {
 impl MacroCompilationInputs {
     pub fn new(
         code: Vec<IrModule>,
-        partition: VerifiedPartition,
+        partition: impl Into<Arc<VerifiedPartition>>,
         user_declarations: BTreeSet<Name>,
     ) -> Self {
         Self {
             code: Arc::from(code),
-            partition: Arc::new(partition),
+            partition: partition.into(),
             user_declarations: Arc::new(user_declarations),
         }
     }
@@ -689,12 +689,31 @@ impl RegisteredMacros {
         &self,
         engine: &crate::Engine,
     ) -> Result<(), MacroRegistrationError> {
-        for (declaration, (module, owner)) in self.owners.iter() {
+        struct ValidatedEngineCache {
+            owners: std::sync::Weak<BTreeMap<Name, (Name, ConstantInfo)>>,
+            imported_modules: std::sync::Weak<BTreeSet<Name>>,
+            checked_runtime_imports:
+                Option<std::sync::Weak<crate::runtime_imports::CheckedRuntimeImports>>,
+            env: Environment,
+        }
+        thread_local! {
+            static VALIDATED_MACRO_ENGINE: std::cell::RefCell<Option<ValidatedEngineCache>> =
+                const { std::cell::RefCell::new(None) };
+        }
+
+        if self.owners.is_empty() {
+            return Ok(());
+        }
+
+        let check_one = |declaration: &Name,
+                         module: &Name,
+                         owner: &ConstantInfo|
+         -> Result<(), MacroRegistrationError> {
             let reason = if !engine.imported_modules().contains(module) {
                 Some("macro module is not an admitted import of the source engine")
             } else {
                 match engine.execution_dependency(declaration) {
-                    Ok(Some(actual)) if actual == owner => None,
+                    Ok(Some(actual)) if std::ptr::eq(actual, owner) || actual == owner => None,
                     Ok(_) => Some("source engine declaration differs from the checked macro owner"),
                     Err(_) => Some("source macro implementation differs from its checked imports"),
                 }
@@ -706,7 +725,79 @@ impl RegisteredMacros {
                     reason,
                 });
             }
+            Ok(())
+        };
+
+        // Fast path: if this exact `owners` table was already validated against an
+        // ancestor engine with the exact same `imported_modules` and
+        // `checked_runtime_imports` receipt, every declaration present in `cached.env`
+        // is guaranteed identical in `engine.environment()`. Only newly added local
+        // declarations (if any) can collide with a hidden private macro owner, so
+        // checking `constants_added_since(&cached.env)` against `self.owners` is
+        // mathematically identical to re-validating every owner.
+        let cached_base = VALIDATED_MACRO_ENGINE.with(|cell| {
+            let borrow = cell.borrow();
+            let cached = borrow.as_ref()?;
+            let owners_alive = cached.owners.upgrade()?;
+            if !Arc::ptr_eq(&owners_alive, &self.owners) {
+                return None;
+            }
+            let modules_alive = cached.imported_modules.upgrade()?;
+            if !Arc::ptr_eq(&modules_alive, &engine.imported_modules) {
+                return None;
+            }
+            let runtime_matches = match (
+                &cached.checked_runtime_imports,
+                &engine.checked_runtime_imports,
+            ) {
+                (None, None) => true,
+                (Some(prev_weak), Some(cur)) => prev_weak
+                    .upgrade()
+                    .is_some_and(|prev| Arc::ptr_eq(&prev, cur)),
+                _ => false,
+            };
+            if !runtime_matches
+                || !engine
+                    .environment()
+                    .is_declaration_extension_of(&cached.env)
+            {
+                return None;
+            }
+            Some(cached.env.clone())
+        });
+
+        if let Some(prev_env) = cached_base {
+            if engine.environment().has_same_declarations(&prev_env) {
+                return Ok(());
+            }
+            for (new_name, _) in engine.environment().constants_added_since(&prev_env) {
+                if let Some((module, owner)) = self.owners.get(new_name) {
+                    check_one(new_name, module, owner)?;
+                }
+            }
+            VALIDATED_MACRO_ENGINE.with(|cell| {
+                if let Some(cached) = cell.borrow_mut().as_mut() {
+                    cached.env = engine.environment().clone();
+                }
+            });
+            return Ok(());
         }
+
+        for (declaration, (module, owner)) in self.owners.iter() {
+            check_one(declaration, module, owner)?;
+        }
+
+        VALIDATED_MACRO_ENGINE.with(|cell| {
+            *cell.borrow_mut() = Some(ValidatedEngineCache {
+                owners: Arc::downgrade(&self.owners),
+                imported_modules: Arc::downgrade(&engine.imported_modules),
+                checked_runtime_imports: engine
+                    .checked_runtime_imports
+                    .as_ref()
+                    .map(Arc::downgrade),
+                env: engine.environment().clone(),
+            });
+        });
         Ok(())
     }
 

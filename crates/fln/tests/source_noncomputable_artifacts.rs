@@ -23,17 +23,20 @@ fn partial_compiler_effects_survive_checked_module_export_and_reimport() {
     let base = Engine::builder().build_empty();
     let lib = n("Lib");
     let main = n("Main");
+    // The marker axioms let the pin compile `default` and `pick`; its `match` needs `Init.Prelude`.
     let library = r#"prelude
+unsafe axiom lcErased : Type
+unsafe axiom lcAny : Type
+unsafe axiom lcVoid : Type
 universe u
 class Inhabited (A : Sort u) where
   default : A
 def default {A : Sort u} [inst : Inhabited A] : A := Inhabited.default
 inductive Flag where | stop | again
+def pick (_first second : Flag) : Flag := second
 noncomputable def secret : Flag := Flag.again
 noncomputable section
-partial def recur (flag : Flag) : Flag := match flag with
-  | Flag.stop => secret
-  | Flag.again => recur Flag.stop
+partial def recur (flag : Flag) : Flag := recur (pick flag secret)
 end
 "#;
     let consumer =

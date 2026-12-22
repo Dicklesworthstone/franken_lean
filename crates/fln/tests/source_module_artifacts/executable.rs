@@ -198,6 +198,8 @@ attribute [pp_using_anonymous_constructor] Plain.mk
 @[pp_using_anonymous_constructor] def identity (A : Type) (x : A) : A := x
 @[pp_using_anonymous_constructor] axiom arbitrary : Type
 attribute [pp_using_anonymous_constructor] Pair Pair identity
+@[pp_nodot] def Plain.read {A : Type} (p : Plain A) : A := p.value
+attribute [pp_nodot] identity identity
 end Tagging
 "#;
 
@@ -383,6 +385,17 @@ fn anonymous_constructor_tags_survive_owned_artifacts_and_diamond_imports() {
         assert!(before.anonymous_constructor(&name(&format!("Tagging.{target}"))));
     }
     assert!(!before.anonymous_constructor(&name("Tagging.Plain")));
+    assert!(before.nodot(&name("Tagging.Plain.read")));
+    assert!(before.nodot(&name("Tagging.identity")));
+    assert!(!before.nodot(&name("Tagging.Pair")));
+    assert_eq!(
+        built
+            .artifacts
+            .iter()
+            .map(|artifact| metadata(&artifact.bytes).pp_nodot.len())
+            .collect::<Vec<_>>(),
+        [0, 2, 0, 0, 0]
+    );
     assert_eq!(
         built
             .artifacts
@@ -429,6 +442,11 @@ run_cmd do
       throwError "missing anonymous-constructor tag: {decl}"
   if Lean.hasPPUsingAnonymousConstructorAttribute env `Tagging.Plain then
     throwError "a constructor tag was incorrectly transferred to its type"
+  for decl in [`Tagging.Plain.read, `Tagging.identity] do
+    unless Lean.hasPPNoDotAttribute env decl do
+      throwError "missing no-dot tag: {decl}"
+  if Lean.hasPPNoDotAttribute env `Tagging.Pair then
+    throwError "an anonymous-constructor tag was read as pp_nodot"
 #check (Tagging.Pair.mk (A := Nat) 1 2)
 #check (Tagging.Nested.mk (A := Nat) (Tagging.Pair.mk 1 2) 3)
 #check (Tagging.Empty.mk : Tagging.Empty)
@@ -478,8 +496,9 @@ attribute [pp_using_anonymous_constructor] visible hidden
     )
     .unwrap();
     assert_eq!(
-        fln_elab::delaborator_tags::source_anonymous_constructors(
-            built.checked.checked.engine.environment()
+        fln_elab::delaborator_tags::source_names(
+            built.checked.checked.engine.environment(),
+            fln_elab::delaborator_tags::SourceTag::AnonymousConstructor,
         )
         .unwrap()
         .len(),
@@ -549,14 +568,23 @@ fn invalid_anonymous_constructor_attribute_forms_and_imported_retagging_are_refu
         "prelude\naxiom A : Type\nattribute [-pp_using_anonymous_constructor] A",
         "prelude\nattribute [pp_using_anonymous_constructor] missing",
         "prelude\naxiom A : Type\nattribute [pp_using_anonymous_constructor, unknown] A",
+        "prelude\n@[local pp_nodot] axiom A : Type",
+        "prelude\naxiom A : Type\nattribute [scoped pp_nodot] A",
+        "prelude\naxiom A : Type\nattribute [pp_nodot argument] A",
+        "prelude\naxiom A : Type\nattribute [-pp_nodot] A",
+        "prelude\nattribute [pp_nodot] missing",
     ] {
         let error = build(&engine, &[("Main", source)], OleanWriteBudget::default()).unwrap_err();
         assert_eq!(error.disposition().2, 1, "{source}: {error:?}");
         assert_eq!(engine.logical_root(&KVMap::new()), root);
     }
-    for target in ["Tagging.Pair", "Tagging.Plain"] {
-        let source =
-            format!("prelude\nimport Base\nattribute [pp_using_anonymous_constructor] {target}");
+    for (tag, target) in [
+        ("pp_using_anonymous_constructor", "Tagging.Pair"),
+        ("pp_using_anonymous_constructor", "Tagging.Plain"),
+        ("pp_nodot", "Tagging.identity"),
+        ("pp_nodot", "Tagging.Plain"),
+    ] {
+        let source = format!("prelude\nimport Base\nattribute [{tag}] {target}");
         let error = build(
             &engine,
             &[
@@ -1608,6 +1636,182 @@ fn executable_companions(
     )
 }
 
+#[test]
+fn parallel_compilers_drain_sparse_modules_and_partial_rounds() {
+    use std::fmt::Write;
+
+    let base = "module\nprelude\npublic inductive Value where | left | right\n";
+    let mut source = String::from("module\nprelude\npublic import Base\n");
+    // Enough constants to start every worker, even with no executable jobs.
+    for i in 0..128 {
+        writeln!(source, "public axiom marker{i} : Value").unwrap();
+    }
+    for count in 0..=5 {
+        if count > 0 {
+            writeln!(source, "public def pick{count} (x : Value) : Value := x").unwrap();
+        }
+        let built = compiled(&[("Base", base), ("Main", &source)]);
+        let mut serial = built.artifacts[1].clone();
+        let expected = serial
+            .compile_ir_for_c(executable_ir_limits())
+            .unwrap()
+            .into_complete()
+            .unwrap();
+        for i in 1..=count {
+            let entry = name(&format!("pick{i}"));
+            assert!(expected.1.decls.iter().any(|decl| decl.name() == &entry));
+        }
+        for jobs in [2, 3, 4] {
+            let mut limits = executable_ir_limits();
+            limits.jobs = std::num::NonZeroUsize::new(jobs).unwrap();
+            let mut parallel = built.artifacts[1].clone();
+            let actual = parallel
+                .compile_ir_for_c(limits)
+                .unwrap()
+                .into_complete()
+                .unwrap();
+            assert_eq!(actual, expected, "{count} definitions, {jobs} jobs");
+            assert_eq!(
+                executable_companions(&parallel),
+                executable_companions(&serial)
+            );
+        }
+    }
+}
+
+#[test]
+fn parallel_standalone_writers_preserve_bytes_and_ordered_budget_failures() {
+    use fln::source_check::modules::{SourceModuleArtifact, SourceModuleIrError};
+    use std::fmt::Write;
+
+    let mut source = String::from("module\nprelude\npublic inductive Value where | left | right\n");
+    for i in 0..64 {
+        writeln!(
+            source,
+            "@[expose] public def pick{i} (x : Value) : Value := x"
+        )
+        .unwrap();
+    }
+    source.push_str("private def hidden (x : Value) : Value := x\n");
+    let built = compiled(&[("Main", &source)]);
+    let original = &built.artifacts[0];
+    let reports = |artifact: &SourceModuleArtifact| {
+        let parts = artifact.companions.as_ref().unwrap();
+        [artifact.report, parts.server_report, parts.private_report]
+    };
+    let mut serial = original.clone();
+    let expected = serial
+        .compile_ir_for_c(executable_ir_limits())
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    assert!(expected.1.decls.len() >= 64);
+    let [public, server, private] = reports(&serial);
+    assert_eq!(public, server);
+    assert!(private.constants > public.constants);
+    let distance = |artifact: &SourceModuleArtifact| {
+        let base = |bytes: &[u8]| {
+            fln_olean::region::OleanView::parse(bytes)
+                .unwrap()
+                .header
+                .base_addr
+        };
+        base(&artifact.companions.as_ref().unwrap().private) - base(&artifact.bytes)
+    };
+    assert!(private.file_bytes <= distance(&serial));
+    let mut exact = OleanWriteBudget {
+        max_bytes: expected.0.report.file_bytes,
+        max_objects: expected.0.report.runtime_objects,
+    };
+    for report in reports(&serial) {
+        exact.max_bytes += report.file_bytes;
+        exact.max_objects += report.runtime_objects;
+    }
+    // A successful exact fit can require more than half for one writer.
+    for budget in [OleanWriteBudget::default(), exact] {
+        for jobs in [2, 3] {
+            let mut parallel = executable_ir_limits();
+            parallel.jobs = std::num::NonZeroUsize::new(jobs).unwrap();
+            parallel.writer.container = budget;
+            let mut artifact = original.clone();
+            let result = artifact
+                .compile_ir_for_c(parallel)
+                .unwrap()
+                .into_complete()
+                .unwrap();
+            assert_eq!(result, expected);
+            assert_eq!(
+                executable_companions(&artifact),
+                executable_companions(&serial)
+            );
+            assert_eq!(reports(&artifact), reports(&serial));
+        }
+    }
+    for budget in [
+        OleanWriteBudget {
+            max_bytes: expected.0.report.file_bytes - 1,
+            ..exact
+        },
+        OleanWriteBudget {
+            max_bytes: exact.max_bytes - 1,
+            ..exact
+        },
+        OleanWriteBudget {
+            max_objects: exact.max_objects - 1,
+            ..exact
+        },
+    ] {
+        let mut single = executable_ir_limits();
+        single.writer.container = budget;
+        let reference = original.clone().compile_ir(single).unwrap_err();
+        assert_eq!(reference.disposition().0, "resource");
+        assert_eq!(
+            matches!(reference, SourceModuleIrError::Encode { .. }),
+            budget.max_bytes < expected.0.report.file_bytes
+        );
+        for jobs in [2, 3] {
+            let mut parallel = single;
+            parallel.jobs = std::num::NonZeroUsize::new(jobs).unwrap();
+            let mut artifact = original.clone();
+            let error = artifact.compile_ir(parallel).unwrap_err();
+            assert_eq!(error.disposition(), reference.disposition());
+            assert_eq!(error.to_string(), reference.to_string());
+            assert_eq!(
+                executable_companions(&artifact),
+                executable_companions(original)
+            );
+            assert_eq!(reports(&artifact), reports(original));
+        }
+    }
+
+    // The private name alone spans the public and server address ranges.
+    // Relocation from the provisional public base must fall back to encoding.
+    let padding = "p".repeat(distance(&serial) as usize);
+    writeln!(source, "private axiom {padding} : Value").unwrap();
+    let built = compiled(&[("Main", &source)]);
+    let mut serial = built.artifacts[0].clone();
+    let mut parallel = serial.clone();
+    let expected = serial
+        .compile_ir(executable_ir_limits())
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    assert!(reports(&serial)[2].file_bytes > distance(&serial));
+    let mut limits = executable_ir_limits();
+    limits.jobs = std::num::NonZeroUsize::new(3).unwrap();
+    let actual = parallel
+        .compile_ir(limits)
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    assert_eq!(actual, expected);
+    assert_eq!(
+        executable_companions(&parallel),
+        executable_companions(&serial)
+    );
+    assert_eq!(reports(&parallel), reports(&serial));
+}
+
 pub(super) fn execute_native_ir(
     module: &fln_olean::ir::IrModule,
     entry: &Name,
@@ -2564,6 +2768,11 @@ fn extern_abi_retains_borrows_erased_slots_and_tagged_return_contracts() {
     }
 }
 
+/// Never read a companion left by an earlier invocation with the same PID.
+fn consumer_directory() -> fln_core::scratch::ScratchRoot {
+    fln_core::scratch::ScratchRoot::suite("ir-consumer").unwrap()
+}
+
 #[test]
 fn the_pin_compiles_fresh_consumers_of_native_extern_ir() {
     use fln_olean::ir::{IrDecl, IrExpr, IrStmt};
@@ -2595,12 +2804,7 @@ fn the_pin_compiles_fresh_consumers_of_native_extern_ir() {
         "@[extern \"fln_foreign_value\", implemented_by runtime] ",
         "public def logicalWithImpl (x y : Value) : Value := x\n",
     );
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let directory =
-        std::env::temp_dir().join(format!("fln-extern-ir-{}-{nonce}", std::process::id()));
+    let directory = consumer_directory();
     let compile = |directory: &Path, file: &str, emit_c: bool| {
         let output_name = file.replace(".lean", ".olean");
         let mut command = Command::new(&lean);
@@ -2766,12 +2970,7 @@ fn the_pin_compiles_consumers_of_private_native_replacement_ir() {
         String::from_utf8(identity.stdout).unwrap().trim(),
         fln::OLEAN_PIN_COMMIT
     );
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let directory =
-        std::env::temp_dir().join(format!("fln-replacement-ir-{}-{nonce}", std::process::id()));
+    let directory = consumer_directory();
     let compile = |directory: &Path, file: &str| {
         let output_name = file.replace(".lean", ".olean");
         let output = Command::new(&lean)

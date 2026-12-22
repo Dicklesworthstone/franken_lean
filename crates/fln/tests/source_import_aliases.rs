@@ -275,8 +275,8 @@ fn imported_protected_declarations_are_held_back_from_atomic_names() {
         .spawn(move || {
             let (engine, reports) = import_pinned_reports(&lib, INIT_CORE);
             // The pinned `lean` reports `(protectedExt.getModuleEntries env i).size`
-            // per module: Init.Prelude 611, Init.Coe 48, Init.Notation 5,
-            // Init.Tactics 12, Init.SizeOf 6, Init.Core 212.
+            // per module: Init.Prelude 623, Init.Coe 48, Init.Notation 4,
+            // Init.Tactics 16, Init.SizeOf 6, Init.Core 218.
             let protected: Vec<(String, usize)> = reports
                 .iter()
                 .map(|module| (module.module.to_display_string(), module.protected))
@@ -284,12 +284,12 @@ fn imported_protected_declarations_are_held_back_from_atomic_names() {
             assert_eq!(
                 protected,
                 [
-                    ("Init.Prelude", 611),
+                    ("Init.Prelude", 623),
                     ("Init.Coe", 48),
-                    ("Init.Notation", 5),
-                    ("Init.Tactics", 12),
+                    ("Init.Notation", 4),
+                    ("Init.Tactics", 16),
                     ("Init.SizeOf", 6),
-                    ("Init.Core", 212),
+                    ("Init.Core", 218),
                 ]
                 .map(|(module, count)| (module.to_owned(), count))
             );
@@ -343,8 +343,8 @@ fn imported_protected_declarations_are_held_back_from_atomic_names() {
                 }
                 assert_eq!(
                     journal.len(),
-                    894 + usize::from(tagged.is_some()),
-                    "{source}: the import's 894 tags plus at most its own one"
+                    915 + usize::from(tagged.is_some()),
+                    "{source}: the import's 915 tags plus at most its own one"
                 );
             }
             for source in LOCAL_PROTECTED_REFUSED {

@@ -334,16 +334,28 @@ fn string_from_list_inventory_binds_the_complete_actual_prelude_closure() {
             );
         }
         assert!(!fixture.prelude.contains(&name("String.push")));
-        // The initial executable traversal deliberately reuses the separately
-        // checked Bootstrap push primitive; the root authority itself remains
-        // the complete Prelude closure and does not request any IO definitions.
+        // The private accumulator must not authorize a source String.push,
+        // even after its native primitive has been cached.
         let mut prelude = Preparation::new(&fixture.prelude, IngressLimits::default());
         assert!(
             prelude
-                .string_from_list_call(&c("String.ofList"), &[])
-                .is_err()
+                .string_push_call(&c("String.push"), &[])
+                .unwrap()
+                .is_none()
         );
-        assert_eq!(prelude.string_from_list.verified, [false; 2]);
+        assert!(
+            prelude
+                .string_from_list_call(&c("String.ofList"), &[])
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(prelude.string_from_list.verified, [true, false]);
+        assert!(
+            prelude
+                .string_push_call(&c("String.push"), &[])
+                .unwrap()
+                .is_none()
+        );
         assert!(!fixture.environment.contains(&name("IO.FS.Handle")));
     });
 }

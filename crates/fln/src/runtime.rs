@@ -58,7 +58,7 @@ use std::collections::HashSet;
 pub(super) struct Preparation<'a> {
     environment: &'a Environment,
     limits: IngressLimits,
-    visited: usize,
+    pub(super) visited: usize,
     /// Set only at construction of a source-signature prerequisite query,
     /// before any type cache is populated. Ordinary executable preparation
     /// keeps unsafe definitions opaque to type normalization.
@@ -67,6 +67,7 @@ pub(super) struct Preparation<'a> {
     pub(super) externs: Option<fln_elab::externs::ExternTable>,
     implementations: Option<fln_elab::implemented_by::ImplementedByTable>,
     csimp: Option<fln_elab::csimp::Rules>,
+    imported_csimp: Option<fln_elab::csimp::Rules>,
     csimp_owner: Option<Name>,
     name_model_checked: bool,
     computed_fields: computed_fields::Store,
@@ -192,6 +193,7 @@ impl<'a> Preparation<'a> {
             externs: None,
             implementations: None,
             csimp: None,
+            imported_csimp: None,
             csimp_owner: None,
             name_model_checked: false,
             computed_fields: computed_fields::Store::default(),
@@ -577,6 +579,9 @@ impl<'a> Preparation<'a> {
     }
 
     fn expression_worklist(&mut self, input: Expr) -> Result<Expr, IngressError> {
+        let prof_on = std::env::var_os("FLN_DIAG_PROF").is_some();
+        let prof_start = self.visited;
+        let mut prof_handlers: BTreeMap<(&'static str, String), (usize, usize)> = BTreeMap::new();
         let mut tasks = vec![Task::Visit(input.clone())];
         let mut values = Vec::<Expr>::new();
         let limit = self.limits.max_nodes.saturating_mul(3).saturating_add(1);
@@ -602,7 +607,35 @@ impl<'a> Preparation<'a> {
                         self.check_initialized_head(&expr)?;
                     }
                     if matches!(expr.node(), ExprNode::App { .. }) {
+                        let t_app0 = self.visited;
                         let (head, args) = self.spine(&expr)?;
+                        let head_label = if prof_on {
+                            match head.node() {
+                                ExprNode::Const { name, .. } => name.to_display_string(),
+                                ExprNode::Lam { .. } => "<Lam>".to_owned(),
+                                ExprNode::BVar { idx } => format!("#{}", idx),
+                                ExprNode::Proj {
+                                    struct_name, idx, ..
+                                } => {
+                                    format!("proj:{}.{}", struct_name.to_display_string(), idx)
+                                }
+                                _ => "<other>".to_owned(),
+                            }
+                        } else {
+                            String::new()
+                        };
+                        let mut record = |tag: &'static str, before: usize, now: usize| {
+                            if prof_on {
+                                let d = now.saturating_sub(before);
+                                if d >= 100 {
+                                    let e = prof_handlers
+                                        .entry((tag, head_label.clone()))
+                                        .or_insert((0, 0));
+                                    e.0 += 1;
+                                    e.1 += d;
+                                }
+                            }
+                        };
                         self.check_initialized_head(&head)?;
                         if let Some((case, result)) = self.nat_case(&head)? {
                             if args.len() != 3 {
@@ -626,21 +659,29 @@ impl<'a> Preparation<'a> {
                             tasks.push(Task::Visit(args[0].clone()));
                             continue;
                         }
+                        let t0 = self.visited;
                         if let Some(replacement) = self.implemented_by_call(&head, &args)? {
+                            record("impl_by", t0, self.visited);
                             tasks.push(Task::Visit(replacement));
                             continue;
                         }
+                        record("impl_by_miss", t0, self.visited);
                         // Scoped dictionary specialization can expose a method
                         // after the initial projection pass. Instantiate its
                         // polymorphic type arguments and reapply the proof and
                         // projection barriers before visiting its body.
+                        let t0 = self.visited;
                         if let Some(projected) =
                             self.inline_generated_projection_for_execution(&head, &args)?
                         {
+                            record("inline_gen_proj", t0, self.visited);
                             tasks.push(Task::Visit(projected));
                             continue;
                         }
+                        record("inline_gen_proj_miss", t0, self.visited);
+                        let t0 = self.visited;
                         if let Some(decision) = self.native_natural_decision_call(&head, &args)? {
+                            record("nat_dec", t0, self.visited);
                             tasks.push(Task::Visit(decision));
                             continue;
                         }
@@ -708,7 +749,10 @@ impl<'a> Preparation<'a> {
                             tasks.push(Task::Visit(value));
                             continue;
                         }
+                        record("builtins_miss", t0, self.visited);
+                        let t0 = self.visited;
                         if let Some(projected) = self.projection_call(&head, &args)? {
+                            record("projection_call", t0, self.visited);
                             tasks.push(Task::Visit(projected));
                             continue;
                         }
@@ -721,47 +765,64 @@ impl<'a> Preparation<'a> {
                             continue;
                         }
                         if let Some(transported) = self.equality_transport(&head, &args)? {
+                            record("eq_transport", t0, self.visited);
                             tasks.push(Task::Visit(transported));
                             continue;
                         }
                         if let Some(constructor) = self.specialize_constructor(&head, &args)? {
+                            record("spec_ctor", t0, self.visited);
                             tasks.push(Task::Visit(constructor));
                             continue;
                         }
+                        let t0 = self.visited;
                         if let Some(specialized) = self.specialize_call(&head, &args)? {
+                            record("specialize_call", t0, self.visited);
                             tasks.push(Task::Visit(specialized));
                             continue;
                         }
+                        record("specialize_call_miss", t0, self.visited);
+                        let t0 = self.visited;
                         if let Some(reduced) = self.static_apply(&head, &args)? {
+                            record("static_apply", t0, self.visited);
                             tasks.push(Task::Visit(reduced));
                             continue;
                         }
+                        record("static_apply_miss", t0, self.visited);
+                        let t0 = self.visited;
                         if let Some(plan) = self.partial_stage_plan(&head, &args)? {
                             let (continuation, operand) = self.next_partial_stage(plan)?;
+                            record("partial_stage", t0, self.visited);
                             tasks.push(continuation);
                             tasks.push(Task::Visit(operand));
                             continue;
                         }
                         if let Some(producer) = self.global_producer(&head, &args)? {
+                            record("global_producer", t0, self.visited);
                             tasks.push(Task::Visit(producer));
                             continue;
                         }
                         if let Some(partial) = self.partial_call(&head, &args)? {
+                            record("partial_call", t0, self.visited);
                             tasks.push(Task::Visit(partial));
                             continue;
                         }
                         if let Some(annotated) = self.annotate_call(&head, &args)? {
+                            record("annotate_call", t0, self.visited);
                             tasks.push(Task::Visit(annotated));
                             continue;
                         }
                         if let Some(applied) = self.overapplied_data_recursor(&head, &args)? {
+                            record("overapplied_rec", t0, self.visited);
                             tasks.push(Task::Visit(applied));
                             continue;
                         }
                         if let Some(eliminated) = self.singleton_proof_recursor(&head, &args)? {
+                            record("singleton_rec", t0, self.visited);
                             tasks.push(Task::Visit(eliminated));
                             continue;
                         }
+                        record("mid_miss", t0, self.visited);
+                        let _ = t_app0;
                         if matches!(head.node(), ExprNode::Const { name: n, levels }
                             if n == &name("Bool.rec") && levels.len() == 1)
                             && args.len() >= 4
@@ -860,21 +921,27 @@ impl<'a> Preparation<'a> {
                             tasks.push(Task::Visit(successor));
                             continue;
                         }
+                        let t0 = self.visited;
                         if let ExprNode::Const { name, levels } = head.node()
                             && let Some(case) = self.mutual_case(name, levels, &args)?
                         {
+                            record("mutual_case", t0, self.visited);
                             self.schedule_constructor_case(case, &mut tasks, limit)?;
                             continue;
                         }
+                        let t0 = self.visited;
                         if let ExprNode::Const { name, levels } = head.node()
                             && let Some(fold) = self.mutual_fold(name, levels, &args)?
                         {
+                            record("mutual_fold", t0, self.visited);
                             self.schedule_mutual_fold(fold, &mut tasks, limit)?;
                             continue;
                         }
+                        let t0 = self.visited;
                         if let ExprNode::Const { name, levels } = head.node()
                             && let Some(recursion) = self.data_recursion(name, levels, &args)?
                         {
+                            record("data_recursion", t0, self.visited);
                             let required = recursion
                                 .arguments
                                 .len()
@@ -921,23 +988,29 @@ impl<'a> Preparation<'a> {
                             self.schedule_constructor_case(recursion.case, &mut tasks, limit)?;
                             continue;
                         }
+                        let t0 = self.visited;
                         if let ExprNode::Const { name, levels } = head.node()
                             && let Some(case) = self.variant_recursor(name, levels, &args)?
                         {
+                            record("variant_recursor", t0, self.visited);
                             self.schedule_constructor_case(case, &mut tasks, limit)?;
                             continue;
                         }
+                        let t0 = self.visited;
                         if let ExprNode::Const { name, levels } = head.node()
                             && let Some(eliminated) = self.record_recursor(name, levels, &args)?
                         {
+                            record("record_recursor", t0, self.visited);
                             tasks.push(Task::Visit(eliminated));
                             continue;
                         }
+                        let t0 = self.visited;
                         let args = if matches!(head.node(), ExprNode::Const { .. }) {
                             self.eta_expand_callbacks(&head, args)?
                         } else {
                             args
                         };
+                        record("eta_expand", t0, self.visited);
                         let required = args.len().saturating_add(2);
                         if tasks.len().saturating_add(required) > limit {
                             return Err(IngressError::ResourceLimit {
@@ -1305,7 +1378,15 @@ impl<'a> Preparation<'a> {
                 } => {
                     let body = pop(&mut values)?;
                     let value = pop(&mut values)?;
+                    let t0 = self.visited;
                     let value = self.local_function(&value, &type_)?;
+                    if prof_on && self.visited.saturating_sub(t0) >= 100 {
+                        let e = prof_handlers
+                            .entry(("local_fn", name.to_display_string()))
+                            .or_insert((0, 0));
+                        e.0 += 1;
+                        e.1 += self.visited - t0;
+                    }
                     values.push(Expr::let_e(name, type_, value, body, nondep));
                 }
                 Task::Proj { name, index } => {
@@ -1328,6 +1409,18 @@ impl<'a> Preparation<'a> {
                             .fold(Expr::const_(name, vec![]), Expr::app),
                     );
                 }
+            }
+        }
+        if prof_on && self.visited.saturating_sub(prof_start) >= 200_000 {
+            let mut rows: Vec<_> = prof_handlers.into_iter().collect();
+            rows.sort_by_key(|(_, (_, ticks))| std::cmp::Reverse(*ticks));
+            eprintln!(
+                "[WORKLIST_PROF] owner={:?} total={}",
+                self.csimp_owner.as_ref().map(|n| n.to_display_string()),
+                self.visited - prof_start
+            );
+            for ((tag, head), (calls, ticks)) in rows.into_iter().take(20) {
+                eprintln!("  {:>8} ({:>5}x)  {:<20} {}", ticks, calls, tag, head);
             }
         }
         if values.len() != 1 {

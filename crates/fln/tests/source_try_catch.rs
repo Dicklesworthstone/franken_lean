@@ -182,16 +182,36 @@ fn bad_handlers_do_not_publish_and_valid_retry_recovers() {
 
 #[test]
 fn wildcard_handlers_and_nested_regions_execute_without_leaking_scope() {
-    execute(
-        &base(),
-        r#"
-def nested : Trial Nat := do
+    // `many doCatch` checks no column: written by layout alone, both handlers belong to the inner
+    // `try`, and the pin reports the outer one: "Invalid `try`. There must be a `catch` or
+    // `finally`."
+    assert!(
+        base()
+            .check_source_files(
+                &[br#"def nested : Trial Nat := do
   try
     try
       raise (3 : Nat)
     catch inner =>
       raise (inner + 1)
   catch outer =>
+    return (outer + 2)
+"#],
+                &KVMap::new(),
+                limits(),
+            )
+            .is_err()
+    );
+    execute(
+        &base(),
+        r#"
+def nested : Trial Nat := do
+  try {
+    try
+      raise (3 : Nat)
+    catch inner =>
+      raise (inner + 1)
+  } catch outer =>
     return (outer + 2)
 def ignored : Trial Nat := do { try { raise (3 : Nat) } catch _ => { return 42 } }
 #eval result nested

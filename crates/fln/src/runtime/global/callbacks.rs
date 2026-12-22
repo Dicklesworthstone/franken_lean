@@ -574,6 +574,11 @@ impl Preparation<'_> {
         let mut selected = false;
         let mut cached_instance = None;
         let mut rejected_instances = Vec::new();
+        let prof_on = std::env::var_os("FLN_DIAG_PROF").is_some();
+        let sc0 = self.visited;
+        let mut sc_inert = 0usize;
+        let mut sc_vtype = 0usize;
+        let mut sc_res_inst = 0usize;
         for (index, argument) in args.iter().enumerate() {
             self.tick()?;
             while let ExprNode::MData { expr, .. } = value.node() {
@@ -597,11 +602,17 @@ impl Preparation<'_> {
                 break;
             };
             let binder_type = self.substitutions(binder_type, &pending_substs)?;
+            let t0 = self.visited;
             if let Some(literal) = self.inert_callable(argument)? {
                 selected = self.staged_callback_literal(literal.clone(), &binder_type)?
                     || self.generic_callable_literal(&literal, &binder_type)?;
             }
-            if !selected && self.value_type(&binder_type)?.is_none() {
+            sc_inert += self.visited - t0;
+            let t0 = self.visited;
+            let vtype_none = !selected && self.value_type(&binder_type)?.is_none();
+            sc_vtype += self.visited - t0;
+            if vtype_none {
+                let t0 = self.visited;
                 if let Some(instance) = self.residual_instance_constructor(argument)? {
                     selected = true;
                     cached_instance = Some((index, instance));
@@ -609,6 +620,7 @@ impl Preparation<'_> {
                     reserve(&mut rejected_instances, self.limits.max_application_args)?;
                     rejected_instances.push(index);
                 }
+                sc_res_inst += self.visited - t0;
             }
             if selected {
                 break;
@@ -617,6 +629,18 @@ impl Preparation<'_> {
             pending_substs.push(argument.clone());
             type_ = body.clone();
             value = next.clone();
+        }
+        let sc1 = self.visited;
+        if prof_on && sc1 - sc0 >= 50_000 {
+            eprintln!(
+                "[SC_PROF] detect name={} total={} inert={} vtype={} res_inst={} selected={}",
+                name.to_display_string(),
+                sc1 - sc0,
+                sc_inert,
+                sc_vtype,
+                sc_res_inst,
+                selected,
+            );
         }
         if !selected {
             return Ok(None);
@@ -742,6 +766,15 @@ impl Preparation<'_> {
         mut cached_instance: Option<(usize, instances::InstancePrefix)>,
         rejected_instances: &[usize],
     ) -> Result<Option<Expr>, IngressError> {
+        let prof_on = std::env::var_os("FLN_DIAG_PROF").is_some();
+        let ic0 = self.visited;
+        let ic_name = definition.base.name.to_display_string();
+        let mut ic_res_inst = 0usize;
+        let mut ic_inert = 0usize;
+        let mut ic_retain = 0usize;
+        let mut ic_flush = 0usize;
+        let mut ic_apply = 0usize;
+        let mut ic_other = 0usize;
         let mut value = definition.value;
         let mut type_ = definition.base.type_;
         let mut bindings = Vec::new();
@@ -798,9 +831,10 @@ impl Preparation<'_> {
             };
             // No representation is guessed for a genuinely dependent runtime
             // parameter or a type argument not handled by monomorphization.
-            if (binder_type != *domain
-                && self.normalize_runtime_type(&binder_type)?
-                    != self.normalize_runtime_type(domain)?)
+            if (!binder_type.is_alpha_equiv(domain)
+                && !self
+                    .normalize_runtime_type(&binder_type)?
+                    .is_alpha_equiv(&self.normalize_runtime_type(domain)?))
                 || domain.has_loose_bvars()
                 || result.has_loose_bvars()
             {
@@ -809,6 +843,7 @@ impl Preparation<'_> {
             let offset = self.producer_depth(bindings.len())?;
             let argument = self.lift(argument, offset)?;
             if self.value_type(domain)?.is_none() {
+                let t0 = self.visited;
                 let instance = if cached_instance
                     .as_ref()
                     .is_some_and(|(index, _)| *index == consumed)
@@ -820,6 +855,7 @@ impl Preparation<'_> {
                 } else {
                     self.residual_instance_constructor(&argument)?
                 };
+                ic_res_inst += self.visited - t0;
                 if let Some(instance) = instance {
                     // Constructor syntax is now inert, with each ordinary
                     // computation named by a prefix slot. Introduce that prefix
@@ -887,11 +923,13 @@ impl Preparation<'_> {
                     continue;
                 }
             }
+            let t0 = self.visited;
             let literal = self.inert_callable(&argument)?;
             let generic = match &literal {
                 Some(lambda) => self.generic_callable_literal(lambda, domain)?,
                 None => false,
             };
+            ic_inert += self.visited - t0;
             if !generic && self.value_type(domain)?.is_none() {
                 return Ok(None);
             }
@@ -904,11 +942,13 @@ impl Preparation<'_> {
                 // Checking callee-only uses on the un-flushed body is exact
                 // because pending outer substitutions never alter `BVar(0)` or
                 // perform beta reduction, allowing one combined substitution.
+                let t0 = self.visited;
                 let lambda = if generic {
                     lambda
                 } else {
                     self.retain_substituted_callable_type(lambda, domain, body)?
                 };
+                ic_retain += self.visited - t0;
                 reserve(&mut pending, self.limits.max_application_args)?;
                 pending.push(PendingSlot::Value {
                     expr: lambda,
@@ -950,15 +990,20 @@ impl Preparation<'_> {
             }
             consumed += 1;
         }
+        let t0 = self.visited;
         value = self.flush_pending(value, &mut pending, bindings.len(), batch_start_depth)?;
+        ic_flush += self.visited - t0;
         if consumed < args.len() {
+            let t0 = self.visited;
             let Some(applied) =
                 self.apply_producer(value, type_, &args[consumed..], bindings.len())?
             else {
                 return Ok(None);
             };
+            ic_apply += self.visited - t0;
             value = applied;
         } else {
+            let t0 = self.visited;
             value = self.annotate_execution_value(value, type_.clone())?;
             let Some(result) = self.value_type(&type_)? else {
                 return Ok(None);
@@ -966,10 +1011,26 @@ impl Preparation<'_> {
             // A partially applied consumer still needs the actual remaining
             // lambda registered as a value, inside the retained arguments.
             value = self.typed_callable_result(value, type_, result)?;
+            ic_other += self.visited - t0;
         }
         for binding in bindings.into_iter().rev() {
             self.tick()?;
             value = Expr::let_e(binding.name, binding.domain, binding.value, value, false);
+        }
+        if prof_on && self.visited - ic0 >= 50_000 {
+            eprintln!(
+                "[IC_PROF] name={} total={} res_inst={} inert={} retain={} flush={} apply={} other={} consumed={}/{}",
+                ic_name,
+                self.visited - ic0,
+                ic_res_inst,
+                ic_inert,
+                ic_retain,
+                ic_flush,
+                ic_apply,
+                ic_other,
+                consumed,
+                args.len(),
+            );
         }
         Ok(Some(value))
     }

@@ -258,18 +258,15 @@ fn load(artifacts: &[&SourceModuleArtifact], root: &Name) -> SourceOleanImport {
     };
     let mut inputs = vec![OleanModuleInput {
         name: &prelude,
-        artifact: include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../fln-conformance/fixtures/tag_attributes/prelude.olean"
+        artifact: include_bytes!(
+            "../../../../../../fln-conformance/fixtures/tag_attributes/prelude.olean"
+        ),
+        server_artifact: Some(include_bytes!(
+            "../../../../../../fln-conformance/fixtures/tag_attributes/prelude.olean.server"
         )),
-        server_artifact: Some(include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../fln-conformance/fixtures/tag_attributes/prelude.olean.server"
-        ))),
-        private_artifact: Some(include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../fln-conformance/fixtures/tag_attributes/prelude.olean.private"
-        ))),
+        private_artifact: Some(include_bytes!(
+            "../../../../../../fln-conformance/fixtures/tag_attributes/prelude.olean.private"
+        )),
     }];
     inputs.extend(
         notation_parts
@@ -838,6 +835,95 @@ theorem appOk : Eq (Nat.pred 0 +++) 1 := rfl
 }
 
 #[test]
+fn scoped_quotation_executes_after_physical_reimport() {
+    if notation_fixture().is_none() {
+        return;
+    }
+    const PROVIDER: &str = r#"module
+prelude
+public import Init.Notation
+public meta import Init.Notation
+public section
+@[inherit_doc Nat.succ] syntax (name := refSucc) "refSucc! " term : term
+@[inherit_doc Nat.succ] macro_rules
+  | `(refSucc! $x) => do
+    let q ← Lean.withRef x `(Nat.succ $x)
+    `(Nat.succ $q)
+syntax (name := refToken) "refToken! " term : term
+macro_rules
+  | `(refToken!%$tk $x) => `((fun _%$tk => Nat.succ $x) (0 : Nat))
+syntax (name := chooseMatch) "chooseMatch! " term " for! " term " take! " term " else! " term : term
+macro_rules
+  | `(chooseMatch! $pat for! $d take! $t else! $e) =>
+    `(match $d:term with | $pat => $t | _ => $e)
+syntax (name := ifPresent) "ifPresent! " term : term
+macro_rules
+  | `(ifPresent! $x) => if x.raw.isMissing then `(0) else `(Nat.succ $x)
+"#;
+    const USE: &str = r#"module
+prelude
+public import Exported
+public meta import Exported
+public section
+theorem result : Eq (refSucc! (40 : Nat)) 42 := rfl
+theorem fromToken : Eq (refToken! (40 : Nat)) 41 := rfl
+theorem hit : Eq (chooseMatch! Nat.succ n for! (3 : Nat) take! n else! 10) 2 := rfl
+theorem miss : Eq (chooseMatch! Nat.succ n for! (0 : Nat) take! n else! 10) 10 := rfl
+theorem present : Eq (ifPresent! (41 : Nat)) 42 := rfl
+"#;
+    std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(|| {
+            let (artifact, ir, code) = build_source(PROVIDER);
+            let mut imported = load(&[&artifact], &name("Exported"));
+            imported
+                .enable_imported_syntax(&[name("Exported")], ParserRegistryLimits::default())
+                .unwrap();
+            let consumer = name("Consumer");
+            let check = |source: &str| {
+                imported.check_source_modules_with_deferred_imported_macros(
+                    &[SourceModuleInput {
+                        name: &consumer,
+                        source: source.as_bytes(),
+                    }],
+                    &consumer,
+                    &KVMap::new(),
+                    limits(),
+                    macro_inputs(&code),
+                    None,
+                )
+            };
+            let checked = check(USE);
+            assert!(checked.states.is_some(), "{checked:?}");
+            assert!(checked.completed_vm_usage.steps > 0);
+            let wrong = USE.replacen("42 :=", "41 :=", 1);
+            let refused = check(&wrong);
+            assert!(refused.states.is_none(), "{refused:?}");
+            assert!(refused.completed_vm_usage.steps > 0);
+            let wrong_branch = USE.replace("41 : Nat)) 42", "41 : Nat)) 0");
+            let refused = check(&wrong_branch);
+            assert!(refused.states.is_none(), "{refused:?}");
+            assert!(refused.completed_vm_usage.steps > 0);
+            if let Some(lean) = reference() {
+                let directory = reference_directory();
+                write_artifact(&directory, &artifact, &ir);
+                for (file, source, accepted) in [
+                    ("Provider.lean", PROVIDER, true),
+                    ("Consumer.lean", USE, true),
+                    ("Wrong.lean", &wrong, false),
+                    ("WrongBranch.lean", &wrong_branch, false),
+                ] {
+                    std::fs::write(directory.join(file), source).unwrap();
+                    run(&lean, &directory, file, accepted);
+                }
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
 fn source_macros_publish_checked_code_and_execute_after_physical_reimport() {
     if notation_fixture().is_none() {
         return;
@@ -848,6 +934,70 @@ fn source_macros_publish_checked_code_and_execute_after_physical_reimport() {
             let (artifact, _, code) = build();
             assert_metadata(&artifact, &code);
             check_consumers(&artifact, &code);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn legacy_source_replays_the_checked_macro_from_a_module_with_public_imports() {
+    if notation_fixture().is_none() {
+        return;
+    }
+    std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(|| {
+            let provider = name("Double");
+            let consumer = name("Expanded");
+            let mut session = SourceModuleSession::from_lean_imports(
+                load(&[], &name("Init.Notation")),
+                KVMap::new(),
+                limits(),
+                SourceModuleCacheLimits::default(),
+            );
+            let compile = |session: &mut SourceModuleSession, source: &[u8]| {
+                session.compile(
+                    &[
+                        SourceModuleInput {
+                            name: &provider,
+                            source: br#"module
+prelude
+public import Init.Notation
+public meta import Init.Notation
+public section
+macro (name := twice) "twiceNative! " x:term : term => `(Nat.add $x $x)
+"#,
+                        },
+                        SourceModuleInput {
+                            name: &consumer,
+                            source,
+                        },
+                    ],
+                    &consumer,
+                    OleanWriteBudget::default(),
+                )
+            };
+            // Legacy imports expose more definitions from Init.Notation than
+            // the producer saw when deriving its regular reducibility hint.
+            let source = b"prelude\nimport Double\ndef answer : Nat := twiceNative! 21\n\
+                theorem exactAnswer : Eq answer 42 := Eq.refl answer\n";
+            let first = compile(&mut session, source)
+                .unwrap()
+                .into_complete()
+                .unwrap();
+            assert_eq!(first.artifacts.len(), 2);
+            assert!(first.artifacts[0].companions.is_some());
+            assert_eq!(first.artifacts[1].name, consumer);
+            assert!(first.artifacts[1].companions.is_none());
+            let wrong =
+                b"prelude\nimport Double\ntheorem wrong : Eq (twiceNative! 21) 41 := Eq.refl 41\n";
+            assert!(compile(&mut session, wrong).is_err());
+            let retry = compile(&mut session, source)
+                .unwrap()
+                .into_complete()
+                .unwrap();
+            assert_eq!(first.artifacts[1].bytes, retry.artifacts[1].bytes);
         })
         .unwrap()
         .join()

@@ -25,18 +25,14 @@ use fln_olean::source_extensions::{self, parsers::ParserEntryKind};
 use std::collections::BTreeSet;
 
 const STACK: usize = 128 * 1024 * 1024;
-const PRELUDE: &[u8] = include_bytes!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../fln-conformance/fixtures/tag_attributes/prelude.olean"
-));
-const PRELUDE_SERVER: &[u8] = include_bytes!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../fln-conformance/fixtures/tag_attributes/prelude.olean.server"
-));
-const PRELUDE_PRIVATE: &[u8] = include_bytes!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../fln-conformance/fixtures/tag_attributes/prelude.olean.private"
-));
+const PRELUDE: &[u8] =
+    include_bytes!("../../../../../../fln-conformance/fixtures/tag_attributes/prelude.olean");
+const PRELUDE_SERVER: &[u8] = include_bytes!(
+    "../../../../../../fln-conformance/fixtures/tag_attributes/prelude.olean.server"
+);
+const PRELUDE_PRIVATE: &[u8] = include_bytes!(
+    "../../../../../../fln-conformance/fixtures/tag_attributes/prelude.olean.private"
+);
 
 fn name(value: &str) -> Name {
     Name::from_components(value.split('.'))

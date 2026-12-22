@@ -24,6 +24,7 @@ mod contracts;
 mod model;
 pub(crate) use model::validate as validate_model;
 pub(crate) use model::validate_coercions as validate_coercion_model;
+pub(crate) use model::validate_native_parser_names;
 pub(crate) use model::validate_raw_coercions as validate_raw_coercion_model;
 mod selection;
 pub(super) use selection::validate as validate_selection;
@@ -157,6 +158,7 @@ impl ScalarGuard {
 struct PatternProgram {
     guards: Vec<ScalarGuard>,
     sequences: BTreeMap<Name, sequences::SequenceType>,
+    tokens: BTreeSet<Name>,
 }
 
 /// Retain exactly one registration from a newest-first source clause chain.
@@ -183,7 +185,15 @@ pub(super) fn scalar_registration<'a>(
             rhs: rule.rhs.clone(),
             throws_unsupported: rule.throws_unsupported,
             prechecked: rule.prechecked,
-            pattern: if pattern.guards.is_empty() && pattern.sequences.is_empty() {
+            // An unconditional token still carries the raw Syntax type
+            // needed to validate %$ after registration and journal replay.
+            // Even a guard-free prechecked clause needs its pattern to
+            // distinguish it from notation after export and replay.
+            pattern: if !rule.prechecked
+                && pattern.guards.is_empty()
+                && pattern.sequences.is_empty()
+                && pattern.tokens.is_empty()
+            {
                 None
             } else {
                 rule.pattern.clone()
@@ -216,6 +226,7 @@ fn pattern_program(
         .ok_or_else(|| limit("source macro pattern work", limits.max_nodes))?;
     let mut guards = Vec::new();
     let mut sequences = BTreeMap::new();
+    let mut tokens = BTreeSet::new();
     if let Some(pattern) = &rule.pattern {
         // Annotation contents and capture spelling metadata do not affect
         // matching, but equality, cloning and journals still visit them. Bound
@@ -253,6 +264,19 @@ fn pattern_program(
                 .ok_or_else(|| limit("source macro pattern work", limits.max_nodes))?;
             if path.len() >= limits.max_depth.min(64) {
                 return Err(limit("source macro pattern path", limits.max_depth.min(64)));
+            }
+            if let Some((_, variable)) =
+                fln_parse::extensions::token_antiquotation(operand).map_err(unsupported)?
+            {
+                let variable = fln_syntax::hygiene::add_macro_scope(
+                    &name("Lean.Elab.Command.elabMacro"),
+                    variable,
+                    1,
+                )
+                .map_err(|_| unsupported("an exported token capture with invalid hygiene"))?;
+                tokens.insert(variable.clone());
+                variables.push((path, variable));
+                continue;
             }
             if let Some(sequence) = sequences::whole(operand)? {
                 if let Some(variable) = sequence.variable {
@@ -456,7 +480,11 @@ fn pattern_program(
             ));
         }
     }
-    Ok(PatternProgram { guards, sequences })
+    Ok(PatternProgram {
+        guards,
+        sequences,
+        tokens,
+    })
 }
 
 #[cfg(test)]
@@ -575,6 +603,7 @@ pub(crate) fn dependencies() -> BTreeSet<Name> {
         "Lean.Syntax.getArg",
         "Lean.Syntax.getArgs",
         "Lean.Syntax.isOfKind",
+        "Lean.Syntax.isMissing",
         "Lean.Syntax.matchesNull",
         "Lean.Syntax.matchesIdent",
         "Lean.Syntax.matchesLit",
@@ -585,6 +614,8 @@ pub(crate) fn dependencies() -> BTreeSet<Name> {
         "Lean.Syntax.Preresolved.namespace",
         "Lean.Syntax.Preresolved.decl",
         "Lean.SourceInfo.fromRef",
+        "Lean.withRef",
+        "Lean.replaceRef",
         "Lean.addMacroScope",
         "Lean.Name.anonymous",
         "Lean.Name.str",
@@ -604,6 +635,7 @@ pub(crate) fn dependencies() -> BTreeSet<Name> {
         "Substring.Raw.mk",
         "Bool",
         "Bool.false",
+        "Bool.true",
         "Bool.rec",
     ]
     .into_iter()
@@ -694,8 +726,11 @@ pub(crate) fn scalar_program(
                 "an exported macro clause without its complete quoted result",
             ));
         }
-        let PatternProgram { guards, sequences } =
-            pattern_program(&definition.key, rule, &mut usage, limits)?;
+        let PatternProgram {
+            guards,
+            sequences,
+            tokens,
+        } = pattern_program(&definition.key, rule, &mut usage, limits)?;
         control_depth = control_depth
             .checked_add(guards.len().saturating_add(1))
             .filter(|depth| *depth <= limits.max_depth.min(64))
@@ -758,6 +793,70 @@ pub(crate) fn scalar_program(
                     limits.max_depth.min(64),
                 ));
             }
+            if let Some(variable) =
+                fln_parse::extensions::quotation_raw_input(syntax).map_err(unsupported)?
+            {
+                if !seen.contains(variable)
+                    || sequences.contains_key(variable)
+                    || (tokens.contains(variable) && !definition.uses_raw_coercions)
+                {
+                    return Err(unsupported("an unchecked raw syntax conversion"));
+                }
+                let mut measured = Usage { work, bytes };
+                measure_pattern_metadata_at(syntax, &mut measured, limits, depth)?;
+                work = measured.work;
+                bytes = measured.bytes;
+                continue;
+            }
+            if let Some((_, variable)) =
+                fln_parse::extensions::token_antiquotation(syntax).map_err(unsupported)?
+            {
+                if !tokens.contains(variable) {
+                    return Err(unsupported(
+                        "an exported token requires a raw syntax capture",
+                    ));
+                }
+                let mut measured = Usage { work, bytes };
+                measure_pattern_metadata_at(syntax, &mut measured, limits, depth)?;
+                work = measured.work;
+                bytes = measured.bytes;
+                continue;
+            }
+            if let Some(branch) =
+                fln_parse::extensions::quotation_missing_case(syntax).map_err(unsupported)?
+                && (depth != 0
+                    || !seen.contains(branch.variable)
+                    || sequences.contains_key(branch.variable)
+                    || tokens.contains(branch.variable))
+            {
+                return Err(unsupported(
+                    "an exported missing-syntax conditional requires a scalar capture at clause scope",
+                ));
+            }
+            if let Some((variable, body)) =
+                fln_parse::extensions::quotation_reference(syntax).map_err(unsupported)?
+            {
+                if !seen.contains(variable)
+                    || sequences.contains_key(variable)
+                    || !(tokens.contains(variable) || definition.uses_raw_coercions)
+                {
+                    return Err(unsupported(
+                        "an exported scoped quotation requires a checked scalar reference",
+                    ));
+                }
+                // The first operand selects source information. It is never
+                // emitted as typed syntax, even when the input is a raw token.
+                let Syntax::Node { kind, args, .. } = syntax else {
+                    unreachable!("quotation reference checked")
+                };
+                let mut measured = Usage { work, bytes };
+                measure_name(kind, &mut measured, limits)?;
+                measure_pattern_metadata_at(&args[0], &mut measured, limits, depth + 1)?;
+                work = measured.work.saturating_add(args.len());
+                bytes = measured.bytes;
+                pending.push((body, depth + 1));
+                continue;
+            }
             if sequences::is_quotation_slot(syntax) {
                 // The marker's annotation, dollar framing and names are
                 // metadata, but still consume the same complete budget as
@@ -819,6 +918,11 @@ pub(crate) fn scalar_program(
                     preresolved,
                     ..
                 } => {
+                    if tokens.contains(val) {
+                        return Err(unsupported(
+                            "an exported macro uses a raw token as typed syntax",
+                        ));
+                    }
                     if sequences.contains_key(val) {
                         return Err(unsupported(
                             "an exported macro uses a sequence capture as scalar syntax",
@@ -1241,15 +1345,36 @@ pub(crate) fn validate_admitted(
     Ok(usage)
 }
 
+/// Read the height only from the producing module's admitted implementation.
+/// Its public signature may hide the body, even for a public meta declaration.
+pub(super) fn producer_height(
+    private: &Environment,
+    definition: &SourceMacroDefinition,
+) -> Result<u32, EngineExecutionError> {
+    if let Some(ConstantInfo::Defn(actual)) = private.find(&definition.declaration)
+        && let ReducibilityHints::Regular(height @ 1..) = actual.hints
+    {
+        return Ok(height);
+    }
+    Err(unsupported(
+        "a source macro without a checked producer height",
+    ))
+}
+
 /// Native source journals carry the checked producer's full program. An
 /// imported public signature must match its reconstructed header; a visible
 /// definition additionally has to retain the exact implementation.
 pub(super) fn validate_imported(
     definition: &SourceMacroDefinition,
+    producer_height: u32,
     environment: &Environment,
     limits: Limits,
 ) -> Result<Usage, EngineExecutionError> {
-    let (expected, usage) = logical_definition(definition, environment, limits)?;
+    let (mut expected, usage) = logical_definition(definition, environment, limits)?;
+    // A legacy importer sees implementations where the producer saw only
+    // headers. The producer's checked height is part of its definition, so
+    // recomputing it from those additional bodies would change the program.
+    expected.hints = ReducibilityHints::Regular(producer_height);
     let valid = match environment.find(&definition.declaration) {
         Some(ConstantInfo::Axiom(actual)) => !actual.is_unsafe && actual.base == expected.base,
         Some(ConstantInfo::Defn(actual)) => *actual == expected,
@@ -1285,7 +1410,7 @@ fn logical_definition(
     let state = Expr::bvar(0).expect("fixed binder index");
     let ref_ = builder.app("Lean.Macro.Context.ref", &[], [context.clone()])?;
     let no = builder.constant("Bool.false", &[])?;
-    let info = builder.app("Lean.SourceInfo.fromRef", &[], [ref_, no])?;
+    let info = builder.app("Lean.SourceInfo.fromRef", &[], [ref_.clone(), no])?;
     let quotation = builder.app("Lean.Macro.Context.quotContext", &[], [context.clone()])?;
     let scope = builder.app("Lean.Macro.Context.currMacroScope", &[], [context])?;
     let unsupported_exception = builder.constant("Lean.Macro.Exception.unsupportedSyntax", &[])?;
@@ -1337,6 +1462,7 @@ fn logical_definition(
                 &rule.variables,
                 &source,
                 &input,
+                &ref_,
                 &info,
                 &quotation,
                 &scope,
@@ -1557,6 +1683,7 @@ impl Builder<'_> {
         variables: &[(Vec<usize>, Name)],
         source: &SourceText,
         input: &Expr,
+        reference: &Expr,
         info: &Expr,
         quotation: &Expr,
         scope: &Expr,
@@ -1572,6 +1699,88 @@ impl Builder<'_> {
         match syntax {
             Syntax::Missing => Err(unsupported("missing syntax in an exported quotation")),
             Syntax::Node { kind, args, .. } => {
+                if let Some(branch) =
+                    fln_parse::extensions::quotation_missing_case(syntax).map_err(unsupported)?
+                {
+                    let (path, _) = variables
+                        .iter()
+                        .find(|(_, name)| name == branch.variable)
+                        .ok_or_else(|| unsupported("an unbound missing-syntax test"))?;
+                    let argument = self.capture(input, path)?;
+                    let test = self.app("Lean.Syntax.isMissing", &[], [argument])?;
+                    let motive = Expr::lam(
+                        Name::anonymous(),
+                        self.constant("Bool", &[])?,
+                        self.constant("Lean.Syntax", &[])?,
+                        BinderInfo::Default,
+                    );
+                    let mut arm = |tree| {
+                        self.syntax(
+                            tree,
+                            variables,
+                            source,
+                            input,
+                            reference,
+                            info,
+                            quotation,
+                            scope,
+                            depth + 1,
+                        )
+                    };
+                    let present = arm(branch.present)?;
+                    let missing = arm(branch.missing)?;
+                    return self.app(
+                        "Bool.rec",
+                        &[Level::one()],
+                        [motive, present, missing, test],
+                    );
+                }
+                if let Some(variable) =
+                    fln_parse::extensions::quotation_raw_input(syntax).map_err(unsupported)?
+                {
+                    let (path, _) = variables
+                        .iter()
+                        .find(|(_, name)| name == variable)
+                        .ok_or_else(|| unsupported("an unbound raw syntax capture"))?;
+                    return self.capture(input, path);
+                }
+                if let Some((token, variable)) =
+                    fln_parse::extensions::token_antiquotation(syntax).map_err(unsupported)?
+                {
+                    let (path, _) = variables
+                        .iter()
+                        .find(|(_, name)| name == variable)
+                        .ok_or_else(|| unsupported("an unbound token reference"))?;
+                    let captured = self.capture(input, path)?;
+                    let yes = self.constant("Bool.true", &[])?;
+                    let canonical = self.app("Lean.SourceInfo.fromRef", &[], [captured, yes])?;
+                    let value = self.string(token)?;
+                    return self.app("Lean.Syntax.atom", &[], [canonical, value]);
+                }
+                if let Some((variable, body)) =
+                    fln_parse::extensions::quotation_reference(syntax).map_err(unsupported)?
+                {
+                    let (path, _) = variables
+                        .iter()
+                        .find(|(_, name)| name == variable)
+                        .ok_or_else(|| unsupported("an unbound quotation reference"))?;
+                    let target = self.capture(input, path)?;
+                    let selected = self.app("Lean.replaceRef", &[], [target, reference.clone()])?;
+                    let no = self.constant("Bool.false", &[])?;
+                    let scoped =
+                        self.app("Lean.SourceInfo.fromRef", &[], [selected.clone(), no])?;
+                    return self.syntax(
+                        body,
+                        variables,
+                        source,
+                        input,
+                        &selected,
+                        &scoped,
+                        quotation,
+                        scope,
+                        depth + 1,
+                    );
+                }
                 if let Some(sequence) = whole_sequence(syntax)? {
                     let variable = sequence.capture.variable.ok_or_else(|| {
                         unsupported("an exported quotation splice without a bound sequence")
@@ -1583,11 +1792,30 @@ impl Builder<'_> {
                             unsupported("an exported quotation splice without its capture")
                         })?;
                     let captured = self.capture(input, path)?;
-                    let array = self.app("Lean.Syntax.getArgs", &[], [captured])?;
+                    let array = self.app("Lean.Syntax.getArgs", &[], [captured.clone()])?;
                     let kind_type = self.constant("Lean.SyntaxNodeKind", &[])?;
                     let kind_value = self.quoted_name(&sequence.capture.type_.kind)?;
                     let kinds = self.list(kind_type, vec![kind_value])?;
                     let mut array = match sequence.capture.type_.family {
+                        sequences::SequenceFamily::Optional => {
+                            // getOptional? followed by Option.map TSyntax.mk/raw
+                            // and re-quotation. Only a singleton null contributes
+                            // a child. A malformed carrier denotes none.
+                            let one = self.natural(1)?;
+                            let test = self.app("Lean.Syntax.matchesNull", &[], [captured, one])?;
+                            let syntax = self.constant("Lean.Syntax", &[])?;
+                            let array_type =
+                                self.app("Array", &[Level::zero()], [syntax.clone()])?;
+                            let motive = Expr::lam(
+                                Name::anonymous(),
+                                self.constant("Bool", &[])?,
+                                array_type,
+                                BinderInfo::Default,
+                            );
+                            let list = self.list(syntax.clone(), Vec::new())?;
+                            let empty = self.app("Array.mk", &[Level::zero()], [syntax, list])?;
+                            self.app("Bool.rec", &[Level::one()], [motive, empty, array, test])?
+                        }
                         sequences::SequenceFamily::Many => {
                             // These are opaque logically and identity only
                             // under their pinned implemented_by contracts.
@@ -1615,6 +1843,7 @@ impl Builder<'_> {
                             variables,
                             source,
                             input,
+                            reference,
                             info,
                             quotation,
                             scope,
@@ -1634,6 +1863,7 @@ impl Builder<'_> {
                         variables,
                         source,
                         input,
+                        reference,
                         info,
                         quotation,
                         scope,

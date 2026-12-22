@@ -445,7 +445,7 @@ impl Engine {
                 // (`Lean/Elab/Structure.lean:1363–1386`).
                 let class_subobject_projections: std::collections::HashSet<&Name> =
                     if record.is_class {
-                        let classes = fln_elab::instances::InstanceRegistry::read(
+                        let classes = fln_elab::instances::InstanceRegistry::read_arc(
                             batch.engine.environment(),
                         )
                         .map_err(|error| {
@@ -516,9 +516,9 @@ impl Engine {
                         ))
                     })?;
                 }
-                batch.engine.environment = fln_elab::records::imported::register(
+                batch.engine.environment = fln_elab::records::imported::register_source(
                     batch.engine.environment(),
-                    std::slice::from_ref(&record.structure),
+                    &record,
                 )
                 .map_err(|error| {
                     EngineExecutionError::Frontend(DefinitionFrontendError::Elaborate(

@@ -476,6 +476,19 @@ fn reused_recursive_results_remain_shared_after_type_specialization() {
 }
 
 #[test]
+fn repeated_calls_on_a_child_share_heap_naturals() {
+    let source =
+        "def make (n : Nat) : List Nat := match n with | .zero => [] | .succ k => n :: make k
+def triple (xs : List Nat) : Nat := match xs with
+  | .nil => 1
+  | .cons _ tail => triple tail + triple tail + triple tail
+#eval triple (make 42)";
+    // Both the result and the last shared child (3^41) exceed a machine word.
+    let steps = run(source, "109418989131512359209");
+    assert!(steps < 30_000, "recursive child recomputed: {steps}");
+}
+
+#[test]
 fn specialization_stops_and_late_errors_do_not_publish_an_engine() {
     let base = engine();
     let options = KVMap::new();

@@ -1,7 +1,7 @@
 //! Receipt-bound physical parser abbreviations for downstream source syntax.
 //!
 //! A syntax abbreviation has no ParserExtension registration of its own. Its
-//! exact checked meta definition supplies a closed NodeWithAntiquot value,
+//! exact checked meta definition supplies a named node or a choice of named nodes,
 //! while the selected module and its complete import world supply authority.
 //! Keep this product separate from registration rows: installing an alias must
 //! neither manufacture a parser registration nor republish imported ownership.
@@ -168,7 +168,9 @@ pub(super) fn prepare(
             nodes,
             world.limits.max_depth,
         )?;
-        if !matches!(&descr, Descr::NodeWithAntiquot(_, kind, _) if kind == declaration) {
+        if !matches!(&descr, Descr::NodeWithAntiquot(_, kind, _) if kind == declaration)
+            && !descr.is_parser_choice(true)
+        {
             // A same-typed ordinary helper is not a syntax abbreviation.
             *remaining = reader.remaining_limits();
             continue;

@@ -120,30 +120,46 @@ instance (priority := 2000) secondBool : Second Bool := Second.mk 11
 instance (priority := 1000) secondNat : Second Nat := Second.mk 13
 class Root where
   tag : Nat
-instance combined {B : Type} [x : First B] [y : Second B] : Root := Root.mk (@First.tag B x)
 "#,
+    );
+    let native = checked(
+        &base,
+        "instance combined {B : Type} [x : First B] [y : Second B] : Root := Root.mk (@First.tag B x)",
     );
     // The pin's own order solves `First B` first: `firstNat` (priority 2000) fixes `B` to
     // `Nat`, and `Second Nat` follows, so the tag is 7 (v4.32.0, 2026-10-07: `= 7` checks,
     // `= 9` is refused). The imported order below starts from `Second B` instead.
     checked(
-        &base,
+        &native,
         "def original : Nat := Root.tag\ntheorem originalValue : original = 7 := by rfl",
     );
-    let env = imported::register_instance(
-        base.environment(),
-        &n("combined"),
-        &InstanceParameters {
-            priority: 1000,
-            synth_order: vec![2, 1],
-            scope: None,
-            keys: Vec::new(),
-        },
-    )
-    .unwrap();
+    let mut parameters = InstanceParameters {
+        priority: 1000,
+        synth_order: vec![2, 1],
+        scope: None,
+        keys: Vec::new(),
+    };
+    // Registration captures a native index. A foreign schedule cannot
+    // silently replace it, even for the same underlying declaration.
+    assert_eq!(
+        imported::register_instance(native.environment(), &n("combined"), &parameters).err(),
+        Some(fln_elab::instances::InstanceRegistryError::Malformed)
+    );
+    // Import from the same admitted definition before any local registration.
+    let base = checked(
+        &base,
+        "def combined {B : Type} [x : First B] [y : Second B] : Root := Root.mk (@First.tag B x)",
+    );
+    let env = imported::register_instance(base.environment(), &n("combined"), &parameters).unwrap();
     checked(
         &Engine::from_environment(env),
         "def reordered : Nat := Root.tag\ntheorem reorderedValue : reordered = 9 := by rfl",
+    );
+    parameters.synth_order = vec![1, 2];
+    let env = imported::register_instance(base.environment(), &n("combined"), &parameters).unwrap();
+    checked(
+        &Engine::from_environment(env),
+        "def forward : Nat := Root.tag\ntheorem forwardValue : forward = 7 := by rfl",
     );
 }
 

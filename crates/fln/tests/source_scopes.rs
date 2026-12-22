@@ -878,10 +878,35 @@ fn parsed_modifiers_are_refused_until_elaborated_and_nameless_instances_are_admi
             SourceCheckLimits::new(limits()),
         )
         .expect_err(source);
-    let (class, authority, _) = error.disposition();
-    assert_eq!((class, authority), ("input", false), "{source}: {error}");
-    assert!(
-        error.to_string().contains("elaboration refused source"),
+    // An anonymous file cannot provide the module identity needed to
+    // elaborate this valid declaration (fln-elab-unexpected-syntax-exit-class-gsah).
+    assert_eq!(
+        error.disposition(),
+        ("capability", false, 5),
         "{source}: {error}"
     );
+    assert!(
+        error.to_string().contains("elaboration refused source")
+            && error
+                .to_string()
+                .contains("a module identity for private declarations"),
+        "{source}: {error}"
+    );
+    let main = n("Main");
+    let named = engine()
+        .execute_source_modules(
+            &[fln::SourceModuleInput {
+                name: &main,
+                source: source.as_bytes(),
+            }],
+            &main,
+            &KVMap::new(),
+            EngineExecutionLimits::new(limits().kernel),
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    let private = Name::str(Name::num(n("_private.Main"), 0), "a");
+    assert!(named.engine.environment().contains(&private));
+    assert!(!named.engine.environment().contains(&n("a")));
 }

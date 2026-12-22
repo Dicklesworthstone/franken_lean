@@ -28,28 +28,37 @@ impl Preparation<'_> {
     /// check, with no suffix-only authorization and no opaque-value fallback
     /// when a candidate exists but its relationship is invalid.
     pub(crate) fn source_recursive_companion(
-        &mut self,
+        runtime: &crate::runtime_imports::RuntimeEnvironment,
         logical: &Name,
+        limits: IngressLimits,
+        kernel: Option<Budget>,
     ) -> Result<(Option<DefinitionVal>, usize), IngressError> {
-        let before = self.visited;
-        self.tick()?;
+        // Most source declarations have no companion. Charge the same first
+        // visit and check both initializer names before allocating the state
+        // needed for full linkage in the checked implementation environment.
+        let mut visited = 0;
+        charge_catalog_node(&mut visited, limits)?;
         let expected = Name::str(logical.clone(), "_unsafe_rec");
-        if self
-            .runtime_initializers
-            .is_some_and(|names| names.contains(logical) || names.contains(&expected))
+        if runtime.runtime_initializers.contains(logical)
+            || runtime.runtime_initializers.contains(&expected)
         {
             return Err(unsupported("source export requires runtime initialization"));
         }
-        if !self.environment.contains(&expected) {
-            return Ok((None, self.visited - before));
+        if !runtime.environment.contains(&expected) {
+            return Ok((None, visited));
         }
-        let Some(companion) = self.recursive_definition(logical)? else {
+        let mut preparation = Preparation::new(&runtime.environment, limits)
+            .with_executable_opaques(&runtime.executable_opaques)
+            .with_runtime_initializers(&runtime.runtime_initializers);
+        preparation.computed_field_kernel = kernel;
+        preparation.visited = visited;
+        let Some(companion) = preparation.recursive_definition(logical)? else {
             return Err(unsupported("unverified source recursive companion"));
         };
         if companion.base.name != expected || companion.safety != DefinitionSafety::Partial {
             return Err(unsupported("unverified source recursive companion"));
         }
-        Ok((Some(companion), self.visited - before))
+        Ok((Some(companion), preparation.visited))
     }
 
     pub(crate) fn executable_definition(

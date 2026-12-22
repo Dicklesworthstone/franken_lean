@@ -100,6 +100,27 @@ fn reflexivity_and_real_variable_substitutions_remain_available() {
 }
 
 #[test]
+fn selected_indices_can_reduce_through_a_definition_for_reflexivity() {
+    // Lean 4.36.0 accepts both forms with import Init.Core. Keep the large
+    // literal compact even when comparing the value of a local definition.
+    for value in ["0", "18446744073709551616"] {
+        for body in [
+            "match ys with | .mk => 0",
+            "by cases ys with | mk => exact 0",
+        ] {
+            checked(
+                &format!(
+                    "def suppliedIndex : Nat := {value}\n\
+                     inductive LetIndexProbeFixed : Nat → Type where | mk : LetIndexProbeFixed {value}\n\
+                     def f (xs : LetIndexProbeFixed {value}) : Nat := let m := suppliedIndex; let ys : LetIndexProbeFixed m := xs; {body}\n"
+                ),
+                false,
+            );
+        }
+    }
+}
+
+#[test]
 fn cases_uses_the_same_local_index_substitution_boundary() {
     checked(
         &format!(

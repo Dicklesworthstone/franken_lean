@@ -308,6 +308,7 @@ fn constructors() -> InternalConstructors {
         layouts: (0..3).map(|tag| ((tag, 0), tag)).collect(),
         packed: Default::default(),
         unboxed: false,
+        word_family: None,
         tags,
     }
 }
@@ -331,6 +332,59 @@ fn compile(program: &fir::ValidatedProgram) -> Result<()> {
         &mut meter,
     )?;
     validate_module(&module, &meter)
+}
+
+#[test]
+fn a_checked_source_closure_cannot_hide_other_callers_of_its_target() {
+    let mut layouts = constructors();
+    let mut family = ConstructorTags::singleton(0);
+    family.insert(1);
+    layouts.word_family = Some(family);
+    for (unmatched, exposed) in [(false, false), (true, false), (false, true)] {
+        let mut raw = raw_program(unmatched, exposed);
+        let signature = fir::ClosureTypeId::new(1);
+        let callable = fir::FunctionId::new(4);
+        raw.entry = fir::FunctionId::new(6);
+        raw.functions.push(function(
+            6,
+            vec![],
+            fir::ValueType::Closure(signature),
+            vec![block(
+                0,
+                vec![binding(
+                    0,
+                    fir::ValueType::Closure(signature),
+                    fir::Operation::Closure {
+                        closure_type: signature,
+                        function: callable,
+                        captures: vec![],
+                        capture_ownership: vec![],
+                    },
+                )],
+                fir::Terminator::Return {
+                    value: fir::ValueId::new(0),
+                },
+            )],
+        ));
+        let program = fir::validate(raw, fir::ValidationLimits::default()).unwrap();
+        let masks = parameters(&program, &layouts, &mut Budget(64_000_000)).unwrap();
+        let actual = masks[4][0];
+        if exposed {
+            assert!(
+                actual.is_empty(),
+                "another escaping closure has unknown inputs"
+            );
+        } else {
+            assert!(actual.contains(0) && actual.contains(1));
+            assert_eq!(
+                actual.contains(2),
+                unmatched,
+                "a direct call also contributes its tag"
+            );
+        }
+        let unproved = parameters(&program, &constructors(), &mut Budget(64_000_000)).unwrap();
+        assert!(unproved[4][0].is_empty());
+    }
 }
 
 #[test]

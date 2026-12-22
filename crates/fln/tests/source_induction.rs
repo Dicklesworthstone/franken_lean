@@ -221,13 +221,15 @@ fn parametric_payloads_and_constructor_qualified_names_are_preserved() {
 }
 #[test]
 fn scoped_scripts_refuse_missing_extra_or_leaked_branch_work() {
+    // The pin lets a later binder name shadow an earlier one.
+    check("theorem t (n : Nat) : n = n := by induction n with | zero => rfl | succ k k => rfl");
     let bad = [
         "theorem t (n : Nat) : n = n := by cases n with | zero => rfl",
         "theorem t (n : Nat) : n = n := by cases n with | zero => rfl | zero => rfl",
         "theorem t (n : Nat) : n = n := by cases n with | zero extra => rfl | succ k => rfl",
         "theorem t (n : Nat) : n = n := by cases n with | zero => rfl | succ k ih => rfl",
         "theorem t (n : Nat) : n = n := by cases n with | zero => rfl | false => rfl",
-        "theorem t (n : Nat) : n = n := by induction n with | zero => rfl | succ k k => rfl",
+        "theorem t (n : Nat) : n = n := by induction n with | zero => rfl | succ k ih extra => rfl",
         "theorem t (n : Nat) : n = n := by\n  cases n with\n  | zero => rfl; rfl\n  | succ k => rfl",
         "def t (n : Nat) : Nat := by\n  cases n with\n  | zero => exact k\n  | succ k => exact k",
         "theorem t (n : Nat) : n = n := by\n  cases n with\n  | zero => simp only []\n  | succ k => exact n",

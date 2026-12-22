@@ -35,7 +35,7 @@ fn named(expression: &Expr, label: &str) -> bool {
         if levels.is_empty() && name == &Name::from_components(label.split('.')))
 }
 
-fn primitive(name: &Name) -> Option<&'static str> {
+pub(super) fn primitive(name: &Name) -> Option<&'static str> {
     [
         "Nat.add",
         "Nat.sub",
@@ -819,19 +819,7 @@ impl Analysis<'_, '_> {
         };
         let operation =
             primitive(name).ok_or_else(|| invariant("validated recursive ownership operation"))?;
-        self.checks
-            .meter
-            .charge(fln_vm::extern_table_generated::EXTERN_ROWS.len())?;
-        let row = fln_vm::extern_table_generated::EXTERN_ROWS
-            .iter()
-            .find(|row| row.name == operation)
-            .ok_or_else(|| invariant("recursive ownership native row"))?;
-        self.checks.meter.charge(row.ownership.len())?;
-        let contract = fln_vm::extern_row::Ownership::parse(row.ownership)
-            .map_err(|_| invariant("recursive native ownership contract"))?;
-        let policies = contract
-            .argument_ownership(arguments.len())
-            .map_err(|_| invariant("recursive native argument ownership"))?;
+        let policies = native_argument_policies(operation, arguments.len(), self.checks.meter)?;
         for (argument, policy) in arguments.iter().zip(policies) {
             if !self.ownership_step(argument, false, retained, owned, depth + 1)? {
                 return Ok(false);
@@ -917,6 +905,8 @@ pub(super) fn parameters(
             arity,
             ingress,
             meter,
+            constructors: None,
+            direct_ownership: None,
             externs: None,
             replacements: None,
             natives: std::collections::BTreeSet::new(),

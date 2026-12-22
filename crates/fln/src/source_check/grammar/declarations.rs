@@ -147,6 +147,7 @@ fn definition(
         (None, true, Descr::NodeWithAntiquot(_, kind, _)) => {
             declaration.scope.is_none() && kind == &declaration.decl
         }
+        (None, true, choice) => declaration.scope.is_none() && choice.is_parser_choice(false),
         _ => false,
     };
     if !valid_root && super::categories::quotation_category(declaration).is_none() {

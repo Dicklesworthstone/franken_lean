@@ -367,6 +367,7 @@ impl RegisteredParsers {
         }
         let mut positions = BTreeMap::new();
         let mut owners = BTreeMap::new();
+        let mut shared_proofs = BTreeSet::new();
         // The default macro-only path selects no parser journals. Retain its
         // exact module graph without indexing every unrelated declaration in
         // Init merely to construct an empty grammar.
@@ -405,10 +406,23 @@ impl RegisteredParsers {
                     if owners.len() >= limits.max_declarations {
                         return Err(ParserRegistrationError::Limit("owner declarations"));
                     }
-                    if owners
-                        .insert(constant.name().clone(), (index, constant))
-                        .is_some()
+                    if let Some((previous, other)) =
+                        owners.insert(constant.name().clone(), (index, constant))
                     {
+                        // Sibling modules can prove the same generated theorem
+                        // independently. The council checks each proof and retains
+                        // one. Neither occurrence is a unique parser owner.
+                        let lookup = |name: &Name| admitted.find(name);
+                        if previous != index
+                            && matches!(constant, ConstantInfo::Thm(_))
+                            && matches!(other, ConstantInfo::Thm(_))
+                            && let Some(kept @ ConstantInfo::Thm(_)) = lookup(constant.name())
+                            && fln_admission::olean_imports::subsumes_info(&lookup, kept, other)
+                            && fln_admission::olean_imports::subsumes_info(&lookup, kept, constant)
+                        {
+                            shared_proofs.insert(constant.name().clone());
+                            continue;
+                        }
                         return Err(owner_error(
                             &checked.name,
                             constant.name(),
@@ -437,7 +451,7 @@ impl RegisteredParsers {
         }
         let mut base = BTreeSet::new();
         if read_descriptions {
-            for (declaration, _) in admitted.constants() {
+            for declaration in admitted.constant_names() {
                 charge(&mut remaining)?;
                 if !owners.contains_key(declaration) {
                     if base.len().saturating_add(owners.len()) >= limits.max_declarations {
@@ -446,6 +460,13 @@ impl RegisteredParsers {
                     base.insert(declaration.clone());
                 }
             }
+        }
+        // Exclude repeats only after deriving the base, so they cannot become
+        // ambient declarations. Registration and literal dependency lookup
+        // must both refuse such a name.
+        for proof in &shared_proofs {
+            charge(&mut remaining)?;
+            owners.remove(proof);
         }
         // Both extension families spend one metadata allowance. Decode parser
         // journals first so each incremental decoder also retains its own
@@ -531,6 +552,9 @@ impl RegisteredParsers {
             for &member in &closures[index] {
                 for constant in &ordered_modules[member].checked.decoded.constants {
                     charge(&mut remaining)?;
+                    if shared_proofs.contains(constant.name()) {
+                        continue;
+                    }
                     if admitted.find(constant.name()) != Some(constant) {
                         return Err(owner_error(
                             module,

@@ -12,7 +12,9 @@ use fln::imported_macros::source::{SourceMacroFileCheck, SourceMacroInvocation};
 use fln::imported_macros::{MacroContext, MacroState};
 use fln::imported_parsers::ParserRegistryLimits;
 use fln::source_check::modules::execution::SourceProgramLimits;
-use fln::source_check::modules::imported::{SourceOleanImport, SourceOleanImportLimits};
+use fln::source_check::modules::imported::{
+    SourceOleanImport, SourceOleanImportError, SourceOleanImportLimits,
+};
 use fln::source_check::modules::{
     SourceMacroModuleCheck, SourceModuleCheck, SourceModuleCheckLimits,
     SourceModuleDeferredMacroInputs,
@@ -287,9 +289,12 @@ impl Fixture {
             pending.extend(
                 olean_module_imports(&exported, OleanDecodeLimits::new(exported.len())).unwrap(),
             );
-            let ir =
-                fln::decode_ir_artifact(&std::fs::read(path.with_extension("ir")).unwrap(), STACK)
-                    .unwrap();
+            let ir = fln::imported_ir::decode_ir_artifact_with_sig(
+                &std::fs::read(path.with_extension("ir")).unwrap(),
+                Some(&std::fs::read(path.with_extension("ir.sig")).unwrap()),
+                STACK,
+            )
+            .unwrap();
             if current == module {
                 users.extend(ir.decls.iter().filter_map(|decl| match decl {
                     IrDecl::Function { name, .. } => Some(name.clone()),
@@ -315,19 +320,47 @@ impl Fixture {
                 private_artifact: Some(private),
             })
             .collect();
-        let mut imported = Engine::from_environment(Environment::new())
-            .import_olean_modules_for_source(
+        let mut limits = SourceOleanImportLimits::new(OleanCheckLimits::new(
+            artifact_bytes,
+            Budget::for_stack_bytes(STACK),
+        ));
+        // The shared metadata budget charges both public and private views.
+        // Measure their expansion without retaining the payloads. Keep the
+        // object-file ceiling exact and exercise the capture limit on both sides.
+        let mut captured = 0usize;
+        for [primary, server, private] in &parts {
+            use fln_olean::region::OleanView;
+            let public = OleanView::parse(primary).unwrap();
+            let full = OleanView::parse_with_dependencies(private, &[primary, server]).unwrap();
+            for view in [public, full] {
+                for block in view
+                    .selected_extension_payloads(limits.capture, STACK, |_| false)
+                    .unwrap()
+                {
+                    captured = captured.checked_add(block.payload_bytes).unwrap();
+                }
+            }
+        }
+        eprintln!(
+            "atomic macros: {} modules, {artifact_bytes} artifact bytes, {captured} captured bytes",
+            inputs.len()
+        );
+        assert!(captured <= 1 << 30);
+        let import = |bounds| {
+            Engine::from_environment(Environment::new()).import_olean_modules_for_source(
                 &inputs,
                 std::slice::from_ref(&module),
                 &KVMap::new(),
-                SourceOleanImportLimits::new(OleanCheckLimits::new(
-                    artifact_bytes,
-                    Budget::for_stack_bytes(STACK),
-                )),
+                bounds,
             )
-            .unwrap()
-            .into_complete()
-            .unwrap();
+        };
+        limits.max_capture_bytes = captured.checked_sub(1).unwrap();
+        assert!(matches!(
+            import(limits),
+            Err(SourceOleanImportError::Limit("captured extension bytes"))
+        ));
+        limits.max_capture_bytes = captured;
+        let mut imported = import(limits).unwrap().into_complete().unwrap();
         assert_eq!(imported.checked.modules.len(), names.len());
         assert!(
             imported.checked.modules.iter().any(|checked| {

@@ -410,15 +410,45 @@ fn structural_unfolding_equations_are_checked_and_realized_on_demand() {
 #[test]
 fn an_equation_without_a_representable_matcher_is_refused_typed() {
     let base = check(&engine(), MATCHING);
-    // No Unit in this seed, so the recursive companion has no matcher.
-    for source in [
-        "theorem bad : True := (fun _ => True.intro) fib.eq_def",
-        "theorem bad : True := (fun _ => True.intro) fib.eq_unfold",
-        "theorem bad : True := (fun _ => True.intro) nested.eq_1",
+    // The pin splits the inner match too and states `nested.eq_1 : nested 0 0 = 0`.
+    let source = "theorem bad : True := (fun _ => True.intro) nested.eq_1";
+    let refused = reject(&base, source);
+    assert!(refused.starts_with("capability"), "{source}: {refused}");
+    assert!(refused.contains("MatchInStatement"), "{source}: {refused}");
+}
+
+#[test]
+fn unfolding_equations_state_the_whole_match_in_a_seed_without_unit() {
+    // The pin: `fib.eq_def (x✝ : Nat) : fib x✝ = match x✝ with | 0 => 0 | 1 => 1 |
+    // n.succ.succ => fib n + fib (n + 1)`, and `fib.eq_unfold` the same under `fun x`.
+    let base = check(&engine(), MATCHING);
+    let body = "| 0 => 0 | 1 => 1 | n+2 => fib n + fib (n+1)";
+    for (generated, statement, proof) in [
+        (
+            "fib.eq_def",
+            format!("(n : Nat) : fib n = match n with {body}"),
+            "fib.eq_def n",
+        ),
+        (
+            "fib.eq_unfold",
+            format!(": fib = fun n => match n with {body}"),
+            "fib.eq_unfold",
+        ),
     ] {
-        let refused = reject(&base, source);
-        assert!(refused.starts_with("capability"), "{source}: {refused}");
-        assert!(refused.contains("MatchInStatement"), "{source}: {refused}");
+        let source = format!("theorem t {statement} := {proof}");
+        let after = check(&base, &source);
+        for theorem in [generated, "t"] {
+            assert!(
+                matches!(
+                    after.environment().find(&name(theorem)),
+                    Some(ConstantInfo::Thm(_))
+                ),
+                "{theorem}"
+            );
+        }
+        let wrong = source.replacen("1 => 1", "1 => 0", 1);
+        let refused = reject(&base, &wrong);
+        assert!(refused.starts_with("elaboration"), "{wrong}: {refused}");
     }
 }
 

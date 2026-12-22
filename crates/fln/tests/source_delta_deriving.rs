@@ -39,10 +39,12 @@ fn checked(base: &Engine, source: &str) -> Engine {
 
 #[test]
 fn suffix_and_standalone_instances_preserve_aliases_and_compute() {
+    use fln::{DefinitionFrontendError, EngineExecutionError, SourceCheckError};
+    use fln_elab::NatDefinitionElabError;
+    use fln_elab::source::{SourceInferenceError, TacticError};
+
     let base = engine();
-    let result = checked(
-        &base,
-        r#"
+    let prefix = r#"
 class SizeOf (A : Sort u) where
   sizeOf : A → Nat
 instance : SizeOf Nat where
@@ -53,11 +55,75 @@ deriving instance Inhabited, BEq, DecidableEq, SizeOf for OtherCount
 theorem defaultCount : (default : Count) = (0 : Nat) := rfl
 theorem defaultOtherCount : (default : OtherCount) = (0 : Nat) := rfl
 theorem sameCount : @BEq.beq Count instBEqCount (4 : Nat) (4 : Nat) = true := rfl
-theorem differentOtherCount : Not (@Eq OtherCount (4 : Nat) (5 : Nat)) := by decide
-theorem sizeOfCount : @SizeOf.sizeOf Count instSizeOfCount (4 : Nat) = 4 := rfl
+"#;
+    let suffix = r#"theorem sizeOfCount : @SizeOf.sizeOf Count instSizeOfCount (4 : Nat) = 4 := rfl
 theorem sizeOfOtherCount : @SizeOf.sizeOf OtherCount instSizeOfOtherCount (5 : Nat) = 5 := rfl
-"#,
+"#;
+    let refused = |source: &str, expected_command| {
+        let before = base.logical_root(&KVMap::new());
+        let error = base
+            .check_source_files(
+                &[source.as_bytes()],
+                &KVMap::new(),
+                SourceCheckLimits::new(limits()),
+            )
+            .unwrap_err();
+        assert_eq!(base.logical_root(&KVMap::new()), before);
+        let SourceCheckError::Command { command, error, .. } = error else {
+            panic!("expected a command refusal: {error:?}");
+        };
+        assert_eq!(command, expected_command, "{error:?}");
+        let EngineExecutionError::Frontend(DefinitionFrontendError::Elaborate(
+            NatDefinitionElabError::Inference(reason),
+        )) = *error
+        else {
+            panic!("expected an inference failure: {error:?}");
+        };
+        reason
+    };
+    // Lean 4.36 accepts these Nat values by conversion, but instance search
+    // cannot unfold the two ordinary definitions to match their types.
+    let original = format!(
+        "{prefix}theorem differentOtherCount : Not (@Eq OtherCount (4 : Nat) (5 : Nat)) := by decide\n{suffix}"
     );
+    assert!(matches!(
+        refused(&original, 8),
+        SourceInferenceError::InstanceSynthesisRequired(Some(_))
+    ));
+
+    // Keep the operands at the derived type during search. Computation then
+    // uses the derived dictionary and must still distinguish true from false.
+    let typed = |rhs: &str| {
+        format!(
+            "{prefix}def fourOther : OtherCount := (4 : Nat)
+def fiveOther : OtherCount := (5 : Nat)
+theorem differentOtherCount : Not (@Eq OtherCount fourOther {rhs}) := by decide
+{suffix}"
+        )
+    };
+    let result = checked(&base, &typed("fiveOther"));
+    assert!(result.environment().contains(&n("differentOtherCount")));
+    {
+        use fln_core::expr::Expr;
+        use fln_core::level::Level;
+        use fln_elab::source::inspect::{Choice, audit_instance_goal};
+        let c = |s| Expr::const_(n(s), vec![]);
+        let equality = [c("OtherCount"), c("fourOther"), c("fiveOther")]
+            .into_iter()
+            .fold(Expr::const_(n("Eq"), vec![Level::one()]), Expr::app);
+        let goal = Expr::app(c("Decidable"), equality);
+        let audit = audit_instance_goal(result.environment(), &goal, limits().kernel)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            audit.choice,
+            Choice::Instance(n("instDecidableEqOtherCount"))
+        );
+    }
+    assert!(matches!(
+        refused(&typed("fourOther"), 10),
+        SourceInferenceError::Tactic(TacticError::DecisionNotTrue)
+    ));
     for alias in ["Count", "OtherCount"] {
         for class in ["Inhabited", "BEq", "DecidableEq", "SizeOf"] {
             let name = n(&format!("inst{class}{alias}"));

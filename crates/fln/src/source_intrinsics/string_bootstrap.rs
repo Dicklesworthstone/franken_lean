@@ -573,9 +573,14 @@ pub(crate) fn contract_matches(
         }
         let dependency = dependency_name(encoded, visited, limits)?;
         if environment
-            .entry(&dependency)
-            .is_none_or(|entry| entry.digest().to_hex() != digest)
+            .decl_digest(&dependency)
+            .is_none_or(|actual| actual.to_hex() != digest)
         {
+            if matches!(operation, Operation::Hash | Operation::ByteSize)
+                && super::hash::source_scalar(environment, &requested, externs, visited, limits)?
+            {
+                return Ok(true);
+            }
             return Err(IngressError::UnsupportedNode {
                 kind: "String bootstrap dependency differs from its exact pinned contract",
             });

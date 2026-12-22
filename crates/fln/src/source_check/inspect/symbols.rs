@@ -1,6 +1,6 @@
 //! Document outlines join explicit parser names to the checked source snapshot.
 //! Generated helpers and anonymous instances have no invented source name.
-use super::super::grammar::SourceGrammar;
+use super::super::grammar::{self, SourceGrammar};
 use super::*;
 use fln_elab::records::imported::ImportedStructures;
 use fln_env::constants::ConstantInfo;
@@ -57,6 +57,117 @@ pub(super) struct SourceDeclarationOrigin {
     pub symbol: SourceDocumentSymbol,
     pub docstring: Option<String>,
     pub is_private: bool,
+}
+
+/// A projection of one unexpanded declaration in a checked module's
+/// immutable source. No resolved name, environment or reference is retained.
+pub(in crate::source_check) struct OriginSyntax {
+    pub written: Name,
+    // In an unscoped module the only way to set this is an explicit public modifier.
+    public: bool,
+    command: Range<usize>,
+    range: Range<usize>,
+    selection: Range<usize>,
+    nodes: usize,
+}
+
+pub(super) enum OriginObservations<'a> {
+    None,
+    Entry(&'a mut modules::OriginPrefix, &'a [Option<OriginSyntax>]),
+    Dependency,
+}
+
+fn original_range(
+    view: &fln_syntax::view::SourceView,
+    base: usize,
+    range: Range<usize>,
+) -> Range<usize> {
+    // A half-open endpoint follows the last included byte. Mapping a
+    // normalized LF directly lands inside CRLF.
+    base + view.to_original(fln_parse::BytePos(range.start)).0
+        ..base + view.to_original(fln_parse::BytePos(range.end - 1)).0 + 1
+}
+
+impl OriginSyntax {
+    // Check both the first observed prefix and the separately checked header.
+    // check_for_ilean supplies neither a MacroM session nor artifact parsers.
+    pub fn eligible(header: &modules::SourceHeader, engine: &Engine) -> bool {
+        if !header.module_system || !header.prelude || !engine.imported_modules().is_empty() {
+            return false;
+        }
+        let env = engine.environment();
+        if header.imports.is_empty() {
+            // check_source_files_recording uses SeedFallback for this prelude.
+            return env.is_empty() && env.extensions().next().is_none();
+        }
+        // With only unknown imports, for_header_in_world's strict closure
+        // fails and new_with_census_imports(false, ...) filters every name.
+        // This selects exactly the same Init grammar as for_engine(false, []).
+        // Even one census import can change that table. Exclude both journals
+        // read by the grammar constructor. Other extensions (e.g. original
+        // constant kinds) affect checked worlds, never the unexpanded parse.
+        let census = fln_parse::reference_tokens::reference_census();
+        header
+            .imports
+            .iter()
+            .all(|name| !census.contains_module(name))
+            && env.extension(&grammar::journal_name()).is_none()
+            && env
+                .extension(&fln_elab::deprecations::syntax_descriptor().name)
+                .is_none()
+    }
+
+    pub fn unchanged(grammar: &SourceGrammar) -> bool {
+        !grammar.has_declared_syntax() && !grammar.has_allocated_macro_scopes()
+    }
+
+    pub fn capture(
+        entry: &Name,
+        base: usize,
+        command: &[u8],
+        parsed: &fln_parse::ParsedSourceCommand,
+    ) -> Option<Self> {
+        let syntax = parsed.syntax();
+        let (written, selection) = explicit_name(syntax)?;
+        let body = node_args(syntax, "declaration")?.get(1)?;
+        if node_args(body, "inductive").is_some()
+            || node_args(body, "structure").is_some()
+            || extract_declaration_doc_text(syntax).is_some()
+        {
+            return None;
+        }
+        // The origin walk starts with the module's own visibility defaults.
+        // No scope command precedes this declaration in the captured prefix.
+        let scope = SourceScope {
+            source_module: Some(entry.clone()),
+            private_module: Some(entry.clone()),
+            ..Default::default()
+        }
+        .for_declaration(syntax)
+        .ok()?;
+        // supported_syntax already bounded this tree. Record the origin
+        // traversal's own charge for the later, independently metered walk.
+        let mut left = usize::MAX;
+        let range = syntax_range(syntax, &mut left, usize::MAX).ok()??;
+        let range = original_range(parsed.source_view(), base, range);
+        let selection = original_range(parsed.source_view(), base, selection);
+        let command = base..base.checked_add(command.len())?;
+        if range.end > command.end
+            || selection.start < range.start
+            || selection.end > range.end
+            || selection.is_empty()
+        {
+            return None;
+        }
+        Some(Self {
+            written: written.clone(),
+            public: scope.public_declarations,
+            command,
+            range,
+            selection,
+            nodes: usize::MAX - left,
+        })
+    }
 }
 
 pub(super) struct SourceOriginBudget {
@@ -194,12 +305,31 @@ impl SourceModuleSession {
     /// its checked command prefix; outlines pass the fully checked document.
     /// Shared counters bound the entire import closure and nested `in` commands.
     pub(super) fn declaration_origins(
-        &mut self,
+        &self,
         inputs: &[SourceModuleInput<'_>],
         entry: &Name,
         source: &[u8],
         environment: &Environment,
         budget: &mut SourceOriginBudget,
+    ) -> Result<Outcome<Vec<SourceDeclarationOrigin>>, SourceModuleCheckError> {
+        self.declaration_origins_with_prefix(
+            inputs,
+            entry,
+            source,
+            environment,
+            budget,
+            OriginObservations::None,
+        )
+    }
+
+    pub(super) fn declaration_origins_with_prefix(
+        &self,
+        inputs: &[SourceModuleInput<'_>],
+        entry: &Name,
+        source: &[u8],
+        environment: &Environment,
+        budget: &mut SourceOriginBudget,
+        observed: OriginObservations<'_>,
     ) -> Result<Outcome<Vec<SourceDeclarationOrigin>>, SourceModuleCheckError> {
         let mut prefix_inputs = source_closure(inputs, entry, self.uses_implicit_init())?;
         let input_index = prefix_inputs
@@ -219,17 +349,23 @@ impl SourceModuleSession {
         // local syntax can expire and later syntax must not change an earlier
         // declaration's parse. The caller already checked these exact bytes.
         prefix_inputs[input_index].source = &source[..header.body_start.0];
-        let prefix = match self.check(&prefix_inputs, entry)? {
+        let (imports, mut observed) = match observed {
+            OriginObservations::Entry(imports, rows) => (Some(imports), rows),
+            OriginObservations::Dependency if header.imports.is_empty() => {
+                (None, self.dependency_origins(entry, source))
+            }
+            _ => (None, &[][..]),
+        };
+        let prefix = match self.check_import_prefix(&prefix_inputs, entry, imports)? {
             Outcome::Complete(prefix) => prefix,
             Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
         };
-        let mut grammar = SourceGrammar::for_engine(
-            &prefix.checked.checked.engine,
-            Some(entry),
-            header.module_system,
-        )
-        .map_err(|error| source_error(entry, 0, 0, error.to_string()))?;
+        if !observed.is_empty() && !OriginSyntax::eligible(&header, &prefix) {
+            observed = &[];
+        }
+        let mut grammar = SourceGrammar::for_engine(&prefix, Some(entry), header.module_system)
+            .map_err(|error| source_error(entry, 0, 0, error.to_string()))?;
         let commands = grammar
             .enter(|| fln_parse::command_scope::partition(&source[header.body_start.0..]))
             .map_err(|error| SourceModuleCheckError::Header {
@@ -306,6 +442,7 @@ impl SourceModuleSession {
                     error: error.with_original_offset(start),
                 })?;
             if let Some(control) = control {
+                observed = &[];
                 let steps = match control {
                     ScopeCommand::OpenIn {
                         names,
@@ -366,6 +503,7 @@ impl SourceModuleSession {
                 .preflight_declaration(command)
                 .map_err(|error| source_error(entry, index, base, error.to_string()))?
             {
+                observed = &[];
                 index += 1;
                 continue;
             }
@@ -388,12 +526,6 @@ impl SourceModuleSession {
                 if !environment.contains(&absolute) {
                     return Ok(());
                 }
-                let map = |range: Range<usize>| {
-                    // A half-open endpoint follows the last included byte.
-                    // Mapping a normalized LF directly lands inside CRLF.
-                    base + view.to_original(fln_parse::BytePos(range.start)).0
-                        ..base + view.to_original(fln_parse::BytePos(range.end - 1)).0 + 1
-                };
                 let decl_is_private =
                     fln_elab::source::scope::SourceScope::is_private_name(&absolute)
                         || (header.module_system && !scope.exports_declaration());
@@ -430,8 +562,8 @@ impl SourceModuleSession {
                     else {
                         continue;
                     };
-                    let range = map(range);
-                    let selection_range = map(selection);
+                    let range = original_range(view, base, range);
+                    let selection_range = original_range(view, base, selection);
                     if range.end > source.len()
                         || selection_range.start < range.start
                         || selection_range.end > range.end
@@ -468,6 +600,37 @@ impl SourceModuleSession {
                 let view = fln_syntax::view::SourceView::of(&original);
                 for member in &members {
                     add_symbol(member, &view)?;
+                }
+            } else if let Some(Some(row)) = observed.get(index)
+                && row.command == (base..base + command.len())
+                && OriginSyntax::unchanged(&grammar)
+            {
+                // The same immutable module and exact command span bind the
+                // original bytes (including CRLF). Qualify and check visibility
+                // here, in the same order as for a freshly parsed declaration.
+                let mut scope = scopes.current.clone();
+                scope.public_declarations = row.public;
+                let name = scope
+                    .declaration_name(&row.written)
+                    .map_err(|error| source_error(entry, index, base, error.to_string()))?;
+                if environment.contains(&name) {
+                    budget.syntax_left =
+                        budget.syntax_left.checked_sub(row.nodes).ok_or_else(|| {
+                            limit("document symbol syntax", budget.limits.max_syntax_nodes)
+                        })?;
+                    #[cfg(test)]
+                    tests::PROJECTED.set(tests::PROJECTED.get() + 1);
+                    symbols.push(SourceDeclarationOrigin {
+                        symbol: SourceDocumentSymbol {
+                            name: scope.user_name(&name),
+                            range: row.range.clone(),
+                            selection_range: row.selection.clone(),
+                        },
+                        is_private: SourceScope::is_private_name(&name)
+                            || !scope.exports_declaration(),
+                        name,
+                        docstring: None,
+                    });
                 }
             } else {
                 let parsed = grammar
@@ -867,4 +1030,244 @@ fn extract_add_decl_doc_text(grammar: &mut SourceGrammar, command: &[u8]) -> Opt
         .ok()?;
     let args = node_args(parsed.syntax(), "addDocString")?;
     args.first().and_then(extract_doc_comment_node)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    std::thread_local! {
+        pub(super) static PROJECTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn origin_editor(retention: modules::SourceModuleCacheLimits) -> SourceModuleSession {
+        let admission = crate::EngineAdmissionLimits::new(Budget::for_stack_bytes(2 * 1024 * 1024));
+        SourceModuleSession::from_lean_imports(
+            modules::imported::SourceOleanImport::empty(&KVMap::new()),
+            KVMap::new(),
+            SourceModuleCheckLimits::new(crate::SourceCheckLimits::new(admission)),
+            retention,
+        )
+        .editor_session()
+    }
+
+    fn metadata(
+        session: &mut SourceModuleSession,
+        inputs: &[SourceModuleInput<'_>],
+        limits: SourceIleanLimits,
+    ) -> crate::Ilean {
+        session
+            .ilean(inputs, inputs.last().unwrap().name, limits)
+            .unwrap()
+            .into_complete()
+            .unwrap()
+    }
+
+    #[test]
+    fn dependency_origins_charge_only_currently_visible_syntax() {
+        fn nodes(tree: &Syntax) -> usize {
+            match tree {
+                Syntax::Node { args, .. } => 1 + args.iter().map(nodes).sum::<usize>(),
+                _ => 1,
+            }
+        }
+        let charge = |bytes: &[u8]| nodes(fln_parse::parse_source_command(bytes).unwrap().syntax());
+        let base = Name::from_components(["Base"]);
+        let top = Name::from_components(["Top"]);
+        let dep = SourceModuleInput {
+            name: &base,
+            source: b"module\r\nprelude\r\npublic axiom T : Type\r\nprivate axiom hidden : T\r\n",
+        };
+        let mut editor = origin_editor(Default::default());
+        metadata(&mut editor, &[dep], Default::default());
+        // Change only the importing module's view of the same snapshot.
+        let visible = charge(b"public axiom T : Type") + charge(b"axiom item : T");
+        let public = b"module\nprelude\npublic import Base\naxiom item : T\n";
+        let all = b"module\nprelude\nimport all Base\naxiom item : T\n";
+        for (source, syntax, projected) in [
+            (public.as_slice(), visible, 2),
+            (
+                all.as_slice(),
+                visible + charge(b"private axiom hidden : T"),
+                3,
+            ),
+        ] {
+            let inputs = [dep, SourceModuleInput { name: &top, source }];
+            let mut limits = SourceIleanLimits::default();
+            limits.source.max_syntax_nodes = syntax;
+            limits.source.max_commands = 3;
+            let mut replay = editor.editor_session();
+            replay
+                .check(&inputs, &top)
+                .unwrap()
+                .into_complete()
+                .unwrap();
+            let expected = metadata(&mut replay, &inputs, limits);
+            PROJECTED.set(0);
+            let actual = metadata(&mut editor, &inputs, limits);
+            assert_eq!(PROJECTED.get(), projected);
+            assert_eq!(actual, expected);
+            limits.source.max_syntax_nodes -= 1;
+            for session in [&mut replay, &mut editor] {
+                assert!(matches!(
+                    session.ilean(&inputs, &top, limits),
+                    Err(SourceModuleCheckError::Limit { resource: "document symbol syntax", limit })
+                        if limit == syntax - 1
+                ));
+                let mut both = limits;
+                both.source.max_commands = 2;
+                assert!(matches!(
+                    session.ilean(&inputs, &top, both),
+                    Err(SourceModuleCheckError::Limit {
+                        resource: "document symbol commands",
+                        limit: 2
+                    })
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn dependency_origins_follow_only_the_successful_retained_snapshot() {
+        let base = Name::from_components(["Base"]);
+        let top = Name::from_components(["Top"]);
+        let source = b"module\nprelude\npublic inductive T where\n | left\n | right\n@[expose] public def keep (x : T) : T := x\n";
+        let dep = SourceModuleInput {
+            name: &base,
+            source,
+        };
+        let entry = SourceModuleInput {
+            name: &top,
+            source: b"module\nprelude\npublic import Base\n@[expose] public def copy (x : T) : T := keep x\n",
+        };
+        let read = |session: &mut SourceModuleSession, inputs: &[SourceModuleInput<'_>]| {
+            metadata(session, inputs, Default::default())
+        };
+        let mut editor = origin_editor(Default::default());
+        let tiny = SourceIleanLimits {
+            max_references: 1,
+            ..Default::default()
+        };
+        assert!(matches!(
+            editor.ilean(&[dep], &base, tiny),
+            Err(SourceModuleCheckError::Limit {
+                resource: "ilean references",
+                limit: 1
+            })
+        ));
+        assert!(editor.dependency_origins(&base, source).is_empty());
+        editor.clear();
+        read(&mut editor, &[dep]);
+        assert!(matches!(
+            editor.dependency_origins(&base, source),
+            [None, Some(_)]
+        ));
+        let expected = read(&mut editor.editor_session(), &[dep, entry]);
+        PROJECTED.set(0);
+        assert_eq!(read(&mut editor, &[dep, entry]), expected);
+        assert_eq!(PROJECTED.get(), 2);
+        // Same module, command spans and semantics, different source bytes.
+        let renamed = std::str::from_utf8(source)
+            .unwrap()
+            .replace("(x : T) : T := x", "(y : T) : T := y");
+        let changed = SourceModuleInput {
+            name: &base,
+            source: renamed.as_bytes(),
+        };
+        assert_eq!(source.len(), changed.source.len());
+        assert!(editor.dependency_origins(&base, changed.source).is_empty());
+        PROJECTED.set(0);
+        assert_eq!(read(&mut editor, &[changed, entry]), expected);
+        assert_eq!(PROJECTED.get(), 1);
+        assert!(editor.dependency_origins(&base, source).is_empty());
+        read(&mut editor, &[dep]);
+        assert!(!editor.dependency_origins(&base, source).is_empty());
+        editor.clear();
+        assert!(editor.dependency_origins(&base, source).is_empty());
+        let mut small = origin_editor(modules::SourceModuleCacheLimits {
+            max_source_bytes: source.len() - 1,
+            ..Default::default()
+        });
+        read(&mut small, &[dep]);
+        assert!(small.dependency_origins(&base, source).is_empty());
+    }
+
+    #[test]
+    fn origin_projection_stops_at_scope_changes_and_never_crosses_entries() {
+        let base = Name::from_components(["Base"]);
+        let top = Name::from_components(["Top"]);
+        let inputs = [
+            SourceModuleInput {
+                name: &base,
+                source: b"module\nprelude\npublic axiom P : Prop\nprivate axiom hidden : P\nnamespace N\npublic theorem checked : P := hidden\nend N\n",
+            },
+            SourceModuleInput {
+                name: &top,
+                source: b"module\nprelude\npublic import Base\npublic axiom another : P\n",
+            },
+        ];
+        let admission = crate::EngineAdmissionLimits::new(Budget::for_stack_bytes(2 * 1024 * 1024));
+        let mut session = SourceModuleSession::from_lean_imports(
+            modules::imported::SourceOleanImport::empty(&KVMap::new()),
+            KVMap::new(),
+            SourceModuleCheckLimits::new(crate::SourceCheckLimits::new(admission)),
+            modules::SourceModuleCacheLimits::default(),
+        )
+        .editor_session();
+        let mut read = |entry: &Name, count, expected| {
+            PROJECTED.set(0);
+            let data = session
+                .ilean(&inputs[..count], entry, Default::default())
+                .unwrap()
+                .into_complete()
+                .unwrap();
+            assert_eq!(PROJECTED.get(), expected);
+            data
+        };
+        let cold = read(&base, 1, 2);
+        assert!(cold.decls.contains_key("_private.Base.0.hidden"));
+        assert!(cold.decls.contains_key("N.checked"));
+        assert_eq!(cold, read(&base, 1, 0));
+        let imported = read(&top, 2, 1);
+        assert!(imported.decls.contains_key("another"));
+        assert!(!imported.decls.contains_key("P"));
+        assert_eq!(imported, read(&top, 2, 0));
+    }
+
+    #[test]
+    fn origin_projection_excludes_census_imports_and_grammar_journals() {
+        let empty = Engine::builder().build_empty();
+        let header = modules::parse_source_header(b"module\nprelude\nimport LocalDep\n").unwrap();
+        assert!(OriginSyntax::eligible(&header, &empty));
+        for source in [
+            b"module\nprelude\nimport Init.Prelude\n".as_slice(),
+            b"module\nprelude\nimport LocalDep\nimport Init.Prelude\n",
+        ] {
+            let header = modules::parse_source_header(source).unwrap();
+            assert!(!OriginSyntax::eligible(&header, &empty));
+        }
+
+        // Even a local-only usage marker must send us through ordinary replay.
+        let mut native = empty.clone();
+        native.environment = grammar::publish_module(
+            empty.environment(),
+            &Default::default(),
+            &Default::default(),
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(!OriginSyntax::eligible(&header, &native));
+        let mut deprecated = empty.clone();
+        deprecated.environment = fln_elab::deprecations::register_syntax(
+            empty.environment(),
+            &[fln_elab::deprecations::SyntaxDeprecation {
+                kind: Name::from_components(["LocalDep", "old"]),
+                text: None,
+                since: None,
+            }],
+        )
+        .unwrap();
+        assert!(!OriginSyntax::eligible(&header, &deprecated));
+    }
 }

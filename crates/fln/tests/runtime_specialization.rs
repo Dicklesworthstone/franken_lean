@@ -332,3 +332,33 @@ fn templates_are_checked_admissions_not_phantom_vm_results() {
         logical.engine.environment().find(&name)
     );
 }
+
+/// The recursive call is at `Plain A`, which is `A`: one specialization, not an endless chain.
+#[test]
+fn recursion_at_an_alias_of_its_own_type_is_one_specialization() {
+    execute(
+        "def Plain (A : Type) : Type := A\n\
+         partial def again (A : Type) (f : A -> Nat -> A) (n : Nat) (d : A) : A :=\n\
+         \x20 if Nat.beq n 0 then d else again (Plain A) f (Nat.sub n 1) (f d n)\n\
+         #eval again Nat (fun d n => d + n) 8 6",
+        "42",
+    );
+}
+
+/// A binder name inside a type is not part of the type: `Chain (fun left => Nat)` is
+/// `Chain (fun right => Nat)`.
+#[test]
+fn a_local_function_has_its_declared_type_up_to_binder_names() {
+    execute(
+        "inductive Chain (B : Nat -> Type) where\n\
+         \x20 | nil : Chain B\n\
+         \x20 | cons (key : Nat) (value : B key) (rest : Chain B) : Chain B\n\
+         #eval\n\
+         \x20 let f : Chain (fun left => Nat) -> Nat := fun (xs : Chain (fun right => Nat)) =>\n\
+         \x20   match xs with\n\
+         \x20   | Chain.nil => 2\n\
+         \x20   | Chain.cons key _ _ => key\n\
+         \x20 f Chain.nil + f (Chain.cons 40 1 Chain.nil)",
+        "42",
+    );
+}

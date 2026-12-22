@@ -1,8 +1,7 @@
 //! `intros`, `rename_i`, `clear`, `specialize`, `replace`, `suffices`, `trivial`, `next` and
 //! `case`.
-//! Every program here was run through the pinned `lean` v4.32.0 first (2026-10-21), with its full
-//! `Init`: each traced goal is the pin's `trace_state` output verbatim, and each refusal is one
-//! the pin makes, quoting its message where this engine words it the same.
+//! Original traces use full `Init` from Lean 4.32.0. The record update trace
+//! and newest-first proof selection were also checked against Lean 4.36.0.
 #![forbid(unsafe_code)]
 use fln::{Budget, Engine, EngineAdmissionLimits, EngineExecutionLimits, KVMap};
 
@@ -215,19 +214,23 @@ fn case_selects_a_goal_by_its_tag_and_must_close_it() {
 /// (upstream `tests/elab/5176.lean`, which the pinned v4.32.0 accepts).
 #[test]
 fn rename_i_passes_over_the_engines_own_anonymous_locals() {
-    traces(
-        "set_option warn.classDefReducibility false\n\nclass Foo where\n\nclass Bar extends Foo where\n  bar : True\n\ndef foo : Foo := {}\n\nexample [Bar] : Bar := {\n  foo with bar := by {\n    rename_i inst\n    guard_hyp inst : Bar\n    trivial\n  }\n}\n",
+    let state = traces(
+        "set_option warn.classDefReducibility false\n\nclass Foo where\n\nclass Bar extends Foo where\n  bar : True\n\ndef foo : Foo := {}\n\nexample [Bar] : Bar := {\n  foo with bar := by {\n    rename_i inst\n    trace_state\n    guard_hyp inst : Bar\n    trivial\n  }\n}\n",
     );
+    assert_eq!(state, ["inst : Bar\n⊢ True"]);
 }
 
 fn assumption_choice(prefix: &str) -> u32 {
+    selected_hypothesis(&format!(
+        "{prefix}\ntheorem chosen (n : Nat) (old : n = n) \
+         (latest : Hidden n = n) : n = n := by assumption"
+    ))
+}
+
+fn selected_hypothesis(source: &str) -> u32 {
     use fln_core::expr::ExprNode;
     use fln_env::constants::ConstantInfo;
 
-    let source = format!(
-        "{prefix}\ntheorem chosen (n : Nat) (old : n = n) \
-         (latest : Hidden n = n) : n = n := by assumption"
-    );
     let checked = engine()
         .check_source_files(
             &[source.as_bytes()],
@@ -264,6 +267,19 @@ fn assumption_choice(prefix: &str) -> u32 {
 #[test]
 fn assumption_uses_default_conversion_to_pick_the_newest_hypothesis() {
     assert_eq!(assumption_choice("def Hidden (n : Nat) : Nat := n"), 0);
+}
+
+#[test]
+fn assumption_respects_local_order_across_different_head_constants() {
+    let source = "def Equivalent (n : Nat) : Prop := n = n\n\
+                  theorem chosen (n : Nat) (old : n = n) (latest : Equivalent n) : n = n := by assumption";
+    assert_eq!(selected_hypothesis(source), 0);
+}
+
+#[test]
+fn assumption_can_use_an_explicit_parameter_with_a_double_underscore() {
+    let source = "theorem chosen (p : Prop) (old : p) (__later : p) : p := by assumption";
+    assert_eq!(selected_hypothesis(source), 0);
 }
 
 #[test]

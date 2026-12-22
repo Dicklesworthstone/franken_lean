@@ -1,6 +1,23 @@
 //! Artifact capture at the same checked module boundaries as command execution.
 use super::*;
 
+/// A nonempty set of artifact requests in caller order. Every input must be
+/// reachable from one of these roots. A lone module name selects one root.
+#[derive(Clone, Copy)]
+pub struct SourceArtifactTargets<'a> {
+    pub first: &'a Name,
+    pub additional: &'a [Name],
+}
+
+impl<'a> From<&'a Name> for SourceArtifactTargets<'a> {
+    fn from(first: &'a Name) -> Self {
+        Self {
+            first,
+            additional: &[],
+        }
+    }
+}
+
 /// One execution and its exact checked module artifacts. Evaluation scratch
 /// declarations stay outside the module environments used for encoding.
 #[derive(Debug)]
@@ -24,10 +41,10 @@ impl imported::SourceOleanImport {
     /// delayed until the entire execution succeeds and obeys an aggregate
     /// writer budget. No filesystem output or second elaboration occurs here.
     #[allow(clippy::too_many_arguments)]
-    pub fn execute_lean_source_modules_with_artifacts<E>(
+    pub fn execute_lean_source_modules_with_artifacts<'a, E>(
         &self,
         modules: &[SourceModuleInput<'_>],
-        entry: &Name,
+        targets: impl Into<SourceArtifactTargets<'a>>,
         options: &KVMap,
         limits: SourceProgramLimits,
         cancellation: Option<&dyn CancellationProbe>,
@@ -38,11 +55,15 @@ impl imported::SourceOleanImport {
     ) -> Result<Outcome<SourceProgramArtifacts>, SourceProgramArtifactError<E>> {
         super::super::artifacts::validate_base(&self.contexts.complete, modules)
             .map_err(SourceProgramArtifactError::Encode)?;
-        let mut pending = Vec::new();
+        let targets = targets.into();
+        let mut capture = ArtifactCapture {
+            additional: targets.additional,
+            pending: Vec::new(),
+        };
         let result = self
             .execute_source_modules_with_implicit_init(
                 modules,
-                entry,
+                targets.first,
                 options,
                 limits,
                 cancellation,
@@ -51,7 +72,7 @@ impl imported::SourceOleanImport {
                 validate,
                 None,
                 Some(observe),
-                Some(&mut pending),
+                Some(&mut capture),
             )
             .map_err(SourceProgramArtifactError::Execution)?;
         let execution = match result {
@@ -59,7 +80,7 @@ impl imported::SourceOleanImport {
             Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
         };
-        super::super::artifacts::encode_pending(&pending, write_budget, cancellation)
+        super::super::artifacts::encode_pending(&capture.pending, write_budget, cancellation)
             .map(|outcome| {
                 outcome.map_complete(|artifacts| SourceProgramArtifacts {
                     execution,

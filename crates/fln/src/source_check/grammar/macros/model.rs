@@ -4,6 +4,10 @@
 //! independently decoded Init.Prelude fixtures. Regenerate and check with:
 //! `cargo run -p fln-olean --example source_macro_contracts -- --write`
 //! `cargo run -p fln-olean --example source_macro_contracts -- --check`.
+//! Generate source_model.tsv with `--source-prelude` on a native Prelude.olean.
+//! A changed proof or annotation in our own Prelude makes it stale, which also
+//! stops that native build; `extract_text_equality SourcePrelude <Prelude.lean> Model`
+//! refreshes the digests from source. Include the entire pin dictionary filter.
 //! The conditional scalar model uses the exact Init.Meta.Defs import closure;
 //! the raw-syntax model uses only Init.Notation. The extractor's
 //! `--write-coercions` / `--check-coercions` and `--write-raw-coercions` /
@@ -23,6 +27,7 @@ use std::sync::OnceLock;
 #[path = "model_encoding.rs"]
 mod encoding;
 
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
 struct Expected {
     name: Name,
     digest: &'static str,
@@ -69,6 +74,37 @@ fn inventory() -> &'static [Expected] {
         );
         rows
     })
+}
+
+/// Pick one *complete* inventory before the validation walk. Our own Prelude's
+/// Nat.div differs from the pin's, so it tells the two producers apart. It only
+/// chooses the table to check; it cannot authorize a single helper. A
+/// conflicting row never causes a retry with the other table.
+fn source_inventory(environment: &Environment) -> Option<&'static [Expected]> {
+    static SOURCE: OnceLock<(Vec<Expected>, usize)> = OnceLock::new();
+    let (rows, selector) = SOURCE.get_or_init(|| {
+        let rows = parse_inventory(include_str!("source_model.tsv"));
+        let position = |rows: &[Expected]| {
+            let selector = super::name("Nat.div");
+            rows.iter()
+                .position(|row| row.name == selector)
+                .expect("native comparison includes Nat.div")
+        };
+        let selector = position(&rows);
+        assert_ne!(
+            rows[selector].digest,
+            inventory()[position(inventory())].digest,
+            "ambiguous source producer"
+        );
+        let names: BTreeSet<_> = rows.iter().map(|row| &row.name).collect();
+        assert!(inventory().iter().all(|row| names.contains(&row.name)));
+        (rows, selector)
+    });
+    let expected = &rows[*selector];
+    environment
+        .entry(&expected.name)
+        .is_some_and(|entry| entry.digest().to_hex() == expected.digest)
+        .then_some(rows)
 }
 
 fn coercion_inventory() -> &'static [Expected] {
@@ -134,7 +170,57 @@ pub(crate) fn validate(
     runtime_initializers: &BTreeSet<Name>,
     max_work: usize,
 ) -> Result<usize, EngineExecutionError> {
-    validate_inventory(environment, runtime_initializers, max_work, inventory())
+    validate_inventory(
+        environment,
+        runtime_initializers,
+        max_work,
+        source_inventory(environment).unwrap_or_else(inventory),
+    )
+}
+
+/// The native Prelude closure includes the complete Name implementation,
+/// its hash workers and all selected or absent recursive companions. Physical
+/// parser data needs the same logical constructors as quotation. Only a
+/// foreign producer may continue to the separate reference adapter.
+pub(crate) fn validate_native_parser_names(
+    environment: &Environment,
+    runtime_initializers: &BTreeSet<Name>,
+    max_work: usize,
+) -> Result<Option<usize>, EngineExecutionError> {
+    use fln_elab::{computed_fields, records::RecordBudget};
+    let Some(rows) = source_inventory(environment) else {
+        return Ok(None);
+    };
+    let mut meter = Meter {
+        used: validate_inventory(environment, runtime_initializers, max_work, rows)?,
+        maximum: max_work,
+    };
+    // The logical data reader never executes a constructor or accesses a
+    // cache slot. The generated inventory above binds the exact checked
+    // bodies (including overrides). Require the matching Name claim as well.
+    // Runtime use still requires the separate, kernel-budgeted regeneration.
+    let invalid = || super::unsupported("unexpected native Name computed-field metadata");
+    let (claim, used) = computed_fields::claim_with_work(
+        environment,
+        &super::name("Lean.Name"),
+        RecordBudget {
+            max_nodes: max_work - meter.used,
+            ..Default::default()
+        },
+    )
+    .map_err(|error| {
+        if error.is_resource_limit() {
+            meter.error()
+        } else {
+            invalid()
+        }
+    })?;
+    meter.charge(used)?;
+    let claim = claim.ok_or_else(invalid)?;
+    if claim.fields != [super::name("Lean.Name.hash")] || claim.inline_fields != claim.fields {
+        return Err(invalid());
+    }
+    Ok(Some(meter.used))
 }
 
 /// Coercion dictionaries are needed only when the source program actually
@@ -145,7 +231,7 @@ pub(crate) fn validate_coercions(
     runtime_initializers: &BTreeSet<Name>,
     max_work: usize,
 ) -> Result<usize, EngineExecutionError> {
-    validate_inventory(
+    validate_conversions(
         environment,
         runtime_initializers,
         max_work,
@@ -161,7 +247,7 @@ pub(crate) fn validate_raw_coercions(
     runtime_initializers: &BTreeSet<Name>,
     max_work: usize,
 ) -> Result<usize, EngineExecutionError> {
-    validate_inventory(
+    validate_conversions(
         environment,
         runtime_initializers,
         max_work,
@@ -169,11 +255,40 @@ pub(crate) fn validate_raw_coercions(
     )
 }
 
+/// A conversion inventory includes a copy of its Prelude dependencies. For
+/// native Prelude, check the *whole* selected closure in place of those rows,
+/// including the source producer's extra workers. Compare all five fields
+/// before replacing a shared row. The conversion-specific declarations and
+/// their execution choices must still match the reference exactly.
+fn validate_conversions(
+    environment: &Environment,
+    runtime_initializers: &BTreeSet<Name>,
+    max_work: usize,
+    entries: &'static [Expected],
+) -> Result<usize, EngineExecutionError> {
+    let Some(source) = source_inventory(environment) else {
+        return validate_inventory(environment, runtime_initializers, max_work, entries);
+    };
+    static PRELUDE: OnceLock<BTreeSet<&Expected>> = OnceLock::new();
+    let prelude = PRELUDE.get_or_init(|| inventory().iter().collect());
+    let remaining = max_work
+        .checked_sub(entries.len())
+        .ok_or_else(|| super::limit("source macro pinned model work", max_work))?;
+    let additional = entries.iter().filter(|row| !prelude.contains(*row));
+    let work = validate_inventory(
+        environment,
+        runtime_initializers,
+        remaining,
+        source.iter().chain(additional),
+    )?;
+    Ok(entries.len() + work)
+}
+
 fn validate_inventory(
     environment: &Environment,
     runtime_initializers: &BTreeSet<Name>,
     max_work: usize,
-    entries: &[Expected],
+    entries: impl IntoIterator<Item = &'static Expected>,
 ) -> Result<usize, EngineExecutionError> {
     let mut meter = Meter {
         used: 0,

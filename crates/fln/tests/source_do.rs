@@ -121,6 +121,34 @@ fn do_level_have_scopes_over_the_rest_of_the_block() {
         );
     }
 }
+/// A do-level `let rec` (`doLetRec`) is the term `let rec` over the rest of the block
+/// (`elabDoLetRec`): the helper reads the block's locals, is in scope only after its own
+/// statement, and becomes the constant `lr.go`. Each verdict is the pin's (2026-12-22).
+#[test]
+fn do_level_let_rec_scopes_over_the_rest_of_the_block() {
+    let base = engine();
+    let lr = "def lr (n : Nat) : Id Nat := do\n  let rec go : Nat → Nat\n    | 0 => 0\n    | k+1 => go k + n\n  let x := go 3\n  return x + 1\n";
+    checked(
+        &base,
+        &format!(
+            "{lr}theorem lr_val : lr 2 = 7 := by rfl\ntheorem lr_helper : lr.go 2 4 = 8 := by rfl\n\
+             def lp (n : Nat) : Id Nat := do\n  let rec twice (k : Nat) : Nat := k + k\n  return twice n\n\
+             theorem lp_val : lp 5 = 10 := by rfl\n"
+        ),
+    );
+    for source in [
+        format!("{lr}theorem lr_wrong : lr 2 = 6 := by rfl\n"),
+        "def early (n : Nat) : Id Nat := do\n  let x := go 3\n  let rec go : Nat → Nat\n    | 0 => 0\n    | k+1 => go k + n\n  return x + 1\n".to_string(),
+    ] {
+        assert!(
+            !matches!(
+                base.check_source_files(&[source.as_bytes()], &KVMap::new(), limits()),
+                Ok(fln::Outcome::Complete(_))
+            ),
+            "{source}"
+        );
+    }
+}
 /// A pattern's update `(a, b) := e` parses as the pin's `doReassign` of a `letPatDecl`; the
 /// elaborator refuses reassignment, as it refuses `x := e`, after parsing.
 #[test]

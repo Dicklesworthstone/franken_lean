@@ -400,8 +400,9 @@ fn live_pinned_name_hash_direct_and_closure_match_reference_and_replay() {
         String::from_utf8_lossy(&generated.stdout),
         String::from_utf8_lossy(&generated.stderr)
     );
-    let entry_module = fln::decode_ir_artifact(
+    let entry_module = fln::imported_ir::decode_ir_artifact_with_sig(
         &std::fs::read(directory.join("NativeNameHashModule.ir")).unwrap(),
+        Some(&std::fs::read(directory.join("NativeNameHashModule.ir.sig")).unwrap()),
         32 * 1024 * 1024,
     )
     .unwrap();

@@ -4,6 +4,8 @@
 //! metadata. Those annotations do not change the de Bruijn term or its native
 //! runtime representation. Ignore only labels and transparent metadata; every
 //! constant, universe, binder kind, body and inductive rule must still match.
+//! For Nat.add the source compiler also produces a direct recursor with
+//! administrative lets. Its comparison model is checked separately below.
 //! No declaration is installed, unfolded, evaluated or accepted by this module.
 
 use super::*;
@@ -29,6 +31,31 @@ pub(super) mod thunks;
 pub(super) use string_append::imported_string_append_matches;
 pub(super) use string_internal::imported_string_internal_matches;
 pub(super) use string_length::imported_string_length_matches;
+
+// Extracted with extract_text_equality SourcePrelude <Prelude.olean> Text.
+pub(super) const SOURCE_TEXT: &str = include_str!("source_intrinsics/source_text_dependencies.txt");
+
+/// Select exactly one complete group. A repeated header cannot replace a
+/// previously selected group, even when its rows agree.
+pub(super) fn inventory_section(
+    models: &'static str,
+    header: &str,
+    visited: &mut usize,
+    limits: IngressLimits,
+) -> Result<&'static str, IngressError> {
+    let malformed = || IngressError::UnsupportedNode {
+        kind: "missing, malformed or duplicate executable contract section",
+    };
+    let mut inventory = None;
+    for section in models.trim_end().split("\n\n") {
+        charge_catalog_node(visited, limits)?;
+        let (label, rows) = section.split_once('\n').ok_or_else(malformed)?;
+        if !label.starts_with('@') || (label == header && inventory.replace(rows).is_some()) {
+            return Err(malformed());
+        }
+    }
+    inventory.ok_or_else(malformed)
+}
 
 /// Cache only a complete, metered journal read. Presence is useful to prevent
 /// logical-body folding; it does not itself authorize any native implementation.
@@ -125,12 +152,24 @@ pub(super) fn nat_add_matches(
     limits: IngressLimits,
 ) -> Result<bool, IngressError> {
     let mut comparison = Comparison { visited, limits };
-    for declaration in std::iter::once(fln_elab::seed::nat_add_seed_declaration())
-        .chain(std::iter::once(
-            fln_elab::seed::nat_inductive_seed_declaration(),
-        ))
+    let add = fln_elab::seed::nat_add_seed_declaration();
+    let direct = !comparison.declaration(environment, add.clone())?;
+    if direct && !comparison.structural_add(environment, add)? {
+        return Ok(false);
+    }
+    for declaration in std::iter::once(fln_elab::seed::nat_inductive_seed_declaration())
         .chain(fln_elab::seed::nat_add_support_seed_declarations())
     {
+        if direct
+            && matches!(&declaration, Declaration::Defn(d) if d.base.name == Name::from_components(["Nat", "add", "_f"]))
+        {
+            if !comparison
+                .structural_add(environment, fln_elab::seed::nat_add_recursor_functional())?
+            {
+                return Ok(false);
+            }
+            continue;
+        }
         if !comparison.declaration(environment, declaration)? {
             return Ok(false);
         }
@@ -161,7 +200,7 @@ pub(super) fn imported_nat_matches_cached(
     let mut comparison = Comparison { visited, limits };
     for declaration in declarations {
         if !comparison.declaration(environment, declaration)? {
-            return Ok(false);
+            return hash::source_scalar(environment, name, externs, visited, limits);
         }
     }
     Ok(true)
@@ -245,6 +284,128 @@ pub(super) fn imported_list_recursion_matches(
 }
 
 impl Comparison<'_> {
+    /// The native Prelude carries a dead structural obligation under the
+    /// two arguments of Nat.add. Its functional lowers the matcher directly
+    /// to Nat.rec. Check the complete declarations against that second model,
+    /// never just the two names, their types, or an extern symbol.
+    fn structural_add(
+        &mut self,
+        env: &Environment,
+        expected: Declaration,
+    ) -> Result<bool, IngressError> {
+        let Declaration::Defn(model) = expected else {
+            return Ok(false);
+        };
+        let Some(ConstantInfo::Defn(actual)) = env.find(&model.base.name) else {
+            return Ok(false);
+        };
+        if actual.all != model.all || actual.base.level_params != model.base.level_params {
+            return Ok(false);
+        }
+        let mut remaining = 1024;
+        let Some(value) = self.add_body(&actual.value, &mut Vec::new(), 0, &mut remaining)? else {
+            return Ok(false);
+        };
+        let mut normalized = actual.clone();
+        normalized.value = value;
+        self.info(&ConstantInfo::Defn(normalized), &ConstantInfo::Defn(model))
+    }
+
+    /// Resolve only local aliases. No beta, delta, recursor evaluation or
+    /// unfolding of other constants. A retained binder stores its level. A
+    /// dropped obligation cannot be referenced. Only shallow Nat aliases
+    /// are allowed, bounding the cost of lifting at each reference.
+    fn add_body(
+        &mut self,
+        e: &Expr,
+        locals: &mut Vec<(u32, Option<Expr>)>,
+        depth: u32,
+        remaining: &mut usize,
+    ) -> Result<Option<Expr>, IngressError> {
+        self.tick()?;
+        if *remaining == 0 || e.approx_depth() > 64 {
+            return Ok(None);
+        }
+        *remaining -= 1;
+        macro_rules! child {
+            ($expr:expr, $depth:expr) => {{
+                let Some(value) = self.add_body($expr, locals, $depth, remaining)? else {
+                    return Ok(None);
+                };
+                value
+            }};
+        }
+        Ok(Some(match e.node() {
+            ExprNode::MData { expr, .. } => child!(expr, depth),
+            ExprNode::Const { .. } => e.clone(),
+            ExprNode::BVar { idx } => {
+                let Some((level, Some(value))) = locals.iter().rev().nth(*idx as usize) else {
+                    return Ok(None);
+                };
+                return Ok(value.lift_loose(0, depth - level).ok());
+            }
+            ExprNode::App { f, a } => Expr::app(child!(f, depth), child!(a, depth)),
+            ExprNode::Proj {
+                struct_name,
+                idx,
+                expr,
+            } => Expr::proj(struct_name.clone(), *idx, child!(expr, depth)),
+            ExprNode::Lam {
+                binder_type,
+                body,
+                binder_info,
+                ..
+            }
+            | ExprNode::ForallE {
+                binder_type,
+                body,
+                binder_info,
+                ..
+            } => {
+                let ty = child!(binder_type, depth);
+                locals.push((depth + 1, Expr::bvar(0).ok()));
+                let body = child!(body, depth + 1);
+                locals.pop();
+                if matches!(e.node(), ExprNode::Lam { .. }) {
+                    Expr::lam(Name::anonymous(), ty, body, *binder_info)
+                } else {
+                    Expr::forall_e(Name::anonymous(), ty, body, *binder_info)
+                }
+            }
+            ExprNode::LetE {
+                decl_name,
+                type_,
+                value,
+                body,
+                ..
+            } => {
+                let alias = if depth == 2
+                    && locals.len() == 2
+                    && decl_name == &Name::num(Name::from_components(["_fln_structural"]), 2)
+                {
+                    None
+                } else {
+                    if !self.expression(
+                        type_,
+                        &Expr::const_(Name::from_components(["Nat"]), Vec::new()),
+                    )? {
+                        return Ok(None);
+                    }
+                    let value = child!(value, depth);
+                    if value.approx_depth() > 3 {
+                        return Ok(None);
+                    }
+                    Some(value)
+                };
+                locals.push((depth, alias));
+                let body = child!(body, depth);
+                locals.pop();
+                body
+            }
+            _ => return Ok(None),
+        }))
+    }
+
     fn tick(&mut self) -> Result<(), IngressError> {
         charge_catalog_node(self.visited, self.limits)
     }

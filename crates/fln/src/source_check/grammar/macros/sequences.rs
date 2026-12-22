@@ -1,16 +1,18 @@
 //! Whole repetition captures retain their typed family through export.
 //!
-//! `Quotation.getHeadInfo` binds a suffix capture through `Syntax.getArgs`
+//! `Quotation.getHeadInfo` binds an array suffix through `Syntax.getArgs`
 //! without checking its null kind, separator spelling, or element kinds. Its
 //! type still matters when quotation inserts the array: changing the family,
 //! separator or syntax kinds may select a nontrivial coercion. This compiler
 //! supports identity forwarding with a fixed quotation suffix and leaves those
-//! conversions explicit refusals.
+//! conversions explicit refusals. Optional captures instead use
+//! `getOptional?`, which selects just a singleton null node.
 
 use super::*;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum SequenceFamily {
+    Optional,
     Many,
     Separated(String),
 }
@@ -29,6 +31,12 @@ pub(crate) struct SequenceCapture<'a> {
 pub(crate) struct SequenceQuotation<'a> {
     pub capture: SequenceCapture<'a>,
     pub tail: &'a [Syntax],
+}
+
+impl SequenceQuotation<'_> {
+    pub(crate) fn is_optional(&self) -> bool {
+        self.capture.type_.family == SequenceFamily::Optional
+    }
 }
 
 fn empty(syntax: &Syntax) -> bool {
@@ -72,7 +80,14 @@ pub(crate) fn quotation(
     let Some((first, tail)) = args.split_first() else {
         return Ok(None);
     };
-    Ok(suffix(first)?.map(|capture| SequenceQuotation { capture, tail }))
+    let Some(capture) = suffix(first)? else {
+        return Ok(None);
+    };
+    let sequence = SequenceQuotation { capture, tail };
+    if sequence.is_optional() && !tail.is_empty() {
+        return Err(unsupported("an optional splice mixed with fixed syntax"));
+    }
+    Ok(Some(sequence))
 }
 
 fn suffix(syntax: &Syntax) -> Result<Option<SequenceCapture<'_>>, EngineExecutionError> {
@@ -87,19 +102,20 @@ fn suffix(syntax: &Syntax) -> Result<Option<SequenceCapture<'_>>, EngineExecutio
             "an exported macro with a malformed sequence splice",
         ));
     };
-    let family = if kind.parent() == name("many") && suffix == "*" {
+    let family = if kind.parent() == name("optional") && suffix == "?" {
+        SequenceFamily::Optional
+    } else if kind.parent() == name("many") && suffix == "*" {
         SequenceFamily::Many
     } else if kind.parent() == name("sepBy") {
         SequenceFamily::Separated(
             suffix
                 .strip_suffix('*')
-                .filter(|separator| !separator.is_empty())
                 .ok_or_else(|| unsupported("an exported macro with an invalid sequence separator"))?
                 .to_owned(),
         )
     } else {
         return Err(unsupported(
-            "exported sequence macros support whole many and separated captures",
+            "an exported macro with an invalid sequence suffix",
         ));
     };
     let Syntax::Node { kind, args, .. } = capture else {
@@ -141,6 +157,26 @@ fn suffix(syntax: &Syntax) -> Result<Option<SequenceCapture<'_>>, EngineExecutio
         Syntax::Ident { val, .. } if *val != name("_") => Some(val),
         Syntax::Ident { .. } => None,
         Syntax::Atom { val, .. } if val == "_" => None,
+        // In `$(x)?` the parentheses distinguish the suffix from an
+        // identifier ending in '?'. Never evaluate a nested expression.
+        Syntax::Node { kind, args, .. }
+            if *kind == name("antiquotNestedExpr") && family == SequenceFamily::Optional =>
+        {
+            let [
+                Syntax::Atom { val: open, .. },
+                Syntax::Ident { val, .. },
+                Syntax::Atom { val: close, .. },
+            ] = args.as_slice()
+            else {
+                return Err(unsupported(
+                    "an optional splice without a single identifier",
+                ));
+            };
+            if open != "(" || close != ")" || *val == name("_") {
+                return Err(unsupported("an invalid optional splice binding"));
+            }
+            Some(val)
+        }
         _ => {
             return Err(unsupported(
                 "an exported sequence splice with an expression capture",

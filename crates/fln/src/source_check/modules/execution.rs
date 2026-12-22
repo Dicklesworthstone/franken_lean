@@ -11,7 +11,12 @@ mod artifacts;
 mod preflight;
 pub use preflight::preflight_source_library;
 
-pub use artifacts::{SourceProgramArtifactError, SourceProgramArtifacts};
+pub use artifacts::{SourceArtifactTargets, SourceProgramArtifactError, SourceProgramArtifacts};
+
+pub(super) struct ArtifactCapture<'a> {
+    pub additional: &'a [Name],
+    pub pending: Vec<Arc<super::artifacts::PendingArtifact>>,
+}
 
 /// A presentation callback borrowing one module's completed command observations.
 pub(super) type SourceModuleObserver<'observer> = dyn for<'module, 'observation> FnMut(&'module Name, crate::SourceCommandObservation<'observation>)
@@ -39,7 +44,8 @@ pub struct SourceModuleExecution {
     pub commands: SourceCommandBatchExecution,
 }
 
-/// Dependency-first executions, with the entry last. Each module has its own
+/// Dependency-first executions, with a single entry last or several targets
+/// in first-visit postorder. Each module has its own
 /// base and successor: sibling environments are not a single publication chain.
 /// A presentation must inspect every VM exit before exposing buffered output.
 #[derive(Debug)]
@@ -320,6 +326,7 @@ impl imported::SourceOleanImport {
             checked,
             result_logical_root: root,
             modules: Vec::new(),
+            base_image_module_owners: Default::default(),
         }
     }
 
@@ -508,7 +515,7 @@ impl imported::SourceOleanImport {
         validate: &mut impl FnMut(&Name, &SourceCommandBatchExecution) -> Result<(), E>,
         mut macros: Option<&mut imported_macros::ModuleMacroSession>,
         mut observe: Option<&mut SourceModuleObserver<'_>>,
-        mut artifacts: Option<&mut Vec<Arc<super::artifacts::PendingArtifact>>>,
+        mut artifacts: Option<&mut ArtifactCapture<'_>>,
     ) -> Result<Outcome<SourceProgramExecution>, SourceProgramExecutionError<E>> {
         if cancellation.is_some_and(CancellationProbe::is_cancelled) {
             return Ok(Outcome::Inconclusive(Inconclusive::cancelled(
@@ -535,9 +542,13 @@ impl imported::SourceOleanImport {
             limits: limits.modules,
         };
         let mut imports = Meter::for_imports(limits.modules);
-        let plan = graph::Plan::with_implicit_init(
+        let additional = artifacts
+            .as_ref()
+            .map_or(&[][..], |capture| capture.additional);
+        let plan = graph::Plan::for_targets(
             modules,
             entry,
+            additional,
             self.contexts.complete.imported_modules(),
             &mut meter,
             implicit_init,
@@ -585,8 +596,16 @@ impl imported::SourceOleanImport {
                 return Err(error.into());
             }
         }
-        let mut exports = BTreeMap::<usize, replay::Export>::new();
+        let mut replay = contexts::ImportReplay::new(
+            &self.contexts.complete,
+            Some(&self.contexts),
+            &plan,
+            modules,
+            options,
+            cancellation,
+        );
         let mut completed_modules = Vec::new();
+        let mut entry_projection = None;
         let mut parsed_commands = 0usize;
         for &index in &plan.order {
             if cancellation.is_some_and(CancellationProbe::is_cancelled) {
@@ -595,89 +614,94 @@ impl imported::SourceOleanImport {
                 )));
             }
             let steps = self.contexts.order(index, &plan, modules, &mut imports)?;
-            let mut engine =
-                match self
-                    .contexts
-                    .project(&steps, options, &mut imports, cancellation)?
-                {
-                    Outcome::Complete(engine) => engine,
-                    Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                    Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-                };
-            let source_views: BTreeMap<_, _> = steps
-                .iter()
-                .filter_map(|step| match step {
-                    contexts::Step::Source(dependency, private) => Some((*dependency, *private)),
-                    contexts::Step::External(_, _) => None,
-                })
-                .collect();
-            for dependency in &plan.order {
-                let Some(&private) = source_views.get(dependency) else {
-                    continue;
-                };
-                let export = exports
-                    .get(dependency)
-                    .expect("postorder source predecessor")
-                    .for_import(private);
-                engine = match export.replay_declarations(
-                    engine,
-                    modules[*dependency].name,
-                    options,
-                    &mut imports,
-                    cancellation,
-                )? {
-                    Outcome::Complete(engine) => engine,
-                    Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                    Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-                };
-            }
-            for step in &steps {
-                let replayed = match step {
-                    contexts::Step::External(name, private) => self.contexts.replay_metadata(
-                        name,
-                        *private,
-                        engine,
+            let (mut engine, complete_external_replayed, local_declarations) =
+                if self.contexts.session_seed.is_none() {
+                    match self
+                        .contexts
+                        .project_complete(&steps, &mut imports, cancellation)?
+                    {
+                        Some(Outcome::Complete(engine)) => (engine, true, None),
+                        Some(Outcome::Inconclusive(reason)) => {
+                            return Ok(Outcome::Inconclusive(reason));
+                        }
+                        Some(Outcome::InternalFault(fault)) => {
+                            return Ok(Outcome::InternalFault(fault));
+                        }
+                        None => match self.contexts.project_local(
+                            &steps,
+                            options,
+                            &mut imports,
+                            cancellation,
+                        )? {
+                            Outcome::Complete((engine, local)) => (engine, false, local),
+                            Outcome::Inconclusive(reason) => {
+                                return Ok(Outcome::Inconclusive(reason));
+                            }
+                            Outcome::InternalFault(fault) => {
+                                return Ok(Outcome::InternalFault(fault));
+                            }
+                        },
+                    }
+                } else {
+                    match self.contexts.project_local(
+                        &steps,
+                        options,
                         &mut imports,
                         cancellation,
-                    )?,
-                    contexts::Step::Source(dependency, private) => exports
-                        .get(dependency)
-                        .expect("postorder source predecessor")
-                        .for_import(*private)
-                        .replay_metadata(
+                    )? {
+                        Outcome::Complete((engine, local)) => (engine, false, local),
+                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                    }
+                };
+            if index == plan.entry
+                && self.contexts.session_seed.is_some()
+                && let Some(local) = &local_declarations
+            {
+                entry_projection = Some(Arc::clone(&local.projection));
+            }
+            if !complete_external_replayed {
+                engine = match replay.declarations(engine, &steps, false, &mut imports)? {
+                    Outcome::Complete((engine, _)) => engine,
+                    Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                    Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                };
+                for step in &steps {
+                    let replayed = match step {
+                        contexts::Step::External(name, private) => self.contexts.replay_metadata(
+                            name,
+                            *private,
                             engine,
-                            modules[*dependency].name,
                             &mut imports,
                             cancellation,
                         )?,
-                };
-                engine = match replayed {
+                        contexts::Step::Source(dependency, private) => replay
+                            .export(*dependency)
+                            .for_import(*private)
+                            .replay_metadata(
+                                engine,
+                                modules[*dependency].name,
+                                &mut imports,
+                                cancellation,
+                            )?,
+                    };
+                    engine = match replayed {
+                        Outcome::Complete(engine) => engine,
+                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                    };
+                }
+            }
+            engine =
+                match contexts::finish_imports(engine, &mut replay, index, false, &mut imports)? {
                     Outcome::Complete(engine) => engine,
                     Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
                     Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
                 };
-            }
-            engine = match contexts::finish_imports(
-                engine,
-                contexts::ImportReplay {
-                    base: &self.contexts.complete,
-                    contexts: Some(&self.contexts),
-                    index,
-                    plan: &plan,
-                    modules,
-                    options,
-                    cancellation,
-                    exported_roots: false,
-                },
-                |dependency| &exports[&dependency],
-                &mut imports,
-            )? {
-                Outcome::Complete(engine) => engine,
-                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-            };
             let module = modules[index];
             let header = &plan.headers[index];
+            let import_all_modules =
+                contexts::import_all_modules(header.module_system, &steps, modules);
             let prelude_world = if presentation == EvaluationPresentation::Lean {
                 grammar::PreludeWorld::EmptyClosure
             } else {
@@ -701,26 +725,11 @@ impl imported::SourceOleanImport {
                 None
             };
             let public_imports = if plan.headers[index].module_system {
-                match visibility::imports(
-                    &self.contexts.complete,
-                    Some(&self.contexts),
-                    index,
-                    &plan,
-                    modules,
-                    |dependency| &exports[&dependency],
-                    options,
-                    &mut imports,
-                    cancellation,
-                )? {
+                match visibility::imports(&mut replay, local_declarations, index, &mut imports)? {
                     Outcome::Complete((engine, _)) => Some(engine),
                     Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
                     Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
                 }
-            } else {
-                None
-            };
-            let public_artifact_base = if artifacts.is_some() {
-                public_imports.clone()
             } else {
                 None
             };
@@ -766,6 +775,7 @@ impl imported::SourceOleanImport {
                     let mut completed = engine.empty_source_command_execution(options);
                     completed.scope.private_module =
                         header.module_system.then(|| module.name.clone());
+                    completed.scope.import_all_modules = import_all_modules;
                     completed.scope.source_module = Some(module.name.clone());
                     if let Some(observe) = observe.as_mut() {
                         observe(module.name, completed.observation());
@@ -785,7 +795,9 @@ impl imported::SourceOleanImport {
                             limits.execution,
                             true,
                             &[],
-                            header.module_system.then_some(module.name),
+                            header
+                                .module_system
+                                .then_some((module.name, import_all_modules.as_slice())),
                             Some(module.name),
                             public.as_mut(),
                             presentation,
@@ -842,10 +854,11 @@ impl imported::SourceOleanImport {
                     error,
                 }
             })?;
-            let public_export = public
+            let public_base = public.as_ref().map(|world| world.file_base().clone());
+            let (public_export, public_checked) = public
                 .map(|world| world.finish(completed.batch.engine.environment()))
                 .transpose()?
-                .map(|(export, _)| export);
+                .unzip();
             if index != plan.entry || artifacts.is_some() {
                 let declarations = declarations(&completed, &mut meter)?;
                 let private = replay::Export::capture(
@@ -862,9 +875,8 @@ impl imported::SourceOleanImport {
                 if let Some(artifacts) = artifacts.as_mut() {
                     export.require_artifact_support(module.name)?;
                     // Raw and silent Unit evaluations can retain scratch
-                    // successors in the execution evidence. Rebuild each
-                    // artifact world from the checked source export, which
-                    // excludes those candidates, using the original imports.
+                    // successors in the execution evidence. Rebuild the
+                    // implementation from its checked declarations only.
                     let checked = match export.for_import(true).replay(
                         engine.clone(),
                         module.name,
@@ -876,25 +888,10 @@ impl imported::SourceOleanImport {
                         Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
                         Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
                     };
-                    let public_checked = if let Some(base) = &public_artifact_base {
-                        match export.replay(
-                            base.clone(),
-                            module.name,
-                            options,
-                            &mut meter,
-                            cancellation,
-                        )? {
-                            Outcome::Complete(checked) => Some(checked),
-                            Outcome::Inconclusive(reason) => {
-                                return Ok(Outcome::Inconclusive(reason));
-                            }
-                            Outcome::InternalFault(fault) => {
-                                return Ok(Outcome::InternalFault(fault));
-                            }
-                        }
-                    } else {
-                        None
-                    };
+                    // PublicWorld admits only exported declarations. As in
+                    // the check-only path, keep its exact finalized journals.
+                    // Replaying public axioms alone loses the checked private
+                    // witnesses for projected attributes such as @[inline].
                     let product = super::artifacts::PendingArtifact::capture(
                         module.name,
                         header,
@@ -903,23 +900,25 @@ impl imported::SourceOleanImport {
                             parsers: physical_parsers.as_ref(),
                         },
                         &checked,
-                        public_artifact_base
-                            .as_ref()
-                            .zip(public_checked.as_ref())
-                            .map(|(base, checked)| (base.environment(), checked.environment())),
+                        public_base.as_ref().zip(public_checked.as_ref()),
                         options,
                         &mut meter,
                     )?;
-                    artifacts.push(Arc::new(product));
+                    artifacts.pending.push(Arc::new(product));
                 }
-                if index != plan.entry {
-                    exports.insert(index, export.for_source_imports());
+                if index != plan.entry || !additional.is_empty() {
+                    replay.insert(index, Arc::new(export.for_source_imports()));
                 }
             }
             completed_modules.push(SourceModuleExecution {
                 module: module.name.clone(),
                 commands: completed,
             });
+        }
+        if let (Some(seed), Some(projection)) = (&self.contexts.session_seed, entry_projection) {
+            // Concurrent completions can only supply a hint. Every use goes
+            // through DeclarationProjection::replay on this exact receipt.
+            seed.get_or_init(|| projection);
         }
         Ok(Outcome::Complete(SourceProgramExecution {
             modules: completed_modules,

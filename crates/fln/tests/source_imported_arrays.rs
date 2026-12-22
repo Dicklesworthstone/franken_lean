@@ -909,7 +909,7 @@ fn actual_imported_char_construction_executes_and_replays() {
                 .lines()
                 .map(|line| line.split('\t').next().unwrap().to_owned())
                 .collect();
-        assert_eq!(expected.len(), 180, "the extracted full character closure");
+        assert_eq!(expected.len(), 185, "the extracted full character closure");
         assert_eq!(actual, expected);
         execution::program(
             engine,
@@ -947,7 +947,7 @@ fn actual_imported_bounded_word_construction_executes_and_replays() {
                 .collect();
         assert_eq!(
             expected.len(),
-            270,
+            278,
             "the actual bounded-word and helper closure"
         );
         assert_eq!(actual, expected);

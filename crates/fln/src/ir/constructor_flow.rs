@@ -3,8 +3,8 @@
 //! FIR's `Constructor` carrier deliberately forgets the source family. Recover
 //! only facts proved by actual producers and calls: a case test is not evidence
 //! of exhaustiveness. A literal closure fixes its captured prefix; every slot
-//! left callable by any closure site stays unknown because an escaping closure
-//! can receive arguments outside this program.
+//! left callable by an escaping closure stays unknown except at a verified
+//! source interface that constrains its callers.
 //!
 //! The monotone analysis visits every syntactic block, without guessing branch
 //! reachability. Bottom means no flow has arrived yet, not an impossible runtime
@@ -232,6 +232,34 @@ fn operation(
     }
 }
 
+/// A checked replacement has only primitive and direct family inputs.
+/// Transfer that fact only through a nullary entry returning one literal,
+/// uncaptured closure. A second use of its target as an open closure still
+/// widens the exposed slots to unknown, and direct calls join as usual.
+fn replacement_target(
+    program: &fir::ValidatedProgram,
+    domain: Option<ConstructorTags>,
+) -> Option<(usize, ConstructorTags)> {
+    let domain = domain?;
+    let entry = program.functions().get(program.entry().get() as usize)?;
+    let [block] = entry.blocks.as_slice() else {
+        return None;
+    };
+    let [binding] = block.bindings.as_slice() else {
+        return None;
+    };
+    let fir::Operation::Closure {
+        function, captures, ..
+    } = &binding.operation
+    else {
+        return None;
+    };
+    (entry.parameters.is_empty()
+        && captures.is_empty()
+        && matches!(block.terminator, fir::Terminator::Return { value } if value == binding.id))
+    .then_some((function.get() as usize, domain))
+}
+
 pub(super) fn parameters(
     program: &fir::ValidatedProgram,
     constructors: &InternalConstructors,
@@ -251,7 +279,11 @@ pub(super) fn parameters(
     *exposed_from
         .get_mut(program.entry().get() as usize)
         .ok_or_else(|| invariant("constructor flow entry"))? = 0;
+    let replacement = replacement_target(program, constructors.word_family);
     for function in program.functions() {
+        if replacement.is_some() && function.id == program.entry() {
+            continue;
+        }
         for binding in function.blocks.iter().flat_map(|block| &block.bindings) {
             meter.charge(1)?;
             if let fir::Operation::Closure {
@@ -294,6 +326,11 @@ pub(super) fn parameters(
                 || !matches!(ty, fir::ValueType::Constructor | fir::ValueType::Closure(_))
             {
                 values[index] = Fact::Unknown;
+            } else if let Some((target, domain)) = replacement
+                && target == function.id.get() as usize
+                && *ty == fir::ValueType::Constructor
+            {
+                values[index] = Fact::Constructors(domain);
             }
         }
         functions.push(FunctionFacts {

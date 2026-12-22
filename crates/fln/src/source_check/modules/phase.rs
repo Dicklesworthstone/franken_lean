@@ -314,6 +314,63 @@ pub(super) fn read_with_local(
 pub(super) enum Marker {
     Structure,
     Value,
+    Unexpander,
+}
+
+fn has_app_unexpander_attr(attrs: &Syntax) -> bool {
+    let null = Name::from_components(["null"]);
+    let term_attrs = Name::from_components(["Lean", "Parser", "Term", "attributes"]);
+    let attr_instance = Name::from_components(["Lean", "Parser", "Term", "attrInstance"]);
+    let attr_simple = Name::from_components(["Lean", "Parser", "Attr", "simple"]);
+    let Syntax::Node { kind, args, .. } = attrs else {
+        return false;
+    };
+    if kind != &null {
+        return false;
+    }
+    let [
+        Syntax::Node {
+            kind: attrs_kind,
+            args: attrs_args,
+            ..
+        },
+    ] = args.as_slice()
+    else {
+        return false;
+    };
+    if attrs_kind != &term_attrs || attrs_args.len() != 3 {
+        return false;
+    }
+    let Syntax::Node {
+        kind: list_kind,
+        args: items,
+        ..
+    } = &attrs_args[1]
+    else {
+        return false;
+    };
+    if list_kind != &null {
+        return false;
+    }
+    items.iter().step_by(2).any(|item| {
+        let Syntax::Node {
+            kind: inst_kind,
+            args: inst_args,
+            ..
+        } = item
+        else {
+            return false;
+        };
+        if inst_kind != &attr_instance || inst_args.len() != 2 {
+            return false;
+        }
+        matches!(
+            &inst_args[1],
+            Syntax::Node { kind, args, .. }
+                if kind == &attr_simple
+                    && matches!(args.first(), Some(Syntax::Ident { val, .. }) if *val == Name::from_components(["app_unexpander"]))
+        )
+    })
 }
 
 fn marker_kind(syntax: &Syntax) -> Option<Marker> {
@@ -338,12 +395,21 @@ fn marker_kind(syntax: &Syntax) -> Option<Marker> {
         return None;
     };
     if !matches!(children(meta, &command("meta"))?, [Syntax::Atom { val, .. }] if val == "meta")
-        || ![attrs, protected, unsafe_, partial].into_iter().all(empty)
+        || ![protected, unsafe_, partial].into_iter().all(empty)
     {
         return None;
     }
     if body.kind() == Some(&command("definition")) {
-        return Some(Marker::Value);
+        if empty(attrs) {
+            return Some(Marker::Value);
+        }
+        if has_app_unexpander_attr(attrs) {
+            return Some(Marker::Unexpander);
+        }
+        return None;
+    }
+    if !empty(attrs) {
+        return None;
     }
     let [keyword, _, _, extends, fields, deriving] = children(body, &command("structure"))? else {
         return None;
@@ -425,6 +491,17 @@ pub(super) fn is_marker_index(value: &DefinitionVal, family: &Name) -> bool {
             )
 }
 
+pub(super) fn is_unexpander_def(value: &DefinitionVal) -> bool {
+    value.safety == DefinitionSafety::Safe
+        && value.base.level_params.is_empty()
+        && value.all.as_slice() == std::slice::from_ref(&value.base.name)
+        && value.base.type_
+            == fln_core::expr::Expr::const_(
+                Name::from_components(["Lean", "PrettyPrinter", "Unexpander"]),
+                Vec::new(),
+            )
+}
+
 pub(super) fn marker_names(
     marker: Marker,
     checked: &crate::DeclarationBatchAdmission,
@@ -458,6 +535,11 @@ pub(super) fn marker_names(
         (Marker::Value, Declaration::Defn(value))
             if checked.admissions.len() == 1
                 && marker_constructor(environment, value).is_some() =>
+        {
+            Ok(vec![value.base.name.clone()])
+        }
+        (Marker::Unexpander, Declaration::Defn(value))
+            if checked.admissions.len() == 1 && is_unexpander_def(value) =>
         {
             Ok(vec![value.base.name.clone()])
         }

@@ -513,6 +513,93 @@ fn library_reduced_arity_helpers_need_a_checked_erased_prefix_forwarder() {
 }
 
 #[test]
+fn erased_library_workers_require_both_closed_forwarding_edges() {
+    let policy = bounded_partition(&[("Library.empty", "library-code")]);
+    let worker = name("Library.empty._redArg");
+    let closed = name("Library.empty._closed_0");
+    let nested = name("Library.empty._redArg._closed_0");
+    let make = |symbol: &str, parameter: Option<IrType>, target: &Name, token: bool| {
+        let x = 1 + u64::from(parameter.is_some());
+        let mut stmts = vec![IrStmt::VDecl {
+            x,
+            ty: IrType::Object,
+            expr: IrExpr::Fap {
+                function: target.clone(),
+                args: if token { vec![IrArg::Erased] } else { vec![] },
+            },
+        }];
+        if !token {
+            stmts.push(IrStmt::Inc {
+                x,
+                n: 1,
+                checked: false,
+                persistent: true,
+            });
+        }
+        IrDecl::Function {
+            name: name(symbol),
+            params: parameter
+                .into_iter()
+                .map(|ty| IrParam {
+                    x: 1,
+                    borrow: false,
+                    ty,
+                })
+                .collect(),
+            result: IrType::Object,
+            body: IrBody {
+                stmts,
+                terminal: Box::new(IrTerminal::Ret(IrArg::Var(x))),
+            },
+            sorry_dep: None,
+        }
+    };
+    let origin = |target: &Name, declarations: &[IrDecl]| {
+        let index = declarations.iter().map(|d| (d.name().clone(), d)).collect();
+        library_forwarding_origin(&policy, &index, target, IrExecutionLimits::default())
+    };
+    let owner = make("Library.empty", Some(IrType::Erased), &closed, false);
+    let value = make("Library.empty._closed_0", None, &worker, true);
+    let reduced = make("Library.empty._redArg", Some(IrType::Void), &nested, false);
+    let valid = [owner.clone(), value, reduced.clone()];
+    assert_eq!(origin(&worker, &valid), Some(name("Library.empty")));
+    assert_eq!(origin(&closed, &valid), Some(name("Library.empty")));
+    assert_eq!(origin(&worker, &[owner.clone(), reduced]), None);
+    for case in 0..5 {
+        let mut changed = valid.clone();
+        let index = [0, 0, 1, 1, 2][case];
+        let IrDecl::Function { params, body, .. } = &mut changed[index] else {
+            unreachable!()
+        };
+        let IrStmt::VDecl {
+            expr: IrExpr::Fap { args, function },
+            ..
+        } = &mut body.stmts[0]
+        else {
+            unreachable!()
+        };
+        match case {
+            0 => params[0].ty = IrType::Object,
+            1 => {
+                body.stmts.pop();
+            }
+            2 => args[0] = IrArg::Var(1),
+            3 => *function = name("Library.other._redArg"),
+            _ => params[0].borrow = true,
+        }
+        assert_eq!(origin(&worker, &changed), None, "mutant {case}");
+    }
+    // The nested constant must itself be the target of its census owner.
+    let nested_value = make("Library.empty._redArg._closed_0", None, &worker, true);
+    assert_eq!(origin(&nested, &[owner, nested_value.clone()]), None);
+    let direct = make("Library.empty", Some(IrType::Erased), &nested, false);
+    assert_eq!(
+        origin(&nested, &[direct, nested_value]),
+        Some(name("Library.empty"))
+    );
+}
+
+#[test]
 fn library_closed_values_require_a_checked_persistent_return_forwarder() {
     let fixture = |owner: &str, suffix: &str| {
         let target = Name::str(name(owner), suffix);

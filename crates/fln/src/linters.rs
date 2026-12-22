@@ -12,9 +12,13 @@ use fln_core::level::{Level, LevelView};
 use fln_core::name::{LeafView, Name};
 use fln_core::options::KVMap;
 use fln_elab::reducibility::Reducibility;
+use fln_env::constants::ConstantInfo;
+use fln_env::environment::Environment;
 use fln_syntax::source::SourceInfo;
 use fln_syntax::tree::Syntax;
+use std::collections::BTreeSet;
 
+mod hint;
 pub(crate) mod unused_simp_args;
 
 /// One warning: its byte offset in the command and its text.
@@ -312,12 +316,7 @@ impl<'a> MissingDocs<'a> {
                     else {
                         continue;
                     };
-                    let names = if is_kind(field, &["Command", "structSimpleBinder"]) {
-                        args(field).get(1).map_or(&[][..], std::slice::from_ref)
-                    } else {
-                        args(field).get(2).map_or(&[][..], args)
-                    };
-                    for field in names {
+                    for field in field_names(field) {
                         if !matches!(field, Syntax::Ident { val, .. } if inherited.contains(val)) {
                             field_warning(&mut output, field, empty, "public field");
                         }
@@ -549,9 +548,8 @@ fn level_params(level: &Level, params: &mut Vec<Name>) {
 }
 
 /// `univParamsGrouped` (vendored `Lean/Linter/CheckUnivs.lean:43-55`): the parameters of every
-/// level in `type_`, a `Sort`'s or a constant's universe argument, one group per level, skipping
-/// `name`'s own `proof_*` auxiliaries. Distinct groups, in first-seen order.
-fn level_groups(type_: &Expr, name: &Name) -> Vec<Vec<Name>> {
+/// level in the types, skipping self-references and their `proof_*` auxiliaries.
+fn level_groups(mut pending: Vec<&Expr>, self_names: &BTreeSet<&Name>) -> Vec<Vec<Name>> {
     let mut groups: Vec<Vec<Name>> = Vec::new();
     let mut insert = |level: &Level| {
         let mut params = Vec::new();
@@ -561,7 +559,6 @@ fn level_groups(type_: &Expr, name: &Name) -> Vec<Vec<Name>> {
         }
     };
     let mut visited = std::collections::HashSet::new();
-    let mut pending = vec![type_];
     while let Some(expr) = pending.pop() {
         if !visited.insert(expr) {
             continue;
@@ -572,9 +569,9 @@ fn level_groups(type_: &Expr, name: &Name) -> Vec<Vec<Name>> {
                 name: constant,
                 levels,
             } => {
-                let auxiliary = constant.parent() == *name
+                let auxiliary = self_names.contains(&constant.parent())
                     && matches!(constant.leaf_view(), LeafView::Str(leaf) if leaf.starts_with("proof_"));
-                if !auxiliary {
+                if !self_names.contains(constant) && !auxiliary {
                     levels.iter().for_each(&mut insert);
                 }
             }
@@ -639,20 +636,107 @@ fn bad_params(mut groups: Vec<Vec<Name>>) -> Option<Vec<Name>> {
     (!unordered).then_some(bad)
 }
 
-/// `linter.checkUnivs` (vendored `Lean/Linter/CheckUnivs.lean:71-87`): a declaration whose type
-/// has universe parameters that occur only together, never alone, warns at the command. `Err`
-/// where the pin's message depends on what this door does not reproduce: the order of its hash
-/// set (`bad_params`) or a private name's displayed form.
-pub(crate) fn universes_only_together(
+fn field_names(field: &Syntax) -> &[Syntax] {
+    if is_kind(field, &["Command", "structSimpleBinder"]) {
+        args(field).get(1).map_or(&[][..], std::slice::from_ref)
+    } else {
+        args(field).get(2).map_or(&[][..], args)
+    }
+}
+
+/// `getNewDecls` visits a structure's authored projections before the family.
+/// Only a named constructor has a binder in the source.
+fn structure_rows<'a>(
+    syntax: &Syntax,
+    rows: &[(&'a Name, &'a Expr)],
+    env: &'a Environment,
+) -> Option<Vec<(&'a Name, &'a Expr)>> {
+    let structure = args(syntax).get(1)?;
+    if !is_kind(structure, &["Command", "structure"]) {
+        return None;
+    }
+    let family = rows
+        .iter()
+        .copied()
+        .find(|(name, _)| matches!(env.find(name), Some(ConstantInfo::Induct(_))))?;
+    let mut output = Vec::new();
+    for field in syntax_at(structure, &[4, 2, 0]).map_or(&[][..], args) {
+        for field in field_names(field) {
+            if let Syntax::Ident { val, .. } = field
+                && let Some(info) = env.find(&family.0.append_core(val))
+            {
+                let base = info.constant_val();
+                output.push((&base.name, &base.type_));
+            }
+        }
+    }
+    output.push(family);
+    if syntax_at(structure, &[4, 1, 0]).is_some() {
+        output.extend(rows.iter().copied().filter(|(name, _)| {
+            matches!(env.find(name), Some(ConstantInfo::Ctor(ctor)) if &ctor.induct == family.0)
+        }));
+    }
+    Some(output)
+}
+
+/// `checkUnivsLinter` (Lean/Linter/CheckUnivs.lean). Check the family and all
+/// of its constructor types together. The universe arguments in a constructor's
+/// result `T.{u,v}` are self-references, not independent uses of `u` and `v`.
+pub(crate) fn universes_only_together<'a>(
+    command: &Syntax,
+    rows: impl Iterator<Item = (&'a Name, &'a Expr)>,
+    env: &'a Environment,
+    options: &KVMap,
+) -> Result<Vec<Lint>, &'static str> {
+    if !linter_value(options, &["linter", "checkUnivs"]) {
+        return Ok(Vec::new());
+    }
+    let mut rows: Vec<_> = rows.collect();
+    if let Some(fields) = structure_rows(command, &rows, env) {
+        rows = fields;
+    } else if rows
+        .iter()
+        .any(|(name, _)| matches!(env.find(name), Some(ConstantInfo::Induct(_))))
+    {
+        // Admission also creates helpers such as casesOn, noConfusion and
+        // sizeOf instances. They have no source binder in getNewDecls.
+        rows.retain(|(name, _)| {
+            matches!(
+                env.find(name),
+                Some(ConstantInfo::Induct(_) | ConstantInfo::Ctor(_))
+            )
+        });
+    }
+    let self_names: BTreeSet<_> = rows.iter().map(|&(name, _)| name).collect();
+    let mut warnings = Vec::new();
+    let mut seen = BTreeSet::new();
+    for (name, type_) in rows {
+        if !seen.insert(name) {
+            continue;
+        }
+        let mut types = vec![type_];
+        if let Some(ConstantInfo::Induct(family)) = env.find(name) {
+            for ctor in &family.ctors {
+                if let Some(info) = env.find(ctor) {
+                    types.push(&info.constant_val().type_);
+                }
+            }
+        }
+        warnings.extend(universe_warning(
+            command,
+            name,
+            level_groups(types, &self_names),
+        )?);
+    }
+    Ok(warnings)
+}
+
+fn universe_warning(
     command: &Syntax,
     name: &Name,
-    type_: &Expr,
-    options: &KVMap,
+    groups: Vec<Vec<Name>>,
 ) -> Result<Option<Lint>, &'static str> {
-    if !linter_value(options, &["linter", "checkUnivs"]) {
-        return Ok(None);
-    }
-    let Some(bad) = bad_params(level_groups(type_, name)) else {
+    let Some(bad) = bad_params(groups) else {
         return Err("`linter.checkUnivs` over levels the pin orders by its hash set");
     };
     if bad.is_empty() {
@@ -907,16 +991,127 @@ pub(crate) fn class_definition_reducibility(
     })
 }
 
+/// The pin's warning for an `@[attribute]` of the deprecation family without `(since := …)`,
+/// with its hint (vendored `Lean/Linter/Deprecated.lean:157-159`,
+/// `Lean/Elab/DeprecatedArg.lean:90-93`).
+pub(crate) fn missing_since(attribute: &str) -> String {
+    format!(
+        "`[{attribute}]` attribute should specify the date or library version at which the \
+         deprecation was introduced, using `(since := \"...\")`{}",
+        hint::since()
+    )
+}
+
+/// The warnings `deprecatedAttr`'s `getParam` logs for a declaration's own `@[deprecated]`, in
+/// its order (vendored `Lean/Linter/Deprecated.lean:93-159`): a replacement that is itself
+/// deprecated, a replacement of a different type, no replacement or text, and no `since`.
+/// `written` is the replacement as the attribute spells it. Names print as the declaration's
+/// namespace has them, where the attribute applies. A journal or a type this engine cannot read
+/// or print is a refusal.
+pub(crate) fn deprecated_attribute_warnings(
+    environment: &fln_env::environment::Environment,
+    scope: &fln_elab::source::scope::SourceScope,
+    declaration: &Name,
+    attribute: &fln_elab::source::DeprecatedAttribute,
+    written: Option<&str>,
+    options: &KVMap,
+    kernel: crate::Budget,
+) -> Result<Vec<String>, &'static str> {
+    let mut warnings = Vec::new();
+    if attribute.replacement.is_some() && linter_value(options, &["linter", "deprecated"]) {
+        let deprecations = fln_elab::deprecations::Deprecations::read(environment)
+            .map_err(|_| "a readable deprecation journal")?;
+        let new_name = deprecations
+            .get(declaration)
+            .and_then(|entry| entry.new_name.as_ref())
+            .ok_or("the recorded replacement of a deprecated declaration")?;
+        let mut declared_in = scope.clone();
+        declared_in.namespace = scope.user_name(declaration).parent();
+        let mut printer = crate::pretty::Printer::in_scope(environment, &declared_in);
+        let (new, old) = (printer.full_name(new_name), printer.full_name(declaration));
+        let target = Name::from_components(["linter", "deprecated", "deprecatedTarget"]);
+        if options.get_bool(&target, true)
+            && let Some(entry) = deprecations.get(new_name)
+        {
+            const NOTE: &str = "\n\nNote: This warning can be disabled with `set_option \
+                                linter.deprecated.deprecatedTarget false`";
+            match &entry.new_name {
+                None => warnings.push(format!(
+                    "`{new}` is itself deprecated, but without an explicit replacement; `{old}` \
+                     is being deprecated in favor of a deprecated declaration{NOTE}"
+                )),
+                Some(next) if next != new_name => {
+                    let shown = printer.full_name(next);
+                    let edit = match (written, printer.reference_name(next)) {
+                        (Some(written), Some(replacement)) => hint::replacement(
+                            &format!("Deprecate in favor of `{shown}` instead:"),
+                            written,
+                            &replacement,
+                        )
+                        .ok_or("a deprecation hint over so long a name")?,
+                        _ => String::new(),
+                    };
+                    warnings.push(format!(
+                        "`{new}` is itself deprecated in favor of `{shown}`; consider deprecating \
+                         `{old}` in favor of `{shown}` instead{NOTE}{edit}"
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        if let (Some(before), Some(after)) =
+            (environment.find(declaration), environment.find(new_name))
+        {
+            let same = fln_elab::source::reducibly_same_type(environment, before, after, kernel);
+            if same && attribute.type_changed {
+                warnings.push(
+                    "The `+typeChanged` marker is not needed because the updated constant has the \
+                     same type."
+                        .to_owned(),
+                );
+            } else if !same && !attribute.type_changed {
+                let updated = printer
+                    .indented(&after.constant_val().type_)
+                    .map_err(|crate::pretty::Unsupported(reason)| reason)?;
+                let original = printer
+                    .indented(&before.constant_val().type_)
+                    .map_err(|crate::pretty::Unsupported(reason)| reason)?;
+                warnings.push(format!(
+                    "The updated constant has a different type:{updated}\ninstead of{original}\n\n\
+                     This suggests that addressing the deprecation might be more involved than \
+                     simply replacing the old name with the new name. This is often expected, but \
+                     sometimes it indicates that the deprecation is in favor of the wrong \
+                     declaration, or that there is a mistake in one of the statements.\n\nIf the \
+                     type difference is intentional, use `+typeChanged` to silence this warning.{}",
+                    hint::insertion("Add `+typeChanged`:", "+typeChanged")
+                ));
+            }
+        }
+    }
+    if attribute.replacement.is_none() && attribute.text.is_none() {
+        warnings.push(
+            "`[deprecated]` attribute should specify either a new name or a deprecation message"
+                .to_owned(),
+        );
+    }
+    if attribute.since.is_none() {
+        warnings.push(missing_since("deprecated"));
+    }
+    Ok(warnings)
+}
+
 /// The pin's `Linter.checkDeprecated` warning for a use of `constant` (vendored
-/// `Lean/Linter/Deprecated.lean:62-92`), named as the use's `scope` names constants: the
+/// `Lean/Linter/Deprecated.lean:182-222`), named as the use's `scope` names constants: the
 /// entry's text, or its replacement with the notes on a different type, a different namespace
-/// or a protected replacement. `None` when `constant` is not deprecated in `environment`. A
-/// journal that cannot be read, or a type this printer cannot print, is a refusal, never a
-/// shorter message.
+/// or a protected replacement, and for a replacement of the same type the hint of `edit`, the
+/// name as written and the replacement as it would be. `None` when `constant` is not deprecated
+/// in `environment`. A journal that cannot be read, or a type this printer cannot print, is a
+/// refusal, never a shorter message.
 pub(crate) fn deprecation_message(
     environment: &fln_env::environment::Environment,
     scope: &fln_elab::source::scope::SourceScope,
     constant: &Name,
+    edit: Option<(&str, &str)>,
     kernel: crate::Budget,
 ) -> Result<Option<String>, &'static str> {
     let deprecations = fln_elab::deprecations::Deprecations::read(environment)
@@ -939,13 +1134,20 @@ pub(crate) fn deprecation_message(
     let (Some(old), Some(new)) = (environment.find(constant), environment.find(new_name)) else {
         return Ok(Some(message));
     };
-    let (old_type, new_type) = (&old.constant_val().type_, &new.constant_val().type_);
-    if !fln_elab::source::reducibly_same_type(environment, old_type, new_type, kernel) {
+    let same_type = fln_elab::source::reducibly_same_type(environment, old, new, kernel);
+    let hint = match edit {
+        Some((written, replacement)) if same_type => {
+            hint::replacement("Replace the deprecated name:", written, replacement)
+                .ok_or("a deprecation hint over so long a name")?
+        }
+        _ => String::new(),
+    };
+    if !same_type {
         let updated = printer
-            .indented(new_type)
+            .indented(&new.constant_val().type_)
             .map_err(|crate::pretty::Unsupported(reason)| reason)?;
         let original = printer
-            .indented(old_type)
+            .indented(&old.constant_val().type_)
             .map_err(|crate::pretty::Unsupported(reason)| reason)?;
         message.push_str(&format!(
             "\n\nNote: The updated constant has a different type:{updated}\ninstead of{original}"
@@ -953,6 +1155,7 @@ pub(crate) fn deprecation_message(
     }
     let (old_prefix, new_prefix) = (constant.parent(), new_name.parent());
     if old_prefix.is_anonymous() {
+        message.push_str(&hint);
         return Ok(Some(message));
     }
     // The namespace, then visibility, exclusively and in this order.
@@ -992,6 +1195,7 @@ pub(crate) fn deprecation_message(
             ));
         }
     }
+    message.push_str(&hint);
     Ok(Some(message))
 }
 
@@ -1236,10 +1440,18 @@ mod tests {
         .unwrap();
         let sort = Expr::sort(max.clone());
         let name = Name::from_components(["f"]);
-        assert_eq!(level_groups(&sort, &name), vec![names(&["u", "v"])]);
+        let ignored = BTreeSet::from([&name]);
+        assert_eq!(
+            level_groups(vec![&sort], &ignored),
+            vec![names(&["u", "v"])]
+        );
+        let own = Expr::const_(name.clone(), vec![max.clone()]);
         let auxiliary = Expr::const_(Name::str(name.clone(), "proof_1"), vec![max.clone()]);
-        assert_eq!(level_groups(&auxiliary, &name), Vec::<Vec<Name>>::new());
+        assert!(level_groups(vec![&own, &auxiliary], &ignored).is_empty());
         let other = Expr::const_(Name::from_components(["g"]), vec![max]);
-        assert_eq!(level_groups(&other, &name), vec![names(&["u", "v"])]);
+        assert_eq!(
+            level_groups(vec![&other], &ignored),
+            vec![names(&["u", "v"])]
+        );
     }
 }

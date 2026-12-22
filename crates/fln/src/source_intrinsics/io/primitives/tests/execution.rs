@@ -4,7 +4,7 @@
 
 use super::*;
 use fln_comp::flbc::{self, Instruction};
-use fln_vm::interpreter::execute_cached;
+use fln_vm::interpreter::{InlineCaches, execute_cached};
 use std::collections::BTreeSet;
 
 const STACK: usize = 256 * 1024 * 1024;

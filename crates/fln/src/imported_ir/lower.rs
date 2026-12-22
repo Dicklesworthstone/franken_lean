@@ -439,14 +439,16 @@ pub(super) fn compile(
         Some(IrDecl::Function { result, .. }) => Some(result),
         _ => native_entry.map(|native| native.result),
     };
-    let float_result = match (callable, result_type) {
-        (false, Some(IrType::Float)) => Some(crate::FloatWidth::Binary64),
-        (false, Some(IrType::Float32)) => Some(crate::FloatWidth::Binary32),
+    let scalar_result = match (callable, result_type) {
+        (false, Some(IrType::Float)) => Some(ScalarResult::Float(crate::FloatWidth::Binary64)),
+        (false, Some(IrType::Float32)) => Some(ScalarResult::Float(crate::FloatWidth::Binary32)),
+        (false, Some(IrType::UInt64)) => Some(ScalarResult::UInt64),
+        (false, Some(IrType::USize)) => Some(ScalarResult::USize),
         _ => None,
     };
     Ok(CompiledIr {
         program,
-        float_result,
+        scalar_result,
         reference_functions,
         output_byte_limit: None,
         stdin: None,

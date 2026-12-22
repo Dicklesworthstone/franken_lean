@@ -127,7 +127,7 @@ fn assert_callback_refused(engine: &Engine, limits: EngineExecutionLimits) {
     let root = engine.logical_root(&options);
     for source in [
         "#eval let count := String.Internal.length; count \"λé\"",
-        "#eval let unused := String.Internal.length; 42",
+        "#eval let count := String.Internal.length; count \"λé\" + 40",
     ] {
         let failure = engine
             .execute_source_commands_with_checks(source.as_bytes(), &options, limits)
@@ -141,32 +141,59 @@ fn assert_callback_refused(engine: &Engine, limits: EngineExecutionLimits) {
         );
         assert_eq!(engine.logical_root(&options), root);
     }
-}
 
-fn assert_partial_arguments_remain_strict(engine: &Engine, limits: EngineExecutionLimits) {
-    let options = KVMap::new();
-    let root = engine.logical_root(&options);
-    let source = |cost| {
-        format!(
-            "def spend (n : Nat) : Nat := match n with | .zero => 0 | .succ k => spend k + 1\n\
-             #eval let unused := String.Internal.append (let paid := spend {cost}; \"prefix\"); 42"
-        )
-    };
-    let run = |cost, limits| {
-        engine.execute_source_commands_with_checks(source(cost).as_bytes(), &options, limits)
-    };
-    let mut steps = Vec::new();
-    for cost in [0, 30] {
-        let completed = run(cost, limits).unwrap().into_complete().unwrap();
-        let execution = completed.batch.executions.last().unwrap();
+    // The pin erases the unused reference before code generation. Require
+    // exactly the constant program, with no callback or intrinsic anywhere
+    // in its function table, even in the presence of a counterfeit binding.
+    let constant = |source: &[u8]| {
+        let completed = engine
+            .execute_source_commands_with_checks(source, &options, limits)
+            .unwrap()
+            .into_complete()
+            .unwrap();
+        let [execution] = completed.batch.executions.as_slice() else {
+            panic!("expected a single evaluation");
+        };
         assert_eq!(
             fln::closed_vm_value(&execution.exit).unwrap(),
             Some(ClosedVmValue::Scalar(42))
         );
+        assert_eq!(engine.logical_root(&options), root);
+        execution.flbc_artifact.clone()
+    };
+    let erased = constant(b"#eval let unused := String.Internal.length; 42");
+    assert_eq!(erased, constant(b"#eval 42"));
+    let decoded = fln_comp::flbc::decode_canonical(&erased, Default::default()).unwrap();
+    let [function] = decoded.functions() else {
+        panic!("the erased binding must not leave a closure");
+    };
+    use fln_comp::flbc::Instruction;
+    assert!(matches!(
+        function.code.as_slice(),
+        [Instruction::Nat { value: 42, dst }, Instruction::Return { src }] if dst == src
+    ));
+}
+
+fn assert_partial_argument_usage(engine: &Engine, limits: EngineExecutionLimits) {
+    let options = KVMap::new();
+    let root = engine.logical_root(&options);
+    let run = |expression: &str, limits| {
+        let source = format!(
+            "def spend (n : Nat) : Nat := match n with | .zero => 0 | .succ k => spend k + 1\n\
+             #eval {expression}"
+        );
+        engine.execute_source_commands_with_checks(source.as_bytes(), &options, limits)
+    };
+    let measure = |expression: &str, expected| {
+        let completed = run(expression, limits).unwrap().into_complete().unwrap();
+        let execution = completed.batch.executions.last().unwrap();
+        assert_eq!(
+            fln::closed_vm_value(&execution.exit).unwrap(),
+            Some(ClosedVmValue::Scalar(expected))
+        );
         let fln::VmExit::Returned(returned) = &execution.exit else {
-            panic!("the strict argument program must return");
+            panic!("the argument program must return");
         };
-        steps.push(returned.usage.steps);
         let replay =
             fln::execute_flbc_artifact(&execution.flbc_artifact, &options, Default::default())
                 .unwrap()
@@ -174,21 +201,43 @@ fn assert_partial_arguments_remain_strict(engine: &Engine, limits: EngineExecuti
                 .unwrap();
         assert_eq!(
             fln::closed_vm_value(&replay).unwrap(),
-            Some(ClosedVmValue::Scalar(42))
+            Some(ClosedVmValue::Scalar(expected))
         );
-    }
-    assert!(
-        steps[1] > steps[0] + 30,
-        "constructing an unused native closure must evaluate its supplied argument: {steps:?}"
+        returned.usage.steps
+    };
+
+    // The pinned compiler eliminates the entire unused pure let, including spend.
+    let dead = |cost| {
+        format!("let unused := String.Internal.append (let paid := spend {cost}; \"prefix\"); 42")
+    };
+    let skipped = measure(&dead(0), 42);
+    assert_eq!(measure(&dead(30), 42), skipped);
+    assert_eq!(measure(&dead(100_000), 42), skipped);
+
+    // Both applications must share the evaluated prefix. Calibrate the cost of
+    // one spend on this VM, independently of the partial application.
+    let direct = measure("spend 30", 30) - measure("spend 0", 0);
+    assert!(direct > 30);
+    let live = |cost| {
+        format!(
+            "let append := String.Internal.append (String.Internal.pushn \"\" 'λ' (spend {cost})); \
+             String.Internal.length (String.Internal.append (append \"é\") (append \"😀\"))"
+        )
+    };
+    let cheap = measure(&live(0), 2);
+    assert_eq!(
+        measure(&live(30), 62) - cheap,
+        direct,
+        "the supplied argument must be evaluated exactly once"
     );
     let mut bounded = limits;
-    bounded.vm.max_steps = steps[0];
+    bounded.vm.max_steps = cheap;
     assert!(matches!(
-        run(30, bounded).unwrap(),
+        run(&live(30), bounded).unwrap(),
         fln::Outcome::Inconclusive(_)
     ));
     assert_eq!(engine.logical_root(&options), root);
-    assert!(matches!(run(0, limits).unwrap(), fln::Outcome::Complete(_)));
+    assert_eq!(measure(&live(0), 2), cheap);
     assert_eq!(engine.logical_root(&options), root);
 }
 
@@ -391,7 +440,7 @@ import Init.Data.String.Bootstrap
         assert!(imported.execute_source_modules(&modules, &entry, &options, tight, None).is_err());
         let invalid = b"prelude\nimport Init.Data.String.Bootstrap\n#eval let append := String.Internal.append \"left\"; append 42\n";
         assert!(imported.execute_source_modules(&[SourceModuleInput { name: &entry, source: invalid }], &entry, &options, limits, None).is_err(), "an ill-typed callback application cannot enter native execution");
-        assert_partial_arguments_remain_strict(&imported.engine, limits.execution);
+        assert_partial_argument_usage(&imported.engine, limits.execution);
         let retry = run();
         assert_eq!(executions.iter().map(|execution| &execution.flbc_artifact).collect::<Vec<_>>(), retry.modules[0].commands.batch.executions.iter().map(|execution| &execution.flbc_artifact).collect::<Vec<_>>());
         assert_eq!(imported.engine.logical_root(&options), original_root);

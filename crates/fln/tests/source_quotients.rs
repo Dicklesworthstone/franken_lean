@@ -51,7 +51,9 @@ fn quotient_elimination_induction_and_expected_function_types_check_end_to_end()
     let base = engine();
     let before = base.logical_root(&KVMap::new());
     let result = checked(&base, &[EXAMPLE.as_bytes()]);
-    assert_eq!((result.commands, result.theorems), (7, 4));
+    // Four written theorems and `arrowFromQuot._proof_1`, the proof inside that definition's
+    // body. The pin lists the same five.
+    assert_eq!((result.commands, result.theorems), (7, 5));
     for text in [
         "readQuot",
         "related_representatives",
@@ -104,5 +106,7 @@ fn quotient_definitions_remain_available_across_source_files() {
         EXAMPLE.as_bytes(),
         b"theorem imported (n : Nat) : readQuot (Quot.mk (fun (a b : Nat) => a = b) n) = n := by rfl",
     ]);
-    assert_eq!((result.commands, result.theorems), (8, 5));
+    // The example's five, `arrowFromQuot._proof_1` among them, and `imported`: the same six as
+    // the pin lists for the two sources together.
+    assert_eq!((result.commands, result.theorems), (8, 6));
 }

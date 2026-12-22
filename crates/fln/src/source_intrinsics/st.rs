@@ -85,10 +85,18 @@ pub(crate) fn st_primitive_matches(
     visited: &mut usize,
     limits: IngressLimits,
 ) -> Result<bool, IngressError> {
-    let Some(label) = model::PRIMITIVES
+    static PRIMITIVE_NAMES: std::sync::OnceLock<Vec<(Name, &'static str)>> =
+        std::sync::OnceLock::new();
+    let names = PRIMITIVE_NAMES.get_or_init(|| {
+        model::PRIMITIVES
+            .iter()
+            .copied()
+            .map(|label| (model::name(label), label))
+            .collect()
+    });
+    let Some(label) = names
         .iter()
-        .copied()
-        .find(|label| requested == &model::name(label))
+        .find_map(|(name, label)| (requested == name).then_some(*label))
     else {
         return Ok(false);
     };

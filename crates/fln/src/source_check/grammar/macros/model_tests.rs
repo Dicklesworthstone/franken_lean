@@ -33,18 +33,15 @@ mod tests {
     fn fixture() -> &'static Environment {
         static FIXTURE: OnceLock<Environment> = OnceLock::new();
         FIXTURE.get_or_init(|| {
-            let exported = include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../fln-conformance/fixtures/tag_attributes/prelude.olean"
-            ));
-            let server = include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../fln-conformance/fixtures/tag_attributes/prelude.olean.server"
-            ));
-            let private = include_bytes!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../fln-conformance/fixtures/tag_attributes/prelude.olean.private"
-            ));
+            let exported = include_bytes!(
+                "../../../../../fln-conformance/fixtures/tag_attributes/prelude.olean"
+            );
+            let server = include_bytes!(
+                "../../../../../fln-conformance/fixtures/tag_attributes/prelude.olean.server"
+            );
+            let private = include_bytes!(
+                "../../../../../fln-conformance/fixtures/tag_attributes/prelude.olean.private"
+            );
             let decoded = decode_chain_constants_from_parts(
                 exported,
                 server,
@@ -158,6 +155,109 @@ mod tests {
             ),
             "changed pin model cannot receive the native macro representation"
         );
+    }
+
+    #[test]
+    fn native_quotation_model_binds_one_complete_prelude_and_its_metadata() {
+        use crate::source_check::modules::SourceModuleCheckLimits;
+        use crate::{SourceCheckLimits, SourceModuleInput};
+
+        with_fixture(|pin| {
+            let module = name("Init.Prelude");
+            let checked = Engine::builder()
+                .build_empty()
+                .check_source_modules(
+                    &[SourceModuleInput {
+                        name: &module,
+                        source: include_bytes!(
+                            "../../../../../../vendor/lean4-src/src/Init/Prelude.lean"
+                        ),
+                    }],
+                    &module,
+                    &KVMap::new(),
+                    SourceModuleCheckLimits::new(SourceCheckLimits::new(
+                        EngineAdmissionLimits::new(Budget::for_stack_bytes(STACK)),
+                    )),
+                )
+                .unwrap()
+                .into_complete()
+                .unwrap();
+            let native = checked.checked.engine.environment();
+            let clean = BTreeSet::new();
+            let work = validate(native, &clean, usize::MAX).unwrap();
+            let parser_name = |environment: &Environment, initializers: &BTreeSet<Name>, nodes| {
+                crate::runtime::Preparation::new(
+                    environment,
+                    crate::IngressLimits {
+                        max_nodes: nodes,
+                        ..Default::default()
+                    },
+                )
+                .with_runtime_initializers(initializers)
+                .checked_logical_name_constructor(&name("Lean.Name.anonymous"))
+            };
+            let (matched, used, _) = parser_name(native, &clean, usize::MAX).unwrap();
+            assert!(matched && used >= work);
+            assert!(parser_name(native, &clean, used).unwrap().0);
+            let unclaimed = native
+                .reset_extension_from(
+                    &Environment::new(),
+                    &fln_elab::computed_fields::journal_name(),
+                )
+                .unwrap();
+            assert!(parser_name(&unclaimed, &clean, usize::MAX).is_err());
+            assert!(
+                parser_name(native, &clean, used - 1)
+                    .unwrap_err()
+                    .is_resource_exhaustion()
+            );
+            assert!(matches!(
+                validate(native, &clean, work - 1),
+                Err(EngineExecutionError::SourceScopeLimit { .. })
+            ));
+            // Substitute an actual valid helper from the other producer.
+            // Neither the selector alone nor per-row alternatives suffice.
+            for helper in ["Nat.beq", "Nat.div", "Lean.withRef"] {
+                let label = name(helper);
+                let foreign = pin.find(&label).unwrap();
+                assert_ne!(native.find(&label), Some(foreign));
+                let changed = substitute(native, vec![foreign.clone()]);
+                refused(&changed);
+                assert!(parser_name(&changed, &clean, usize::MAX).is_err());
+            }
+            let helper = name("Lean.Name.hash._mutual");
+            for proof in [
+                "List.get._proof_1",
+                "List.get._proof_2",
+                "Nat.div._proof_1",
+                "Nat.modCore._proof_1",
+            ] {
+                let label = name(proof);
+                assert!(
+                    matches!(native.find(&label), Some(ConstantInfo::Thm(_))),
+                    "{proof}"
+                );
+                refused(&journals(
+                    native,
+                    declarations_without(native, Some(&label)),
+                ));
+                assert!(matches!(
+                    validate(native, &BTreeSet::from([label]), usize::MAX),
+                    Err(EngineExecutionError::NotImplemented { .. })
+                ));
+            }
+            assert!(native.contains(&helper));
+            assert!(parser_name(native, &BTreeSet::from([helper.clone()]), usize::MAX).is_err());
+            refused(&journals(
+                native,
+                declarations_without(native, Some(&helper)),
+            ));
+            assert!(matches!(
+                validate(native, &BTreeSet::from([helper]), usize::MAX),
+                Err(EngineExecutionError::NotImplemented { .. })
+            ));
+            assert_eq!(validate(native, &clean, work).unwrap(), work);
+        });
     }
 
     #[test]

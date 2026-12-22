@@ -233,14 +233,20 @@ theorem reductionControl (f : Nat → Nat) (x y : Nat) (h : f x = y) :
 "#
         ));
     }
+    // `simpa` simplifies both parts under the configuration, but compares the results outside it
+    // (vendored `Lean/Elab/Tactic/Simpa.lean:119-121`): the pin closes the first goal with
+    // `-beta`, and keeps the redex of the second from matching `hz`.
     checked(
         r#"
 theorem reductionControl (f : Nat → Nat) (x y : Nat) (h : f x = y) :
     f ((fun z => z) x) = y := by
-  fail_if_success simpa -beta only using h
   conv => lhs; simp -beta only
   guard_target =ₛ f ((fun z => z) x) = y
-  simpa only using h
+  simpa -beta only using h
+theorem simplifiedParts (f : Nat → Nat) (x y z : Nat) (hz : f x = z) (h : z = y) :
+    f ((fun n => n) x) = y := by
+  fail_if_success simpa -beta only [hz] using h
+  simpa only [hz] using h
 "#,
     );
 }
@@ -264,8 +270,11 @@ def configuredIdentity (n : Nat) : Nat := n
 theorem explicitUnfolding (f : Nat → Nat) (x y : Nat) (h : f x = y) :
     f (configuredIdentity x) = y := by
   simp -beta only [configuredIdentity, h]
+-- A local proof's statement keeps its redex without beta and is then no equation:
+-- the pin reports "`simp` made no progress".
 theorem ruleElaboration (f : Nat → Nat) (x y : Nat) (h : f x = y) : f x = y := by
-  simp -beta only [(show (fun p : Prop => p) (f x = y) from h)]
+  fail_if_success simp -beta only [(show (fun p : Prop => p) (f x = y) from h)]
+  simp only [(show (fun p : Prop => p) (f x = y) from h)]
 "#,
     );
 }

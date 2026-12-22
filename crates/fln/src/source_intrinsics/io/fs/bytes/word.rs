@@ -326,8 +326,8 @@ fn dependencies_match(
             .expect("fixed pure word dependency row");
         let dependency = dependency_name(encoded, visited, limits)?;
         if environment
-            .entry(&dependency)
-            .is_none_or(|entry| entry.digest().to_hex() != digest)
+            .decl_digest(&dependency)
+            .is_none_or(|actual| actual.to_hex() != digest)
         {
             return Err(IngressError::UnsupportedNode {
                 kind: "pure word dependency differs from the exact pinned model",

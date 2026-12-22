@@ -483,3 +483,64 @@ fn local_factory_reuse_keeps_unselected_computations_and_callers_separate() {
             .contains_key(&closed_leaf)
     );
 }
+
+/// A prepared body spells its static arguments as values with reduced types, so a recursive call
+/// in it names the same specialization by other syntax. Arguments that differ in value or in type
+/// still get their own.
+#[test]
+fn another_spelling_of_a_static_argument_is_the_same_specialization() {
+    let limits = EngineAdmissionLimits::new(Budget::for_stack_bytes(2 * 1024 * 1024));
+    let engine = Engine::with_source_seed(limits)
+        .unwrap()
+        .into_complete()
+        .unwrap()
+        .check_source_files(
+            &[br#"
+def Plain (A : Type) : Type := A
+class Stepper where
+  step : Nat -> Nat
+def steps : Stepper := Stepper.mk (fun (x : Plain Nat) => Nat.succ x)
+def twice [s : Stepper] (n : Nat) : Nat := Stepper.step (Stepper.step n)
+def keep (A : Type) (x : A) : A := x
+"#],
+            &KVMap::new(),
+            SourceCheckLimits::new(limits),
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap()
+        .engine;
+    let stepper = |body: Expr| {
+        call(
+            "Stepper.mk",
+            [Expr::lam(name("x"), c("Nat"), body, BinderInfo::Default)],
+        )
+    };
+    let argument = || Expr::bvar(0).unwrap();
+    let mut preparation = Preparation::new(&engine.environment, IngressLimits::default());
+    let mut head = |function: &str, argument: Expr| {
+        let call = preparation
+            .specialize_call(&c(function), &[argument, nat::literal(40)])
+            .unwrap()
+            .unwrap();
+        let head = preparation.spine(&call).unwrap().0;
+        (head, preparation.specializations.definitions.len())
+    };
+    let (named, _) = head("twice", c("steps"));
+    let written_out = stepper(call("Nat.succ", [argument()]));
+    assert_eq!(head("twice", written_out.clone()), (named.clone(), 1));
+    assert_eq!(head("twice", written_out), (named.clone(), 1));
+    let (other, count) = head("twice", stepper(argument()));
+    assert_ne!(other, named, "a different value is a different function");
+    assert_eq!(count, 2);
+
+    let (alias, _) = head("keep", call("Plain", [c("Nat")]));
+    assert_eq!(head("keep", c("Nat")), (alias.clone(), 3));
+    let nested = call("Plain", [call("Plain", [c("Nat")])]);
+    assert_eq!(head("keep", nested), (alias.clone(), 3));
+    let (text, count) = head("keep", c("String"));
+    assert_ne!(text, alias, "a different type is a different function");
+    assert_eq!(count, 4);
+    // The origin of a specialization is read back from this table: one row each.
+    assert_eq!(preparation.specializations.instances.len(), 4);
+}

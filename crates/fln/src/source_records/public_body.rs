@@ -215,12 +215,14 @@ impl Engine {
                             && definition.hints == fln_env::constants::ReducibilityHints::Abbrev
                             && definition.base.name.leaf_view()
                                 == fln_core::name::LeafView::Str("_f")
-                ) {
+                ) || (matches!(candidate, Declaration::Defn(_))
+                    && name.is_some_and(|name| visibility.local_definitions.contains(name)))
+                {
                     // Exposed structural `brecOn` functionals (`<fn>._f`,
                     // `Lean/Elab/PreDefinition/Structural/Main.lean:94-107`) are called
                     // directly by the owner's exposed public body and remain full checked
                     // `@[reducible]` definitions in the public world (checking against
-                    // public constants only).
+                    // public constants only). So do its well-founded local functions.
                     let step = match public_engine.admit_source_auxiliaries(
                         std::slice::from_ref(candidate),
                         options,

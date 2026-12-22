@@ -70,8 +70,8 @@ pub(crate) fn imported_string_append_matches(
             .expect("fixed String.append dependency row");
         let dependency = dependency_name(encoded, visited, limits)?;
         if environment
-            .entry(&dependency)
-            .is_none_or(|entry| entry.digest().to_hex() != digest)
+            .decl_digest(&dependency)
+            .is_none_or(|actual| actual.to_hex() != digest)
         {
             return Err(IngressError::UnsupportedNode {
                 kind: "imported String.append dependency differs from the exact pinned model",

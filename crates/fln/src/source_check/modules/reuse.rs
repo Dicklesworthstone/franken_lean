@@ -24,6 +24,63 @@ pub type ImportReuse = fln_admission::reuse::ImportReuse<SourceOleanImport>;
 
 type ImportResult<T> = std::result::Result<T, SourceOleanImportError>;
 
+fn image_report(key: ImportClosureKey, modules: usize) -> ImportPostureReport {
+    ImportPostureReport {
+        posture: ImportPosture::ReuseVerified,
+        admission: ImportAdmission::Reused,
+        key: Some(key),
+        record: RecordLookup::Hit,
+        record_write: RecordWrite::NotAttempted,
+        reused_modules: modules,
+        council_modules: 0,
+    }
+}
+
+/// Probe a directory-backed image before ordinary discovery. Only complete
+/// private consumers on an empty origin can keep this receipt. A miss makes
+/// no admission decision. The caller must still verify every registration
+/// against the installed partition and recapture user code if selected.
+pub fn try_discover_complete_image(
+    modules: &[OleanModuleInput<'_>],
+    roots: &[Name],
+    options: &KVMap,
+    limits: SourceOleanImportLimits,
+    posture: ImportPostureRequest<'_>,
+) -> Option<(
+    SourceOleanImport,
+    ImportPostureReport,
+    super::imported::ExtensionCandidates,
+)> {
+    let ImportPostureRequest::ReuseVerified(reuse) = posture else {
+        return None;
+    };
+    if limits.check.admission.policy != VerificationPolicy::Release
+        || modules.is_empty()
+        || roots.is_empty()
+        || roots.len() > limits.max_roots
+    {
+        return None;
+    }
+    let directory = reuse.store.base_image_directory()?;
+    let key = ImportClosureKey::compute(modules, roots, options, reuse.checker);
+    let path = directory.join(format!("{}.baseimg", key.to_hex()));
+    let import = super::base_image_cache::try_open_sealed_base_image(
+        &Engine::from_environment(Environment::new()),
+        &path,
+        key,
+        reuse.checker,
+        &limits,
+        options,
+        || reuse.store.load(key),
+    )
+    .ok()??;
+    if import.modules.len() != modules.len() {
+        return None;
+    }
+    let candidates = import.image_candidates(limits).ok()?;
+    Some((import, image_report(key, modules.len()), candidates))
+}
+
 impl Engine {
     /// [`Engine::import_olean_modules_for_source_with_cancel`] under an explicit posture:
     /// [`Admitted::import_olean_modules_with_posture`] on this engine, with `fln`'s
@@ -42,11 +99,69 @@ impl Engine {
         posture: ImportPostureRequest<'_>,
         cancellation: Option<&dyn CancellationProbe>,
     ) -> ImportResult<Outcome<(SourceOleanImport, ImportPostureReport)>> {
-        let mut host = match SourceImportHost::prepare(self, modules, roots, limits, cancellation)?
+        let prepare = || SourceImportHost::prepare(self, modules, roots, limits, cancellation);
+        let mut prepared = None;
+        // A sealed image replaces the whole environment. Only use or publish
+        // one on the empty base required by rebuild_reused_olean_set.
+        let base_image = match &posture {
+            ImportPostureRequest::ReuseVerified(reuse)
+                if limits.check.admission.policy == VerificationPolicy::Release
+                    && self.environment().is_empty()
+                    && self.imported_modules().is_empty()
+                    && !roots.is_empty()
+                    && roots.len() <= limits.max_roots =>
+            {
+                // A custom path lookup can observe the key or access the
+                // store. Validate the input before giving it that opportunity.
+                let directory = reuse.store.base_image_directory();
+                if directory.is_none() {
+                    prepared = Some(match prepare()?.non_answer_for() {
+                        Ok(stopped) => return Ok(stopped),
+                        Err(host) => host,
+                    });
+                }
+                let key = ImportClosureKey::compute(modules, roots, options, reuse.checker);
+                let path = match directory {
+                    Some(dir) => Some(dir.join(format!("{}.baseimg", key.to_hex()))),
+                    None => reuse.store.base_image_path(key),
+                };
+                path.map(|path| (path, key, reuse.checker, reuse.store))
+            }
+            _ => None,
+        };
+        // Fast path: when a cryptographically sealed `fln.baseimg/1` exists for
+        // this exact byte-identical closure (`key`) and `cancellation` is None,
+        // verify the image's BLAKE3 seal and monotone `SealedImportLimits`
+        // BEFORE consulting `store.load(key)`. If any limit in `limits` is
+        // tighter than what succeeded at publish time, `try_open_sealed_base_image`
+        // returns `Ok(None)` with zero store calls so `SourceImportHost::prepare`
+        // below observes and enforces the exact limit.
+        if cancellation.is_none()
+            && let Some((path, key, checker, store)) = &base_image
+            && path.is_file()
+            && let Ok(Some(import)) = super::base_image_cache::try_open_sealed_base_image(
+                self,
+                path,
+                *key,
+                *checker,
+                &limits,
+                options,
+                || store.load(*key),
+            )
         {
-            Outcome::Complete(host) => host,
-            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+            return Ok(Outcome::Complete((
+                import,
+                image_report(*key, modules.len()),
+            )));
+        }
+        // A custom store already paid for preflight. All other misses still
+        // have to finish it before the first record lookup.
+        let mut host = match prepared {
+            Some(host) => host,
+            None => match prepare()?.non_answer_for() {
+                Ok(stopped) => return Ok(stopped),
+                Err(host) => host,
+            },
         };
         if matches!(
             &posture,
@@ -54,7 +169,7 @@ impl Engine {
         ) {
             host.release_prepared();
         }
-        self.admitted().import_olean_modules_with_posture(
+        let outcome = self.admitted().import_olean_modules_with_posture(
             &host,
             modules,
             roots,
@@ -62,7 +177,16 @@ impl Engine {
             limits.council_limits(),
             posture,
             cancellation,
-        )
+        )?;
+        if let (Outcome::Complete((import, report)), Some((path, key, checker, _))) =
+            (&outcome, base_image)
+            && (report.record == RecordLookup::Hit || report.record_write == RecordWrite::Stored)
+        {
+            let _ = super::base_image_cache::try_publish_sealed_base_image(
+                &path, key, checker, &limits, import,
+            );
+        }
+        Ok(outcome)
     }
 }
 
@@ -517,6 +641,195 @@ mod tests {
             .expect("Lib builds completely");
         assert_eq!(built.artifacts.len(), 1);
         built.artifacts[0].bytes.clone()
+    }
+
+    pub(super) struct Images {
+        records: Memory,
+        dir: fln_core::scratch::ScratchRoot,
+    }
+
+    impl Images {
+        pub(super) fn new() -> Self {
+            Self {
+                records: Memory::default(),
+                dir: fln_core::scratch::ScratchRoot::suite("base-images").unwrap(),
+            }
+        }
+    }
+
+    impl ImportReuseStore for Images {
+        fn base_image_path(&self, key: ImportClosureKey) -> Option<std::path::PathBuf> {
+            Some(self.dir.join(format!("{}.baseimg", key.to_hex())))
+        }
+
+        fn load(&self, key: ImportClosureKey) -> Result<Option<Vec<u8>>, String> {
+            self.records.load(key)
+        }
+
+        fn save(&self, key: ImportClosureKey, bytes: &[u8]) -> Result<(), String> {
+            self.records.save(key, bytes)
+        }
+    }
+
+    #[test]
+    fn a_sealed_image_cannot_replace_the_callers_existing_environment() {
+        on_import_stack(|| {
+            let store = Images::new();
+            let checker = identity("base image");
+            let roots = [n("Lib")];
+            let data = built_lib("prelude\nnoncomputable def Lib.v (P : Prop) := P\n");
+            let previous = built_lib("prelude\nnoncomputable def Other.w (P : Prop) := P\n");
+            let input = OleanModuleInput {
+                name: &roots[0],
+                artifact: &data,
+                server_artifact: None,
+                private_artifact: None,
+            };
+            let modules = [input];
+            let (_, cold) = import_with(&modules, &roots, reuse(checker, &store));
+            assert_eq!(cold.record_write, RecordWrite::Stored);
+            let (warm, hit) = import_with(&modules, &roots, reuse(checker, &store));
+            assert_eq!(hit.admission, ImportAdmission::Reused);
+            assert!(warm.engine.environment().has_base_layer());
+
+            let base = warm.engine.environment();
+            let paired = |public: &Environment, private: &Engine| {
+                Engine::from_environment(base.clone())
+                    .with_checked_runtime_imports(public.clone(), private)
+                    .sealed_sorry_dependency(&n("Lib.v"))
+            };
+            assert_eq!(paired(base, &warm.engine), Some(false));
+            assert_eq!(warm.engine.sealed_sorry_dependency(&n("Other.w")), None);
+
+            let (prior, _) = import_with(
+                &[OleanModuleInput {
+                    artifact: &previous,
+                    ..modules[0]
+                }],
+                &roots,
+                ImportPostureRequest::Recheck,
+            );
+            let engine = Engine::from_environment(prior.engine.environment().clone());
+            assert!(engine.environment().contains(&n("Other.w")));
+            assert_eq!(paired(engine.environment(), &warm.engine), None);
+            assert_eq!(paired(base, &engine), None);
+            let (merged, report) = engine
+                .import_olean_modules_with_posture(
+                    &modules,
+                    &roots,
+                    &KVMap::new(),
+                    limits(1),
+                    reuse(checker, &store),
+                    None,
+                )
+                .unwrap()
+                .into_complete()
+                .unwrap();
+            assert!(merged.engine.environment().contains(&n("Other.w")));
+            assert!(merged.engine.environment().contains(&n("Lib.v")));
+            assert_eq!(
+                report.record,
+                RecordLookup::Refused(ImportReuseRefusal::NonEmptyBase)
+            );
+        });
+    }
+
+    #[test]
+    fn a_sealed_image_obeys_tighter_metadata_limits_without_consulting_the_store() {
+        use std::cell::Cell;
+        struct CountingImages {
+            inner: Images,
+            loads: Cell<usize>,
+            fixed_directory: bool,
+        }
+        impl ImportReuseStore for CountingImages {
+            fn base_image_directory(&self) -> Option<&std::path::Path> {
+                self.fixed_directory.then_some(self.inner.dir.path())
+            }
+            fn base_image_path(&self, key: ImportClosureKey) -> Option<std::path::PathBuf> {
+                assert!(!self.fixed_directory, "unexpected custom path lookup");
+                self.inner.base_image_path(key)
+            }
+            fn load(&self, key: ImportClosureKey) -> Result<Option<Vec<u8>>, String> {
+                self.loads.set(self.loads.get() + 1);
+                self.inner.load(key)
+            }
+            fn save(&self, key: ImportClosureKey, bytes: &[u8]) -> Result<(), String> {
+                self.inner.save(key, bytes)
+            }
+        }
+        fn check_limits(fixed_directory: bool) {
+            let store = CountingImages {
+                inner: Images::new(),
+                loads: Cell::new(0),
+                fixed_directory,
+            };
+            let checker = identity("base image limits");
+            let roots = [n("Lib")];
+            let data = built_lib(
+                "prelude\nnamespace SealedLimit\nend SealedLimit\nnoncomputable def Lib.v (P : Prop) := P\n",
+            );
+            let modules = [OleanModuleInput {
+                name: &roots[0],
+                artifact: &data,
+                server_artifact: None,
+                private_artifact: None,
+            }];
+            let (_, cold) = import_with(&modules, &roots, reuse(checker, &store));
+            assert_eq!(cold.record_write, RecordWrite::Stored);
+
+            // Warm hit with equal limits uses the sealed base layer.
+            let (warm, hit) = import_with(&modules, &roots, reuse(checker, &store));
+            assert_eq!(hit.admission, ImportAdmission::Reused);
+            assert!(warm.engine.environment().has_base_layer());
+
+            let discover = |bounds, posture| {
+                try_discover_complete_image(&modules, &roots, &KVMap::new(), bounds, posture)
+            };
+            let image = discover(limits(1), reuse(checker, &store));
+            assert_eq!(image.is_some(), fixed_directory);
+            if let Some((receipt, report, candidates)) = image {
+                assert!(candidates.is_empty());
+                assert_eq!(report, hit);
+                assert_eq!(receipt.result_logical_root, warm.result_logical_root);
+                let owners = receipt.contexts.declaration_owners().collect::<Vec<_>>();
+                assert!(owners.contains(&(&n("Lib.v"), &roots[0])));
+            }
+
+            // Tighter metadata limit MUST reject WITHOUT consulting store.load().
+            store.loads.set(0);
+            let mut tight = limits(1);
+            tight.metadata.max_entries = 0;
+            assert!(discover(tight, reuse(checker, &store)).is_none());
+            assert!(discover(limits(1), ImportPostureRequest::Recheck).is_none());
+            assert_eq!(store.loads.get(), 0);
+            let err = Engine::builder()
+                .build_empty()
+                .import_olean_modules_with_posture(
+                    &modules,
+                    &roots,
+                    &KVMap::new(),
+                    tight,
+                    reuse(checker, &store),
+                    None,
+                )
+                .expect_err("tighter metadata budget must still refuse even with a sealed image");
+            assert!(err.metadata_resource_exhausted(), "{err}");
+            assert_eq!(
+                store.loads.get(),
+                0,
+                "store.load must not be consulted when sealed-limit subsumption rejects"
+            );
+
+            // Adequate limits continue to hit the sealed base image cleanly.
+            let (warm_again, hit_again) = import_with(&modules, &roots, reuse(checker, &store));
+            assert_eq!(hit_again.admission, ImportAdmission::Reused);
+            assert!(warm_again.engine.environment().has_base_layer());
+        }
+        on_import_stack(|| {
+            check_limits(false);
+            check_limits(true);
+        });
     }
 
     /// The key is not the only guard. A record whose key is forged onto another closure

@@ -91,18 +91,15 @@ fn load(artifacts: &[&SourceModuleArtifact], root: &Name) -> SourceOleanImport {
     let prelude = name("Init.Prelude");
     let mut inputs = vec![OleanModuleInput {
         name: &prelude,
-        artifact: include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../fln-conformance/fixtures/tag_attributes/prelude.olean"
+        artifact: include_bytes!(
+            "../../../../../../fln-conformance/fixtures/tag_attributes/prelude.olean"
+        ),
+        server_artifact: Some(include_bytes!(
+            "../../../../../../fln-conformance/fixtures/tag_attributes/prelude.olean.server"
         )),
-        server_artifact: Some(include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../fln-conformance/fixtures/tag_attributes/prelude.olean.server"
-        ))),
-        private_artifact: Some(include_bytes!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../fln-conformance/fixtures/tag_attributes/prelude.olean.private"
-        ))),
+        private_artifact: Some(include_bytes!(
+            "../../../../../../fln-conformance/fixtures/tag_attributes/prelude.olean.private"
+        )),
     }];
     inputs.extend(artifacts.iter().map(|artifact| {
         let companions = artifact.companions.as_ref().unwrap();
@@ -441,6 +438,105 @@ fn assert_literal_constructor_bridge(imported: &SourceOleanImport) {
     let error = check(&foreign, &runtime.runtime_initializers, max_work, max_bytes)
         .expect_err("a familiar constructor spelling cannot authorize an arbitrary extern");
     assert!(!error.is_resource(), "{error}");
+}
+
+#[test]
+fn parser_choice_reimports_without_an_extra_syntax_node() {
+    std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(|| {
+            let mut session = SourceModuleSession::from_lean_imports(
+                load(&[], &name("Init.Prelude")),
+                KVMap::new(),
+                limits(),
+                SourceModuleCacheLimits::default(),
+            );
+            let provider = r#"module
+prelude
+public import Init.Prelude
+public section
+namespace Choices
+syntax first := "first%"
+syntax second := "second%"
+syntax third := "third%"
+/-- A transparent choice in the grammar, an ordinary named definition in the kernel. -/
+meta def pick := first.binary `orelse (second.binary `orelse third)
+syntax pair := "[" pick "," pick "]"
+end Choices
+"#;
+            let artifacts = with_inputs(&[("Choices", provider)], |inputs, entry| {
+                session
+                    .compile(inputs, entry, OleanWriteBudget::default())
+                    .unwrap()
+                    .into_complete()
+                    .unwrap()
+                    .artifacts
+            });
+            drop(session);
+            let owner = &artifacts[0];
+            let names = [
+                "Choices.first",
+                "Choices.second",
+                "Choices.third",
+                "Choices.pick",
+                "Choices.pair",
+            ];
+            assert_owned_metadata(owner, &names, &[]);
+            for leaf in &names[..3] {
+                assert_logical_reference(owner, "Choices.pick", leaf);
+            }
+            assert_logical_reference(owner, "Choices.pair", "Choices.pick");
+            let mut imported = load(&[owner], &name("Choices"));
+            imported
+                .enable_imported_syntax(&[name("Choices")], ParserRegistryLimits::default())
+                .unwrap();
+            let relay = r#"module
+prelude
+public import Choices
+syntax (name := select) "select% " Choices.pick : term
+"#;
+            let downstream = compile(&imported, &[("Relay", relay)]).artifacts;
+            let parser = &downstream[0];
+            assert_owned_metadata(parser, &["select"], &["select"]);
+            assert_logical_reference(parser, "select", "Choices.pick");
+            let mut fresh = load(&[owner, parser], &name("Relay"));
+            fresh
+                .enable_imported_syntax(&[name("Relay")], ParserRegistryLimits::default())
+                .unwrap();
+            let source = r#"module
+public import Relay
+local macro_rules
+  | `(select% first%) => `(11)
+  | `(select% second%) => `(22)
+  | `(select% third%) => `(33)
+public theorem testFirst : (select% first%) = 11 := by rfl
+public theorem testSecond : (select% second%) = 22 := by rfl
+public theorem testThird : (select% third%) = 33 := by rfl
+"#;
+            let checked = with_inputs(
+                &[("Use", source), ("Init", "prelude\nimport Init.Prelude\n")],
+                |inputs, entry| {
+                    fresh.check_source_modules_with_deferred_imported_macros(
+                        inputs,
+                        entry,
+                        &KVMap::new(),
+                        limits(),
+                        macro_inputs(&fresh),
+                        None,
+                    )
+                },
+            );
+            let result = checked.outcome.into_complete().unwrap().unwrap();
+            for theorem in ["testFirst", "testSecond", "testThird"] {
+                assert!(matches!(
+                    result.checked.engine.environment().find(&name(theorem)),
+                    Some(ConstantInfo::Thm(_))
+                ));
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 #[test]

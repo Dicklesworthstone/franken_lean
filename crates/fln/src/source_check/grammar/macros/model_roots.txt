@@ -31,6 +31,7 @@ Lean.Syntax.ident
 Lean.Syntax.getArg
 Lean.Syntax.getArgs
 Lean.Syntax.isOfKind
+Lean.Syntax.isMissing
 Lean.Syntax.matchesNull
 Lean.Syntax.matchesIdent
 Lean.Syntax.matchesLit
@@ -38,6 +39,9 @@ Lean.Syntax.Preresolved
 Lean.Syntax.Preresolved.namespace
 Lean.Syntax.Preresolved.decl
 Lean.SourceInfo.fromRef
+# A scoped quotation reads the old reference and keeps it on missing positions.
+Lean.withRef
+Lean.replaceRef
 Lean.addMacroScope
 Lean.Name.anonymous
 Lean.Name.str
@@ -57,6 +61,7 @@ String.Pos.Raw.mk
 Substring.Raw.mk
 Bool
 Bool.false
+Bool.true
 Bool.rec
 # Dictionaries selected by the pin's scalar macro quotation/wrapper lowering.
 Applicative.toPure

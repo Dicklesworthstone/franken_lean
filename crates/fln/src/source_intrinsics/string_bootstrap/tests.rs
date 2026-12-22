@@ -939,6 +939,102 @@ fn rebuild(fixture: &Fixture, omit: Option<&Name>, omit_extern: Option<&Name>) -
     environment
 }
 
+// This fixture already decodes the complete pinned GCD model, including the
+// private termination proof. Walk it independently of the Nat extractor.
+#[test]
+fn imported_gcd_requires_the_full_checked_model_and_replays_its_native_call() {
+    with_fixture(|fixture| {
+        let env = &fixture.environment;
+        let gcd = name("Nat.gcd");
+        let dependencies = actual_dependencies_from(env, gcd.clone(), false);
+        let rows = include_str!("../nat_div_mod/gcd_dependencies.txt");
+        let expected: BTreeMap<_, _> = rows
+            .lines()
+            .map(|line| {
+                let (encoded, digest) = line.split_once('\t').unwrap();
+                let label = dependency_name(encoded, &mut 0, IngressLimits::default()).unwrap();
+                (label, digest)
+            })
+            .collect();
+        assert_eq!(expected.len(), rows.lines().count());
+        assert_eq!(dependencies, expected.keys().cloned().collect());
+        for (label, digest) in expected {
+            assert_eq!(env.entry(&label).unwrap().digest().to_hex(), digest);
+        }
+
+        let select = |env: &Environment, visited: &mut usize, limits| {
+            imported_nat_matches_cached(env, &gcd, &mut None, visited, limits)
+        };
+        let mut work = 0;
+        assert!(select(env, &mut work, IngressLimits::default()).unwrap());
+        assert!(work > 0);
+        let short = IngressLimits {
+            max_nodes: work - 1,
+            ..IngressLimits::default()
+        };
+        assert!(matches!(
+            select(env, &mut 0, short),
+            Err(IngressError::ResourceLimit { .. })
+        ));
+        let missing = rebuild(fixture, None, Some(&gcd));
+        assert!(!select(&missing, &mut 0, IngressLimits::default()).unwrap());
+        let foreign = externs::register(
+            env,
+            &name("Nat.mod"),
+            vec![ExternEntry::Standard {
+                backend: name("all"),
+                symbol: "foreign_mod".to_owned(),
+            }],
+        )
+        .unwrap();
+        let worker = name("Nat.gcd._unary");
+        let mut altered = env.find(&worker).unwrap().clone();
+        let ConstantInfo::Defn(value) = &mut altered else {
+            panic!("expected the pinned GCD worker");
+        };
+        value.value = Expr::const_(name("Nat.zero"), vec![]);
+        let absent = rebuild(fixture, Some(&worker), None);
+        let changed = absent.add_decl(altered).unwrap();
+        for invalid in [&absent, &changed, &foreign] {
+            assert!(matches!(
+                select(invalid, &mut 0, IngressLimits::default()),
+                Err(IngressError::UnsupportedNode { .. })
+            ));
+        }
+
+        let engine = Engine::from_environment(env.clone());
+        let options = KVMap::new();
+        let root = engine.logical_root(&options);
+        let run = engine
+            .execute_source_commands_with_checks(
+                b"#eval Nat.gcd 0 42\n#eval let f := Nat.gcd 18446744073709551616; f 48",
+                &options,
+                EngineExecutionLimits::new(Budget::for_stack_bytes(STACK)),
+            )
+            .unwrap()
+            .into_complete()
+            .unwrap();
+        assert_eq!(run.batch.source_evaluation_indices.len(), 2);
+        for (&index, result) in run.batch.source_evaluation_indices.iter().zip([42, 16]) {
+            let execution = &run.batch.executions[index];
+            let row = b"extern:Nat.gcd";
+            let bytes = &execution.flbc_artifact;
+            assert!(bytes.windows(row.len()).any(|window| window == row));
+            let replay = execute_flbc_artifact(bytes, &options, Default::default())
+                .unwrap()
+                .into_complete()
+                .unwrap();
+            for exit in [&execution.exit, &replay] {
+                assert_eq!(
+                    closed_vm_value(exit).unwrap(),
+                    Some(ClosedVmValue::Scalar(result))
+                );
+            }
+        }
+        assert_eq!(engine.logical_root(&options), root);
+    });
+}
+
 #[test]
 fn actual_string_inventories_close_the_pin_and_share_only_successful_checks() {
     with_fixture(|fixture| {

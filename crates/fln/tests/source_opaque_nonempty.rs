@@ -87,6 +87,64 @@ fn references(expression: &Expr, name: &Name) -> bool {
 }
 
 #[test]
+fn module_opaque_lambdas_share_their_signatures_quotation_scopes() {
+    on_stack(|| {
+        let module = n("OpaqueScopes");
+        let source = "module
+prelude
+public import Init.Prelude
+public section
+opaque basic : Unit → Nat := fun _ => 64
+opaque binary : Unit → Unit → Nat := fun _ _ => 64
+opaque sub : Unit → Subtype fun (n : Nat) => Or (Eq n 32) (Eq n 64) :=
+  fun _ => ⟨64, Or.inr rfl⟩
+opaque mentioned : Unit → Unit := fun x => x";
+        let checked = imports()
+            .check_source_modules(
+                &[SourceModuleInput {
+                    name: &module,
+                    source: source.as_bytes(),
+                }],
+                &module,
+                &KVMap::new(),
+                SourceModuleCheckLimits::new(SourceCheckLimits::new(limits())),
+                None,
+            )
+            .unwrap()
+            .into_complete()
+            .unwrap();
+        // From the private module emitted for this input by Lean v4.36.0.
+        let scoped = |hash, scope| {
+            let ctx = Name::num(n("x._@.OpaqueScopes"), hash);
+            Name::num(ctx.append_core(&n("_hygCtx._hyg")), scope)
+        };
+        for (decl, expected) in [
+            ("basic", vec![scoped(3_415_490_547, 7)]),
+            (
+                "binary",
+                vec![scoped(2_479_888_013, 9), scoped(2_479_888_013, 11)],
+            ),
+            ("sub", vec![scoped(462_884_191, 21)]),
+            ("mentioned", vec![n("x")]),
+        ] {
+            let info = checked.checked.engine.environment().find(&n(decl)).unwrap();
+            let mut names = Vec::new();
+            if let ConstantInfo::Opaque(value) = info {
+                let mut term = &value.value;
+                while let ExprNode::Lam {
+                    binder_name, body, ..
+                } = term.node()
+                {
+                    names.push(binder_name.clone());
+                    term = body;
+                }
+            }
+            assert_eq!(names, expected, "{decl}");
+        }
+    });
+}
+
+#[test]
 fn bodyless_public_opaques_keep_checked_choice_bodies_behind_public_headers() {
     on_stack(|| {
         let module = n("OpaqueDefaults");

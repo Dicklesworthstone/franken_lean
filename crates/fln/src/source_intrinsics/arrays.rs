@@ -358,8 +358,8 @@ fn check_closure(
             pending.push(name("Array.emptyWithCapacity"));
         } else if expected.is_none_or(|expected| {
             environment
-                .entry(&label)
-                .is_none_or(|entry| entry.digest().to_hex() != expected.digest)
+                .decl_digest(&label)
+                .is_none_or(|actual| actual.to_hex() != expected.digest)
         }) {
             return Err(mismatch());
         }

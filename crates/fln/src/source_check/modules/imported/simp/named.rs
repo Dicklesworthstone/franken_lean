@@ -74,6 +74,8 @@ pub(in crate::source_check::modules::imported) struct NamedSimpRows {
     pub norm_cast_down_simps: Vec<metadata::SimpEntry>,
     pub norm_cast_squash_simps: Vec<metadata::SimpEntry>,
     pub push_cast_simps: Vec<metadata::SimpEntry>,
+    pub bitvec_to_nat_simps: Vec<metadata::SimpEntry>,
+    pub bool_to_prop_simps: Vec<metadata::SimpEntry>,
 }
 
 impl Replay<'_> {
@@ -132,13 +134,37 @@ impl Replay<'_> {
             Outcome::Complete(env) => env,
             other => return Ok(other),
         };
-        self.activate_named_set(
+        let env = match self.activate_named_set(
             &env,
             Name::from_components([native::norm_cast::PUSH_CAST_SET]),
             Name::from_components(metadata::PUSH_CAST_EXTENSION.split('.')),
             rows.push_cast_simps,
             reports,
             |report| report.push_cast_simps,
+            journals,
+        )? {
+            Outcome::Complete(env) => env,
+            other => return Ok(other),
+        };
+        let env = match self.activate_named_set(
+            &env,
+            Name::from_components(["bitvec_to_nat"]),
+            Name::from_components(metadata::BITVEC_TO_NAT_EXTENSION.split('.')),
+            rows.bitvec_to_nat_simps,
+            reports,
+            |report| report.bitvec_to_nat_simps,
+            journals,
+        )? {
+            Outcome::Complete(env) => env,
+            other => return Ok(other),
+        };
+        self.activate_named_set(
+            &env,
+            Name::from_components(["bool_to_prop"]),
+            Name::from_components(metadata::BOOL_TO_PROP_EXTENSION.split('.')),
+            rows.bool_to_prop_simps,
+            reports,
+            |report| report.bool_to_prop_simps,
             journals,
         )
     }

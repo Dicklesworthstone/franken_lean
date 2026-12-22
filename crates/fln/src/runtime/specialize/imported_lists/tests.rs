@@ -116,11 +116,10 @@ fn declaration(label: &str, type_: Expr, value: Expr) -> Declaration {
 }
 
 fn unfolded_history(engine: &Engine, major: Expr, functional: Expr) -> Expr {
-    let Some(ConstantInfo::Defn(definition)) = engine.environment().find(&name("List.brecOn.go"))
-    else {
-        panic!("admitted List course-of-values scaffold")
-    };
     let mut preparation = Preparation::new(engine.environment(), IngressLimits::default());
+    let definition = preparation
+        .definition(&name("List.brecOn.go"))
+        .expect("admitted safe List course-of-values scaffold");
     let mut body = preparation
         .universe_instance(
             &definition.value,
@@ -128,12 +127,20 @@ fn unfolded_history(engine: &Engine, major: Expr, functional: Expr) -> Expr {
             &[Level::one(), Level::zero()],
         )
         .unwrap();
-    for argument in [constant("Nat"), motive(), major, functional] {
+    let arguments = [constant("Nat"), motive(), major, functional];
+    let mut applied = 0;
+    for argument in &arguments {
         let ExprNode::Lam { body: inner, .. } = body.node() else {
-            panic!("List.brecOn.go parameter telescope")
+            break;
         };
-        body = preparation.substitution(inner, &argument).unwrap();
+        body = preparation.substitution(inner, argument).unwrap();
+        applied += 1;
     }
+    assert_eq!(
+        applied,
+        arguments.len(),
+        "List.brecOn.go parameter telescope"
+    );
     Expr::proj(name("PProd"), 0, body)
 }
 
@@ -364,8 +371,33 @@ fn list_history_refolding_never_selects_a_replacement_or_extern() {
         .into_complete()
         .unwrap()
         .engine;
+    let head = |label: &Name| Expr::const_(label.clone(), vec![Level::one(), Level::zero()]);
+    let args = [
+        constant("Nat"),
+        motive(),
+        list(&[10, 20]),
+        counting_functional(nat(7)),
+    ];
+    let mut prep = Preparation::new(replaced.environment(), IngressLimits::default());
+    assert!(
+        prep.imported_list_recursion(&head(&source), &args)
+            .unwrap()
+            .is_some()
+    );
+    // The alias has the same signature and projection, but calls the worker
+    // instead of containing its unfolded body. Its call must stay observable.
+    assert_eq!(
+        prep.imported_list_recursion(&head(&target), &args).unwrap(),
+        None
+    );
     let environment =
         fln_elab::implemented_by::register(replaced.environment(), &source, &target).unwrap();
+    assert_eq!(
+        Preparation::new(&environment, IngressLimits::default())
+            .imported_list_recursion(&head(&source), &args)
+            .unwrap(),
+        None
+    );
     assert_eq!(
         Preparation::new(&environment, IngressLimits::default())
             .list_history_refold(0, receiver)
@@ -378,6 +410,13 @@ fn list_history_refolding_never_selects_a_replacement_or_extern() {
         vec![fln_elab::externs::ExternEntry::Opaque],
     )
     .unwrap();
+    assert!(matches!(
+        Preparation::new(&environment, IngressLimits::default())
+            .imported_list_recursion(&head(&source), &args),
+        Err(IngressError::UnsupportedNode {
+            kind: "native extern attribute does not match the supported ABI"
+        })
+    ));
     assert!(matches!(
         Preparation::new(&environment, IngressLimits::default()).list_history_refold(0, receiver),
         Err(IngressError::UnsupportedNode {

@@ -1664,89 +1664,57 @@ impl<'a> PublicWorld<'a> {
 
 /// Build the module's exported import world independently of the private world.
 /// The mixed source/artifact order is retained, including instance precedence.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn imports<'e>(
-    base: &Engine,
-    contexts: Option<&contexts::ImportContexts>,
+pub(super) fn imports(
+    request: &mut contexts::ImportReplay<'_>,
+    local_declarations: Option<contexts::LocalDeclarations<'_>>,
     index: usize,
-    plan: &graph::Plan,
-    modules: &[SourceModuleInput<'_>],
-    export: impl Fn(usize) -> &'e replay::Export,
-    options: &KVMap,
     meter: &mut Meter,
-    cancellation: Option<&dyn CancellationProbe>,
 ) -> Result<Outcome<(Engine, usize)>, SourceModuleCheckError> {
+    let contexts = request.contexts;
+    let modules = request.modules;
+    let plan = request.plan;
+    let cancellation = request.cancellation;
     let steps = match contexts {
         Some(contexts) => contexts.public_order(index, plan, modules, meter)?,
         None => contexts::source_order(index, plan, modules, meter, true)?,
     };
-    let mut engine = match contexts {
-        Some(contexts) => match contexts.project(&steps, options, meter, cancellation)? {
-            Outcome::Complete(engine) => engine,
-            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-        },
-        None => base.clone(),
-    };
-    let sources: BTreeSet<_> = steps
-        .iter()
-        .filter_map(|step| match step {
-            contexts::Step::Source(dependency, _) => Some(*dependency),
-            contexts::Step::External(_, _) => None,
-        })
-        .collect();
-    let mut replayed_declarations = 0usize;
-    for &dependency in &plan.order {
-        if !sources.contains(&dependency) {
-            continue;
-        }
-        let export = export(dependency);
-        replayed_declarations += export.declarations.len();
-        engine = match export.replay_declarations(
-            engine,
-            modules[dependency].name,
-            options,
+    let base = match contexts {
+        Some(contexts) => match contexts.project_public(
+            &steps,
+            request.options,
             meter,
             cancellation,
+            local_declarations,
         )? {
             Outcome::Complete(engine) => engine,
             Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        },
+        None => request.base.clone(),
+    };
+    let (mut engine, replayed_declarations) =
+        match request.declarations(base, &steps, false, meter)? {
+            Outcome::Complete(result) => result,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
         };
-    }
     for step in &steps {
-        let replayed = match step {
-            contexts::Step::Source(dependency, _) => export(*dependency).replay_metadata(
-                engine,
-                modules[*dependency].name,
-                meter,
-                cancellation,
-            )?,
-            contexts::Step::External(name, private) => contexts
-                .expect("external import steps have retained contexts")
-                .replay_metadata(name, *private, engine, meter, cancellation)?,
-        };
+        let replayed =
+            match step {
+                contexts::Step::Source(dependency, _) => request
+                    .export(*dependency)
+                    .replay_metadata(engine, modules[*dependency].name, meter, cancellation)?,
+                contexts::Step::External(name, private) => contexts
+                    .expect("external import steps have retained contexts")
+                    .replay_metadata(name, *private, engine, meter, cancellation)?,
+            };
         engine = match replayed {
             Outcome::Complete(engine) => engine,
             Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
         };
     }
-    engine = match contexts::finish_imports(
-        engine,
-        contexts::ImportReplay {
-            base,
-            contexts,
-            index,
-            plan,
-            modules,
-            options,
-            cancellation,
-            exported_roots: true,
-        },
-        export,
-        meter,
-    )? {
+    engine = match contexts::finish_imports(engine, request, index, true, meter)? {
         Outcome::Complete(engine) => engine,
         Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
         Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),

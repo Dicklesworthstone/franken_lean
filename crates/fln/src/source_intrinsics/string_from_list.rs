@@ -143,9 +143,14 @@ pub(crate) fn contract_matches(
         let dependency = dependency_name(encoded, visited, limits)?;
         root_seen |= dependency == *requested;
         if environment
-            .entry(&dependency)
-            .is_none_or(|entry| entry.digest().to_hex() != digest)
+            .decl_digest(&dependency)
+            .is_none_or(|actual| actual.to_hex() != digest)
         {
+            if root == Root::OfList
+                && hash::source_scalar(environment, requested, externs, visited, limits)?
+            {
+                return Ok(true);
+            }
             return Err(refusal(
                 "String.ofList dependency differs from its exact pinned contract",
                 "String.mk dependency differs from its exact pinned contract",

@@ -22,6 +22,19 @@ impl Plan {
         meter: &mut Meter,
         implicit_init: bool,
     ) -> Result<Self, SourceModuleCheckError> {
+        Self::for_targets(modules, entry, &[], provided, meter, implicit_init)
+    }
+
+    /// Visit targets in request order with one set of DFS colors. Shared
+    /// imports execute once, without introducing any edges between siblings.
+    pub(super) fn for_targets(
+        modules: &[SourceModuleInput<'_>],
+        entry: &Name,
+        additional: &[Name],
+        provided: &std::collections::BTreeSet<Name>,
+        meter: &mut Meter,
+        implicit_init: bool,
+    ) -> Result<Self, SourceModuleCheckError> {
         if modules.is_empty() {
             return Err(SourceModuleCheckError::EmptyInput);
         }
@@ -46,15 +59,16 @@ impl Plan {
                     limit: meter.limits.source.max_bytes,
                 })?;
         }
-        validate_name(entry, meter)?;
-        let entry =
-            by_name
-                .get(entry)
-                .copied()
-                .ok_or_else(|| SourceModuleCheckError::MissingModule {
-                    importer: entry.clone(),
-                    module: entry.clone(),
-                })?;
+        let mut roots = Vec::new();
+        for name in std::iter::once(entry).chain(additional) {
+            validate_name(name, meter)?;
+            roots.push(*by_name.get(name).ok_or_else(|| {
+                SourceModuleCheckError::MissingModule {
+                    importer: name.clone(),
+                    module: name.clone(),
+                }
+            })?);
+        }
         let mut headers = Vec::new();
         let mut dependencies = Vec::new();
         let mut imports = 0usize;
@@ -98,7 +112,7 @@ impl Plan {
             headers.push(header);
             dependencies.push(direct);
         }
-        let order = postorder(entry, &dependencies, modules, meter)?;
+        let order = postorder_roots(&roots, &dependencies, modules, meter)?;
         if order.len() != modules.len() {
             let reached: std::collections::BTreeSet<_> = order.iter().copied().collect();
             let missing = by_name
@@ -110,7 +124,7 @@ impl Plan {
         Ok(Self {
             headers,
             order,
-            entry,
+            entry: roots[0],
         })
     }
 }
@@ -155,31 +169,46 @@ pub(super) fn postorder(
     modules: &[SourceModuleInput<'_>],
     meter: &mut Meter,
 ) -> Result<Vec<usize>, SourceModuleCheckError> {
+    postorder_roots(&[root], dependencies, modules, meter)
+}
+
+fn postorder_roots(
+    roots: &[usize],
+    dependencies: &[Vec<usize>],
+    modules: &[SourceModuleInput<'_>],
+    meter: &mut Meter,
+) -> Result<Vec<usize>, SourceModuleCheckError> {
     meter.work(modules.len())?;
     let mut colors = vec![0u8; modules.len()];
-    let mut stack = vec![(root, 0usize)];
+    let mut stack = Vec::new();
     let mut order = Vec::new();
-    colors[root] = 1;
-    while let Some((module, cursor)) = stack.last_mut() {
-        meter.work(1)?;
-        if let Some(&dependency) = dependencies[*module].get(*cursor) {
-            *cursor += 1;
-            match colors[dependency] {
-                0 => {
-                    colors[dependency] = 1;
-                    stack.push((dependency, 0));
+    for &root in roots {
+        if colors[root] == 2 {
+            continue;
+        }
+        colors[root] = 1;
+        stack.push((root, 0usize));
+        while let Some((module, cursor)) = stack.last_mut() {
+            meter.work(1)?;
+            if let Some(&dependency) = dependencies[*module].get(*cursor) {
+                *cursor += 1;
+                match colors[dependency] {
+                    0 => {
+                        colors[dependency] = 1;
+                        stack.push((dependency, 0));
+                    }
+                    1 => {
+                        return Err(SourceModuleCheckError::Cycle(
+                            modules[dependency].name.clone(),
+                        ));
+                    }
+                    _ => {}
                 }
-                1 => {
-                    return Err(SourceModuleCheckError::Cycle(
-                        modules[dependency].name.clone(),
-                    ));
-                }
-                _ => {}
+            } else {
+                colors[*module] = 2;
+                order.push(*module);
+                stack.pop();
             }
-        } else {
-            colors[*module] = 2;
-            order.push(*module);
-            stack.pop();
         }
     }
     Ok(order)

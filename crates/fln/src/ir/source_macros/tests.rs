@@ -64,7 +64,16 @@ fn patterned_definition(parser: &str, registration: &str) -> SourceMacroDefiniti
             fln_parse::parse_source_command(text.as_bytes())
         })
         .unwrap();
-        grammar.declare(command.syntax()).unwrap();
+        grammar
+            .declare_with_macro_builtins(command.syntax(), &|symbol| {
+                use fln_parse::extensions::MacroBuiltin;
+                if *symbol == name("Lean.Syntax.isMissing") {
+                    Some(MacroBuiltin::SyntaxIsMissing)
+                } else {
+                    (*symbol == name("Lean.withRef")).then_some(MacroBuiltin::WithRef)
+                }
+            })
+            .unwrap();
     }
     let (key, rule) = grammar.rules().next().unwrap();
     let mut rule = rule.clone();
@@ -146,6 +155,310 @@ fn prepared(definition: &SourceMacroDefinition) -> imported_macros::CompiledMacr
         IrExecutionLimits::default(),
     )
     .unwrap()
+}
+
+#[test]
+fn missing_syntax_chooses_one_quotation_in_the_template_and_vm() {
+    let definition = patterned_definition(
+        r#"syntax (name := twice) "twice! " term : term"#,
+        "macro_rules | `(twice! $x) => if x.raw.isMissing then `(0) else `($x)",
+    );
+    let compiled = prepared(&definition);
+    // getArg supplies .missing for an absent child. A recovery node
+    // containing .missing is still a node and must pass through intact.
+    for (arity, replacement) in [
+        (0, None),
+        (1, None),
+        (2, Some(Syntax::Missing)),
+        (
+            2,
+            Some(Syntax::node(name("recovery"), vec![Syntax::Missing])),
+        ),
+        (2, None),
+    ] {
+        let (mut input, source, context, state) = invocation();
+        let Syntax::Node { kind, args, .. } = &mut input else {
+            unreachable!()
+        };
+        *kind = definition.key.clone();
+        if let Some(value) = replacement {
+            args[1] = value;
+        }
+        args.truncate(arity);
+        let original = args.get(1).cloned().unwrap_or(Syntax::Missing);
+        let template = definition
+            .rule
+            .expand_root(
+                &input,
+                &context.quotation_context,
+                context.current_macro_scope,
+                SourceInfo::Synthetic {
+                    pos: BytePos(0),
+                    end_pos: BytePos(8),
+                    canonical: false,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        let report = compiled.execute(
+            &input,
+            &source,
+            &context,
+            &state,
+            MacroLimits::default(),
+            None,
+        );
+        let Outcome::Complete(Ok(MacroResult::Expanded {
+            syntax,
+            state: actual,
+        })) = report.outcome
+        else {
+            panic!("{report:?}");
+        };
+        assert_eq!(actual, state);
+        assert_eq!(syntax, template);
+        if original == Syntax::Missing {
+            assert_eq!(syntax.kind(), Some(&name("num")));
+            assert!(matches!(&syntax, Syntax::Node { args, .. }
+                if matches!(args.as_slice(), [Syntax::Atom { val, .. }] if val == "0")));
+        } else {
+            assert_eq!(syntax, original);
+        }
+        assert!(
+            report
+                .native_functions
+                .iter()
+                .any(|row| row == "mirror:Lean.Syntax.isMissing")
+        );
+    }
+}
+
+#[test]
+fn quoted_tokens_keep_literal_spelling_and_use_the_captured_canonical_span() {
+    let definition = patterned_definition(
+        r#"syntax (name := twice) "twice! " term : term"#,
+        "macro_rules | `(twice!%$tk $x) => `(fun _%$tk => $x)",
+    );
+    let compiled = prepared(&definition);
+    let caller = SourceInfo::Synthetic {
+        pos: BytePos(0),
+        end_pos: BytePos(8),
+        canonical: false,
+    };
+    for expected in [
+        SourceInfo::Synthetic {
+            pos: BytePos(0),
+            end_pos: BytePos(6),
+            canonical: true,
+        },
+        SourceInfo::Synthetic {
+            pos: BytePos(0),
+            end_pos: BytePos(6),
+            canonical: false,
+        },
+        SourceInfo::None,
+    ] {
+        let (mut input, source, context, state) = invocation();
+        let Syntax::Node { kind, args, .. } = &mut input else {
+            unreachable!()
+        };
+        *kind = definition.key.clone();
+        // The quotation matcher knows the enclosing syntax kind. This
+        // capture is unconditional and supplies only the output location.
+        args[0] = Syntax::atom(expected, "different");
+        let template = definition
+            .rule
+            .expand_root(
+                &input,
+                &context.quotation_context,
+                context.current_macro_scope,
+                caller,
+            )
+            .unwrap()
+            .unwrap();
+        let report = compiled.execute(
+            &input,
+            &source,
+            &context,
+            &state,
+            MacroLimits::default(),
+            None,
+        );
+        let Outcome::Complete(Ok(MacroResult::Expanded {
+            syntax,
+            state: actual,
+        })) = report.outcome
+        else {
+            panic!("{report:?}");
+        };
+        assert_eq!(actual, state);
+        assert_eq!(syntax, template);
+        assert_eq!(syntax.info(), caller);
+        let mut pending = vec![&syntax];
+        let mut holes = Vec::new();
+        while let Some(node) = pending.pop() {
+            match node {
+                Syntax::Node { args, .. } => pending.extend(args),
+                Syntax::Atom { info, val } if val == "_" => holes.push(*info),
+                _ => {}
+            }
+        }
+        assert_eq!(holes, [expected]);
+    }
+}
+
+#[test]
+fn token_reference_selects_the_span_without_a_typed_coercion() {
+    let mut definition = patterned_definition(
+        r#"syntax (name := twice) "twice! " term : term"#,
+        "macro_rules | `(twice!%$tk $x) => Lean.withRef tk `(Nat.succ $x)",
+    );
+    // Isolate the reference operand's requirement from the raw result
+    // conversion that an actual macro_rules registration also requests.
+    definition.uses_raw_coercions = false;
+    let compiled = prepared(&definition);
+    let (mut input, source, context, state) = invocation();
+    let Syntax::Node { kind, args, .. } = &mut input else {
+        unreachable!()
+    };
+    *kind = definition.key.clone();
+    let operand = args[1].clone();
+    let caller = SourceInfo::Synthetic {
+        pos: BytePos(0),
+        end_pos: BytePos(8),
+        canonical: false,
+    };
+    let template = definition
+        .rule
+        .expand_root(
+            &input,
+            &context.quotation_context,
+            context.current_macro_scope,
+            caller,
+        )
+        .unwrap()
+        .unwrap();
+    let report = compiled.execute(
+        &input,
+        &source,
+        &context,
+        &state,
+        MacroLimits::default(),
+        None,
+    );
+    let Outcome::Complete(Ok(MacroResult::Expanded {
+        syntax,
+        state: actual,
+    })) = report.outcome
+    else {
+        panic!("{report:?}");
+    };
+    assert_eq!(actual, state);
+    assert_eq!(syntax, template);
+    assert_eq!(
+        syntax.info(),
+        SourceInfo::Synthetic {
+            pos: BytePos(0),
+            end_pos: BytePos(6),
+            canonical: false,
+        }
+    );
+    let Syntax::Node { args, .. } = &syntax else {
+        panic!("expected an application")
+    };
+    assert!(matches!(&args[1], Syntax::Node { args, .. } if args == &[operand]));
+
+    let mut typed = patterned_definition(
+        r#"syntax (name := twice) "twice! " term : term"#,
+        "macro_rules | `(twice! $x) => Lean.withRef x `(Nat.succ $x)",
+    );
+    typed.uses_raw_coercions = false;
+    assert!(compile(&typed, Limits::default()).is_err());
+}
+
+#[test]
+fn scoped_quotation_ir_matches_template_positions_and_restores_the_call_site() {
+    let definition = patterned_definition(
+        r#"syntax (name := twice) "twice! " term : term"#,
+        "macro_rules | `(twice! $x) => do\n  let q ← Lean.withRef x `(Nat.succ $x)\n  `(Nat.succ $q)",
+    );
+    let compiled = prepared(&definition);
+    let caller = SourceInfo::Synthetic {
+        pos: BytePos(0),
+        end_pos: BytePos(8),
+        canonical: false,
+    };
+    let argument = SourceInfo::Synthetic {
+        pos: BytePos(7),
+        end_pos: BytePos(8),
+        canonical: false,
+    };
+    for (positioned, expected) in [(true, argument), (false, caller)] {
+        let (mut input, source, context, state) = invocation();
+        let Syntax::Node { kind, args, .. } = &mut input else {
+            unreachable!()
+        };
+        *kind = definition.key.clone();
+        if !positioned {
+            let Syntax::Ident { info, .. } = &mut args[1] else {
+                unreachable!()
+            };
+            *info = SourceInfo::None;
+        }
+        let original = args[1].clone();
+        let template = definition
+            .rule
+            .expand_root(
+                &input,
+                &context.quotation_context,
+                context.current_macro_scope,
+                caller,
+            )
+            .unwrap()
+            .unwrap();
+        let report = compiled.execute(
+            &input,
+            &source,
+            &context,
+            &state,
+            MacroLimits::default(),
+            None,
+        );
+        let Outcome::Complete(Ok(MacroResult::Expanded {
+            syntax,
+            state: actual,
+        })) = report.outcome
+        else {
+            panic!("{report:?}");
+        };
+        assert_eq!(syntax, template);
+        assert_eq!(actual, state);
+        assert!(
+            report
+                .native_functions
+                .iter()
+                .any(|row| row == "mirror:Lean.replaceRef")
+        );
+        let app = |tree: &Syntax| {
+            let Syntax::Node { args, .. } = tree else {
+                panic!("expected application")
+            };
+            let Syntax::Node {
+                args: arguments, ..
+            } = &args[1]
+            else {
+                panic!("expected arguments")
+            };
+            (args[0].info(), arguments[0].clone())
+        };
+        assert_eq!(syntax.info(), caller);
+        let (outer, nested) = app(&syntax);
+        assert_eq!(outer, caller);
+        assert_eq!(nested.info(), expected);
+        let (inner, captured) = app(&nested);
+        assert_eq!(inner, expected);
+        assert_eq!(captured, original);
+    }
 }
 
 #[test]
@@ -647,6 +960,68 @@ fn nested_source_macro_ir_checks_null_arity_and_literal_spelling_before_fallback
             }
             _ => panic!("{expected:?}: {report:?}"),
         }
+    }
+}
+
+#[test]
+fn optional_splices_select_singleton_nulls_and_share_the_remainder() {
+    let definition = patterned_definition(
+        "syntax (name := optionalProbe) \"probe![\" (num)? \"]\" : term",
+        "macro_rules | `(probe![$(x)?]) => `(Nat.add probe![$(x)?] probe![$(x)?])",
+    );
+    let compiled = prepared(&definition);
+    let (_, source, context, state) = invocation();
+    let value = Syntax::node(name("num"), vec![Syntax::atom(SourceInfo::None, "7")]);
+    for (payload, expected) in [
+        (
+            Syntax::node(name("null"), vec![value.clone()]),
+            vec![value.clone()],
+        ),
+        (Syntax::node(name("null"), vec![]), vec![]),
+        (
+            Syntax::node(name("null"), vec![value.clone(), value.clone()]),
+            vec![],
+        ),
+        (Syntax::node(name("other"), vec![value]), vec![]),
+        (Syntax::Missing, vec![]),
+    ] {
+        let input = Syntax::node(
+            definition.key.clone(),
+            vec![
+                Syntax::atom(SourceInfo::None, "probe!["),
+                payload,
+                Syntax::atom(SourceInfo::None, "]"),
+            ],
+        );
+        let report = compiled.execute(
+            &input,
+            &source,
+            &context,
+            &state,
+            MacroLimits::default(),
+            None,
+        );
+        let Outcome::Complete(Ok(MacroResult::Expanded {
+            syntax,
+            state: actual,
+        })) = &report.outcome
+        else {
+            panic!("{report:?}")
+        };
+        assert_eq!(actual, &state);
+        let mut queue = vec![syntax];
+        let mut seen = 0;
+        while let Some(node) = queue.pop() {
+            if let Syntax::Node { kind, args, .. } = node {
+                if *kind == definition.key {
+                    assert!(matches!(&args[1], Syntax::Node { kind, args, .. }
+                        if *kind == name("null") && *args == expected));
+                    seen += 1;
+                }
+                queue.extend(args);
+            }
+        }
+        assert_eq!(seen, 2);
     }
 }
 

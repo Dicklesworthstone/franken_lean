@@ -850,15 +850,7 @@ fn record_and_class_tactic_fields_match_the_pin_and_wait_for_actual_arguments() 
     fixture(|engine| {
         let library = PathBuf::from(std::env::var_os("FLN_REFERENCE_LIB").unwrap());
         let compiler = library.parent().unwrap().parent().unwrap().join("bin/lean");
-        let root = std::env::temp_dir().join(format!(
-            "fln-record-auto-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos(),
-        ));
-        std::fs::create_dir(&root).unwrap();
+        let root = fln_core::scratch::ScratchRoot::suite("record-auto").unwrap();
         let source = root.join("RecordAuto.lean");
         let artifact = root.join("RecordAuto.olean");
         std::fs::write(

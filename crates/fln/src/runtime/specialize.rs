@@ -60,6 +60,8 @@ pub(super) struct Store {
     scoped_factory_values: HashMap<Expr, (usize, Expr)>,
     pub(super) executable_projections: HashMap<(Name, u64, Expr), Expr>,
     pub(super) instances: HashMap<arguments::InstanceKey, Name>,
+    /// Other spellings of the static arguments of a specialization in `instances`.
+    spellings: HashMap<arguments::InstanceKey, Name>,
     types: HashMap<Expr, NormalizedType>,
     constructor_types: HashMap<Name, Expr>,
 }
@@ -1320,9 +1322,13 @@ impl Preparation<'_> {
         {
             return Ok(entry.normalized.clone());
         }
+        let prof_on = std::env::var_os("FLN_DIAG_PROF").is_some();
+        let ns0 = self.visited;
         let mut result = definition.clone();
         result.base.type_ = self.erase_runtime_type(&definition.base.type_)?;
+        let ns1 = self.visited;
         let mut body = self.erase_proofs(&definition.value, Some(definition.base.type_.clone()))?;
+        let ns2 = self.visited;
         let mut binders = Vec::new();
         while let ExprNode::Lam {
             binder_name,
@@ -1348,6 +1354,7 @@ impl Preparation<'_> {
             ));
             body = inner.clone();
         }
+        let ns3 = self.visited;
         // An older producer can return a decision that a later csimp rule
         // redirects to that very producer. Once the body is copied into a
         // caller, revisiting the logical head would reapply the caller's rule
@@ -1370,6 +1377,18 @@ impl Preparation<'_> {
             body = Expr::lam(name, type_, body, info);
         }
         result.value = self.lower_projections(&body)?;
+        let ns4 = self.visited;
+        if prof_on && ns4 - ns0 >= 100_000 {
+            eprintln!(
+                "[NS_PROF] name={} total={} erase_ty={} erase_proofs={} binders={} lower_proj={}",
+                definition.base.name.to_display_string(),
+                ns4 - ns0,
+                ns1 - ns0,
+                ns2 - ns1,
+                ns3 - ns2,
+                ns4 - ns3,
+            );
+        }
         if cacheable && closed(&result.base.type_) && closed(&result.value) {
             self.tick()?;
             let entries = &mut self.specializations.normalized_definitions;

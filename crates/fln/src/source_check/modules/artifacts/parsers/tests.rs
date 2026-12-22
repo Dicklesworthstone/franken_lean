@@ -119,6 +119,117 @@ fn kind_collision_vectors_keep_insertion_order_until_the_fourth_key() {
 }
 
 #[test]
+fn constant_alias_collectors_cover_the_grammar_and_preserve_kind_traversal() {
+    let expected: BTreeSet<_> = fln_parse::reference_tokens::GRAMMAR_CENSUS
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.strip_prefix("parser-alias\t")?.split('\t');
+            let alias = fields.next()?;
+            (fields.next()? == "const").then_some(alias)
+        })
+        .collect();
+    let aliases = alias_collectors().unwrap();
+    assert!(!expected.is_empty());
+    assert_eq!(aliases.keys().copied().collect::<BTreeSet<_>>(), expected);
+    let module = name("Library");
+    let mut meter = meter();
+    let mut collector = Collector {
+        module: &module,
+        descriptions: BTreeMap::new(),
+        active: BTreeSet::new(),
+        meter: &mut meter,
+    };
+    for (alias, row) in aliases {
+        let info = collector.descr(&Descr::Const(name(alias)), 0).unwrap();
+        assert_eq!(info.tokens.join(" "), row.tokens, "{alias}");
+        let kinds = ordered_kinds(info.kinds, collector.meter).unwrap();
+        let expected: Vec<_> = row
+            .kinds
+            .split_ascii_whitespace()
+            .map(|key| Name::from_components(key.split('.')))
+            .collect();
+        assert_eq!(kinds, expected, "{alias}");
+    }
+    let block = collector.descr(&Descr::Const(name("doSeq")), 0).unwrap();
+    assert_eq!(block.tokens.iter().filter(|s| *s == ";").count(), 2);
+    assert!(block.kinds.contains(&Name::from_components([
+        "Lean", "Parser", "Term", "doSeq", "pseudo", "antiquot",
+    ])));
+    let doc = collector
+        .descr(&Descr::Const(name("plainDocComment")), 0)
+        .unwrap();
+    assert_eq!(doc.tokens, ["$", "$", "_", "(", ")", ":", "/--"]);
+    assert!(doc.kinds.contains(&Name::from_components([
+        "Lean", "Doc", "Parser", "Inline", "bold",
+    ])));
+}
+
+#[test]
+fn layout_checks_add_no_tokens_or_kinds_to_a_registration() {
+    let module = name("Layout");
+    let mut meter = meter();
+    let mut collector = Collector {
+        module: &module,
+        descriptions: BTreeMap::new(),
+        active: BTreeSet::new(),
+        meter: &mut meter,
+    };
+    for alias in [
+        "ws",
+        "noWs",
+        "linebreak",
+        "colGt",
+        "colGe",
+        "colEq",
+        "lineEq",
+    ] {
+        let checked = Descr::Binary(
+            name("andthen"),
+            Box::new(Descr::Symbol("$".into())),
+            Box::new(Descr::Const(name(alias))),
+        );
+        let info = collector.descr(&checked, 0).unwrap();
+        assert_eq!(info.tokens, ["$"]);
+        assert!(info.kinds.is_empty());
+    }
+    assert!(
+        collector
+            .descr(&Descr::Const(Name::from_components(["Other", "ws"])), 0)
+            .is_err()
+    );
+}
+
+#[test]
+fn term_hole_alias_collects_the_pinned_literal_and_antiquotation() {
+    let module = name("Library");
+    let mut meter = meter();
+    let mut collector = Collector {
+        module: &module,
+        descriptions: BTreeMap::new(),
+        active: BTreeSet::new(),
+        meter: &mut meter,
+    };
+    let info = collector.descr(&Descr::Const(name("hole")), 0).unwrap();
+    // ParserAttribute.add visits collectTokens [] and then (collectKinds {}).forM.
+    // PersistentHashMap.toList would reverse the latter order.
+    assert_eq!(info.tokens, ["$", "$", "_", "(", ")", ":", "_"]);
+    assert_eq!(
+        ordered_kinds(info.kinds, collector.meter).unwrap(),
+        [
+            name("antiquotName"),
+            name("antiquotNestedExpr"),
+            Name::from_components(["Lean", "Parser", "Term", "hole", "antiquot"]),
+            Name::from_components(["Lean", "Parser", "Term", "hole"]),
+        ]
+    );
+    assert!(
+        collector
+            .descr(&Descr::Const(Name::from_components(["Other", "hole"])), 0)
+            .is_err()
+    );
+}
+
+#[test]
 fn aliases_expand_their_exact_antiquotation_collectors_without_registering_the_alias() {
     let mut alias = declaration(
         "word",

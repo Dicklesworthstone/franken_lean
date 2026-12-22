@@ -1,8 +1,7 @@
 //! Per-module, checked declaration products for the native Lake `.olean` facet.
 use super::*;
-use fln_olean::write::source::{
-    CompilerData, CompilerSignature, SourceMetadata, encode_module_with_source_metadata,
-};
+use fln_olean::write::FreshSourceModule;
+use fln_olean::write::source::{CompilerData, CompilerSignature, SourceMetadata};
 use std::sync::Arc;
 
 mod computed;
@@ -11,6 +10,166 @@ mod ir;
 mod original_kinds;
 mod parsers;
 pub use ir::{SourceModuleIrError, SourceModuleIrLimits, empty_ir_sig_bytes};
+
+/// The local journal records branch arities but no Overlaps map. An empty
+/// map is justified when a single discriminant separates all alternatives
+/// by distinct constructors of the same family. Read the patterns from the
+/// checked alternative types, without reducing the body or guessing by name.
+fn disjoint_matcher(
+    checked: &Environment,
+    row: &fln_elab::source::matcher::journal::Row,
+    mut ty: &fln_core::expr::Expr,
+    meter: &mut Meter,
+) -> Result<bool, SourceModuleCheckError> {
+    use fln_core::expr::ExprNode;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    if row.num_discrs == 0 || row.alt_fields.is_empty() {
+        return Ok(false);
+    }
+    for _ in 0..row.prefix() {
+        meter.work(1)?;
+        let ExprNode::ForallE { body, .. } = ty.node() else {
+            return Ok(false);
+        };
+        ty = body;
+    }
+    let mut columns = BTreeMap::new();
+    for (index, fields) in row.alt_fields.iter().enumerate() {
+        meter.work(1)?;
+        let ExprNode::ForallE {
+            binder_type, body, ..
+        } = ty.node()
+        else {
+            return Ok(false);
+        };
+        ty = body;
+        let mut result = binder_type;
+        let binders = (*fields).max(1);
+        for _ in 0..binders {
+            meter.work(1)?;
+            let ExprNode::ForallE { body, .. } = result.node() else {
+                return Ok(false);
+            };
+            result = body;
+        }
+        for position in 0..row.num_discrs {
+            meter.work(1)?;
+            let ExprNode::App { f, a } = result.node() else {
+                return Ok(false);
+            };
+            result = f;
+            if index != 0 && !columns.contains_key(&position) {
+                continue;
+            }
+            let mut head = a;
+            while let ExprNode::App { f, .. } = head.node() {
+                meter.work(1)?;
+                head = f;
+            }
+            if let ExprNode::Const { name, .. } = head.node()
+                && let Some(ConstantInfo::Ctor(ctor)) = checked.find(name)
+            {
+                let (family, seen) = columns
+                    .entry(position)
+                    .or_insert_with(|| (ctor.induct.clone(), BTreeSet::new()));
+                if *family == ctor.induct && seen.insert(name.clone()) {
+                    continue;
+                }
+            }
+            columns.remove(&position);
+        }
+        // The motive precedes the discriminants, earlier alternatives and
+        // this branch's fields (or its one Unit argument).
+        if columns.is_empty()
+            || !matches!(result.node(), ExprNode::BVar { idx }
+                if *idx as usize == row.num_discrs + index + binders)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn append_matchers(
+    module: &Name,
+    base: &Environment,
+    checked: &Environment,
+    metadata: &mut SourceMetadata,
+    meter: &mut Meter,
+) -> Result<BTreeSet<Name>, SourceModuleCheckError> {
+    use fln_elab::source::matcher::journal;
+    use fln_env::constants::{DefinitionSafety, ReducibilityHints};
+    use fln_olean::source_extensions::{MatcherAltParamInfo, MatcherInfoEntry};
+
+    let mut local = BTreeSet::new();
+    let Some(state) = checked.extension(&journal::journal_name()) else {
+        return Ok(local);
+    };
+    for entry in state.entries() {
+        meter.work(1)?;
+        meter.bytes(entry.payload.len())?;
+    }
+    let rows = journal::read(checked).map_err(|_| SourceModuleCheckError::Extension {
+        module: module.clone(),
+        extension: journal::journal_name(),
+        reason: "invalid matcher journal",
+    })?;
+    let count = |value| {
+        u32::try_from(value).map_err(|_| SourceModuleCheckError::Limit {
+            resource: "matcher arity",
+            limit: u32::MAX as usize,
+        })
+    };
+    let imported = journal::imported_key();
+    for row in rows {
+        meter.work(1)?;
+        if base.contains(&row.matcher) || row.key == imported {
+            continue;
+        }
+        let Some(ConstantInfo::Defn(def)) = checked.find(&row.matcher) else {
+            continue;
+        };
+        if def.safety != DefinitionSafety::Safe {
+            continue;
+        }
+        // LCNF/Main.lean shouldGenerateCode uses the registered matcher
+        // even when we cannot serialize its overlap information. Only
+        // locally generated abbreviations can suppress an executable entry.
+        if def.hints == ReducibilityHints::Abbrev
+            && journal::matcher_shaped(&row.matcher)
+            && journal::find(base, &row.matcher)
+                .map_err(|_| SourceModuleCheckError::Extension {
+                    module: module.clone(),
+                    extension: journal::journal_name(),
+                    reason: "invalid inherited matcher journal",
+                })?
+                .is_none()
+        {
+            local.insert(row.matcher.clone());
+        }
+        if !disjoint_matcher(checked, &row, &def.base.type_, meter)? {
+            continue;
+        }
+        let mut alt_infos = Vec::with_capacity(row.alt_fields.len());
+        for fields in row.alt_fields {
+            alt_infos.push(MatcherAltParamInfo {
+                num_fields: count(fields)?,
+                num_overlaps: 0,
+                has_unit_thunk: fields == 0,
+            });
+        }
+        metadata.matcher_infos.push(MatcherInfoEntry {
+            matcher: row.matcher,
+            num_params: count(row.num_params)?,
+            num_discrs: count(row.num_discrs)?,
+            alt_infos,
+            u_elim_pos: row.u_elim_pos.map(count).transpose()?,
+            discr_h_names: vec![None; row.num_discrs],
+        });
+    }
+    Ok(local)
+}
 
 /// Export only the local generator's checked definitions. In particular a user
 /// definition with the same final name, or a tag decoded from an imported
@@ -205,7 +364,7 @@ fn artifact_simp_entry(
 }
 
 /// One module's checked `.olean` facet, containing only its own constants.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SourceModuleArtifact {
     pub name: Name,
     pub bytes: Vec<u8>,
@@ -220,7 +379,7 @@ pub struct SourceModuleArtifact {
 }
 
 /// The source metadata and implementation companions of one module-system image.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SourceModuleCompanions {
     pub server: Vec<u8>,
     pub private: Vec<u8>,
@@ -235,7 +394,7 @@ pub struct SourceModuleBuild {
     pub checked: SourceModuleCheck,
     pub artifacts: Vec<SourceModuleArtifact>,
     /// Module snapshots reused from this process's checked build session.
-    /// Every returned artifact is still encoded under this call's writer budget.
+    /// All returned regions are charged against this call's writer budget.
     pub reused_modules: usize,
     pub elaborated_modules: usize,
     /// Modules re-admitted from persisted records rather than elaborated.
@@ -359,7 +518,7 @@ impl ArtifactData {
         checked: &Environment,
         computed: &[computed::Family],
         meter: &mut Meter,
-    ) -> Result<Self, SourceModuleCheckError> {
+    ) -> Result<(Self, BTreeSet<Name>), SourceModuleCheckError> {
         // The pin reconstructs equation provenance from the checked theorems.
         // Its persistent eqnOptionsExt stores only nondefault definition-time choices.
         if let Some(journal) =
@@ -794,6 +953,47 @@ impl ArtifactData {
                     since: row.since.clone(),
                 });
         }
+        // A simple persistent extension may update an imported syntax kind.
+        // Export only this module's suffix, including repeated writes.
+        let syntax_journal = fln_elab::deprecations::syntax_descriptor().name;
+        let syntax_entries = |env: &Environment, meter: &mut Meter| {
+            if let Some(journal) = env.extension(&syntax_journal) {
+                for entry in journal.entries() {
+                    meter.work(1)?;
+                    meter.bytes(entry.payload.len())?;
+                }
+            }
+            fln_elab::deprecations::read_syntax(env).map_err(|error| match error {
+                fln_elab::deprecations::DeprecationError::Limit => SourceModuleCheckError::Limit {
+                    resource: "module work",
+                    limit: meter.limits.max_work,
+                },
+                _ => SourceModuleCheckError::Extension {
+                    module: name.clone(),
+                    extension: syntax_journal.clone(),
+                    reason: "invalid syntax deprecation journal",
+                },
+            })
+        };
+        let inherited = syntax_entries(base, meter)?;
+        let current = syntax_entries(checked, meter)?;
+        if !current.starts_with(&inherited) {
+            return Err(SourceModuleCheckError::Extension {
+                module: name.clone(),
+                extension: syntax_journal,
+                reason: "module changed inherited syntax deprecation history",
+            });
+        }
+        for row in current.into_iter().skip(inherited.len()) {
+            meter.work(1)?;
+            metadata.syntax_deprecations.push(
+                fln_olean::source_extensions::SyntaxDeprecationEntry {
+                    kind: row.kind,
+                    text: row.text,
+                    since: row.since,
+                },
+            );
+        }
         // Auxiliary tags belong to the module that generated the definition;
         // dependencies' tags stay in their own artifacts, including diamonds.
         let auxiliaries = |env: &Environment| {
@@ -1007,6 +1207,7 @@ impl ArtifactData {
                 metadata.computed_fields.push(tagged);
             }
         }
+        let matchers = append_matchers(name, base, checked, &mut metadata, meter)?;
         let match_patterns = |env: &Environment, meter: &mut Meter| {
             if let Some(journal) = env.extension(&fln_elab::match_pattern::journal_name()) {
                 for entry in journal.entries() {
@@ -1350,38 +1551,47 @@ impl ArtifactData {
                 }
             }
         }
-        let anonymous_constructors = |env: &Environment, meter: &mut Meter| {
-            use fln_elab::delaborator_tags;
-            if let Some(journal) = env.extension(&delaborator_tags::source_journal_name()) {
+        use fln_elab::delaborator_tags::{self, SourceTag};
+        let source_tags = |env: &Environment, meter: &mut Meter, kind: SourceTag| {
+            if let Some(journal) = env.extension(&kind.journal_name()) {
                 for entry in journal.entries() {
                     meter.work(1)?;
                     meter.bytes(entry.payload.len())?;
                 }
             }
-            delaborator_tags::source_anonymous_constructors(env).map_err(|error| match error {
+            delaborator_tags::source_names(env, kind).map_err(|error| match error {
                 delaborator_tags::DelaboratorTagError::Limit => SourceModuleCheckError::Limit {
-                    resource: "native anonymous-constructor tags",
+                    resource: "native delaborator tags",
                     limit: delaborator_tags::MAX_SOURCE_ROWS,
                 },
                 _ => SourceModuleCheckError::Extension {
                     module: name.clone(),
-                    extension: delaborator_tags::source_journal_name(),
-                    reason: "invalid anonymous-constructor tag journal",
+                    extension: kind.journal_name(),
+                    reason: "invalid delaborator tag journal",
                 },
             })
         };
-        let inherited = anonymous_constructors(base, meter)?;
-        for tagged in anonymous_constructors(checked, meter)? {
-            meter.work(1)?;
-            if !inherited.contains(&tagged) {
+        for (kind, output) in [
+            (
+                SourceTag::AnonymousConstructor,
+                &mut metadata.pp_anonymous_constructor,
+            ),
+            (SourceTag::NoDot, &mut metadata.pp_nodot),
+        ] {
+            let inherited = source_tags(base, meter, kind)?;
+            for tagged in source_tags(checked, meter, kind)? {
+                meter.work(1)?;
+                if inherited.contains(&tagged) {
+                    continue;
+                }
                 if base.contains(&tagged) {
                     return Err(SourceModuleCheckError::Extension {
                         module: name.clone(),
-                        extension: fln_elab::delaborator_tags::source_journal_name(),
-                        reason: "a module cannot tag an imported anonymous-constructor declaration",
+                        extension: kind.journal_name(),
+                        reason: "a module cannot add a delaborator tag to an imported declaration",
                     });
                 }
-                metadata.pp_anonymous_constructor.push(tagged);
+                output.push(tagged);
             }
         }
         let coercions = |env: &Environment, meter: &mut Meter| {
@@ -1608,12 +1818,15 @@ impl ArtifactData {
         }
         let entries = computed::entries(computed, meter)?;
         computed_fields::finish(name, &entries, checked, &layouts, &mut metadata, meter)?;
-        Ok(Self {
-            name: name.clone(),
-            imports,
-            constants,
-            metadata,
-        })
+        Ok((
+            Self {
+                name: name.clone(),
+                imports,
+                constants,
+                metadata,
+            },
+            matchers,
+        ))
     }
 
     fn encode(
@@ -1623,7 +1836,7 @@ impl ArtifactData {
         budget: OleanWriteBudget,
         compiler_signatures: &[CompilerSignature],
         embedded_ir: &[fln_olean::ir::IrDecl],
-    ) -> Result<fln_olean::write::EncodedModule, SourceModuleBuildError> {
+    ) -> Result<FreshSourceModule<'static>, SourceModuleBuildError> {
         // Meta data producers already own real code and signatures in every
         // logical companion. A later runtime compilation adds signatures; it
         // must not replace the complete compile-time ABI with its runtime slice.
@@ -1648,24 +1861,33 @@ impl ArtifactData {
                 .meta_ir
                 .sort_by(|left, right| left.name().quick_cmp(right.name()));
         }
+        use std::collections::btree_map::Entry;
+        // The metadata already owns copies of the compile-time prototypes.
+        // Move them into the union, preserving the first copy on agreement.
         let mut signatures = BTreeMap::new();
-        for signature in metadata
+        for incoming in metadata
             .compiler_signatures
-            .iter()
-            .chain(compiler_signatures)
+            .drain(..)
+            .chain(compiler_signatures.iter().cloned())
         {
-            if let Some(previous) = signatures.insert(signature.name.clone(), signature.clone())
-                && previous != *signature
-            {
-                return Err(SourceModuleBuildError::Encode {
-                    module: self.name.clone(),
-                    error: OleanWriteError::Contract {
-                        what: "conflicting compiler signatures for a module declaration",
-                    },
-                });
+            match signatures.entry(incoming.name.clone()) {
+                Entry::Vacant(slot) => {
+                    slot.insert(incoming);
+                }
+                Entry::Occupied(slot) if slot.get() == &incoming => {}
+                Entry::Occupied(_) => {
+                    return Err(SourceModuleBuildError::Encode {
+                        module: self.name.clone(),
+                        error: OleanWriteError::Contract {
+                            what: "conflicting compiler signatures for a module declaration",
+                        },
+                    });
+                }
             }
         }
-        metadata.compiler_signatures = signatures.into_values().collect();
+        metadata
+            .compiler_signatures
+            .extend(signatures.into_values());
         metadata
             .compiler_signatures
             .sort_by(|left, right| left.name.quick_cmp(&right.name));
@@ -1676,7 +1898,7 @@ impl ArtifactData {
             .filter(|signature| !declared.contains(&signature.name))
             .map(|signature| signature.name.clone())
             .collect();
-        let encoded = encode_module_with_source_metadata(
+        let encoded = FreshSourceModule::encode(
             OleanModuleWriteInput {
                 is_module,
                 imports: &self.imports,
@@ -1745,14 +1967,14 @@ impl PendingArtifact {
         let public_environment = public
             .map(|(_, environment)| environment.clone())
             .unwrap_or_else(|| checked.environment().clone());
-        let (mut public, mut private) = match (header.module_system, public) {
+        let ((mut public, public_matchers), private) = match (header.module_system, public) {
             (false, None) => (
                 ArtifactData::capture(
                     name,
                     header,
                     base,
                     checked.environment(),
-                    &computed.owned,
+                    &computed,
                     &mut imports,
                 )?,
                 None,
@@ -1763,7 +1985,7 @@ impl PendingArtifact {
                     header,
                     public_base,
                     public_checked,
-                    &computed.owned,
+                    &computed,
                     &mut imports,
                 )?,
                 Some(ArtifactData::capture(
@@ -1771,7 +1993,7 @@ impl PendingArtifact {
                     header,
                     base,
                     checked.environment(),
-                    &computed.owned,
+                    &computed,
                     &mut imports,
                 )?),
             ),
@@ -1782,10 +2004,24 @@ impl PendingArtifact {
                 });
             }
         };
+        // In module mode the private world contains the full implementation.
+        let (mut private, matchers) = match private {
+            Some((data, matchers)) => (Some(data), matchers),
+            None => (None, public_matchers),
+        };
         parser_data.install(&mut public.metadata, false);
         if let Some(private) = &mut private {
             original_kinds::capture(&mut public, private, meter)?;
             parser_data.install(&mut private.metadata, true);
+            computed::capture_replacements(
+                &computed,
+                &mut public,
+                private,
+                checked.environment(),
+                meter,
+            )?;
+            ir::capture_indexed_wrappers(&mut public, private, checked.environment(), meter)?;
+            ir::capture_observer_externs(&mut public, private, checked, options, meter)?;
         }
         let public = Arc::new(public);
         let private = private.map(Arc::new);
@@ -1798,7 +2034,8 @@ impl PendingArtifact {
             options: options.clone(),
             name: name.clone(),
             is_module: header.module_system,
-            owned_computed_family: computed.owned_family,
+            owned_computed: computed,
+            matchers,
             meta_names,
             imports: implementation.imports.clone(),
             constants: implementation.constants.clone(),
@@ -1816,16 +2053,18 @@ impl PendingArtifact {
         &self,
         budget: OleanWriteBudget,
     ) -> Result<SourceModuleArtifact, SourceModuleBuildError> {
-        self.encode_with_compiler_signatures(budget, &[], &[])
+        self.encode_with_compiler_payload(budget, &[], &[], &[], false)
     }
 
-    pub(super) fn encode_with_compiler_signatures(
+    /// The two checked worlds are immutable by the time we verify the record.
+    /// Reserving space for a speculative private image can turn an exact fit
+    /// into a budget failure. Only the serial writer can decide that case.
+    pub(super) fn encode_parallel(
         &self,
         budget: OleanWriteBudget,
-        public_signatures: &[CompilerSignature],
-        private_signatures: &[CompilerSignature],
     ) -> Result<SourceModuleArtifact, SourceModuleBuildError> {
-        self.encode_with_compiler_payload(budget, public_signatures, private_signatures, &[])
+        self.encode_with_compiler_payload(budget, &[], &[], &[], true)
+            .or_else(|_| self.encode(budget))
     }
 
     pub(super) fn encode_with_embedded_ir(
@@ -1834,7 +2073,7 @@ impl PendingArtifact {
         signatures: &[CompilerSignature],
         embedded_ir: &[fln_olean::ir::IrDecl],
     ) -> Result<SourceModuleArtifact, SourceModuleBuildError> {
-        self.encode_with_compiler_payload(budget, signatures, signatures, embedded_ir)
+        self.encode_with_compiler_payload(budget, signatures, signatures, embedded_ir, false)
     }
 
     fn encode_with_compiler_payload(
@@ -1843,6 +2082,7 @@ impl PendingArtifact {
         public_signatures: &[CompilerSignature],
         private_signatures: &[CompilerSignature],
         embedded_ir: &[fln_olean::ir::IrDecl],
+        overlap_private: bool,
     ) -> Result<SourceModuleArtifact, SourceModuleBuildError> {
         let is_module = self.private.is_some();
         // Native placement policy for self-contained companion regions. Keep
@@ -1853,9 +2093,42 @@ impl PendingArtifact {
         } else {
             (OLEAN_REGION_ALIGN as u64) * 2
         };
-        let public = self
-            .public
-            .encode(is_module, base, budget, public_signatures, embedded_ir)?;
+        let write_public = |budget| {
+            self.public
+                .encode(is_module, base, budget, public_signatures, embedded_ir)
+        };
+        let mut prepared = None;
+        let public = if overlap_private && let Some(private) = &self.private {
+            // Reserve a bounded fourth of the logical share for a temporary
+            // private image. Keep it reserved through relocation, when both
+            // copies coexist. The caller retries budget failures serially.
+            let reserve = OleanWriteBudget {
+                max_bytes: (budget.max_bytes / 4).min(8 << 20),
+                max_objects: (budget.max_objects / 4).min(256 << 10),
+            };
+            std::thread::scope(|scope| {
+                let worker = std::thread::Builder::new()
+                    .name("fln-priv-write".to_owned())
+                    .stack_size(64 * 1024 * 1024)
+                    .spawn_scoped(scope, || {
+                        private
+                            .encode(true, base, reserve, private_signatures, &[])
+                            .ok()
+                    });
+                let Ok(worker) = worker else {
+                    return write_public(budget);
+                };
+                budget.max_bytes -= reserve.max_bytes;
+                budget.max_objects -= reserve.max_objects;
+                let public = write_public(budget);
+                prepared = worker
+                    .join()
+                    .unwrap_or_else(|e| std::panic::resume_unwind(e));
+                public
+            })?
+        } else {
+            write_public(budget)?
+        };
         let companions = if let Some(private) = &self.private {
             let spend = |budget: &mut OleanWriteBudget,
                          base: &mut u64,
@@ -1875,12 +2148,28 @@ impl PendingArtifact {
                     })?;
                 Ok(())
             };
-            spend(&mut budget, &mut base, public.report)?;
-            let server = self
-                .public
-                .encode(true, base, budget, public_signatures, &[])?;
+            spend(&mut budget, &mut base, public.report())?;
+            // Only the public image receives extra embedded IR. Otherwise
+            // both encodings have identical inputs apart from the base.
+            let server = if embedded_ir.is_empty()
+                && let Some(server) = public.try_companion(base, budget)
+            {
+                server
+            } else {
+                self.public
+                    .encode(true, base, budget, public_signatures, &[])?
+                    .into_encoded()
+            };
             spend(&mut budget, &mut base, server.report)?;
-            let private = private.encode(true, base, budget, private_signatures, &[])?;
+            // Only the private world's own fresh graph can be relocated.
+            // Re-encode at the final address on any miss, including a
+            // private image too large to be disjoint from its destination.
+            let private = match prepared.and_then(|image| image.try_companion(base, budget)) {
+                Some(image) => image,
+                None => private
+                    .encode(true, base, budget, private_signatures, &[])?
+                    .into_encoded(),
+            };
             Some(SourceModuleCompanions {
                 server: server.bytes,
                 private: private.bytes,
@@ -1890,6 +2179,7 @@ impl PendingArtifact {
         } else {
             None
         };
+        let public = public.into_encoded();
         Ok(SourceModuleArtifact {
             name: self.public.name.clone(),
             bytes: public.bytes,
@@ -2001,8 +2291,99 @@ pub(super) fn validate_base(
 /// The caller publishes its new cache only after this complete batch succeeds.
 pub(super) fn encode_pending(
     pending: &[Arc<PendingArtifact>],
+    budget: OleanWriteBudget,
+    cancellation: Option<&dyn CancellationProbe>,
+) -> Result<Outcome<Vec<SourceModuleArtifact>>, SourceModuleBuildError> {
+    encode_pending_with(pending, budget, cancellation, PendingArtifact::encode)
+}
+
+impl SourceModuleArtifact {
+    fn remaining(&self, mut budget: OleanWriteBudget) -> Option<OleanWriteBudget> {
+        let mut spend = |report: OleanModuleWriteReport| {
+            budget.max_bytes = budget.max_bytes.checked_sub(report.file_bytes)?;
+            budget.max_objects = budget.max_objects.checked_sub(report.runtime_objects)?;
+            Some(())
+        };
+        spend(self.report)?;
+        if let Some(parts) = &self.companions {
+            spend(parts.server_report)?;
+            spend(parts.private_report)?;
+        }
+        Some(budget)
+    }
+}
+
+/// Session-private logical images, captured before callers can edit their
+/// output or attach IR. Never populated from a record's untrusted input bytes.
+#[derive(Default)]
+pub(super) struct LogicalImages {
+    entries: BTreeMap<Name, Arc<SourceModuleArtifact>>,
+    bytes: u64,
+}
+
+impl LogicalImages {
+    // Bound each retained generation independently of source and writer limits.
+    // Falling outside the cache only costs another encode.
+    const MAX_BYTES: u64 = 64 << 20;
+
+    fn retained_size(&self, image: &SourceModuleArtifact) -> Option<u64> {
+        let available = OleanWriteBudget {
+            max_bytes: Self::MAX_BYTES - self.bytes,
+            max_objects: u64::MAX,
+        };
+        Some(Self::MAX_BYTES - image.remaining(available)?.max_bytes)
+    }
+
+    pub(super) fn retain(&mut self, image: SourceModuleArtifact) {
+        if let Some(bytes) = self.retained_size(&image) {
+            self.bytes = bytes;
+            self.entries.insert(image.name.clone(), Arc::new(image));
+        }
+    }
+
+    pub(super) fn encode(
+        &mut self,
+        previous: &Self,
+        pending: &PendingArtifact,
+        budget: OleanWriteBudget,
+        keep: impl FnOnce(&Name) -> bool,
+    ) -> Result<SourceModuleArtifact, SourceModuleBuildError> {
+        let name = &pending.public.name;
+        let keep = keep(name);
+        let current = self.entries.get(name);
+        if let Some(image) = current.or_else(|| previous.entries.get(name))
+            && Arc::ptr_eq(&pending.compiler, &image.compiler)
+            && image.remaining(budget).is_some()
+        {
+            let image = Arc::clone(image);
+            if keep
+                && current.is_none()
+                && let Some(bytes) = self.retained_size(&image)
+            {
+                self.bytes = bytes;
+                self.entries.insert(name.clone(), Arc::clone(&image));
+            }
+            return Ok(image.as_ref().clone());
+        }
+        // A tighter budget must surface the writer's original error, including
+        // the exact failing companion, resource and attempted charge.
+        let result = pending.encode(budget)?;
+        if keep && let Some(bytes) = self.retained_size(&result) {
+            self.bytes = bytes;
+            self.entries.insert(name.clone(), Arc::new(result.clone()));
+        }
+        Ok(result)
+    }
+}
+
+pub(super) fn encode_pending_with(
+    pending: &[Arc<PendingArtifact>],
     mut remaining: OleanWriteBudget,
     cancellation: Option<&dyn CancellationProbe>,
+    mut encode: impl FnMut(
+        &PendingArtifact,
+        OleanWriteBudget,
+    ) -> Result<SourceModuleArtifact, SourceModuleBuildError>,
 ) -> Result<Outcome<Vec<SourceModuleArtifact>>, SourceModuleBuildError> {
     let mut artifacts = Vec::new();
     for product in pending {
@@ -2011,15 +2392,10 @@ pub(super) fn encode_pending(
                 "source-modules/before-encoding",
             )));
         }
-        let artifact = product.encode(remaining)?;
-        remaining.max_bytes -= artifact.report.file_bytes;
-        remaining.max_objects -= artifact.report.runtime_objects;
-        if let Some(companions) = &artifact.companions {
-            remaining.max_bytes -=
-                companions.server_report.file_bytes + companions.private_report.file_bytes;
-            remaining.max_objects -= companions.server_report.runtime_objects
-                + companions.private_report.runtime_objects;
-        }
+        let artifact = encode(product, remaining)?;
+        remaining = artifact
+            .remaining(remaining)
+            .expect("successful writer charged every region");
         artifacts.push(artifact);
     }
     if cancellation.is_some_and(CancellationProbe::is_cancelled) {
@@ -2332,4 +2708,191 @@ pub fn extract_native_module_attributes(
     }
 
     attrs
+}
+
+#[cfg(test)]
+mod companion_tests {
+    use super::*;
+    use fln_olean::ir::{IrBody, IrParam};
+
+    fn pending() -> PendingArtifact {
+        let name = Name::from_components(["Example"]);
+        let mut build = Engine::builder()
+            .build_empty()
+            .compile_source_modules(
+                &[SourceModuleInput {
+                    name: &name,
+                    source: b"module\nprelude\npublic axiom Visible : Type\nprivate axiom Secret : Type\n",
+                }],
+                &name,
+                &KVMap::new(),
+                SourceModuleCheckLimits::new(SourceCheckLimits::new(EngineAdmissionLimits::new(
+                    Budget::for_stack_bytes(2 * 1024 * 1024),
+                ))),
+                OleanWriteBudget::default(),
+            )
+            .unwrap()
+            .into_complete()
+            .unwrap();
+        let compiler = build.artifacts.pop().unwrap().compiler;
+        PendingArtifact {
+            public: Arc::clone(&compiler.public),
+            private: compiler.private.clone(),
+            compiler,
+        }
+    }
+
+    #[test]
+    fn parallel_record_writer_preserves_exact_and_short_budgets() {
+        let pending = pending();
+        let reference = pending.encode(OleanWriteBudget::default()).unwrap();
+        let parts = reference.companions.as_ref().unwrap();
+        let reports = [reference.report, parts.server_report, parts.private_report];
+        let exact = OleanWriteBudget {
+            max_bytes: reports.iter().map(|r| r.file_bytes).sum(),
+            max_objects: reports.iter().map(|r| r.runtime_objects).sum(),
+        };
+        for budget in [OleanWriteBudget::default(), exact] {
+            let actual = pending.encode_parallel(budget).unwrap();
+            assert_eq!(actual.bytes, reference.bytes);
+            assert_eq!(actual.report, reference.report);
+            let companions = actual.companions.unwrap();
+            assert_eq!(companions.server, parts.server);
+            assert_eq!(companions.private, parts.private);
+            assert_eq!(companions.server_report, parts.server_report);
+            assert_eq!(companions.private_report, parts.private_report);
+        }
+        for budget in [
+            OleanWriteBudget {
+                max_bytes: exact.max_bytes - 1,
+                ..exact
+            },
+            OleanWriteBudget {
+                max_objects: exact.max_objects - 1,
+                ..exact
+            },
+        ] {
+            let failure = |result| match result {
+                SourceModuleBuildError::Encode { module, error } => (module, error),
+                other => panic!("expected writer refusal, got {other:?}"),
+            };
+            assert_eq!(
+                failure(pending.encode_parallel(budget).unwrap_err()),
+                failure(pending.encode(budget).unwrap_err())
+            );
+        }
+    }
+
+    #[test]
+    fn server_encoding_preserves_ordered_charges_and_private_contents() {
+        let pending = pending();
+        let artifact = pending.encode(OleanWriteBudget::default()).unwrap();
+        let parts = artifact.companions.unwrap();
+        let report = artifact.report;
+        let base = OleanView::parse(&artifact.bytes).unwrap().header.base_addr;
+        let next =
+            |addr: u64| (addr + report.file_bytes).next_multiple_of(OLEAN_REGION_ALIGN as u64);
+        let exact = OleanWriteBudget {
+            max_bytes: report.file_bytes,
+            max_objects: report.runtime_objects,
+        };
+        let direct = |budget| pending.public.encode(true, next(base), budget, &[], &[]);
+        let server = direct(exact).unwrap().into_encoded();
+        assert_eq!(parts.server, server.bytes);
+        assert_eq!(parts.server_report, server.report);
+        let private = pending
+            .private
+            .as_ref()
+            .unwrap()
+            .encode(
+                true,
+                next(next(base)),
+                OleanWriteBudget::default(),
+                &[],
+                &[],
+            )
+            .unwrap()
+            .into_encoded();
+        assert!(private.report.constants > report.constants);
+        assert_eq!(parts.private, private.bytes);
+        assert_eq!(parts.private_report, private.report);
+
+        for remaining in [
+            OleanWriteBudget {
+                max_bytes: 0,
+                max_objects: 0,
+            },
+            OleanWriteBudget {
+                max_bytes: exact.max_bytes - 1,
+                ..exact
+            },
+            OleanWriteBudget {
+                max_objects: 0,
+                ..exact
+            },
+        ] {
+            let budget = OleanWriteBudget {
+                max_bytes: exact.max_bytes + remaining.max_bytes,
+                max_objects: exact.max_objects + remaining.max_objects,
+            };
+            let failure = |result| match result {
+                SourceModuleBuildError::Encode { module, error } => (module, error),
+                other => panic!("expected writer refusal, got {other:?}"),
+            };
+            assert_eq!(
+                failure(pending.encode(budget).unwrap_err()),
+                failure(direct(remaining).unwrap_err())
+            );
+        }
+    }
+
+    #[test]
+    fn server_encoding_never_copies_a_public_only_ir_body() {
+        let pending = pending();
+        let declaration = IrDecl::Function {
+            name: Name::from_components(["identity"]),
+            params: vec![IrParam {
+                x: 1,
+                borrow: false,
+                ty: IrType::Object,
+            }],
+            result: IrType::Object,
+            body: IrBody {
+                stmts: vec![],
+                terminal: Box::new(IrTerminal::Ret(IrArg::Var(1))),
+            },
+            sorry_dep: None,
+        };
+        let signatures = [CompilerSignature::from_ir(&declaration, false)];
+        let budget = OleanWriteBudget::default();
+        let artifact = pending
+            .encode_with_embedded_ir(budget, &signatures, &[declaration])
+            .unwrap();
+        let parts = artifact.companions.unwrap();
+        let base = OleanView::parse(&parts.server).unwrap().header.base_addr;
+        let server = pending
+            .public
+            .encode(true, base, budget, &signatures, &[])
+            .unwrap()
+            .into_encoded();
+        let declarations = |bytes: &[u8]| {
+            let blocks = OleanView::parse(bytes)
+                .unwrap()
+                .extension_payloads(OleanWalkBudget::default(), 1024 * 1024)
+                .unwrap();
+            fln_olean::ir::decode_ir(&blocks, IrDecodeLimits::default())
+                .unwrap()
+                .decls
+        };
+        assert!(matches!(
+            declarations(&artifact.bytes).as_slice(),
+            [IrDecl::Function { .. }]
+        ));
+        assert!(matches!(
+            declarations(&parts.server).as_slice(),
+            [IrDecl::Extern { .. }]
+        ));
+        assert_eq!(parts.server_report, server.report);
+        assert_eq!(parts.server, server.bytes);
+    }
 }

@@ -1141,32 +1141,36 @@ fn unbounded_ranges_are_their_structures() {
     }
 }
 
-/// A `where` declaration's termination hints are parsed with it (`letRecDecl`'s
-/// `Termination.suffix`), and the elaborator, which reads no termination hint, refuses the
-/// definition rather than dropping them; without hints the same definition is admitted.
+/// A local declaration's termination hints are parsed with it (`letRecDecl`'s
+/// `Termination.suffix`). On a function that does not recurse the pin accepts them with a warning,
+/// which this engine does not give yet (bead `fln-eqf01`); on one that does, they are elaborated,
+/// so an unknown name in one is refused. Wrong measures need `WellFoundedRelation`, which this
+/// seed does not have: `fln-cli`'s `source_termination_measures` refuses those.
 #[test]
-fn where_termination_hints_are_refused_not_dropped() {
+fn local_termination_hints_are_read_only_for_recursive_functions() {
     check("def plain (n : Nat) : Nat := go n where\n  go (i : Nat) : Nat := i\n");
+    check(
+        "def hinted (n : Nat) : Nat := go n where\n  go (i : Nat) : Nat := i\n  termination_by i\n",
+    );
+    check(
+        "def hinted_let (n : Nat) : Nat :=\n  let rec go (i : Nat) : Nat := i\n  termination_by i\n  go n\n",
+    );
     let (engine, limits) = engine();
     for source in [
-        "def hinted (n : Nat) : Nat := go n where\n  go (i : Nat) : Nat := i\n  termination_by i\n",
-        // A term `let rec`'s hints (`letRecDecl`'s suffix) likewise.
-        "def hinted_let (n : Nat) : Nat :=\n  let rec go (i : Nat) : Nat := i\n  termination_by i\n  go n\n",
+        "def f (n : Nat) : Nat := go n where\n  go (i : Nat) : Nat := if i = 0 then 0 else go (i - 1)\n  termination_by missing\n",
+        "def f (n : Nat) : Nat :=\n  let rec go (i : Nat) : Nat := if i = 0 then 0 else go (i - 1)\n  termination_by missing\n  go n\n",
     ] {
-        match engine.check_source_files(
-            &[source.as_bytes()],
-            &KVMap::new(),
-            SourceCheckLimits::new(limits),
-        ) {
-            Ok(fln::Outcome::Complete(_)) => panic!("{source}"),
-            Ok(_) => {}
-            Err(error) => {
-                assert!(
-                    format!("{error:?}").contains("Elaborate"),
-                    "{source}\n{error:?}"
-                );
-            }
-        }
+        let error = engine
+            .check_source_files(
+                &[source.as_bytes()],
+                &KVMap::new(),
+                SourceCheckLimits::new(limits),
+            )
+            .expect_err(source);
+        assert!(
+            error.to_string().contains("Unknown identifier `missing`"),
+            "{source}\n{error}"
+        );
     }
 }
 

@@ -155,6 +155,61 @@ impl Preparation<'_> {
         )))
     }
 
+    /// A definition can expose the first projection of the unfolded worker
+    /// under its original four lambdas. Recognize it at the call site, before
+    /// ordinary specialization separates the callback from its captures.
+    /// Compare the uninstantiated bodies so no strict argument can be dropped,
+    /// duplicated or reordered by the match.
+    fn unfolded_list_history_definition(&mut self, name: &Name) -> Result<bool, IngressError> {
+        let Some(ConstantInfo::Defn(candidate)) = self.environment.find(name) else {
+            return Ok(false);
+        };
+        let Some(brec) = self.definition(&named("List.brecOn")) else {
+            return Ok(false);
+        };
+        if candidate.safety != DefinitionSafety::Safe
+            || candidate.base.level_params != brec.base.level_params
+            || candidate.base.type_ != brec.base.type_
+            || !self.nat_history_logical_constant(name)?
+            || self.executable_definition(name)?.as_ref() != Some(candidate)
+        {
+            return Ok(false);
+        }
+        let Some(go) = self.definition(&named("List.brecOn.go")) else {
+            return Ok(false);
+        };
+        if go.base.level_params != brec.base.level_params {
+            return Ok(false);
+        }
+        let (mut wrapper, mut worker) = (&candidate.value, &go.value);
+        for _ in 0..4 {
+            self.tick()?;
+            let (
+                ExprNode::Lam {
+                    binder_type: a,
+                    body: left,
+                    ..
+                },
+                ExprNode::Lam {
+                    binder_type: b,
+                    body: right,
+                    ..
+                },
+            ) = (wrapper.node(), worker.node())
+            else {
+                return Ok(false);
+            };
+            if a != b {
+                return Ok(false);
+            }
+            (wrapper, worker) = (left, right);
+        }
+        Ok(
+            matches!(wrapper.node(), ExprNode::Proj { struct_name, idx: 0, expr }
+            if struct_name == &named("PProd") && expr == worker),
+        )
+    }
+
     pub(in crate::runtime) fn imported_list_recursion(
         &mut self,
         head: &Expr,
@@ -163,8 +218,7 @@ impl Preparation<'_> {
         let ExprNode::Const { name, levels } = head.node() else {
             return Ok(None);
         };
-        if name != &named("List.brecOn")
-            || levels.len() != 2
+        if levels.len() != 2
             || levels
                 .iter()
                 .any(|level| level.has_param() || level.has_mvar())
@@ -175,7 +229,11 @@ impl Preparation<'_> {
         {
             return Ok(None);
         }
-        if !self.list_history_model()? {
+        let brec = named("List.brecOn");
+        if (name != &brec && !self.unfolded_list_history_definition(name)?)
+            || !self.nat_history_logical_constant(&brec)?
+            || !self.list_history_model()?
+        {
             return Ok(None);
         }
         let family = Expr::app(constant("List", vec![levels[1].clone()]), args[0].clone());

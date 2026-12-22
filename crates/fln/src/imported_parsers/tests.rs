@@ -191,6 +191,78 @@ fn reference(target: &str) -> Expr {
 }
 
 #[test]
+fn shared_theorem_replays_do_not_create_parser_authority() {
+    let proof = |ty: &str, body: &str| {
+        ConstantInfo::Thm(fln_env::constants::TheoremVal {
+            base: ConstantVal {
+                name: name("Shared.proof"),
+                level_params: vec![],
+                type_: c(ty),
+            },
+            value: c(body),
+            all: vec![name("Shared.proof")],
+        })
+    };
+    let first = checked("First", &[proof("True", "proofA")], &[]);
+    let second = checked("Second", &[proof("True", "proofB")], &[]);
+    let changed = checked("Second", &[proof("False", "proofB")], &[]);
+    let rule = definition(
+        "Client.rule",
+        "Lean.ParserDescr",
+        node(
+            "Client.syntax",
+            app("Lean.ParserDescr.symbol", [text("ok")]),
+        ),
+    );
+    let client = checked("Client", std::slice::from_ref(&rule), &["First", "Second"]);
+    let admitted = environment(&[&first, &client]);
+    let prepare = |other: &CheckedOleanModule, target: &str| {
+        let rows = journal(target, "Client.syntax");
+        RegisteredParsers::prepare(
+            &[
+                ParserRegistrationModule {
+                    checked: &first,
+                    extensions: &[],
+                },
+                ParserRegistrationModule {
+                    checked: other,
+                    extensions: &[],
+                },
+                ParserRegistrationModule {
+                    checked: &client,
+                    extensions: &rows,
+                },
+            ],
+            &admitted,
+            ParserRegistryLimits::default(),
+        )
+    };
+    prepare(&second, "Client.rule").unwrap();
+    assert!(matches!(
+        prepare(&second, "Shared.proof"),
+        Err(ParserRegistrationError::Owner {
+            reason: "registration has no checked declaration owner",
+            ..
+        })
+    ));
+    assert!(matches!(
+        prepare(&changed, "Client.rule"),
+        Err(ParserRegistrationError::Owner {
+            reason: "declaration has multiple checked owners",
+            ..
+        })
+    ));
+    let duplicate = checked("Second", &[rule], &[]);
+    assert!(matches!(
+        prepare(&duplicate, "Client.rule"),
+        Err(ParserRegistrationError::Owner {
+            reason: "declaration has multiple checked owners",
+            ..
+        })
+    ));
+}
+
+#[test]
 fn named_parser_descriptions_inline_the_checked_dependency_value() {
     let dependency = checked(
         "Dependency",

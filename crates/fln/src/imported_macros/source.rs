@@ -728,7 +728,13 @@ impl<'a> FileSession<'a> {
         }
         if self.is_imported_command(registry, &parsed) {
             return self
-                .expand_imported_command(engine, registry, parsed, scope)
+                .expand_imported_command(
+                    engine,
+                    registry,
+                    parsed,
+                    scope,
+                    ParsedSourceCommand::with_expanded_program_command,
+                )
                 .map_complete(|result| {
                     result.and_then(ProgramCommandSyntax::from_expanded_command)
                 });
@@ -871,7 +877,13 @@ impl<'a> FileSession<'a> {
                     return frontend(error);
                 }
                 return self
-                    .expand_imported_command(engine, registry, parsed, scope)
+                    .expand_imported_command(
+                        engine,
+                        registry,
+                        parsed,
+                        scope,
+                        ParsedSourceCommand::with_expanded_command_declaration,
+                    )
                     .map_complete(|result| {
                         result.and_then(|parsed| {
                             ScopedCommandSyntax::from_declaration(parsed)
@@ -1054,16 +1066,16 @@ impl<'a> FileSession<'a> {
     }
 
     /// The caller has checked both registrations and the source preflight.
-    /// Expand the original root, then require a declaration, anonymous example
-    /// or supported mutual group before expanding its contents. Mutual names
-    /// seed one shared quotation context. The usual elaborator and council
-    /// still check the result atomically; an example's successor is discarded.
+    /// Validate the expanded root for the caller before expanding its contents.
+    /// Only program execution can consume a generated check. Queries do not
+    /// introduce declaration names into the quotation context.
     fn expand_imported_command(
         &mut self,
         engine: &Engine,
         registry: &RegisteredMacros,
         parsed: ParsedSourceCommand,
         scope: &fln_elab::source::scope::SourceScope,
+        convert: fn(ParsedSourceCommand, Syntax) -> Option<ParsedSourceCommand>,
     ) -> Outcome<Result<ParsedSourceCommand, SourceMacroError>> {
         if self.hygiene.is_none() {
             return self
@@ -1076,9 +1088,7 @@ impl<'a> FileSession<'a> {
                 )
                 .map_complete(|result| {
                     result.and_then(|syntax| {
-                        parsed
-                            .with_expanded_command_declaration(syntax)
-                            .ok_or(SourceMacroError::CommandDeclarationRequired)
+                        convert(parsed, syntax).ok_or(SourceMacroError::CommandDeclarationRequired)
                     })
                 });
         }
@@ -1096,9 +1106,29 @@ impl<'a> FileSession<'a> {
             Outcome::Inconclusive(reason) => return Outcome::Inconclusive(reason),
             Outcome::InternalFault(fault) => return Outcome::InternalFault(fault),
         };
-        let Some(parsed) = parsed.with_expanded_command_declaration(root) else {
+        let Some(parsed) = convert(parsed, root) else {
             return Outcome::Complete(Err(SourceMacroError::CommandDeclarationRequired));
         };
+        if parsed.kind() == SourceCommandKind::Check {
+            let Some(term) = parsed.query_term_syntax() else {
+                return wrong_command(parsed.kind());
+            };
+            return self
+                .expand_syntax(
+                    engine,
+                    registry,
+                    parsed.source_view().normalized(),
+                    term,
+                    scope,
+                )
+                .map_complete(|result| {
+                    result.and_then(|term| {
+                        parsed
+                            .with_expanded_query_term(term)
+                            .ok_or(SourceMacroError::EvaluationRequired)
+                    })
+                });
+        }
         let mutual = fln_parse::command_scope::mutual::syntax_members(parsed.syntax());
         let group = mutual.is_some();
         let hygiene = if let Some(members) = mutual {
@@ -1441,6 +1471,7 @@ impl Engine {
                 None,
                 Some(&mut session),
                 false,
+                None,
                 None,
             ) {
                 Ok(outcome) => outcome.map_complete(Ok),

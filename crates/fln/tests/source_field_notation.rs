@@ -325,8 +325,7 @@ fn recursor_methods_share_dependent_elaboration_and_match_the_pin() {
     } else {
         eprintln!("SKIP: pinned Reference absent; native recursor-method controls still run");
     }
-    let directory = std::env::temp_dir().join(format!("fln-method-elim-{}", std::process::id()));
-    std::fs::create_dir_all(&directory).unwrap();
+    let directory = fln_core::scratch::ScratchRoot::suite("method-elim").unwrap();
     for &(label, source, accepts) in RECURSOR_METHOD_CASES {
         if let Some(binary) = &reference {
             let file = directory.join(format!("{label}.lean"));

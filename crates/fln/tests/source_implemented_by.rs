@@ -518,7 +518,11 @@ unsafe def absurd (n : Nat) : False := absurd n
 fn native_source_artifacts_preserve_unsafe_polymorphic_replacements() {
     on_stack(|| {
         let library = n("Library");
+        // The pin compiles a type-dependent signature only beside its marker axioms.
         let source = br"prelude
+unsafe axiom lcErased : Type
+unsafe axiom lcAny : Type
+unsafe axiom lcVoid : Type
 unsafe def replacement.{v} {B : Sort v} (a b : B) : B := b
 @[implemented_by replacement] def original.{u} {A : Sort u} (x y : A) : A := x
 def alias.{u} {A : Sort u} (x y : A) : A := original x y

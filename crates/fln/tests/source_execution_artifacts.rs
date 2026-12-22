@@ -3,8 +3,8 @@
 
 use fln::source_check::modules::SourceModuleBuildError;
 use fln::source_check::modules::execution::{
-    SourceProgramArtifactError, SourceProgramArtifacts, SourceProgramExecutionError,
-    SourceProgramLimits,
+    SourceArtifactTargets, SourceProgramArtifactError, SourceProgramArtifacts,
+    SourceProgramExecutionError, SourceProgramLimits,
 };
 use fln::source_check::modules::imported;
 use fln::{
@@ -97,6 +97,61 @@ fn raw_bool_and_unit_evaluations_do_not_become_module_constants() {
                 .all(|constant| constant.name() != candidate)
         );
     }
+}
+
+#[test]
+fn command_artifacts_keep_checked_inline_hints_without_exposing_implementations() {
+    use fln_olean::source_extensions::{self, InlineEntry, InlineKind};
+    let source = concat!(
+        "module\nprelude\npublic section\n",
+        "axiom lcAny : Type\naxiom lcErased : Type\n",
+        "@[inline] def hidden.{u} {A : Sort u} (x : A) : A := x\n",
+        "@[always_inline] opaque sealed.{u} {A : Sort u} (x : A) : A := x\n",
+        "#check hidden\n",
+    );
+    let built = run(source, OleanWriteBudget::default())
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    let artifact = &built.artifacts[0];
+    let public =
+        fln::decode_olean_artifact(&artifact.bytes, fln::OleanDecodeLimits::new(4 << 20)).unwrap();
+    let view = fln_olean::region::OleanView::parse(&artifact.bytes).unwrap();
+    let blocks = view
+        .extension_payloads(fln::OleanWalkBudget::default(), 4 << 20)
+        .unwrap();
+    let metadata = source_extensions::decode(&blocks, Default::default()).unwrap();
+    assert_eq!(metadata.inline.len(), 2);
+    for (owner, kind) in [
+        ("hidden", InlineKind::Inline),
+        ("sealed", InlineKind::AlwaysInline),
+    ] {
+        let declaration = Name::from_components([owner]);
+        assert!(matches!(
+            public
+                .constants
+                .iter()
+                .find(|info| info.name() == &declaration),
+            Some(fln::ConstantInfo::Axiom(_))
+        ));
+        assert!(matches!(
+            built.execution.modules[0]
+                .commands
+                .batch
+                .engine
+                .environment()
+                .find(&declaration),
+            Some(fln::ConstantInfo::Defn(_) | fln::ConstantInfo::Opaque(_))
+        ));
+        assert!(metadata.inline.contains(&InlineEntry { declaration, kind }));
+    }
+    let invalid = source.replace("@[inline]", "@[macro_inline]");
+    let Err(SourceProgramArtifactError::Execution(SourceProgramExecutionError::Source(error))) =
+        run(&invalid, OleanWriteBudget::default())
+    else {
+        panic!("a hidden definition must not gain macro inlining authority");
+    };
+    assert!(error.to_string().contains("exposed definition"), "{error}");
 }
 
 #[test]
@@ -218,6 +273,86 @@ fn repeated_module_evaluations_keep_metadata_private_across_sibling_imports() {
         "sibling queries reuse their private names without colliding on import"
     );
     assert_eq!(imports.engine.environment(), &Environment::new());
+}
+
+#[test]
+fn multiple_targets_share_only_imports_and_cancel_without_partial_artifacts() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct Stop(AtomicBool);
+    impl fln::CancellationProbe for Stop {
+        fn is_cancelled(&self) -> bool {
+            self.0.load(Ordering::Relaxed)
+        }
+    }
+    let options = KVMap::new();
+    let imports = imported::SourceOleanImport::empty(&options);
+    let [base, left, right] = ["Base", "Left", "Right"].map(|s| Name::from_components([s]));
+    let inputs = [
+        SourceModuleInput {
+            name: &right,
+            source: b"prelude\nimport Base\n#check identity\n",
+        },
+        SourceModuleInput {
+            name: &base,
+            source: b"prelude\ndef identity (p : Prop) := p\n#check Prop\n",
+        },
+        SourceModuleInput {
+            name: &left,
+            source: b"prelude\nimport Base\ndef leftOnly (p : Prop) := identity p\n",
+        },
+    ];
+    let targets = SourceArtifactTargets {
+        first: &base,
+        additional: &[left.clone(), right.clone(), left.clone()],
+    };
+    let stop = Stop(AtomicBool::new(false));
+    let execute = |inputs: &[SourceModuleInput<'_>], cancel: bool, seen: &mut Vec<Name>| {
+        stop.0.store(false, Ordering::Relaxed);
+        imports.execute_lean_source_modules_with_artifacts(
+            inputs,
+            targets,
+            &options,
+            limits(),
+            Some(&stop),
+            EvaluationPresentation::Lean,
+            &mut |_, _| {},
+            &mut |module, commands| {
+                if commands.has_command_errors() {
+                    return Err("command failed");
+                }
+                seen.push(module.clone());
+                stop.0.store(cancel, Ordering::Relaxed);
+                Ok(())
+            },
+            OleanWriteBudget::default(),
+        )
+    };
+    let mut seen = Vec::new();
+    assert!(
+        matches!(execute(&inputs, true, &mut seen), Ok(Outcome::Inconclusive(reason))
+        if matches!(reason.cause, fln_core::outcome::InconclusiveCause::Cancelled { .. }))
+    );
+    assert_eq!(seen, std::slice::from_ref(&base));
+    seen.clear();
+    let built = execute(&inputs, false, &mut seen)
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    assert_eq!(seen, [base.clone(), left.clone(), right.clone()]);
+    assert_eq!(
+        built
+            .artifacts
+            .iter()
+            .map(|a| a.name.clone())
+            .collect::<Vec<_>>(),
+        seen
+    );
+    let mut invalid = inputs;
+    invalid[0].source = b"prelude\nimport Base\n#check leftOnly\n";
+    assert!(matches!(execute(&invalid, false, &mut Vec::new()),
+        Err(SourceProgramArtifactError::Execution(SourceProgramExecutionError::Source(
+            fln::source_check::modules::SourceModuleCheckError::Source { module, .. }
+        ))) if module == right));
 }
 
 #[test]

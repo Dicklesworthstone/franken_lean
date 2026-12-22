@@ -2,12 +2,14 @@
 //!
 //! The pinned compiler projects proofs and type formers to lcErased and
 //! abstract runtime carriers to lcAny (LCNF/Types.lean, MonoTypes.lean).
+//! Arity reduction keeps functions with no used parameters callable with an
+//! lcVoid dummy.
 //! ToImpureType visits direct carriers through hasTrivialImpureStructure?,
 //! which reads their declarations. Function-valued parameters are closures:
 //! their nested domains/results do not require those marker declarations.
 //!
-//! This is a bounded prerequisite check over admitted types, not an execution
-//! of definition bodies or a replacement for the ordinary runtime compiler.
+//! This bounded check inspects admitted types and lambda spines. It does
+//! not evaluate definition bodies or replace the ordinary runtime compiler.
 //! Source checking still admits valid logical definitions without codegen.
 
 use super::*;
@@ -22,10 +24,21 @@ struct TrivialStructureField {
     field_index: usize,
 }
 
+/// The field actually carried across a source ABI. Only the first field is
+/// exposed here so its type cannot refer to preceding constructor fields.
+pub(crate) struct SourceField {
+    pub(crate) family: Name,
+    pub(crate) constructor: Name,
+    pub(crate) parameters: usize,
+    pub(crate) fields: usize,
+    pub(crate) ty: Expr,
+}
+
 #[derive(Clone, Copy)]
 enum Marker {
     Any,
     Erased,
+    Void,
 }
 
 impl Marker {
@@ -33,6 +46,7 @@ impl Marker {
         name(match self {
             Self::Any => "lcAny",
             Self::Erased => "lcErased",
+            Self::Void => "lcVoid",
         })
     }
 }
@@ -227,9 +241,12 @@ pub(crate) fn check(
     limits: IngressLimits,
     noncomputable_section: bool,
 ) -> Result<Vec<usize>, EngineExecutionError> {
-    // Ordinary imported Prelude worlds already provide both declarations.
+    // Ordinary imported Prelude worlds already provide all three declarations.
     // Read this command's immutable world, never a global name/grammar cache.
-    if environment.contains(&name("lcAny")) && environment.contains(&name("lcErased")) {
+    if [Marker::Any, Marker::Erased, Marker::Void]
+        .into_iter()
+        .all(|marker| environment.contains(&marker.name()))
+    {
         return Ok(Vec::new());
     }
     let mut noncomputable = Vec::new();
@@ -266,15 +283,15 @@ pub(crate) fn check(
             }
             continue;
         }
-        let base = match &admitted.declaration {
-            Declaration::Defn(definition) => &definition.base,
-            Declaration::Opaque(definition) => &definition.base,
+        let (base, value) = match &admitted.declaration {
+            Declaration::Defn(definition) => (&definition.base, Some(&definition.value)),
+            Declaration::Opaque(definition) => (&definition.base, Some(&definition.value)),
             Declaration::Axiom(axiom)
                 if preparation
                     .has_extern_attribute(&axiom.base.name)
                     .map_err(EngineExecutionError::Ingress)? =>
             {
-                &axiom.base
+                (&axiom.base, None)
             }
             _ => continue,
         };
@@ -287,7 +304,7 @@ pub(crate) fn check(
             continue;
         }
         if let Some(marker) = preparation
-            .missing_compiler_signature_constant(base)
+            .missing_compiler_signature_constant(base, value)
             .map_err(EngineExecutionError::Ingress)?
         {
             if noncomputable_section {
@@ -704,6 +721,12 @@ impl Preparation<'_> {
             let Some(entry) = structures.get(&inductive.base.name) else {
                 continue;
             };
+            // Flat and inherited defaults are absent from the physical-prefix
+            // registry. Only the checked record command can identify them.
+            for helper in structures.generated_defaults(&inductive.base.name) {
+                self.tick()?;
+                helpers.insert(helper.clone());
+            }
             for (field_idx, field) in entry.fields.iter().enumerate() {
                 self.tick()?;
                 helpers.insert(field.projection.clone());
@@ -773,6 +796,7 @@ impl Preparation<'_> {
     fn missing_compiler_signature_constant(
         &mut self,
         base: &fln_env::constants::ConstantVal,
+        value: Option<&Expr>,
     ) -> Result<Option<Marker>, IngressError> {
         // shouldGenerateCode does not compile proofs/type formers. The
         // original telescope is retained so local proposition carriers are
@@ -790,6 +814,7 @@ impl Preparation<'_> {
         let mut context = Vec::new();
         let mut current = base.type_.clone();
         let mut parameter_missing = None;
+        let mut relevant = Vec::new();
         loop {
             self.tick()?;
             let normal = self.type_head(&current)?;
@@ -798,6 +823,12 @@ impl Preparation<'_> {
                     binder_type, body, ..
                 } => {
                     let marker = self.compiler_carrier_marker(binder_type, &context, 0)?;
+                    // An unboxed field can itself have an erased carrier. Only
+                    // a proof or type parameter is known unused from its domain.
+                    let erased = matches!(marker, Some(Marker::Erased))
+                        && self.compiler_irrelevant_type_in(binder_type, &context)?;
+                    reserve(&mut relevant, self.limits.max_context_depth)?;
+                    relevant.push(!erased);
                     if parameter_missing.is_none() {
                         parameter_missing =
                             marker.filter(|marker| !self.environment.contains(&marker.name()));
@@ -808,6 +839,16 @@ impl Preparation<'_> {
                     current = body.clone();
                 }
                 _ => {
+                    // ReduceArity.lean emits the reduced entry before its
+                    // wrapper. It keeps a dummy argument when no parameters
+                    // remain, but leaves actual constants and externs alone.
+                    if !external
+                        && !context.is_empty()
+                        && !self.environment.contains(&Marker::Void.name())
+                        && self.entry_uses_no_parameter(value, &relevant)?
+                    {
+                        return Ok(Some(Marker::Void));
+                    }
                     let result_missing = self
                         .compiler_carrier_marker(&normal, &context, 0)?
                         .filter(|marker| !self.environment.contains(&marker.name()));
@@ -824,6 +865,105 @@ impl Preparation<'_> {
                 }
             }
         }
+    }
+
+    /// Whether the reduced entry keeps none of its parameters.
+    ///
+    /// ReduceArity.lean reads mono code: `macroInline` has already unfolded
+    /// calls over their unevaluated arguments, dead local values are gone, and
+    /// types and proofs are erased. A parameter mentioned only in one of those
+    /// places is therefore unused. Later simplification can only remove more
+    /// uses, so a body found unused here is unused in the pin as well.
+    ///
+    /// A shorter lambda spine may return a function which uses its remaining
+    /// arguments. Do not infer non-use in that case.
+    fn entry_uses_no_parameter(
+        &mut self,
+        value: Option<&Expr>,
+        relevant: &[bool],
+    ) -> Result<bool, IngressError> {
+        if !relevant.contains(&true) {
+            return Ok(true);
+        }
+        let Some(mut current) = value else {
+            return Ok(false);
+        };
+        for _ in relevant {
+            self.tick()?;
+            while let ExprNode::MData { expr, .. } = current.node() {
+                self.tick()?;
+                current = expr;
+            }
+            let ExprNode::Lam { body, .. } = current.node() else {
+                return Ok(false);
+            };
+            current = body;
+        }
+        // Sharing is preserved by visiting each allocation once per binder
+        // depth. `unfolded` keeps the new terms alive while their identities
+        // are recorded.
+        let mut visited = BTreeSet::new();
+        let mut unfolded = Vec::new();
+        let mut stack = vec![(current.clone(), 0_u32)];
+        while let Some((expr, depth)) = stack.pop() {
+            self.tick()?;
+            if expr.loose_bvar_range() <= depth
+                || !visited.insert((expr.allocation_identity(), depth))
+            {
+                continue;
+            }
+            let below = depth
+                .checked_add(1)
+                .ok_or_else(|| unsupported("compiler body binder depth"))?;
+            reserve(&mut stack, self.limits.max_nodes)?;
+            match expr.node() {
+                ExprNode::BVar { idx } => {
+                    // The last parameter is the innermost binder.
+                    let from_last = (idx - depth) as usize;
+                    if relevant
+                        .iter()
+                        .rev()
+                        .nth(from_last)
+                        .copied()
+                        .unwrap_or(true)
+                    {
+                        return Ok(false);
+                    }
+                }
+                ExprNode::App { .. } => {
+                    let (head, args) = self.spine(&expr)?;
+                    if let Some(inlined) = self.macro_inline(&head, &args)? {
+                        reserve(&mut unfolded, self.limits.max_nodes)?;
+                        unfolded.push(inlined.clone());
+                        stack.push((inlined, depth));
+                        continue;
+                    }
+                    stack.push((head, depth));
+                    for arg in args {
+                        reserve(&mut stack, self.limits.max_nodes)?;
+                        stack.push((arg, depth));
+                    }
+                }
+                ExprNode::Lam { body, .. } => stack.push((body.clone(), below)),
+                ExprNode::LetE { value, body, .. } => {
+                    stack.push((body.clone(), below));
+                    if body.has_loose_bvar(0) {
+                        reserve(&mut stack, self.limits.max_nodes)?;
+                        stack.push((value.clone(), depth));
+                    }
+                }
+                ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => {
+                    stack.push((expr.clone(), depth));
+                }
+                ExprNode::ForallE { .. }
+                | ExprNode::Sort { .. }
+                | ExprNode::Const { .. }
+                | ExprNode::FVar { .. }
+                | ExprNode::MVar { .. }
+                | ExprNode::Lit { .. } => {}
+            }
+        }
+        Ok(true)
     }
 
     fn trivial_structure_relevant_field(
@@ -887,6 +1027,254 @@ impl Preparation<'_> {
         }))
     }
 
+    fn instantiated_trivial_field(
+        &mut self,
+        field: &TrivialStructureField,
+        levels: &[fln_core::level::Level],
+        args: &[Expr],
+        context: &mut Vec<Expr>,
+    ) -> Result<Option<Expr>, IngressError> {
+        let Some(parameters) = args.get(..field.num_params) else {
+            return Ok(None);
+        };
+        let mut ty = self.universe_instance(&field.ctor_type, &field.ctor_level_params, levels)?;
+        for arg in parameters {
+            self.tick()?;
+            let head = self.type_head(&ty)?;
+            let ExprNode::ForallE { body, .. } = head.node() else {
+                return Ok(None);
+            };
+            ty = self.substitution(body, arg)?;
+        }
+        for step in 0..=field.field_index {
+            self.tick()?;
+            let head = self.type_head(&ty)?;
+            let ExprNode::ForallE {
+                binder_type, body, ..
+            } = head.node()
+            else {
+                return Ok(None);
+            };
+            if step == field.field_index {
+                return Ok(Some(binder_type.clone()));
+            }
+            self.proof_context_depth(context.len().saturating_add(1))?;
+            reserve(context, self.limits.max_context_depth)?;
+            context.push(binder_type.clone());
+            ty = body.clone();
+        }
+        Ok(None)
+    }
+
+    /// Snapshot the work charged across a sequence of related field and
+    /// projection queries, including a partially matched calling convention.
+    pub(crate) fn compiler_work(&self) -> usize {
+        self.visited
+    }
+
+    /// A closure may pass a sum through without ever inspecting its layout.
+    /// A nullary constructor and a constructor with a live field suffice to
+    /// establish the tagged-or-object representation. This conveys no right
+    /// to read, synthesize, or change any of the payloads (including caches).
+    pub(crate) fn source_mixed_sum(&mut self, ty: &Expr) -> Result<bool, IngressError> {
+        let normal = self.type_head(ty)?;
+        let ExprNode::Const { name, levels } = normal.node() else {
+            return Ok(false);
+        };
+        let Some(ConstantInfo::Induct(family)) = self.environment.find(name) else {
+            return Ok(false);
+        };
+        if !levels.is_empty()
+            || family.is_unsafe
+            || is_runtime_builtin_type(name)
+            || !matches!(family.base.type_.node(), ExprNode::Sort { level } if level.is_never_zero())
+        {
+            return Ok(false);
+        }
+        let mut tag = false;
+        let mut object = false;
+        for constructor in &family.ctors {
+            self.tick()?;
+            let Some(ConstantInfo::Ctor(c)) = self.environment.find(constructor) else {
+                return Ok(false);
+            };
+            if c.num_fields == 0 {
+                tag = true;
+            } else if let ExprNode::ForallE { binder_type, .. } = c.base.type_.node()
+                && !self.compiler_irrelevant_type(binder_type)?
+            {
+                object = true;
+            }
+            if tag && object {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Check value indices before erasing a trivial wrapper. An index can
+    /// contain literals built by a reducible constructor factory. Follow
+    /// the checked factory body and inspect every argument, even unused ones.
+    pub(crate) fn source_inert_index(&mut self, index: &Expr) -> Result<bool, IngressError> {
+        let mut pending = vec![index.clone()];
+        while let Some(term) = pending.pop() {
+            let (head, args) = self.spine(&term)?;
+            match head.node() {
+                ExprNode::BVar { .. } | ExprNode::Lit { .. } | ExprNode::Sort { .. }
+                    if args.is_empty() =>
+                {
+                    continue;
+                }
+                ExprNode::Const { name, .. } => match self.environment.find(name) {
+                    Some(ConstantInfo::Induct(_)) => continue,
+                    Some(ConstantInfo::Ctor(ctor))
+                        if !ctor.is_unsafe
+                            && args.len()
+                                == ctor.num_params as usize + ctor.num_fields as usize => {}
+                    Some(ConstantInfo::Defn(def)) if self.type_parameter(&def.base.type_)? => {
+                        continue;
+                    }
+                    Some(ConstantInfo::Defn(_)) if args.len() == 1 => {
+                        let Some(value) = self.projection_body(&head)? else {
+                            return Ok(false);
+                        };
+                        let ExprNode::Lam { body, .. } = value.node() else {
+                            return Ok(false);
+                        };
+                        let (ctor, _) = self.spine(body)?;
+                        if !matches!(ctor.node(), ExprNode::Const { name, .. }
+                            if matches!(self.environment.find(name), Some(ConstantInfo::Ctor(_))))
+                        {
+                            return Ok(false);
+                        }
+                        reserve(&mut pending, self.limits.max_nodes)?;
+                        pending.push(body.clone());
+                    }
+                    _ => return Ok(false),
+                },
+                _ => return Ok(false),
+            }
+            for arg in args {
+                reserve(&mut pending, self.limits.max_nodes)?;
+                pending.push(arg);
+            }
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn source_field(
+        &mut self,
+        ty: &Expr,
+    ) -> Result<(Option<SourceField>, usize), IngressError> {
+        let before = self.visited;
+        let (head, args) = self.spine(ty)?;
+        let result = if let ExprNode::Const { name, levels } = head.node()
+            && let Some(ConstantInfo::Induct(family)) = self.environment.find(name)
+            && family.num_indices == 0
+            && args.len() == family.num_params as usize
+            && let [ctor] = family.ctors.as_slice()
+            && let Some(ConstantInfo::Ctor(c)) = self.environment.find(ctor)
+            && !c.is_unsafe
+            && c.num_params == family.num_params
+            && let Some(field) = self.trivial_structure_relevant_field(family)?
+            && field.field_index == 0
+            && let Some(instantiated) =
+                self.instantiated_trivial_field(&field, levels, &args, &mut Vec::new())?
+            && self.computed_family_for_type(name)?.is_none()
+        {
+            Some(SourceField {
+                family: name.clone(),
+                constructor: ctor.clone(),
+                parameters: args.len(),
+                fields: c.num_fields as usize,
+                // The codomain of a dependent callback may beta-reduce
+                // under its binder after substituting a constant family.
+                ty: self.normalize_type(&instantiated)?,
+            })
+        } else {
+            None
+        };
+        Ok((result, self.visited - before))
+    }
+
+    /// Accept only the admitted executable body, including through aliases.
+    pub(crate) fn projection_body(&mut self, head: &Expr) -> Result<Option<Expr>, IngressError> {
+        self.tick()?;
+        if let ExprNode::Const { name, levels } = head.node()
+            && let Some(ConstantInfo::Defn(def)) = self.environment.find(name)
+            && def.safety == DefinitionSafety::Safe
+            && def.base.level_params.len() == levels.len()
+            && !self.has_implementation(name)?
+            && !self.has_extern_attribute(name)?
+            && !self.is_noncomputable_name(name)?
+        {
+            Ok(Some(def.value.clone()))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// A projection name is insufficient evidence for eliminating a call.
+    /// Check the entire body and recover its real family and field index.
+    pub(crate) fn source_projection(
+        &mut self,
+        head: &Expr,
+        arity: usize,
+    ) -> Result<Option<(Name, u64)>, IngressError> {
+        let Some(mut body) = self.projection_body(head)? else {
+            return Ok(None);
+        };
+        if matches!(body.node(), ExprNode::Const { .. }) {
+            let Some(target) = self.projection_body(&body)? else {
+                return Ok(None);
+            };
+            body = target;
+        }
+        for _ in 0..arity {
+            self.tick()?;
+            let ExprNode::Lam { body: next, .. } = body.node() else {
+                return Ok(None);
+            };
+            body = next.clone();
+        }
+        if let ExprNode::Proj {
+            struct_name,
+            idx,
+            expr,
+        } = body.node()
+            && matches!(expr.node(), ExprNode::BVar { idx: 0 })
+            && let Some(ConstantInfo::Induct(family)) = self.environment.find(struct_name)
+            && family.num_params as usize + 1 == arity
+            && family.num_indices == 0
+            && !family.is_unsafe
+            && !family.is_rec
+            && self.computed_family_for_type(struct_name)?.is_none()
+        {
+            return Ok(Some((struct_name.clone(), *idx)));
+        }
+        Ok(None)
+    }
+
+    /// Erasing the carrier alone does not license discarding a computation.
+    /// Require a checked, saturated constructor whose sole field itself is
+    /// a proof or type former after substitution. There is then no executable
+    /// argument left to evaluate, even when the field is a function.
+    pub(crate) fn erased_constructor_entry(
+        &mut self,
+        ty: &Expr,
+        value: &Expr,
+    ) -> Result<(bool, usize), IngressError> {
+        let before = self.visited;
+        let (field, _) = self.source_field(ty)?;
+        let (constructor, values) = self.spine(value)?;
+        let erased = matches!(field, Some(field)
+            if field.fields == 1
+                && values.len() == field.parameters.saturating_add(1)
+                && matches!(constructor.node(), ExprNode::Const { name, .. } if *name == field.constructor)
+                && self.compiler_irrelevant_type(&field.ty)?);
+        Ok((erased, self.visited - before))
+    }
+
     fn compiler_carrier_marker(
         &mut self,
         type_: &Expr,
@@ -912,48 +1300,16 @@ impl Preparation<'_> {
             // its unboxed field type (`Type` -> `lcErased`).
             if unbox_depth < MAX_UNBOX_DEPTH
                 && let Some(trivial) = self.trivial_structure_relevant_field(inductive)?
-                && args.len() >= trivial.num_params
             {
-                let mut instantiated =
-                    self.universe_instance(&trivial.ctor_type, &trivial.ctor_level_params, levels)?;
-                let mut valid = true;
-                for arg in args.iter().take(trivial.num_params) {
-                    self.tick()?;
-                    let head = self.type_head(&instantiated)?;
-                    let ExprNode::ForallE { body, .. } = head.node() else {
-                        valid = false;
-                        break;
-                    };
-                    instantiated = self.substitution(body, arg)?;
-                }
-                if valid {
-                    let mut field_context = context.to_vec();
-                    let mut unboxed = None;
-                    for step in 0..=trivial.field_index {
-                        self.tick()?;
-                        let head = self.type_head(&instantiated)?;
-                        let ExprNode::ForallE {
-                            binder_type, body, ..
-                        } = head.node()
-                        else {
-                            break;
-                        };
-                        if step == trivial.field_index {
-                            unboxed = Some(binder_type.clone());
-                            break;
-                        }
-                        self.proof_context_depth(field_context.len().saturating_add(1))?;
-                        reserve(&mut field_context, self.limits.max_context_depth)?;
-                        field_context.push(binder_type.clone());
-                        instantiated = body.clone();
-                    }
-                    if let Some(field_type) = unboxed {
-                        return self.compiler_carrier_marker(
-                            &field_type,
-                            &field_context,
-                            unbox_depth + 1,
-                        );
-                    }
+                let mut field_context = context.to_vec();
+                if let Some(field_type) =
+                    self.instantiated_trivial_field(&trivial, levels, &args, &mut field_context)?
+                {
+                    return self.compiler_carrier_marker(
+                        &field_type,
+                        &field_context,
+                        unbox_depth + 1,
+                    );
                 }
             }
             return Ok(None);

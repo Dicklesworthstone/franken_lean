@@ -174,6 +174,95 @@ pub(super) fn uses_sorry(declaration: &Declaration) -> Result<bool, EngineExecut
     Ok(found)
 }
 
+fn collect_constant_info_sorry_edges(
+    info: &ConstantInfo,
+    out: &mut Vec<Name>,
+    spent: &mut usize,
+) -> Result<(), EngineExecutionError> {
+    let mut references = |expr: &Expr, pending: &mut Vec<Name>| {
+        let mut found = BTreeSet::new();
+        collect_constant_references(expr, &mut found, spent, usize::MAX).map_err(|error| {
+            match error {
+                ConstantReferenceCollectionError::PresentationLimit { observed, limit } => {
+                    EngineExecutionError::SourceDependencyPresentationLimit { observed, limit }
+                }
+                ConstantReferenceCollectionError::AllocationFailure { requested } => {
+                    EngineExecutionError::AllocationFailure {
+                        resource: "evaluation sorry dependency worklist",
+                        requested,
+                    }
+                }
+            }
+        })?;
+        pending.extend(found);
+        Ok::<(), EngineExecutionError>(())
+    };
+    match info {
+        ConstantInfo::Axiom(fln_env::constants::AxiomVal { base, .. })
+        | ConstantInfo::Ctor(fln_env::constants::ConstructorVal { base, .. })
+        | ConstantInfo::Rec(fln_env::constants::RecursorVal { base, .. }) => {
+            references(&base.type_, out)
+        }
+        ConstantInfo::Defn(value) => {
+            references(&value.base.type_, out)?;
+            references(&value.value, out)
+        }
+        ConstantInfo::Thm(value) => {
+            references(&value.base.type_, out)?;
+            references(&value.value, out)
+        }
+        ConstantInfo::Opaque(value) => {
+            references(&value.base.type_, out)?;
+            references(&value.value, out)
+        }
+        ConstantInfo::Induct(value) => {
+            references(&value.base.type_, out)?;
+            out.extend(value.ctors.iter().cloned());
+            Ok(())
+        }
+        ConstantInfo::Quot(_) => Ok(()),
+    }
+}
+
+/// Compute the exact set of constants in a closed base `Environment` that
+/// transitively reach `sorryAx` under the identical edge set traversed by
+/// [`evaluation_depends_on_sorry`]. Computed once when sealing a `fln.baseimg/1`
+/// image so warm `#eval` never decodes sorry-free imported constants.
+pub(crate) fn compute_sorry_dependent_base_names(
+    env: &Environment,
+) -> Result<BTreeSet<Name>, EngineExecutionError> {
+    let sorry = Name::from_components(["sorryAx"]);
+    let mut reverse_edges: std::collections::HashMap<Name, Vec<Name>> =
+        std::collections::HashMap::new();
+    let mut edges = Vec::new();
+    let mut spent = 0usize;
+    for (name, info) in env.constants() {
+        edges.clear();
+        // An omitted edge can turn a reachable sorryAx into a false negative
+        // on every subsequent load. Publish only a complete index.
+        collect_constant_info_sorry_edges(info, &mut edges, &mut spent)?;
+        for target in edges.drain(..) {
+            reverse_edges.entry(target).or_default().push(name.clone());
+        }
+    }
+    let mut dependents = BTreeSet::new();
+    let mut queue = Vec::new();
+    if env.contains(&sorry) {
+        dependents.insert(sorry.clone());
+    }
+    queue.push(sorry);
+    while let Some(node) = queue.pop() {
+        if let Some(callers) = reverse_edges.get(&node) {
+            for caller in callers {
+                if dependents.insert(caller.clone()) {
+                    queue.push(caller.clone());
+                }
+            }
+        }
+    }
+    Ok(dependents)
+}
+
 /// Whether evaluating `declarations` depends on `sorryAx`: the pin's `collectAxioms` test before
 /// `#eval` runs anything (`addAndCompileExprForEval`, vendored
 /// `Lean/Elab/BuiltinEvalCommand.lean:104-113`). That walk follows every constant reached, through
@@ -230,32 +319,17 @@ pub(super) fn evaluation_depends_on_sorry<'a>(
         if !seen.insert(name.clone()) {
             continue;
         }
-        match engine
+        if let Some(depends) = engine.sealed_sorry_dependency(&name) {
+            if depends {
+                return Ok(true);
+            }
+            continue;
+        }
+        if let Some(info) = engine
             .execution_dependency(&name)
             .map_err(EngineExecutionError::Ingress)?
         {
-            Some(
-                ConstantInfo::Axiom(fln_env::constants::AxiomVal { base, .. })
-                | ConstantInfo::Ctor(fln_env::constants::ConstructorVal { base, .. })
-                | ConstantInfo::Rec(fln_env::constants::RecursorVal { base, .. }),
-            ) => references(&base.type_, &mut pending)?,
-            Some(ConstantInfo::Defn(value)) => {
-                references(&value.base.type_, &mut pending)?;
-                references(&value.value, &mut pending)?;
-            }
-            Some(ConstantInfo::Thm(value)) => {
-                references(&value.base.type_, &mut pending)?;
-                references(&value.value, &mut pending)?;
-            }
-            Some(ConstantInfo::Opaque(value)) => {
-                references(&value.base.type_, &mut pending)?;
-                references(&value.value, &mut pending)?;
-            }
-            Some(ConstantInfo::Induct(value)) => {
-                references(&value.base.type_, &mut pending)?;
-                pending.extend(value.ctors.iter().cloned());
-            }
-            Some(ConstantInfo::Quot(_)) | None => {}
+            collect_constant_info_sorry_edges(info, &mut pending, &mut spent)?;
         }
     }
     Ok(false)

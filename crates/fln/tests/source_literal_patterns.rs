@@ -310,6 +310,13 @@ fn finite_literals_use_the_actual_imported_bounds_and_instances() {
                 "abbrev Three := Fin 3\n\
                  def alias (x : Three) : Nat := match x with | 0 => 1 | 1 => 2 | 2 => 4\n\
                  theorem value : alias 2 = 4 := by rfl",
+                // Even at a symbolic bound the standard dictionary reduces
+                // zero to a constructor with a closed value. Check both
+                // branches and reduction modulo the instantiated bound.
+                "def symbolic (n : Nat) [NeZero n] (x : Fin n) : Nat := match x with | 0 => 1 | _ => 2\n\
+                 theorem hit : symbolic 3 0 = 1 := by rfl\n\
+                 theorem miss : symbolic 3 1 = 2 := by rfl\n\
+                 theorem wrapped : symbolic 3 3 = 1 := by rfl",
             ] {
                 check(source)
                     .unwrap_or_else(|error| panic!("{source}\n{error:?}"))
@@ -361,9 +368,13 @@ fn finite_literals_use_the_actual_imported_bounds_and_instances() {
             for source in [
                 "local instance changedZero : OfNat (Fin 3) 0 where ofNat := ⟨1, by decide⟩\n\
                  def changed (x : Fin 3) : Nat := match x with | 0 => 10 | 1 => 20 | 2 => 30",
-                "def symbolic (n : Nat) [NeZero n] (x : Fin n) : Nat := match x with | 0 => 1 | _ => 2",
+                // Unlike zero, these values still depend on the unknown n.
+                "def symbolic (n : Nat) [NeZero n] (x : Fin n) : Nat := match x with | 1 => 1 | _ => 2",
+                "def symbolic (n : Nat) [NeZero n] (x : Fin n) : Nat := match x with | 2 => 1 | _ => 2",
             ] {
-                let error = check(source).expect_err("unsupported Fin lowering must remain a nonanswer");
+                let Err(error) = check(source) else {
+                    panic!("unsupported Fin lowering must remain a nonanswer: {source}");
+                };
                 assert_eq!(error.disposition(), ("capability", false, 5), "{source}\n{error:?}");
             }
         })

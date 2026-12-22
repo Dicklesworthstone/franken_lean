@@ -377,7 +377,11 @@ fn acceptance_1_message_data_to_expr_repr_to_string_priority_and_absent_printer(
             EvaluationPresentation::Lean,
         )
         .unwrap_err();
-    assert_eq!(printing_error(&missing), &PrintingError::MissingPrinter);
+    // This world has `Lean.MessageData.ofFormat`, so the pin's `mkMessageData` reports it.
+    assert_eq!(
+        printing_error(&missing),
+        &PrintingError::MissingMessageDataPrinter
+    );
     assert_eq!(
         fln::source_check::classify(&missing),
         ("capability", false, 5)
@@ -533,7 +537,7 @@ fn acceptance_2_proposition_proof_type_value_widths_eval_type_and_work_accountin
     assert!(matches!(
         err,
         fln_elab::NatDefinitionElabError::Inference(SourceInferenceError::EvaluationPrinting(
-            PrintingError::MissingPrinter
+            PrintingError::MissingMessageDataPrinter
         ))
     ));
     let after_failed_print = prepared.heartbeats_consumed();

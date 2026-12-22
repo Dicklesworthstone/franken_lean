@@ -88,21 +88,18 @@ fn record(environment: &Environment, declaration: &SyntaxDecl, complete: bool) -
     .unwrap()
 }
 
+const SCAN: ParserArtifactLimits = ParserArtifactLimits {
+    work: MAX_BYTES * 4,
+    bytes: MAX_BYTES,
+};
+
 fn export(
     owner: &Name,
     predecessor: &Environment,
     private: &Environment,
     public: Option<&Environment>,
 ) -> Result<ArtifactParserData, EngineExecutionError> {
-    artifact_export(
-        owner,
-        predecessor,
-        private,
-        public,
-        None,
-        MAX_BYTES * 4,
-        MAX_BYTES,
-    )
+    artifact_export(owner, predecessor, private, public, None, SCAN, SCAN)
 }
 
 fn supported(environment: &Environment) -> Result<bool, EngineExecutionError> {
@@ -147,8 +144,11 @@ fn complete_owned_parser_data_is_bound_to_both_checked_logical_views() {
                 &private,
                 Some(&public),
                 None,
-                limits.0,
-                limits.1,
+                SCAN,
+                ParserArtifactLimits {
+                    work: limits.0,
+                    bytes: limits.1,
+                },
             ),
             Err(EngineExecutionError::SourceScopeLimit { .. })
         ));
@@ -159,8 +159,11 @@ fn complete_owned_parser_data_is_bound_to_both_checked_logical_views() {
         &private,
         Some(&public),
         None,
-        data.work,
-        data.bytes,
+        SCAN,
+        ParserArtifactLimits {
+            work: data.work,
+            bytes: data.bytes,
+        },
     )
     .unwrap();
     assert_eq!(exact.own, data.own);
@@ -334,6 +337,57 @@ fn imported_opaque_meta_aliases_come_only_from_the_exact_predecessor_journal() {
     assert!(no_own.own.is_empty());
     assert_eq!(no_own.all_meta_names, BTreeSet::from([alias_name.clone()]));
     assert_eq!(no_own.imported_descriptions, data.imported_descriptions);
+    assert_eq!((no_own.work, no_own.bytes), (0, 0));
+
+    let capture = |scan, remaining| {
+        artifact_export(
+            &n("Owned"),
+            &predecessor,
+            &private,
+            Some(&public),
+            None,
+            scan,
+            remaining,
+        )
+    };
+    let owned = ParserArtifactLimits {
+        work: data.work,
+        bytes: data.bytes,
+    };
+    assert!(owned.work > 0 && owned.bytes > 0);
+    assert_eq!(capture(SCAN, owned).unwrap().own, data.own);
+    // The inherited prefix is still fully compared and decoded. A scan that
+    // only fits the new rows cannot authorize either dimension of the export.
+    for limit in [
+        ParserArtifactLimits {
+            work: owned.work,
+            ..SCAN
+        },
+        ParserArtifactLimits {
+            bytes: owned.bytes,
+            ..SCAN
+        },
+    ] {
+        assert!(matches!(
+            capture(limit, SCAN),
+            Err(EngineExecutionError::SourceScopeLimit { .. })
+        ));
+    }
+    for remaining in [
+        ParserArtifactLimits {
+            work: owned.work - 1,
+            ..owned
+        },
+        ParserArtifactLimits {
+            bytes: owned.bytes - 1,
+            ..owned
+        },
+    ] {
+        assert!(matches!(
+            capture(SCAN, remaining),
+            Err(EngineExecutionError::SourceScopeLimit { .. })
+        ));
+    }
 
     let different_prefix = super::super::publish(
         consumer_base.environment(),
@@ -470,6 +524,12 @@ fn record_categories(environment: &Environment, own: &NativeSyntaxModule) -> Env
 
 #[test]
 fn category_artifacts_bind_both_companions_and_preserve_command_order() {
+    let replay = |env: &Environment| {
+        let mut file = fln_parse::extensions::FileGrammar::new(true, &[], Some(n("Client")))
+            .unwrap()
+            .own_syntax_only();
+        super::super::load(env, &mut file, true)
+    };
     let base = category_base();
     let own = category_module();
     let candidates = category_candidates(base.environment(), &own);
@@ -477,6 +537,11 @@ fn category_artifacts_bind_both_companions_and_preserve_command_order() {
     let public = admit(&base, &candidates.iter().map(header).collect::<Vec<_>>());
     let private = record_categories(private.environment(), &own);
     let public = record_categories(public.environment(), &own);
+    for world in [&private, &public] {
+        let meta = replay(world).unwrap();
+        assert!(meta.contains(&n("Lean.Parser.Category.zetaCategory")));
+        assert!(meta.contains(&n("Namespace.alphaCategory.quot")));
+    }
     assert!(supported(&private).unwrap());
     let data = export(&n("Owned"), base.environment(), &private, Some(&public)).unwrap();
     assert_eq!(data.own, own);
@@ -509,8 +574,8 @@ fn category_artifacts_bind_both_companions_and_preserve_command_order() {
                 &private,
                 Some(&public),
                 None,
-                work,
-                bytes
+                SCAN,
+                ParserArtifactLimits { work, bytes }
             ),
             Err(EngineExecutionError::SourceScopeLimit { .. })
         ));
@@ -519,11 +584,13 @@ fn category_artifacts_bind_both_companions_and_preserve_command_order() {
         let mut missing_quotation = own.clone();
         missing_quotation.declarations.remove(remove);
         let bad = record_categories(admit(&base, &candidates).environment(), &missing_quotation);
+        assert!(replay(&bad).is_err());
         assert!(export(&n("Owned"), base.environment(), &bad, Some(&public)).is_err());
     }
     let mut reordered = own.clone();
     reordered.declarations.swap(1, 2);
     let reordered = record_categories(admit(&base, &candidates).environment(), &reordered);
+    assert!(replay(&reordered).is_err());
     assert!(
         export(&n("Owned"), base.environment(), &reordered, Some(&public)).is_err(),
         "sorted category rows must not authorize a use before the category command"
@@ -650,8 +717,8 @@ fn physical_category_projection_binds_the_checked_predecessor_and_public_import(
                 &private,
                 Some(public),
                 Some(&projection),
-                MAX_BYTES * 4,
-                MAX_BYTES,
+                SCAN,
+                SCAN,
             )
         };
     let data = capture(&projection, imported.environment(), &public).unwrap();
@@ -836,7 +903,12 @@ fn rule_only_suffix_requires_a_registered_parser_from_the_claimed_predecessor() 
             true,
         )
         .unwrap();
-        super::super::publish_macros(&marked, &[rule]).unwrap()
+        // This deliberately unbound suffix has no checked producer. Production
+        // publication now requires its actual height before encoding the row.
+        let payload = super::super::macro_payload(&rule, 1).unwrap();
+        marked
+            .push_extension_entry(&super::super::name(), payload)
+            .unwrap()
     };
     // A standalone record can carry a dependency for later binding, but
     // even a kernel-checked parser header supplies no registration by itself.

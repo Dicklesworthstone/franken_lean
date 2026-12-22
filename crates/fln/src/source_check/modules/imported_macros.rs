@@ -5,7 +5,8 @@
 //! work shares one graph-wide allowance. Only a complete graph publishes states.
 
 use super::execution::{
-    SourceModuleObserver, SourceProgramExecution, SourceProgramExecutionError, SourceProgramLimits,
+    ArtifactCapture, SourceArtifactTargets, SourceModuleObserver, SourceProgramExecution,
+    SourceProgramExecutionError, SourceProgramLimits,
 };
 use super::*;
 use crate::imported_ir::VerifiedPartition;
@@ -513,6 +514,7 @@ impl imported::SourceOleanImport {
             presentation,
             &mut |_, _| Ok::<(), std::convert::Infallible>(()),
             None,
+            None,
         )
     }
 
@@ -559,6 +561,7 @@ impl imported::SourceOleanImport {
             presentation,
             validate,
             None,
+            None,
         )
     }
 
@@ -599,6 +602,7 @@ impl imported::SourceOleanImport {
             presentation,
             &mut |_, _| Ok::<(), std::convert::Infallible>(()),
             None,
+            None,
         )
     }
 
@@ -627,6 +631,7 @@ impl imported::SourceOleanImport {
             presentation,
             None,
             validate,
+            None,
         )
     }
 
@@ -655,7 +660,66 @@ impl imported::SourceOleanImport {
             presentation,
             Some(observe),
             validate,
+            None,
         )
+    }
+
+    /// Capture the checked modules from the same command stream that runs
+    /// imported macros. Only a completely validated graph with successful VM
+    /// exits can supply artifacts. Encoding consumes one shared writer budget.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_lean_source_modules_with_deferred_macro_artifacts<'a, E>(
+        &self,
+        modules: &[SourceModuleInput<'_>],
+        targets: impl Into<SourceArtifactTargets<'a>>,
+        options: &KVMap,
+        limits: SourceProgramLimits,
+        input: SourceModuleDeferredMacroInputs,
+        cancellation: Option<&dyn CancellationProbe>,
+        presentation: crate::EvaluationPresentation,
+        observe: &mut dyn FnMut(&Name, crate::SourceCommandObservation<'_>),
+        validate: &mut impl FnMut(&Name, &crate::SourceCommandBatchExecution) -> Result<(), E>,
+        write_budget: OleanWriteBudget,
+    ) -> Result<(SourceMacroProgramExecution<E>, Vec<SourceModuleArtifact>), SourceModuleBuildError>
+    {
+        artifacts::validate_base(&self.contexts.complete, modules)?;
+        let targets = targets.into();
+        let mut capture = ArtifactCapture {
+            additional: targets.additional,
+            pending: Vec::new(),
+        };
+        let mut executed = self.execute_lean_source_modules_with_observed_deferred_macros(
+            modules,
+            targets.first,
+            options,
+            limits,
+            input,
+            cancellation,
+            presentation,
+            Some(observe),
+            validate,
+            Some(&mut capture),
+        );
+        // finish_execution withholds terminal states on every unsuccessful
+        // outcome, including a runtime stop with a completed command report.
+        if executed.states.is_none() {
+            return Ok((executed, Vec::new()));
+        }
+        let cancellation = cancellation.map(ModuleCancellation);
+        let encoded = artifacts::encode_pending(
+            &capture.pending,
+            write_budget,
+            cancellation
+                .as_ref()
+                .map(|probe| probe as &dyn ModuleCancellationProbe),
+        )?;
+        executed.outcome = match encoded {
+            Outcome::Complete(artifacts) => return Ok((executed, artifacts)),
+            Outcome::Inconclusive(reason) => Outcome::Inconclusive(reason),
+            Outcome::InternalFault(fault) => Outcome::InternalFault(fault),
+        };
+        executed.states = None;
+        Ok((executed, Vec::new()))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -670,6 +734,7 @@ impl imported::SourceOleanImport {
         presentation: crate::EvaluationPresentation,
         observe: Option<&mut SourceModuleObserver<'_>>,
         validate: &mut impl FnMut(&Name, &crate::SourceCommandBatchExecution) -> Result<(), E>,
+        pending: Option<&mut ArtifactCapture<'_>>,
     ) -> SourceMacroProgramExecution<E> {
         self.execute_program_with_macro_preparation(
             modules,
@@ -694,6 +759,7 @@ impl imported::SourceOleanImport {
             presentation,
             validate,
             observe,
+            pending,
         )
     }
 
@@ -710,6 +776,7 @@ impl imported::SourceOleanImport {
         presentation: crate::EvaluationPresentation,
         validate: &mut impl FnMut(&Name, &crate::SourceCommandBatchExecution) -> Result<(), E>,
         observe: Option<&mut SourceModuleObserver<'_>>,
+        pending: Option<&mut ArtifactCapture<'_>>,
     ) -> SourceMacroProgramExecution<E> {
         if cancellation.is_some_and(CancellationProbe::is_cancelled) {
             return SourceMacroProgramExecution::stopped(Outcome::Inconclusive(
@@ -754,7 +821,7 @@ impl imported::SourceOleanImport {
             validate,
             Some(&mut session),
             observe,
-            None,
+            pending,
         ) {
             Ok(outcome) => outcome.map_complete(Ok),
             Err(error) => {

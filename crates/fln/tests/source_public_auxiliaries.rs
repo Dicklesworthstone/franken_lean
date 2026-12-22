@@ -68,6 +68,9 @@ fn auxiliaries(engine: &Engine, owner: &Name) -> Vec<Name> {
 
 const BASE: &str = "prelude\ninductive Truth : Prop where\n| make\nstructure Box : Type where\n  proof : Truth\nclass Law : Prop where\n  proof : Truth\nclass Pick : Type where\n  proof : Truth";
 const HEADER: &str = "module\nprelude\npublic import Base\n";
+// Exercise the public-only mode as well as the v4.36 default, which
+// elaborates Prop-valued tactics privately and exports a proof interface.
+const PUBLIC_PROOFS: &str = "set_option backward.proofsInPublic true\n";
 
 #[test]
 fn public_declarations_without_auxiliaries_keep_their_identity_predecessor() {
@@ -194,7 +197,7 @@ fn hidden_definitions_and_both_kinds_of_instances_admit_auxiliary_predecessors()
 #[test]
 fn exposed_data_and_proof_instances_export_auxiliary_signatures_without_bodies() {
     let api = format!(
-        "{HEADER}@[expose] public noncomputable def exposed : Box := Box.mk (by as_aux_lemma => exact Truth.make)\n\
+        "{HEADER}{PUBLIC_PROOFS}@[expose] public noncomputable def exposed : Box := Box.mk (by as_aux_lemma => exact Truth.make)\n\
          @[expose] public instance exposedLaw : Law := by as_aux_lemma => exact Law.mk Truth.make\n\
          public noncomputable instance exposedPick : Pick := Pick.mk (by as_aux_lemma => exact Truth.make)\n"
     );
@@ -396,6 +399,46 @@ fn anonymous_public_simp_instances_keep_namespaced_owner_metadata_after_auxiliar
 }
 
 #[test]
+fn default_exposure_names_proofs_after_nested_tactics_and_separates_batch_goals() {
+    let api = format!(
+        "{HEADER}public inductive More : Prop where\n| make\n\
+         public structure Both : Type where\n  first : Truth\n  second : More\n\
+         private theorem secret : Truth := Truth.make\n\
+         private theorem other : More := More.make\n\
+         @[expose] public noncomputable def pair : Both := Both.mk ?_ ?_\n\
+         where finally\n  · exact secret\n  · exact other\n\
+         @[expose] public noncomputable def exposed : Box := Box.mk (by as_aux_lemma => exact secret)"
+    );
+    let local = checked(&[("Api", &api), ("Base", BASE)]);
+    let imported = checked(&[
+        (
+            "Main",
+            "module\nprelude\npublic import Api\npublic theorem one : Truth := pair.first\n\
+             public theorem two : More := pair.second\npublic theorem three : Truth := exposed.proof",
+        ),
+        ("Api", &api),
+        ("Base", BASE),
+    ]);
+    let private_env = local.checked.engine.environment();
+    let public_env = imported.checked.engine.environment();
+    for helper in ["secret", "other", "exposed._proof_1"] {
+        let key = private("Api", helper);
+        assert!(matches!(private_env.find(&key), Some(ConstantInfo::Thm(_))));
+        assert!(!public_env.contains(&key));
+    }
+    for helper in ["pair._proof_1", "pair._proof_2", "exposed._proof_2"] {
+        assert!(
+            matches!(
+                (private_env.find(&n(helper)), public_env.find(&n(helper))),
+                (Some(ConstantInfo::Thm(body)), Some(ConstantInfo::Axiom(header)))
+                    if body.base == header.base && !header.is_unsafe
+            ),
+            "{helper}"
+        );
+    }
+}
+
+#[test]
 fn exposed_auxiliaries_cannot_borrow_private_bodies_or_header_dependencies() {
     for body in [
         "@[expose] public noncomputable def bad : Box := Box.mk (by as_aux_lemma => exact secret)",
@@ -405,7 +448,7 @@ fn exposed_auxiliaries_cannot_borrow_private_bodies_or_header_dependencies() {
         "public theorem bad (P : Prop) (h : P) : Truth := by as_aux_lemma => exact h",
     ] {
         let api = format!(
-            "{HEADER}private theorem secret : Truth := Truth.make\n\
+            "{HEADER}{PUBLIC_PROOFS}private theorem secret : Truth := Truth.make\n\
              private noncomputable def Hidden (P : Prop) : Prop := P\n{body}\n"
         );
         assert!(
@@ -421,7 +464,7 @@ fn exposed_auxiliaries_cannot_borrow_private_bodies_or_header_dependencies() {
 #[test]
 fn auxiliary_name_freshness_checks_the_private_predecessor_of_an_exposed_body() {
     let api = format!(
-        "{HEADER}namespace exposed\nprivate theorem _proof_1 : Truth := Truth.make\nend exposed\n\
+        "{HEADER}{PUBLIC_PROOFS}namespace exposed\nprivate theorem _proof_1 : Truth := Truth.make\nend exposed\n\
          @[expose] public noncomputable def exposed : Box := Box.mk (by as_aux_lemma => exact Truth.make)\n"
     );
     let checked = checked(&[("Api", &api), ("Base", BASE)]);
@@ -603,12 +646,10 @@ fn pinned_lib() -> Option<PathBuf> {
     lib
 }
 
-/// Lean realizes an equation theorem in each module that uses it. The pinned
-/// `Init.Data.Array.GetLit` and `Init.Data.List.TakeDrop`, which imports it, both export
-/// `List.drop.eq_def` with the same statement and different proofs, and import keeps one copy
-/// of such a repeat (`subsumesInfo`). A `module` file importing `TakeDrop` publicly gets that
-/// world, as the pin's does: before, the public projection required the later copy to be the
-/// checked closure's exact entry and refused `TakeDrop`.
+/// Lean realizes equation theorems in each module that uses them. At v4.36
+/// the GetLit and TakeDrop copies agree exactly. ControlImpl and Monadic
+/// export different proofs of the same statement. Public projection must
+/// keep a single checked copy in both cases (`subsumesInfo`).
 #[test]
 fn a_public_import_keeps_one_copy_of_a_theorem_two_imported_modules_realize() {
     const STACK: usize = 256 * 1024 * 1024;
@@ -618,8 +659,12 @@ fn a_public_import_keeps_one_copy_of_a_theorem_two_imported_modules_realize() {
     std::thread::Builder::new()
         .stack_size(STACK)
         .spawn(move || {
-            let root = n("Init.Data.List.TakeDrop");
-            let mut pending = vec![root.clone()];
+            let roots = [
+                n("Init.Data.List.TakeDrop"),
+                n("Init.Data.List.ControlImpl"),
+                n("Init.Data.List.Monadic"),
+            ];
+            let mut pending = roots.to_vec();
             let mut seen = BTreeSet::new();
             let mut names = Vec::new();
             let mut parts = Vec::new();
@@ -659,7 +704,7 @@ fn a_public_import_keeps_one_copy_of_a_theorem_two_imported_modules_realize() {
                 .build_empty()
                 .import_olean_modules_for_source(
                     &inputs,
-                    std::slice::from_ref(&root),
+                    &roots,
                     &KVMap::new(),
                     SourceOleanImportLimits::new(OleanCheckLimits::new(
                         256 * 1024 * 1024,
@@ -669,9 +714,7 @@ fn a_public_import_keeps_one_copy_of_a_theorem_two_imported_modules_realize() {
                 .expect("the pinned TakeDrop closure passes both checker seats")
                 .into_complete()
                 .expect("the TakeDrop import finishes");
-            // The repeat this test is about: both modules export the theorem, as
-            // different constants with one statement.
-            let exported = |module: &str| {
+            let exported = |module: &str, theorem: &str| {
                 imported
                     .checked
                     .modules
@@ -682,14 +725,20 @@ fn a_public_import_keeps_one_copy_of_a_theorem_two_imported_modules_realize() {
                             .decoded
                             .constants
                             .iter()
-                            .find(|constant| *constant.name() == n("List.drop.eq_def"))
+                            .find(|constant| *constant.name() == n(theorem))
                             .cloned()
                     })
-                    .unwrap_or_else(|| panic!("{module} carries List.drop.eq_def"))
+                    .unwrap_or_else(|| panic!("{module} carries {theorem}"))
             };
+            let drop_zero = exported("Init.Data.Array.GetLit", "List.drop.eq_1");
+            assert_eq!(
+                drop_zero,
+                exported("Init.Data.List.TakeDrop", "List.drop.eq_1")
+            );
+            let repeated = "List.flatMapM.loop.eq_def";
             let (first, later) = (
-                exported("Init.Data.Array.GetLit"),
-                exported("Init.Data.List.TakeDrop"),
+                exported("Init.Data.List.ControlImpl", repeated),
+                exported("Init.Data.List.Monadic", repeated),
             );
             assert_ne!(first, later, "the two copies differ");
             assert_eq!(
@@ -698,7 +747,9 @@ fn a_public_import_keeps_one_copy_of_a_theorem_two_imported_modules_realize() {
                 "with one statement"
             );
             let client = n("Client");
-            let source = "module\nprelude\npublic import Init.Data.List.TakeDrop\npublic theorem dropZero (xs : List Nat) : List.drop 0 xs = xs := List.drop.eq_1 xs";
+            let source = "module\nprelude\npublic import Init.Data.List.TakeDrop\n\
+                public import Init.Data.List.ControlImpl\npublic import Init.Data.List.Monadic\n\
+                public theorem dropZero (xs : List Nat) : List.drop 0 xs = xs := List.drop.eq_1 xs";
             let mut session = SourceModuleSession::from_imports(
                 imported,
                 KVMap::new(),
@@ -722,8 +773,9 @@ fn a_public_import_keeps_one_copy_of_a_theorem_two_imported_modules_realize() {
                 Some(ConstantInfo::Thm(_))
             ));
             // One copy, with the statement both modules export.
+            assert_eq!(environment.find(&n("List.drop.eq_1")), Some(&drop_zero));
             assert!(matches!(
-                environment.find(&n("List.drop.eq_def")),
+                environment.find(&n(repeated)),
                 Some(kept @ ConstantInfo::Thm(_))
                     if kept.constant_val().type_ == first.constant_val().type_
             ));

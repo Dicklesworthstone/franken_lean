@@ -124,6 +124,8 @@ def spend (n : Nat) : Nat := match n with | .zero => 0 | .succ k => spend k
 def slowDecision (n k : Nat) : Decidable (k = n) :=
   let spent := spend 100000
   Nat.decEq k n
+def demandedDecision (n k : Nat) : Decidable (spend k = n) :=
+  Nat.decEq (spend k) n
 def ignoreDecision (p : Nat → Prop) (d : (x : Nat) → Decidable (p x)) : Nat := 42
 "#,
     );
@@ -133,13 +135,24 @@ def ignoreDecision (p : Nat → Prop) (d : (x : Nat) → Decidable (p x)) : Nat 
     // Constructing an uncalled decision lambda does not run its body.
     execute_and_replay(
         &engine,
-        "#eval ignoreDecision (fun k => k = 7) (fun k => slowDecision 7 k)",
+        "#eval ignoreDecision (fun k => spend k = 0) (fun k => demandedDecision 0 k)",
         &["42"],
+        budget,
+    );
+    // At the pin, trace.compiler.ir.result for slowDecision contains only
+    // Nat.decEq. Keep that dead let as a control. In demandedDecision the
+    // very same recursive computation supplies a live operand to Nat.decEq.
+    execute_and_replay(
+        &engine,
+        "#eval if applyDecision (fun k => k = 7) (fun k => slowDecision 7 k) 7 then 42 else 0\n\
+         #eval if applyDecision (fun k => spend k = 0) (fun k => demandedDecision 0 k) 10 then 42 else 0\n\
+         #eval if applyDecision (fun k => spend k = 7) (fun k => demandedDecision 7 k) 10 then 42 else 0",
+        &["42", "42", "0"],
         budget,
     );
     let execution = engine
         .execute_source_definitions(
-            &[b"#eval if applyDecision (fun k => k = 7) (fun k => slowDecision 7 k) 7 then 42 else 0"],
+            &[b"#eval if applyDecision (fun k => spend k = 0) (fun k => demandedDecision 0 k) 100000 then 42 else 0"],
             &KVMap::new(),
             budget,
         )

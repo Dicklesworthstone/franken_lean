@@ -249,29 +249,72 @@ fn callbacks_return_hidden_immediate_and_heap_naturals_and_booleans() {
     }
 }
 
+const SPEND: &str =
+    "def spend (n : Nat) : Nat := match n with | .zero => 0 | .succ k => spend k + 1\n";
+
+fn adapter_steps(
+    base: &Engine,
+    source: &str,
+    limits: EngineExecutionLimits,
+    expected: &str,
+) -> u64 {
+    let batch = base
+        .execute_source_definitions(&[source.as_bytes()], &KVMap::new(), limits)
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    let VmExit::Returned(value) = &batch.executions.last().unwrap().exit else {
+        panic!("adapter did not return: {source}")
+    };
+    assert_eq!(
+        fln_vm::interpreter::nat_decimal(&value.value).as_deref(),
+        Some(expected),
+        "{source}"
+    );
+    value.usage.steps
+}
+
+fn one_initializer_delta(base: &Engine, limits: EngineExecutionLimits) -> u64 {
+    let direct = |cost: u64| {
+        let source = format!("{SPEND}#eval spend {cost}");
+        adapter_steps(base, &source, limits, &cost.to_string())
+    };
+    let delta = direct(60) - direct(0);
+    assert!(delta > 60);
+    delta
+}
+
 #[test]
-fn an_unused_adapter_initializer_runs_once_and_exhaustion_is_not_success() {
+fn record_adapters_discard_unused_work_and_charge_live_captures_once() {
     let base = engine();
     let options = KVMap::new();
     let root = base.logical_root(&options);
-    let program = |cost| {
+    let program = |cost, body: &str| {
         format!(
-            "{SHOWN}\
-         def spend (n : Nat) : Nat := match n with | .zero => 0 | .succ k => spend k + 1\n\
-         def make (cost : Nat) : Shown := {{ carrier := Nat, value := 42, measure := let paid : Nat := spend cost; fun n => n }}\n\
+            "{SHOWN}{SPEND}\
+         def make (cost : Nat) : Shown := {{ carrier := Nat, value := 42, measure := let paid : Nat := spend cost; fun n => {body} }}\n\
          def read (p : Shown) : Nat := p.measure p.value\n#eval read (make {cost})"
         )
     };
     let mut limits = EngineExecutionLimits::new(admission().kernel);
     limits.vm.max_steps = 2000;
     limits.vm.max_stack_depth = 256;
+    // Lean emits a closed record when paid is unused. Keep the original
+    // expensive input and require the exact same VM work as at cost zero.
+    let steps = |cost, body, expected| adapter_steps(&base, &program(cost, body), limits, expected);
+    assert_eq!(steps(100000, "n", "42"), steps(0, "n", "42"));
+    assert_eq!(
+        steps(60, "n + paid", "102") - steps(0, "n + paid", "42"),
+        one_initializer_delta(&base, limits)
+    );
+    let expensive = program(100000, "n + paid");
     assert!(matches!(
-        base.execute_source_definitions(&[program(100000).as_bytes()], &options, limits,)
+        base.execute_source_definitions(&[expensive.as_bytes()], &options, limits)
             .unwrap(),
         Outcome::Inconclusive(_)
     ));
     assert_eq!(base.logical_root(&options), root);
-    let cheap = program(0);
+    let cheap = program(0, "n + paid");
     let retry = || {
         base.execute_source_definitions(&[cheap.as_bytes()], &options, limits)
             .unwrap()
@@ -458,7 +501,7 @@ def read (p : Handlers) : Nat :=
 }
 
 #[test]
-fn container_adapters_preserve_strict_initializers_and_resource_recovery() {
+fn container_adapters_discard_unused_work_and_share_live_captures() {
     let base = engine();
     let options = KVMap::new();
     let root = base.logical_root(&options);
@@ -469,28 +512,43 @@ structure Handlers where
 def make (cost : Nat) : Handlers :=
   { carrier := Nat, values := let paid : Nat := spend cost; [fun n => n + 2] }
 "#;
-    let usage = |source: String| {
-        let batch = execute(&base, &source);
-        let VmExit::Returned(value) = &batch.executions.last().unwrap().exit else {
-            panic!("strict initializer did not return")
-        };
-        value.usage.steps
-    };
-    let mapped = |cost| format!("{declarations}#eval (make {cost}).values.length");
-    let direct = |cost| format!("{declarations}#eval let paid : Nat := spend {cost}; 1");
-    assert_eq!(
-        usage(mapped(60)) - usage(mapped(0)),
-        usage(direct(60)) - usage(direct(0))
-    );
     let mut limits = EngineExecutionLimits::new(admission().kernel);
     limits.vm.max_steps = 2000;
+    let usage = |source: String| adapter_steps(&base, &source, limits, "1");
+    let mapped = |cost| format!("{declarations}#eval (make {cost}).values.length");
+    let direct = |cost| format!("{declarations}#eval let paid : Nat := spend {cost}; 1");
+    let idle = usage(mapped(0));
+    assert_eq!(usage(mapped(60)), idle);
+    assert_eq!(usage(mapped(100000)), idle);
+    assert_eq!(usage(direct(60)), usage(direct(0)));
+
+    // Both callbacks consume the same initializer. Duplicating its work
+    // during container adaptation would double the measured step delta.
+    let live = |cost| {
+        format!(
+            r#"{declarations}structure Live where
+  carrier : Type
+  value : carrier
+  values : List (carrier -> Nat)
+def makeLive (cost : Nat) : Live :=
+  {{ carrier := Nat, value := 20, values := let paid : Nat := spend cost; [fun n => n + paid, fun n => n + paid] }}
+def total (p : Live) : Nat :=
+  p.values.foldl (fun (n : Nat) (f : p.carrier -> Nat) => n + f p.value) 0
+#eval total (makeLive {cost})"#
+        )
+    };
+    assert_eq!(
+        adapter_steps(&base, &live(60), limits, "160")
+            - adapter_steps(&base, &live(0), limits, "40"),
+        one_initializer_delta(&base, limits)
+    );
     assert!(matches!(
-        base.execute_source_definitions(&[mapped(100000).as_bytes()], &options, limits)
+        base.execute_source_definitions(&[live(100000).as_bytes()], &options, limits)
             .unwrap(),
         Outcome::Inconclusive(_)
     ));
     let retry = || {
-        base.execute_source_definitions(&[mapped(0).as_bytes()], &options, limits)
+        base.execute_source_definitions(&[live(0).as_bytes()], &options, limits)
             .unwrap()
             .into_complete()
             .unwrap()

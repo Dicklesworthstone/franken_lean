@@ -56,13 +56,387 @@ fn export(
     engine: &Engine,
     entry: &str,
 ) -> std::result::Result<Outcome<IrModule>, DefinitionCompileError> {
+    export_alias(&SourceAliases::new(engine), entry)
+}
+
+fn export_alias(
+    aliases: &SourceAliases<'_>,
+    entry: &str,
+) -> std::result::Result<Outcome<IrModule>, DefinitionCompileError> {
     compile_checked_source_definition(
-        engine,
+        aliases,
         &name(entry),
+        &Default::default(),
+        &mut Vec::new(),
         &KVMap::new(),
         execution_limits(),
         CompileLimits::default(),
     )
+}
+
+#[test]
+fn private_aliases_share_only_their_predecessors_journal_validation() {
+    let engine = checked("def first : Nat := 7\ndef second : Nat := 9\n");
+    let aliases = SourceAliases::new(&engine);
+    assert!(aliases.reducibility_valid.get().is_none());
+    let original = engine.logical_root(&KVMap::new());
+    for entry in ["first", "second"] {
+        let compiled = export_alias(&aliases, entry)
+            .unwrap()
+            .into_complete()
+            .unwrap();
+        assert_eq!(aliases.reducibility_valid.get(), Some(&true));
+        assert_eq!(
+            compiled,
+            export(&engine, entry).unwrap().into_complete().unwrap()
+        );
+        assert_eq!(engine.logical_root(&KVMap::new()), original);
+    }
+    // Even a warm journal still requires a fresh, budgeted admission.
+    let mut bounded = execution_limits();
+    bounded.declaration.max_canonical_bytes = 0;
+    assert!(matches!(
+        compile_checked_source_definition(
+            &aliases,
+            &name("second"),
+            &Default::default(),
+            &mut Vec::new(),
+            &KVMap::new(),
+            bounded,
+            CompileLimits::default(),
+        ),
+        Ok(Outcome::Inconclusive(_))
+    ));
+    let changed =
+        fln_elab::reducibility::register_default(engine.environment(), &name("second")).unwrap();
+    assert!(!aliases.validates_reducibility(&engine, &changed));
+    let imported = engine
+        .environment()
+        .with_imported_metadata_validation(&changed);
+    assert!(!aliases.validates_reducibility(&engine, &imported));
+    let other = checked("def other : Nat := 11\n");
+    assert!(!aliases.validates_reducibility(&other, engine.environment()));
+}
+
+fn private_alias(engine: &Engine, entry: &str) -> fln_env::constants::DefinitionVal {
+    let Some(ConstantInfo::Defn(original)) = engine.environment().find(&name(entry)) else {
+        panic!("missing definition {entry}");
+    };
+    let mut alias = original.clone();
+    alias.base.name = Name::num(Name::str(name(entry), "_fln_compile"), 0);
+    alias.all = vec![alias.base.name.clone()];
+    alias
+}
+
+#[test]
+fn private_aliases_reuse_the_metered_overlay_without_hiding_earlier_stops() {
+    let base = checked("def importedValue : Nat := 3\n");
+    let engine = base
+        .check_source_files(
+            &[format!("{COUNT}def first : Nat := 7\ndef second : Nat := 9\n").as_bytes()],
+            &KVMap::new(),
+            SourceCheckLimits::new(execution_limits().admission()),
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap()
+        .engine
+        .with_checked_runtime_imports(base.environment().clone(), &base);
+    let aliases = SourceAliases::new(&engine);
+    let limits = execution_limits();
+    let (fresh, nodes, bytes) = engine
+        .runtime_environment_with_usage(limits.ingress)
+        .unwrap();
+    assert!(nodes > 1 && bytes > 1);
+    let budget = |max_nodes, max_literal_bytes| fln_comp::ingress::IngressLimits {
+        max_nodes,
+        max_literal_bytes,
+        ..limits.ingress
+    };
+    let short = |nodes, bytes| {
+        let ingress = budget(nodes, bytes);
+        let error = engine.runtime_environment(ingress).unwrap_err();
+        assert_eq!(
+            aliases.runtime_environment(&engine, ingress).unwrap_err(),
+            error
+        );
+        error
+    };
+    assert_eq!(
+        short(0, 0),
+        IngressError::ResourceLimit {
+            resource: IngressResource::Nodes,
+            limit: 0,
+            observed: 1,
+        }
+    );
+    assert!(aliases.runtime.get().is_none());
+
+    // A real private admission must populate the same overlay used for
+    // companion selection. A second materialization would have distinct
+    // persistent roots even though the environments compare equal.
+    aliases
+        .prepare_alias(&private_alias(&engine, "first"), &KVMap::new(), limits)
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    let cached = &aliases.runtime.get().unwrap().0.environment;
+    assert_eq!(*cached, fresh.environment);
+    assert!(!cached.has_same_snapshot(&fresh.environment));
+    let mut work = Budget(CompileLimits::default().max_work);
+    let (_, companion_view) =
+        checked_recursive_companion(&aliases, &name("count"), limits, &mut work)
+            .unwrap()
+            .unwrap();
+    assert!(cached.has_same_snapshot(&companion_view));
+    assert!(matches!(
+        short(nodes - 1, bytes),
+        IngressError::ResourceLimit {
+            resource: IngressResource::Nodes,
+            ..
+        }
+    ));
+    assert!(matches!(
+        short(nodes, bytes - 1),
+        IngressError::ResourceLimit {
+            resource: IngressResource::LiteralBytes,
+            ..
+        }
+    ));
+    // Both dimensions short, in opposite failure orders. The first journal
+    // payload runs out before we reach the last node.
+    assert!(matches!(
+        short(nodes - 1, 0),
+        IngressError::ResourceLimit { resource: IngressResource::LiteralBytes, observed, .. }
+            if observed < bytes
+    ));
+    assert!(matches!(
+        short(0, 0),
+        IngressError::ResourceLimit {
+            resource: IngressResource::Nodes,
+            ..
+        }
+    ));
+    let exact = aliases
+        .runtime_environment(&engine, budget(nodes, bytes))
+        .unwrap();
+    assert!(cached.has_same_snapshot(&exact.environment));
+    assert_eq!(
+        export_alias(&aliases, "second")
+            .unwrap()
+            .into_complete()
+            .unwrap(),
+        export(&engine, "second").unwrap().into_complete().unwrap()
+    );
+}
+
+#[test]
+fn private_alias_overlay_never_replaces_a_successor_or_a_hidden_body() {
+    let base = checked("def safeCopy : Nat := 7\nunsafe def unsafeCopy : Nat := 9\n");
+    let engine = base
+        .clone()
+        .with_checked_runtime_imports(base.environment().clone(), &base);
+    let aliases = SourceAliases::new(&engine);
+    let options = KVMap::new();
+    let limits = execution_limits();
+    let safe = private_alias(&engine, "safeCopy");
+    let imported = base
+        .admit_decl(crate::Declaration::Defn(safe.clone()), limits.admission())
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    let hidden = base
+        .clone()
+        .with_checked_runtime_imports(base.environment().clone(), &imported.engine);
+    let prepared = |aliases: &SourceAliases<'_>, entry| {
+        aliases.prepare_alias(&private_alias(&engine, entry), &options, limits)
+    };
+    let warm = prepared(&aliases, "safeCopy")
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    assert_eq!(warm.runtime_root, base.logical_root(&options));
+    let unsafe_copy = prepared(&aliases, "unsafeCopy")
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    assert_ne!(unsafe_copy.runtime_root, warm.runtime_root);
+    assert!(
+        aliases
+            .runtime_environment(&hidden, limits.ingress)
+            .unwrap()
+            .environment
+            .contains(&safe.base.name)
+    );
+    let hidden_aliases = SourceAliases::new(&hidden);
+    assert!(matches!(
+        export_alias(&hidden_aliases, "safeCopy"),
+        Err(DefinitionCompileError::Engine(
+            crate::EngineExecutionError::Ingress(IngressError::UnsupportedNode {
+                kind: "local declaration collides with a private runtime import",
+            })
+        ))
+    ));
+    assert!(matches!(
+        prepared(&hidden_aliases, "safeCopy"),
+        Err(crate::EngineExecutionError::Ingress(
+            IngressError::UnsupportedNode {
+                kind: "local declaration collides with a private runtime import",
+            }
+        ))
+    ));
+}
+
+#[test]
+fn private_aliases_match_rooted_preparation_in_both_execution_contexts() {
+    use crate::CheckerAdmissionGround::{BodyCheckedAgainstDeclaredType, UnsafeQuarantine};
+
+    let engine =
+        checked("def safeCopy (n : Nat) : Nat := n\nunsafe def unsafeCopy (n : Nat) : Nat := n\n");
+    let options = KVMap::new();
+    let before = engine.logical_root(&options);
+    let aliases = SourceAliases::new(&engine);
+    for (entry, ground) in [
+        ("safeCopy", BodyCheckedAgainstDeclaredType),
+        ("unsafeCopy", UnsafeQuarantine),
+    ] {
+        let alias = private_alias(&engine, entry);
+        let (receipt, rooted) = engine
+            .prepare_definition_entry_with_helpers(
+                crate::Declaration::Defn(alias.clone()),
+                &[],
+                &options,
+                execution_limits(),
+                crate::source_evaluation::Entry::SourceValue,
+            )
+            .unwrap()
+            .into_complete()
+            .unwrap();
+        assert_eq!(receipt.declaration, crate::Declaration::Defn(alias.clone()));
+        assert_eq!(receipt.checker.ground, ground);
+        assert_eq!(receipt.admissions.len(), 1);
+        assert_eq!(receipt.base_logical_root, before);
+        let after = receipt.engine.logical_root(&options);
+        assert_eq!(receipt.result_logical_root, after);
+        assert_ne!(before, after);
+
+        let replayed = aliases
+            .prepare_alias(&alias, &options, execution_limits())
+            .unwrap()
+            .into_complete()
+            .unwrap();
+        let expected = if ground == UnsafeQuarantine {
+            after
+        } else {
+            before
+        };
+        assert_eq!(replayed.runtime_root, expected);
+        assert_eq!(replayed.runtime_root, rooted.runtime_root);
+        assert_eq!(replayed.runtime_type, rooted.runtime_type);
+        assert_eq!(replayed.fir, rooted.fir);
+        assert!(!engine.environment().contains(&alias.base.name));
+        assert_eq!(engine.logical_root(&options), before);
+    }
+}
+
+#[test]
+fn private_aliases_keep_kernel_and_checker_stops_before_publication() {
+    let engine = checked("def result : Nat := 41\n");
+    let aliases = SourceAliases::new(&engine);
+    let options = KVMap::new();
+    let alias = private_alias(&engine, "result");
+    let mut limited = execution_limits();
+    limited.declaration.max_canonical_bytes = 0;
+    limited.checker = limited.checker.with_max_steps(0);
+    assert!(matches!(
+        aliases.prepare_alias(&alias, &options, limited),
+        Err(crate::EngineExecutionError::CouncilNoAnswer { summary })
+            if summary.contains("fln-checker")
+    ));
+    let mut ill_typed = alias.clone();
+    ill_typed.value = fln_core::expr::Expr::const_(name("Nat"), Vec::new());
+    assert!(matches!(
+        aliases.prepare_alias(&ill_typed, &options, limited),
+        Err(crate::EngineExecutionError::KernelRejected { .. })
+    ));
+    limited.kernel.steps = 0;
+    assert!(matches!(
+        aliases.prepare_alias(&alias, &options, limited),
+        Ok(Outcome::Inconclusive(_))
+    ));
+    assert!(aliases.reducibility_valid.get().is_none());
+    assert!(!engine.environment().contains(&alias.base.name));
+    export_alias(&aliases, "result")
+        .unwrap()
+        .into_complete()
+        .unwrap();
+}
+
+#[test]
+fn a_journal_row_naming_one_alias_cannot_validate_its_sibling() {
+    use fln_elab::constraint::unify::UnificationError;
+    use fln_elab::reducibility::{ReducibilityError, ReducibilityTable};
+    use fln_elab::source::SourceInferenceError;
+
+    let engine = checked("def first : Nat := 7\ndef second : Nat := 9\n");
+    let base = engine.environment();
+    let alias = Name::num(Name::str(name("first"), "_fln_compile"), 0);
+    let mut header = base.find(&name("first")).unwrap().constant_val().clone();
+    header.name = alias.clone();
+    let extended = engine
+        .admit_decl(
+            crate::Declaration::Axiom(crate::AxiomVal {
+                base: header,
+                is_unsafe: false,
+            }),
+            execution_limits().admission(),
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    // Encode a genuine row, then carry only that row into the predecessor.
+    let recorded =
+        fln_elab::reducibility::register_default(extended.engine.environment(), &alias).unwrap();
+    let (journal, state) = recorded
+        .extensions()
+        .find(|(name, state)| {
+            base.extension(name)
+                .is_some_and(|old| old.len() < state.len())
+        })
+        .unwrap();
+    let payload = state.entries().last().unwrap().payload.clone();
+    let broken = base.push_extension_entry(journal, payload).unwrap();
+    assert_eq!(
+        ReducibilityTable::read(&broken),
+        Err(ReducibilityError::UnknownDeclaration(alias.clone()))
+    );
+    let engine = Engine::from_environment(broken);
+    let aliases = SourceAliases::new(&engine);
+    // The first successor really has this name. Its success is local to it.
+    export_alias(&aliases, "first")
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    assert_eq!(aliases.reducibility_valid.get(), Some(&false));
+    let check_failure = |aliases: &SourceAliases<'_>, reason| {
+        let error = export_alias(aliases, "second").unwrap_err();
+        let expected = crate::EngineExecutionError::Frontend(
+            crate::DefinitionFrontendError::Elaborate(fln_elab::NatDefinitionElabError::Inference(
+                SourceInferenceError::Unification(Box::new(UnificationError::Reducibility(reason))),
+            )),
+        );
+        assert!(
+            matches!(&error, DefinitionCompileError::Engine(actual) if *actual == expected),
+            "{error:?}"
+        );
+    };
+    check_failure(&aliases, ReducibilityError::UnknownDeclaration(alias));
+    let malformed =
+        Engine::from_environment(base.push_extension_entry(journal, Vec::new()).unwrap());
+    check_failure(
+        &SourceAliases::new(&malformed),
+        ReducibilityError::Malformed,
+    );
 }
 
 fn assert_unsupported(engine: &Engine, entry: &str) {
@@ -288,8 +662,10 @@ partial def hiddenDrop (n ignored : Nat) : Nat :=
     bounded.ingress.max_nodes = 0;
     assert!(matches!(
         compile_checked_source_definition(
-            &engine,
+            &SourceAliases::new(&engine),
             &name("hiddenAdd"),
+            &Default::default(),
+            &mut Vec::new(),
             &options,
             bounded,
             CompileLimits::default(),
@@ -839,8 +1215,10 @@ partial def discardRightCall (n ignored : Nat) : Nat :=
     };
     assert!(matches!(
         compile_checked_source_definition(
-            &engine,
+            &SourceAliases::new(&engine),
             &name("shift128"),
+            &Default::default(),
+            &mut Vec::new(),
             &KVMap::new(),
             execution_limits(),
             bounded,
@@ -988,14 +1366,76 @@ fn source_recursion_refuses_initialized_globals_before_any_stored_body() {
 }
 
 #[test]
+fn source_companion_probe_charges_absence_and_preserves_linkage_limits() {
+    let engine = checked(&format!("{COUNT}def plain : Nat := 7\n"));
+    let aliases = SourceAliases::new(&engine);
+    // The IR query costs one unit. Ingress then visits the candidate name
+    // and, only for count, the definition, its group member and its peer.
+    for (entry, visits, expected) in [
+        (name("plain"), 1, None),
+        (name("count"), 4, Some(name("count._unsafe_rec"))),
+    ] {
+        let mut exact = Budget(1 + visits);
+        let found = checked_recursive_companion(&aliases, &entry, execution_limits(), &mut exact)
+            .unwrap()
+            .map(|(definition, _)| definition.base.name);
+        assert_eq!(found, expected);
+        assert_eq!(exact.0, 0);
+
+        let mut short = Budget(visits);
+        assert!(matches!(
+            checked_recursive_companion(&aliases, &entry, execution_limits(), &mut short),
+            Err(DefinitionCompileError::Engine(crate::EngineExecutionError::Ingress(
+                IngressError::ResourceLimit {
+                    resource: IngressResource::Nodes,
+                    limit,
+                    observed,
+                }
+            ))) if observed == visits as usize && limit + 1 == observed
+        ));
+        assert_eq!(short.0, visits - 1);
+    }
+    // An initializer on either name blocks even an absent candidate. The
+    // ingress visit still takes precedence when there is no budget for it.
+    let mut runtime = engine
+        .runtime_environment(execution_limits().ingress)
+        .unwrap();
+    let plain = name("plain");
+    for target in [plain.clone(), name("plain._unsafe_rec")] {
+        runtime.runtime_initializers = std::sync::Arc::new([target].into());
+        let probe = |nodes| {
+            let mut limits = execution_limits().ingress;
+            limits.max_nodes = nodes;
+            crate::runtime::Preparation::source_recursive_companion(&runtime, &plain, limits, None)
+        };
+        assert_eq!(
+            probe(0),
+            Err(IngressError::ResourceLimit {
+                resource: IngressResource::Nodes,
+                limit: 0,
+                observed: 1,
+            })
+        );
+        assert_eq!(
+            probe(1),
+            Err(IngressError::UnsupportedNode {
+                kind: "source export requires runtime initialization",
+            })
+        );
+    }
+}
+
+#[test]
 fn source_recursion_linkage_exhaustion_remains_a_resource_nonanswer() {
     let engine = checked(COUNT);
     let before = engine.environment().clone();
     let mut execution = execution_limits();
     execution.ingress.fir.max_functions = 0;
     let error = compile_checked_source_definition(
-        &engine,
+        &SourceAliases::new(&engine),
         &name("count"),
+        &Default::default(),
+        &mut Vec::new(),
         &KVMap::new(),
         execution,
         CompileLimits::default(),

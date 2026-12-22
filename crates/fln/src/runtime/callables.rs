@@ -311,7 +311,10 @@ impl Preparation<'_> {
         ) = (body.node(), result_type.node())
         {
             self.tick()?;
-            if self.normalize_runtime_type(binder_type)? != self.normalize_runtime_type(domain)? {
+            if !self
+                .normalize_runtime_type(binder_type)?
+                .is_alpha_equiv(&self.normalize_runtime_type(domain)?)
+            {
                 return Ok(value.clone());
             }
             // Each binder deepens the context. Charge it as context depth

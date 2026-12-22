@@ -16,6 +16,7 @@ const CHAR_OF_NAT_PRIMITIVE: &str = "_fln_runtime_char_ofNatAux_abi";
 #[derive(Default)]
 pub(super) struct Store {
     next_adapter: u64,
+    source_checked: bool,
     primitive: Option<(IntrinsicBinding, Expr)>,
     character_primitive: Option<(IntrinsicBinding, Expr)>,
     character_adapter: Option<Name>,
@@ -328,6 +329,37 @@ impl Preparation<'_> {
         Ok(projections)
     }
 
+    /// Only for the accumulator of an already verified lean_string_mk.
+    /// Prelude predates the source declaration of String.push. If present,
+    /// its declaration and journal must still pass the ordinary checks.
+    pub(super) fn push_list_character(
+        &mut self,
+        accumulator: Expr,
+        character: Expr,
+    ) -> Result<Expr, IngressError> {
+        let push = string_push::source_name();
+        if self.environment.contains(&push) || self.has_extern_attribute(&push)? {
+            return self
+                .string_push_call(&c("String.push"), &[accumulator, character])?
+                .ok_or_else(|| {
+                    unsupported("lean_string_mk requires the checked String.push primitive")
+                });
+        }
+        self.push_character_primitive(accumulator, character)
+    }
+
+    fn push_character_primitive(
+        &mut self,
+        accumulator: Expr,
+        mut character: Expr,
+    ) -> Result<Expr, IngressError> {
+        for projection in self.string_push_bind()? {
+            self.tick()?;
+            character = Expr::proj(projection, 0, character);
+        }
+        Ok(Expr::app(Expr::app(c(PRIMITIVE), accumulator), character))
+    }
+
     /// Preserve ordinary first-class and partially applied source functions.
     /// The private wrapper is closed and typed; source arguments remain outside
     /// its binding, retaining their scopes and ordinary evaluation order.
@@ -347,7 +379,7 @@ impl Preparation<'_> {
             return Ok(None);
         }
         self.tick()?;
-        if self.string_push.primitive.is_none()
+        if !self.string_push.source_checked
             && !string_push::contract_matches(
                 self.environment,
                 requested,
@@ -361,13 +393,8 @@ impl Preparation<'_> {
         if arguments.len() > 2 {
             return Ok(None);
         }
-        let projections = self.string_push_bind()?;
-        let mut codepoint = b(0)?;
-        for projection in projections {
-            self.tick()?;
-            codepoint = Expr::proj(projection, 0, codepoint);
-        }
-        let body = Expr::app(Expr::app(c(PRIMITIVE), b(1)?), codepoint);
+        let body = self.push_character_primitive(b(1)?, b(0)?)?;
+        self.string_push.source_checked = true;
         let value = Expr::lam(
             self.string_push_adapter_name()?,
             c("String"),

@@ -27,6 +27,73 @@ end Library
 const CATEGORY_FORWARDER: &str = "module\nprelude\npublic import Library\n";
 
 #[test]
+fn notation_source_grammar_reaches_its_client_before_any_object_is_loaded() {
+    on_stack(|| {
+        let files = [
+            (
+                "Pipes",
+                "module\nprelude\npublic import Init.Notation\npublic theorem pipes : Eq (Nat.add 9 <| (33 : Nat)) 42 := rfl\n",
+            ),
+            (
+                "Init.Notation",
+                include_str!("../../../../vendor/lean4-src/src/Init/Notation.lean"),
+            ),
+            (
+                "Init.Coe",
+                include_str!("../../../../vendor/lean4-src/src/Init/Coe.lean"),
+            ),
+        ];
+        with_parser_modules(&files, |inputs, _| {
+            fln::source_check::modules::execution::preflight_source_library(
+                inputs,
+                SourceModuleCheckLimits::new(SourceCheckLimits::new(limits())),
+            )
+            .unwrap();
+        });
+    });
+}
+
+#[test]
+fn module_category_and_scoped_parser_replay_from_their_census_owner() {
+    on_stack(|| {
+        let provider = r#"module
+prelude
+public import Init.Prelude
+public section
+namespace Lean
+meta structure Parser.Category
+syntax binderIdent := orelse(ident, hole)
+namespace Parser.Tactic
+syntax caseArg := binderIdent many(ppSpace binderIdent)
+end Parser.Tactic
+declare_syntax_cat rawStx
+scoped syntax (name := withAnnotateTerm) "with_annotate_term " rawStx ppSpace term : term
+end Lean
+"#;
+        let consumer = r#"module
+prelude
+public import Init.Notation
+syntax (name := importCase) "importCase% " Lean.Parser.Tactic.caseArg : term
+syntax (name := importRaw) "importRaw% " rawStx : term
+"#;
+        let mut session = parser_module_session(prelude_import());
+        let files = [("Main", consumer), ("Init.Notation", provider)];
+        for _ in 0..2 {
+            let checked = checked_modules(&mut session, &files)
+                .unwrap()
+                .into_complete()
+                .expect("the checked category and both nested aliases replay");
+            for parser in ["importCase", "importRaw"] {
+                assert!(matches!(
+                    checked.checked.engine.environment().find(&name(parser)),
+                    Some(ConstantInfo::Defn(_))
+                ));
+            }
+        }
+    });
+}
+
+#[test]
 fn module_category_companions_are_checked_and_publicly_forwarded() {
     on_stack(|| {
         let imported = prelude_import();

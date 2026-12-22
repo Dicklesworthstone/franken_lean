@@ -34,7 +34,43 @@ fn checked(engine: &Engine, source: &str) -> Engine {
 }
 
 fn raw(engine: &Engine, scope: &SourceScope) -> Result<Outcome<()>, EngineExecutionError> {
-    validate(engine.environment(), scope, budget(), &[name("term")])
+    validate(
+        engine.environment(),
+        scope,
+        budget(),
+        &[name("term")],
+        false,
+    )
+}
+
+#[test]
+fn captured_keywords_require_the_selected_raw_stx_constructor() {
+    run(|engine| {
+        let inject = |engine: &Engine| {
+            validate(
+                engine.environment(),
+                &SourceScope::default(),
+                budget(),
+                &[],
+                true,
+            )
+        };
+        assert!(matches!(inject(engine).unwrap(), Outcome::Complete(())));
+        for source in [
+            "instance (priority := 2000) changedInput : Coe Lean.Syntax (Lean.TSyntax `rawStx) where\n  coe _ := Lean.TSyntax.mk Lean.Syntax.missing",
+            "instance (priority := 2000) changedInput : CoeDep Lean.Syntax Lean.Syntax.missing (Lean.TSyntax `rawStx) where\n  coe := Lean.TSyntax.mk Lean.Syntax.missing",
+        ] {
+            let changed = checked(engine, source);
+            assert!(matches!(
+                inject(&changed),
+                Err(EngineExecutionError::NotImplemented { .. })
+            ));
+            assert!(matches!(
+                raw(&changed, &SourceScope::default()).unwrap(),
+                Outcome::Complete(())
+            ));
+        }
+    });
 }
 
 #[test]
@@ -72,7 +108,14 @@ fn raw_macro_results_bind_selected_conversions_and_all_dependent_value_shapes() 
             Outcome::Complete(())
         ));
         assert!(matches!(
-            validate(&Environment::new(), &SourceScope::default(), budget(), &[]).unwrap(),
+            validate(
+                &Environment::new(),
+                &SourceScope::default(),
+                budget(),
+                &[],
+                false
+            )
+            .unwrap(),
             Outcome::Complete(())
         ));
     });

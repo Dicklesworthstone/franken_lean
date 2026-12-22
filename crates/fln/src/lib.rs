@@ -30,10 +30,13 @@
 #![feature(allocator_ext)]
 
 pub mod axioms;
+pub mod bridge_wiring;
 pub mod capsule;
 pub mod imported_ir;
 pub mod imported_macros;
 pub mod imported_parsers;
+pub mod mirror_bridge;
+pub mod native_decide_replay;
 mod olean_imports;
 pub mod parallel_elab;
 pub mod pretty;
@@ -48,10 +51,12 @@ mod source_nat_add_binding_tests;
 mod source_records;
 pub use source_records::SourceDeclarationAdmission;
 mod linters;
+mod local_date;
 #[cfg(test)]
 mod source_seed_names;
 mod unused_variables;
 pub use fln_rt::obj::{CapturedStdout, StdoutCapture, StdoutCaptureError, flush_native_stdout};
+pub use fln_rt::region::StagedReplacement;
 pub use source_check::{SourceCheckError, SourceCheckLimits, SourceFileCheck};
 
 pub use fln_checker::admit::{
@@ -72,6 +77,7 @@ use fln_comp::ingress::{
 pub mod ir;
 mod runtime;
 mod runtime_imports;
+pub mod solver_bridges;
 pub use fln_comp::ingress::{IngressError, IngressLimits, ScalarConstructorBinding};
 pub use fln_core::diag::{
     DiagnosticChannel, DiagnosticColorPolicy, DiagnosticEpoch, DiagnosticFormat,
@@ -132,7 +138,10 @@ pub use fln_olean::ilean::{
     Ilean, IleanBudget, IleanDeclInfo, IleanError, IleanImport, IleanLocation, IleanRefIdent,
     IleanRefInfo, decode_ilean, encode_ilean,
 };
-pub use fln_olean::ir::{IrDecl, IrDecodeError, IrDecodeLimits, IrModule};
+pub use fln_olean::ir::{
+    IrArg, IrDecl, IrDecodeError, IrDecodeLimits, IrExpr, IrLit, IrModule, IrNat, IrStmt,
+    IrTerminal, IrType,
+};
 pub use fln_olean::rebuild::RebuildReport as OleanRebuildReport;
 use fln_olean::region::OleanView;
 pub use fln_olean::region::{
@@ -158,7 +167,7 @@ pub use fln_verdict::{
     BvDecideInternalFault, BvDecideLimits, BvDecideRefusal, BvDecideRequest, BvDecideTelemetry,
     BvExpr, BvShiftOp, BvUnaryOp, UnsupportedBvOp,
 };
-use fln_vm::interpreter::{CommandExecutionContext, ExecutionCacheContext, InlineCaches};
+use fln_vm::interpreter::{CommandExecutionContext, ExecutionCacheContext};
 pub use fln_vm::interpreter::{
     ExecutionLimits as VmExecutionLimits, ValueKind as VmValueKind, VmExit, nat_decimal,
     value_kind as vm_value_kind,
@@ -174,6 +183,7 @@ use std::fmt;
 // `fln-import-reuse-composes-4ngt`), a crate that cannot reach the elaborator,
 // compiler, VM or runtime. Every name it had here is still `fln::<name>`; the
 // result records that carry a successor engine carry an `Engine` here.
+pub use fln_admission::receipt_bridge;
 use fln_admission::{
     Admitted, ArtifactReadings, ConstantReferenceCollectionError, ReadingCheck,
     collect_constant_references, display_names, merge_frontier_entry, plan_olean_declarations,
@@ -319,9 +329,8 @@ pub enum ClosedVmValue {
     String(String),
 }
 
-/// A returned runtime value claimed to be a `String` but violated Marrow's
-/// public String representation, or a non-returning exit sent to the value
-/// projector.
+/// A runtime value violated the expected representation, or the projector
+/// received a non-returning exit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClosedVmValueError {
     NonReturningExit,
@@ -330,6 +339,7 @@ pub enum ClosedVmValueError {
     StringSizeExceedsBuffer { size: usize, buffer: usize },
     StringPayloadIsNotUtf8,
     InvalidFloatRepresentation { source_type: &'static str },
+    InvalidWordRepresentation { source_type: &'static str },
 }
 
 impl fmt::Display for ClosedVmValueError {
@@ -351,7 +361,8 @@ impl fmt::Display for ClosedVmValueError {
             Self::StringPayloadIsNotUtf8 => {
                 formatter.write_str("returned String payload was not UTF-8")
             }
-            Self::InvalidFloatRepresentation { source_type } => write!(
+            Self::InvalidFloatRepresentation { source_type }
+            | Self::InvalidWordRepresentation { source_type } => write!(
                 formatter,
                 "returned {source_type} did not use its boxed scalar representation"
             ),
@@ -1274,6 +1285,7 @@ impl EngineBuilder {
             mode: self.mode,
             reproducibility: self.reproducibility,
             options: self.options.clone(),
+            trace_sink: None,
         }
     }
 
@@ -1293,6 +1305,7 @@ impl EngineBuilder {
             mode: self.mode,
             reproducibility: self.reproducibility,
             options: self.options.clone(),
+            trace_sink: None,
         }
     }
 
@@ -1318,6 +1331,7 @@ impl EngineBuilder {
             mode: self.mode,
             reproducibility: self.reproducibility,
             options,
+            trace_sink: None,
         }
     }
 
@@ -1580,6 +1594,8 @@ pub struct Engine {
     mode: Mode,
     reproducibility: ReproducibilityProfile,
     options: KVMap,
+    /// Optional observer-only Palimpsest trace sink (plan §15, zero semantic impact).
+    trace_sink: Option<fln_core::trace_port::TraceSinkHandle>,
 }
 
 fn bounded_source_module_name_depth(
@@ -1791,6 +1807,7 @@ impl Engine {
             mode: Mode::DEFAULT,
             reproducibility: ReproducibilityProfile::Standard,
             options: KVMap::new(),
+            trace_sink: None,
         }
     }
 }
@@ -1825,6 +1842,7 @@ impl Engine {
             mode: self.mode,
             reproducibility: self.reproducibility,
             options: state.options().clone(),
+            trace_sink: self.trace_sink.clone(),
         }
     }
 
@@ -1839,7 +1857,9 @@ impl Engine {
     }
 
     /// The scope a source command starts in outside any lexical scope: empty, with
-    /// this mode's code generation permission (bead `franken_lean-z8j.1.6.6`).
+    /// this mode's code generation permission (bead `franken_lean-z8j.1.6.6`) and
+    /// all Rank-9 untrusted solver ports wired to `fln-anvil` and `fln-verdict`
+    /// (beads `fln-rc1218-bridge-program-gtxv.21` & `.22`).
     fn base_source_scope(&self) -> fln_elab::source::scope::SourceScope {
         fln_elab::source::scope::SourceScope {
             frontier_recursors: self.mode.permits_frontier(),
@@ -1851,8 +1871,41 @@ impl Engine {
                     fln_anvil::omega::solve
                 },
             )),
+            bv_decide: Some(fln_elab::solver_ports::BvDecideProvider(
+                crate::solver_bridges::verdict_bv_decide_bridge,
+            )),
+            norm_num: Some(fln_elab::solver_ports::NormNumProvider(
+                crate::solver_bridges::anvil_norm_num_bridge,
+            )),
+            rewrite_index: Some(fln_elab::solver_ports::RewriteIndexProvider(
+                crate::solver_bridges::anvil_rewrite_index_bridge,
+            )),
+            grind_hook: Some(fln_elab::solver_ports::GrindHookProvider(
+                crate::solver_bridges::anvil_grind_hook_bridge,
+            )),
+            subsumption_index: Some(fln_elab::solver_ports::SubsumptionIndexProvider(
+                crate::solver_bridges::anvil_subsumption_index_bridge,
+            )),
+            synod_faithful: self.mode == fln_core::mode::Mode::Faithful,
+            trace_sink: self.trace_sink.clone(),
             ..fln_elab::source::scope::SourceScope::default()
         }
+    }
+
+    /// Attach or detach an observer-only Palimpsest [`TraceSinkHandle`] without
+    /// altering environment state, logical roots, or options (plan §15).
+    pub fn with_trace_sink(
+        &self,
+        trace_sink: Option<fln_core::trace_port::TraceSinkHandle>,
+    ) -> Self {
+        let mut next = self.clone();
+        next.trace_sink = trace_sink;
+        next
+    }
+
+    /// Inspect the currently attached observer-only Palimpsest trace sink.
+    pub fn trace_sink(&self) -> Option<&fln_core::trace_port::TraceSinkHandle> {
+        self.trace_sink.as_ref()
     }
 
     /// Each source entry starts with the caller's options. Lexical overrides
@@ -2065,6 +2118,7 @@ impl Engine {
             mode: self.mode,
             reproducibility: self.reproducibility,
             options: admitted.options,
+            trace_sink: self.trace_sink.clone(),
         }
     }
 
@@ -2331,6 +2385,63 @@ impl Engine {
             })
     }
 
+    fn declaration_primary_name(declaration: &Declaration) -> Option<Name> {
+        match declaration {
+            Declaration::Axiom(v) => Some(v.base.name.clone()),
+            Declaration::Defn(v) => Some(v.base.name.clone()),
+            Declaration::Thm(v) => Some(v.base.name.clone()),
+            Declaration::Opaque(v) => Some(v.base.name.clone()),
+            Declaration::Mutual(vs) => vs.first().map(|v| v.base.name.clone()),
+            Declaration::Inductive(block) => block.types.first().map(|t| t.base.name.clone()),
+            Declaration::Quotient(qs) => qs.first().map(|q| q.base.name.clone()),
+        }
+    }
+
+    fn emit_kernel_verdict_trace<T>(
+        &self,
+        decl_name: Option<Name>,
+        elapsed_us: u64,
+        result: &Result<Outcome<T>, EngineAdmissionError>,
+    ) {
+        use fln_core::trace_port::{TraceCompleteness, TraceEventKind, TracePhaseTag, TraceRecord};
+
+        if let Some(sink) = &self.trace_sink {
+            // Only a kernel rejection is a negative verdict. In particular,
+            // a resource stop or a silent council gives no verdict (FL-INV-07).
+            let (accepted, detail) = match result {
+                Ok(Outcome::Complete(_)) => (Some(true), "admitted"),
+                Err(EngineAdmissionError::KernelRejected { .. }) => (Some(false), "rejected"),
+                Ok(Outcome::Inconclusive(_))
+                | Err(
+                    EngineAdmissionError::CouncilNoAnswer { .. }
+                    | EngineAdmissionError::AllocationFailure { .. },
+                ) => (None, "inconclusive"),
+                Ok(Outcome::InternalFault(_))
+                | Err(
+                    EngineAdmissionError::CheckerBridge { .. }
+                    | EngineAdmissionError::UnexpectedPublication { .. },
+                ) => (None, "internal_fault"),
+                Err(_) => (None, "admission_error"),
+            };
+            let mut rec = TraceRecord::new(
+                TracePhaseTag::KernelCheck,
+                TraceEventKind::KernelVerdict,
+                if accepted.is_some() {
+                    TraceCompleteness::Complete
+                } else {
+                    TraceCompleteness::Observed
+                },
+                detail,
+            )
+            .with_cost(1, elapsed_us);
+            rec.accepted = accepted;
+            if let Some(name) = decl_name {
+                rec = rec.with_decl(name);
+            }
+            sink.emit(rec);
+        }
+    }
+
     /// Admit and publish one declaration without compiling or executing it:
     /// [`Admitted::admit_declaration`] on this engine.
     ///
@@ -2343,13 +2454,24 @@ impl Engine {
         options: &KVMap,
         limits: EngineAdmissionLimits,
     ) -> Result<Outcome<DeclarationAdmission>, EngineAdmissionError> {
-        self.admitted()
+        let trace_name = self
+            .trace_sink
+            .as_ref()
+            .and_then(|_| Self::declaration_primary_name(&declaration));
+        let t0 = self.trace_sink.as_ref().map(|_| std::time::Instant::now());
+        let res = self
+            .admitted()
             .admit_declaration(declaration, options, limits)
             .map(|outcome| {
                 outcome.map_complete(|admission| {
                     admission.map_engine(|engine| self.with_admitted(engine))
                 })
-            })
+            });
+        if let Some(start) = t0 {
+            let elapsed_us = start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+            self.emit_kernel_verdict_trace(trace_name, elapsed_us, &res);
+        }
+        res
     }
 
     /// [`Admitted::admit_declaration_unrooted`] on this engine.
@@ -2360,13 +2482,24 @@ impl Engine {
         limits: EngineAdmissionLimits,
         reading: ReadingCheck<'_>,
     ) -> Result<Outcome<UnrootedAdmission>, EngineAdmissionError> {
-        self.admitted()
+        let trace_name = self
+            .trace_sink
+            .as_ref()
+            .and_then(|_| Self::declaration_primary_name(&declaration));
+        let t0 = self.trace_sink.as_ref().map(|_| std::time::Instant::now());
+        let res = self
+            .admitted()
             .admit_declaration_unrooted(declaration, options, limits, reading)
             .map(|outcome| {
                 outcome.map_complete(|admission| {
                     admission.map_engine(|engine| self.with_admitted(engine))
                 })
-            })
+            });
+        if let Some(start) = t0 {
+            let elapsed_us = start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+            self.emit_kernel_verdict_trace(trace_name, elapsed_us, &res);
+        }
+        res
     }
 
     /// [`Admitted::check_olean_frontier_using`] on this engine, for the scheduler's
@@ -2473,7 +2606,6 @@ impl Engine {
                 resource: "declaration batch results",
                 requested: declarations.len(),
             })?;
-        let base_logical_root = self.logical_root(options);
         let mut engine = self.clone();
         for (index, declaration) in declarations.iter().cloned().enumerate() {
             let admission = match engine.admit_declaration(declaration, options, limits) {
@@ -2490,7 +2622,11 @@ impl Engine {
             engine = admission.engine.clone();
             admissions.push(admission);
         }
-        let result_logical_root = engine.logical_root(options);
+        let base_logical_root = admissions[0].base_logical_root;
+        let result_logical_root = admissions
+            .last()
+            .expect("non-empty batch checked above")
+            .result_logical_root;
         Ok(Outcome::Complete(DeclarationBatchAdmission {
             engine,
             base_logical_root,
@@ -3111,19 +3247,14 @@ impl Engine {
         // The check keeps the scope it was elaborated in, without the command's evaluator.
         let mut scope = scope.clone();
         scope.native = None;
-        let rendering_environment = if parsed.kind() == SourceCommandKind::Check {
-            scratch
-                .as_ref()
-                .map(|engine| Box::new(engine.environment().clone()))
-        } else {
-            None
-        };
+        // Delayed rendering must see the command's attributes, even without
+        // auxiliaries. A later `attribute [pp_nodot]` can change an existing
+        // name. Snapshot the persistent environment before the scratch owner.
+        let query_engine = scratch.as_ref().unwrap_or(self);
+        let rendering_environment = (parsed.kind() == SourceCommandKind::Check)
+            .then(|| Box::new(query_engine.environment().clone()));
         Ok(
-            match scratch.as_ref().unwrap_or(self).admit_declaration(
-                declaration,
-                options,
-                limits,
-            )? {
+            match query_engine.admit_declaration(declaration, options, limits)? {
                 Outcome::Complete(admission) => Outcome::Complete(SourceCheck {
                     parsed,
                     declaration: admission.declaration,
@@ -3296,7 +3427,7 @@ impl Engine {
         limits: EngineExecutionLimits,
         allow_checks: bool,
         file_starts: &[usize],
-        private_module: Option<&Name>,
+        private_context: Option<(&Name, &[Name])>,
         source_module: Option<&Name>,
         mut public: Option<&mut source_check::modules::visibility::PublicWorld<'_>>,
         presentation: EvaluationPresentation,
@@ -3387,7 +3518,7 @@ impl Engine {
         // environment and scope the command left.
         let deprecation_sink = fln_elab::deprecations::UseSink::install();
         let mut deprecations: Vec<SourceWarning> = Vec::new();
-        let mut elaborated_command: Option<(usize, fln_parse::BytePos)> = None;
+        let mut elaborated_command: Option<(usize, fln_parse::BytePos, &[u8])> = None;
         let mut evaluation_indices = Vec::new();
         let mut evaluation_output_bytes = 0usize;
         evaluation_indices
@@ -3557,9 +3688,16 @@ impl Engine {
         }
         let mut file_base = engine.environment.clone();
         let mut file_starts = file_starts.iter().copied().peekable();
-        let mut scopes = source_check::scopes::Scopes::new(&engine, options);
-        scopes.current.private_module = private_module.cloned();
-        scopes.current.source_module = source_module.cloned();
+        let scopes_for_file = |engine: &Engine| {
+            let mut scopes = source_check::scopes::Scopes::new(engine, options);
+            if let Some((module, imports)) = private_context {
+                scopes.current.private_module = Some(module.clone());
+                scopes.current.import_all_modules = imports.to_vec();
+            }
+            scopes.current.source_module = source_module.cloned();
+            scopes
+        };
+        let mut scopes = scopes_for_file(&engine);
         if let Some(session) = macros.as_deref() {
             scopes.set_imported_macros(session.registry());
         }
@@ -3581,8 +3719,8 @@ impl Engine {
                     source_check::grammar::SourceGrammar::for_engine_with_parsers_in_world(
                         engine,
                         source_module,
-                        private_module.is_some(),
-                        if private_module.is_some() {
+                        private_context.is_some(),
+                        if private_context.is_some() {
                             !header.module_system || header.prelude
                         } else {
                             header.prelude
@@ -3697,11 +3835,12 @@ impl Engine {
                     }
                     return Ok(Outcome::Inconclusive(reason));
                 }
-                if let Some((index, offset)) = elaborated_command.take() {
+                if let Some((index, offset, source)) = elaborated_command.take() {
                     deprecations.extend(deprecation_warnings(
                         deprecation_sink.take(),
                         index,
                         offset,
+                        source,
                         engine.environment(),
                         &scopes.current,
                         limits.kernel,
@@ -3815,7 +3954,7 @@ impl Engine {
                             file_base.clone(),
                         ));
                     }
-                    elaborated_command = Some((command_index, original_offset));
+                    elaborated_command = Some((command_index, original_offset, command_source));
                     // Consume each file boundary once, including when a temporary
                     // scope expansion revisits its original command index.
                     if raw_file_index.is_some() && file_starts.peek() == raw_file_index.as_ref() {
@@ -3832,9 +3971,7 @@ impl Engine {
                         }
                         source_file += 1;
                         file_base = engine.environment.clone();
-                        scopes = source_check::scopes::Scopes::new(&engine, options);
-                        scopes.current.private_module = private_module.cloned();
-                        scopes.current.source_module = source_module.cloned();
+                        scopes = scopes_for_file(&engine);
                         grammar = grammar_for_file(
                             &engine,
                             source_files[source_file].0,
@@ -4352,6 +4489,30 @@ impl Engine {
                         );
                         // Grammar declarations take this early route instead of ordinary declaration
                         // admission. They still run the documentation linter under their own options.
+                        if let Some(parsed) = grammar.declared_command() {
+                            let lints = grammar
+                                .declaration_deprecations(&scopes.current.options)
+                                .map_err(|error| EngineExecutionError::BatchCommand {
+                                index: command_index,
+                                error: Box::new(error),
+                                at: Some(original_offset),
+                            })?;
+                            syntax_documentation_warnings.extend(lints.into_iter().map(|lint| {
+                                SourceWarning {
+                                    command_index,
+                                    at: fln_parse::BytePos(
+                                        original_offset.0
+                                            + parsed
+                                                .source_view()
+                                                .to_original(fln_parse::BytePos(lint.at))
+                                                .0,
+                                    ),
+                                    message: lint.message,
+                                    severity: SourceSeverity::Warning,
+                                    follows_output: false,
+                                }
+                            }));
+                        }
                         if linters::missing_docs_enabled(&scopes.current.options)
                             && let Some(parsed) = grammar.declared_command()
                         {
@@ -4490,7 +4651,7 @@ impl Engine {
                                     return Ok(None);
                                 }
                                 let parsed = parsed
-                                    .expanded()
+                                    .expanded_for_program()
                                     .map_err(DefinitionFrontendError::Parse)
                                     .map_err(EngineExecutionError::Frontend)?;
                                 ProgramCommandSyntax::from_expanded_command(parsed)
@@ -4534,12 +4695,18 @@ impl Engine {
                             }
                             _ => grammar.enter(|| scopes.command_scope(command_source)),
                         };
-                        let mut scope =
-                            scope.map_err(|error| EngineExecutionError::BatchCommand {
-                                index: command_index,
-                                error: Box::new(EngineExecutionError::Frontend(error)),
-                                at: Some(original_offset),
-                            })?;
+                        // Visibility selection parses a command slice before admission.
+                        // Continuation needs the same file-relative position either way.
+                        let mut scope = scope.map_err(|error| {
+                            batch_command_error(
+                                command_index,
+                                original_offset,
+                                EngineExecutionError::Frontend(error),
+                                engine.environment(),
+                                &scopes.current,
+                                Some(&grammar.notations()),
+                            )
+                        })?;
                         if expanded.is_some() && scope.exports_declaration() {
                             scope.instance_scopes = scopes.public_scope().instance_scopes;
                         }
@@ -4655,9 +4822,35 @@ impl Engine {
                         .insert(command_index, (original_offset, command_source, warn_sorry));
                     // A command this parse does not read is not linted; its own path reports it. A
                     // `mutual` block is linted member by member, each at its own offset in the block.
-                    let (members, block) = match grammar
-                        .enter(|| fln_parse::parse_source_command(command_source))
-                    {
+                    let original =
+                        grammar.enter(|| fln_parse::parse_source_command(command_source));
+                    if let Ok(parsed) = &original {
+                        let uses = grammar
+                            .deprecated_uses(parsed.syntax(), &scope.options)
+                            .map_err(|error| EngineExecutionError::BatchCommand {
+                                index: command_index,
+                                error: Box::new(error),
+                                at: Some(original_offset),
+                            })?;
+                        for lint in uses {
+                            // The syntax check precedes the term elaborator's
+                            // own deprecation warning at the same invocation.
+                            deprecations.push(SourceWarning {
+                                command_index,
+                                at: fln_parse::BytePos(
+                                    original_offset.0
+                                        + parsed
+                                            .source_view()
+                                            .to_original(fln_parse::BytePos(lint.at))
+                                            .0,
+                                ),
+                                message: lint.message,
+                                severity: SourceSeverity::Warning,
+                                follows_output: false,
+                            });
+                        }
+                    }
+                    let (members, block) = match original {
                         // The pin lints every command; a query's term (`#check`, `#eval`, `#reduce`)
                         // binds variables as a declaration does.
                         Ok(parsed)
@@ -5502,6 +5695,15 @@ impl Engine {
                                 at: Some(original_offset),
                             })?
                             .is_empty();
+                    let continuation_body_recovery = continue_on_command_error
+                        && !guarded_error
+                        && !scope.exports_declaration()
+                        && engine
+                            .environment()
+                            .contains(&Name::from_components(["sorryAx"]))
+                        && engine
+                            .environment()
+                            .contains(&Name::from_components(["Lean", "Name"]));
                     if fln_elab::source::is_record(parsed.syntax())
                         || fln_elab::source::is_inductive(parsed.syntax())
                         || fln_elab::source::partial::is_partial(parsed.syntax())
@@ -5523,7 +5725,26 @@ impl Engine {
                         || (scope.noncomputable_section
                             && parsed.kind() == fln_parse::SourceCommandKind::Definition)
                     {
-                        let (mut admission, traces) = match grammar
+                        let recovers_body = continuation_body_recovery
+                            && parsed.kind() == fln_parse::SourceCommandKind::Definition
+                            && !has_deriving
+                            && !fln_elab::source::is_record(parsed.syntax())
+                            && !fln_elab::source::is_inductive(parsed.syntax())
+                            && !fln_elab::source::partial::is_partial(parsed.syntax());
+                        let mut body_error = None;
+                        // Once the body's diagnostic stands, a later rejection adds nothing.
+                        let keep_body_error =
+                            |pending: &mut Option<(SourceWarning, EngineExecutionError)>,
+                             error: EngineExecutionError| {
+                                if source_check::classify(&error).2 == 1
+                                    && let Some((_, original)) = pending.take()
+                                {
+                                    original
+                                } else {
+                                    error
+                                }
+                            };
+                        let admitted = grammar
                             .enter(|| {
                                 if fln_elab::source::trace::contains_trace(parsed.syntax())
                                     || (fln_elab::source::trace::may_emit_trace(
@@ -5584,7 +5805,47 @@ impl Engine {
                                     &scope,
                                     Some(&grammar.notations()),
                                 )
-                            })? {
+                            });
+                        let admitted = match admitted {
+                            Err(error) if recovers_body => {
+                                let Some((at, tag, message)) = error.lean_command_diagnostic(
+                                    source_files[source_file].0,
+                                    original_offset,
+                                ) else {
+                                    return Err(error);
+                                };
+                                let Some(recovered) = grammar.enter(|| {
+                                    engine.admit_recovered_definition(
+                                        parsed.syntax(),
+                                        options,
+                                        limits.admission(),
+                                        &scope,
+                                    )
+                                })?
+                                else {
+                                    return Err(error);
+                                };
+                                body_error = Some((
+                                    SourceWarning {
+                                        command_index,
+                                        at,
+                                        message,
+                                        severity: SourceSeverity::CommandError(tag),
+                                        follows_output: false,
+                                    },
+                                    error,
+                                ));
+                                // The pin logs no `declaration uses 'sorry'` over that error.
+                                if let Some((_, _, warn_sorry)) =
+                                    warning_sites.get_mut(&command_index)
+                                {
+                                    *warn_sorry = false;
+                                }
+                                recovered.map_complete(|admission| (admission, Vec::new()))
+                            }
+                            admitted => admitted?,
+                        };
+                        let (mut admission, traces) = match admitted {
                             Outcome::Complete(admission) => admission,
                             Outcome::Inconclusive(reason) => {
                                 return Ok(Outcome::Inconclusive(reason));
@@ -5598,7 +5859,7 @@ impl Engine {
                             &mut trace_bytes,
                             traces,
                             &parsed,
-                            engine.environment(),
+                            admission.engine.environment(),
                             command_index,
                             original_offset,
                             Some(&grammar.notations()),
@@ -5609,17 +5870,24 @@ impl Engine {
                             command_index,
                             original_offset,
                             &scope,
-                        )?;
+                        )
+                        .map_err(|error| keep_body_error(&mut body_error, error))?;
                         retain_noncomputable(
                             &mut admission,
                             &noncomputable,
                             command_index,
                             original_offset,
                             &scope,
-                        )?;
+                        )
+                        .map_err(|error| keep_body_error(&mut body_error, error))?;
                         scopes
                             .admitted_batch(&admission, admission.engine.environment(), None)
-                            .map_err(|error| error.into_command(command_index, original_offset))?;
+                            .map_err(|error| {
+                                keep_body_error(
+                                    &mut body_error,
+                                    error.into_command(command_index, original_offset),
+                                )
+                            })?;
                         engine = admission.engine.clone();
                         source_records::push_command_admission(
                             &mut source_admissions,
@@ -5628,6 +5896,9 @@ impl Engine {
                                 admission,
                             },
                         );
+                        if let Some((warning, _)) = body_error {
+                            command_errors.push(warning);
+                        }
                         let guarded = guards
                             .last()
                             .is_some_and(|guard| guard.command_index == command_index);
@@ -5685,15 +5956,6 @@ impl Engine {
                     let mut native_capture = None;
                     let mut guarded_body_error = None;
                     let mut continuation_body_error = None;
-                    let continuation_body_recovery = continue_on_command_error
-                        && !guarded_error
-                        && !scope.exports_declaration()
-                        && engine
-                            .environment()
-                            .contains(&Name::from_components(["sorryAx"]))
-                        && engine
-                            .environment()
-                            .contains(&Name::from_components(["Lean", "Name"]));
                     let is_async_theorem = fln_elab::source::is_theorem(parsed.syntax())
                         && scope.options.get_bool(
                             &Name::from_components(["Elab", "async"]),
@@ -5982,16 +6244,6 @@ impl Engine {
                         original_offset,
                         !is_async_theorem,
                     )?;
-                    source_records::traces::append(
-                        &mut trace_messages,
-                        &mut trace_bytes,
-                        traces,
-                        &parsed,
-                        engine.environment(),
-                        command_index,
-                        original_offset,
-                        Some(&grammar.notations()),
-                    )?;
                     let elaborated = if is_evaluation {
                         elaborated.without_matchers()
                     } else {
@@ -6088,6 +6340,19 @@ impl Engine {
                     let source_predecessor = source_auxiliaries
                         .as_ref()
                         .map_or(after_matchers, |batch| &batch.engine);
+                    // A goal can mention a matcher introduced by this command.
+                    // Render with its checked declaration and matcher info in
+                    // scope, before publishing the owner or any later command.
+                    source_records::traces::append(
+                        &mut trace_messages,
+                        &mut trace_bytes,
+                        traces,
+                        &parsed,
+                        source_predecessor.environment(),
+                        command_index,
+                        original_offset,
+                        Some(&grammar.notations()),
+                    )?;
                     let evaluation_base = evaluation_deriving
                         .as_ref()
                         .map_or(&engine, |deriving| &deriving.engine);
@@ -6895,6 +7160,16 @@ impl Engine {
                                         .truncate(saved.macro_pattern_warnings_len);
                                     syntax_documentation_warnings
                                         .truncate(saved.syntax_documentation_warnings_len);
+                                    if matches!(action, ContinuationAction::RecordError { .. }) {
+                                        deprecations.extend(refused_assignment_warnings(
+                                            &error,
+                                            step_command_index,
+                                            saved.lint_site_members,
+                                            &lint_sites,
+                                            &warning_sites,
+                                            engine.environment(),
+                                        )?);
+                                    }
                                     match saved.warning_site {
                                         Some(previous) => {
                                             warning_sites.insert(step_command_index, previous);
@@ -7014,11 +7289,12 @@ impl Engine {
             }
             command_count = next_command_index;
 
-            if let Some((index, offset)) = elaborated_command.take() {
+            if let Some((index, offset, source)) = elaborated_command.take() {
                 deprecations.extend(deprecation_warnings(
                     deprecation_sink.take(),
                     index,
                     offset,
+                    source,
                     engine.environment(),
                     &scopes.current,
                     limits.kernel,
@@ -7047,13 +7323,14 @@ impl Engine {
                 // A boundary cancellation precedes the ordinary next-step
                 // drain. Preserve that completed command's deprecation uses
                 // without changing the original cancellation disposition.
-                if let Some((index, offset)) = elaborated_command.take()
+                if let Some((index, offset, source)) = elaborated_command.take()
                     && index < end
                 {
                     match deprecation_warnings(
                         deprecation_sink.take(),
                         index,
                         offset,
+                        source,
                         engine.environment(),
                         &scopes.current,
                         limits.kernel,
@@ -7193,23 +7470,15 @@ impl Engine {
                 warnings.extend(instance_attribute_warnings);
                 warnings.extend(declaration_reducibility_warnings(
                     &lint_sites,
+                    &warning_sites,
                     &linted,
                     engine.environment(),
-                ));
+                    limits.kernel,
+                )?);
                 // The deprecated assignment note is an elaboration warning, before both
                 // `sorry` and the command's documentation/unused-variable linters.
-                for (&(command, _), (offset, syntax, options, _, _)) in &lint_sites {
-                    warnings.extend(
-                        linters::deprecated_assignment_syntax(syntax, options)
-                            .into_iter()
-                            .map(|lint| SourceWarning {
-                                command_index: command,
-                                at: fln_parse::BytePos(offset.0 + lint.at),
-                                message: lint.message,
-                                severity: SourceSeverity::Warning,
-                                follows_output: false,
-                            }),
-                    );
+                for (&(command, _), site) in &lint_sites {
+                    warnings.extend(assignment_warning(command, site, &warning_sites)?);
                 }
             }
             warnings.extend(sorry_warnings);
@@ -7259,40 +7528,74 @@ impl Engine {
             // contains no `sorry`.
             if pin_world {
                 warnings.extend(macro_pattern_warnings);
-                // Every constructor spelling, for telling a pattern variable from a constructor, and
-                // the indexed families' constructors with the fields a pattern leaves unread.
-                let spelling = |name: &Name| match name.leaf_view() {
-                    fln_core::name::LeafView::Str(text) => Some(text.to_owned()),
-                    _ => None,
-                };
-                let environment = engine.environment();
-                // A constant this source declared is absent from the imported environment.
-                let local = |name: &Name| {
-                    engine
-                        .imported_environment()
-                        .is_none_or(|imported| !imported.contains(name))
-                };
-                let match_patterns = fln_elab::match_pattern::read(environment).unwrap_or_default();
-                let is_pattern_const = |name: &Name, info: &ConstantInfo| {
-                    matches!(info, ConstantInfo::Ctor(_)) || match_patterns.contains(name)
-                };
-                let spellings: std::collections::HashSet<String> = environment
-                    .constants()
-                    .filter(|(name, info)| is_pattern_const(name, info))
-                    .filter_map(|(name, _)| spelling(name))
-                    .collect();
-                let mut constructors = unused_variables::Constructors {
-                    names: std::collections::HashSet::new(),
-                    local: environment
-                        .constants()
-                        .filter(|(name, info)| is_pattern_const(name, info) && local(name))
-                        .filter_map(|(name, _)| spelling(name))
-                        .collect(),
-                    indexed: environment
-                        .constants()
+                if !lint_sites.is_empty() {
+                    // Every constructor spelling, for telling a pattern variable from a constructor,
+                    // and the indexed families' constructors with the fields a pattern leaves unread.
+                    let spelling = |name: &Name| match name.leaf_view() {
+                        fln_core::name::LeafView::Str(text) => Some(text.to_owned()),
+                        _ => None,
+                    };
+                    let environment = engine.environment();
+                    let imported_env = engine.imported_environment();
+                    // A constant this source declared is absent from the imported environment.
+                    let local =
+                        |name: &Name| imported_env.is_none_or(|imported| !imported.contains(name));
+                    let match_patterns =
+                        fln_elab::match_pattern::read(environment).unwrap_or_default();
+                    let is_pattern_const = |name: &Name, info: &ConstantInfo| {
+                        matches!(info, ConstantInfo::Ctor(_)) || match_patterns.contains(name)
+                    };
+                    // Collect all identifier leaf spellings appearing in any linted command so we
+                    // only hydrate matching base-layer constructors instead of all ~4,000 `Init`
+                    // constructors on every file.
+                    let mut all_ident_leaves = std::collections::HashSet::new();
+                    let mut include_non_str_ident = false;
+                    for (_, syntax, _, _, _) in lint_sites.values() {
+                        unused_variables::collect_ident_leaves(
+                            syntax,
+                            &mut all_ident_leaves,
+                            &mut include_non_str_ident,
+                        );
+                    }
+                    let local_spellings: std::collections::HashSet<String> = match imported_env {
+                        Some(imported) if environment.is_declaration_extension_of(imported) => {
+                            environment
+                                .constants_added_since(imported)
+                                .filter(|(name, info)| is_pattern_const(name, info))
+                                .filter_map(|(name, _)| spelling(name))
+                                .chain(
+                                    match_patterns
+                                        .iter()
+                                        .filter(|name| {
+                                            environment.contains(name) && !imported.contains(name)
+                                        })
+                                        .filter_map(spelling),
+                                )
+                                .collect()
+                        }
+                        _ => environment
+                            .ctors_and_inducts()
+                            .filter(|(name, info)| is_pattern_const(name, info) && local(name))
+                            .filter_map(|(name, _)| spelling(name))
+                            .chain(
+                                match_patterns
+                                    .iter()
+                                    .filter(|name| environment.contains(name) && local(name))
+                                    .filter_map(spelling),
+                            )
+                            .collect(),
+                    };
+                    let mut families: std::collections::HashMap<Name, (usize, usize)> =
+                        std::collections::HashMap::new();
+                    let indexed: Vec<unused_variables::IndexedConstructor> = environment
+                        .ctors_matching_leaves(&all_ident_leaves, include_non_str_ident)
                         .filter_map(|(name, info)| match info {
                             ConstantInfo::Ctor(ctor) => match environment.find(&ctor.induct) {
                                 Some(ConstantInfo::Induct(family)) if family.num_indices > 0 => {
+                                    families.insert(
+                                        ctor.induct.clone(),
+                                        (family.num_params as usize, family.num_indices as usize),
+                                    );
                                     Some(unused_variables::IndexedConstructor::new(
                                         name.clone(),
                                         local(name),
@@ -7306,172 +7609,251 @@ impl Engine {
                             },
                             _ => None,
                         })
-                        .collect(),
-                    families: environment
-                        .constants()
-                        .filter_map(|(name, info)| match info {
-                            ConstantInfo::Induct(family) if family.num_indices > 0 => Some((
-                                name.clone(),
-                                (family.num_params as usize, family.num_indices as usize),
-                            )),
-                            _ => None,
-                        })
-                        .collect(),
-                };
-                // Which of a command's atomic identifiers name a constructor or `@[match_pattern]`
-                // definition where it is, by the pin's `resolveGlobalName`. Without the alias or
-                // protected tables every pattern constant spelling is kept, which only withholds
-                // warnings.
-                let resolution = fln_elab::aliases::AliasTable::read(environment)
-                    .ok()
-                    .zip(fln_elab::protected_names::ProtectedNames::read(environment).ok());
-                let is_constructor = |name: &Name| {
-                    environment
-                        .find(name)
-                        .is_some_and(|info| is_pattern_const(name, info))
-                };
-                for (&(command, _), (offset, syntax, options, _, scope)) in &lint_sites {
-                    constructors.names = match &resolution {
-                        Some((aliases, protected)) => unused_variables::atomic_spellings(syntax)
-                            .into_iter()
-                            .filter(|text| {
-                                constructors.local.contains(text)
-                                    || spellings.contains(text)
-                                        && match scope.resolve_with_aliases(
-                                            &Name::from_components([text.as_str()]),
-                                            |declaration| environment.contains(declaration),
-                                            aliases,
-                                            protected,
-                                        ) {
-                                            Ok(found) => {
-                                                found.is_some_and(|name| is_constructor(&name))
-                                            }
-                                            Err(
-                                                fln_elab::source::scope::ScopeError::Ambiguous(
-                                                    _,
-                                                    candidates,
-                                                ),
-                                            ) => candidates.iter().any(is_constructor),
-                                            Err(_) => true,
-                                        }
-                            })
-                            .collect(),
-                        None => spellings.clone(),
-                    };
-                    // The documentation linter ran above, before these default-on linters.
-                    let declared = linted_declaration(syntax, &linted, command);
-                    let mut lints: Vec<linters::Lint> = Vec::new();
-                    // The pin runs no linter after a command that logged an error.
-                    let errored = guarded_errors
-                        .iter()
-                        .chain(&command_errors)
-                        .any(|error| error.command_index == command);
-                    if !errored
-                        && !sorry_commands.contains(&command)
-                        && !unused_variables::has_sorry(syntax)
-                    {
-                        // A field filled by its tactic ran one inside the body, so the pin reads
-                        // the body's binders only through its elaborated term.
-                        let body_ran_tactics = declared.is_some_and(|(_, _, value, _)| {
-                            unused_variables::omits_tactic_field(
-                                syntax,
-                                value,
-                                engine.environment(),
-                            )
-                        });
-                        // A command compiled by well-founded recursion proves its decreasing goals
-                        // with tactics after its body, whose metavariable assignments the pin reads
-                        // for the body's binders' uses.
-                        let well_founded = linted
-                            .iter()
-                            .filter(|(index, _)| *index == command)
-                            .any(|(_, declaration)| match declaration {
-                                Declaration::Defn(value) => {
-                                    unused_variables::applies_well_founded_fixpoint(&value.value)
-                                }
-                                Declaration::Thm(value) => {
-                                    unused_variables::applies_well_founded_fixpoint(&value.value)
-                                }
-                                Declaration::Opaque(value) => {
-                                    unused_variables::applies_well_founded_fixpoint(&value.value)
-                                }
-                                Declaration::Mutual(values) => values.iter().any(|value| {
-                                    unused_variables::applies_well_founded_fixpoint(&value.value)
-                                }),
-                                _ => false,
-                            });
-                        let mut unused = Vec::new();
-                        if !body_ran_tactics {
-                            // An equation's or alternative's pattern variables are bound once the
-                            // body is elaborated, over no pending metavariable, so the pin still
-                            // warns about them in a well-founded command (upstream
-                            // `elab/issue2925`, a mutual block, warns about its unused `m`).
-                            unused.extend(unused_variables::unused_pattern_variables(
-                                syntax,
-                                options,
-                                &constructors,
-                                declared.map(|(_, type_, _, _)| type_),
-                            ));
-                        }
-                        if !body_ran_tactics && !well_founded {
-                            unused.extend(unused_variables::unused_fun_binders(
-                                syntax,
-                                options,
-                                &constructors,
-                            ));
-                            unused.extend(unused_variables::unused_type_binders(syntax, options));
-                        }
-                        if let Some((_, type_, value, _)) = declared {
-                            unused.extend(unused_variables::unused_signature_binders(
-                                syntax, type_, value, options,
-                            ));
-                        }
-                        unused.sort_by_key(|unused| unused.at);
-                        lints.extend(unused.into_iter().map(|unused| linters::Lint {
-                            at: unused.at,
-                            message: unused_variables::message(&unused.name),
-                        }));
-                    }
-                    // `linter.checkUnivs`, after the unused-variables warnings and before
-                    // `linter.defProp`, as the pin runs them; like every linter, not after an error.
-                    if !errored {
-                        for (_, declaration) in linted.iter().filter(|(index, _)| *index == command)
+                        .collect();
+                    // Add any indexed family referenced directly in a linted declaration's
+                    // signature type (queried by `family_application`).
+                    for (&(command, _), (_, syntax, _, _, _)) in &lint_sites {
+                        if let Some((_, type_, _, _)) = linted_declaration(syntax, &linted, command)
                         {
-                            for (name, type_) in universe_linted(declaration) {
-                                match linters::universes_only_together(syntax, name, type_, options)
-                                {
-                                    Ok(lint) => lints.extend(lint),
-                                    Err(feature) => {
-                                        return Err(EngineExecutionError::BatchCommand {
-                                            index: command,
-                                            error: Box::new(EngineExecutionError::NotImplemented {
-                                                feature,
-                                            }),
-                                            at: Some(fln_parse::BytePos(offset.0)),
-                                        });
+                            let mut pending_exprs = vec![type_];
+                            let mut seen_exprs = std::collections::HashSet::new();
+                            while let Some(expr) = pending_exprs.pop() {
+                                if !seen_exprs.insert(std::ptr::from_ref(expr.node())) {
+                                    continue;
+                                }
+                                match expr.node() {
+                                    ExprNode::Const { name, .. } => {
+                                        if !families.contains_key(name)
+                                            && let Some(ConstantInfo::Induct(family)) =
+                                                environment.find(name)
+                                            && family.num_indices > 0
+                                        {
+                                            families.insert(
+                                                name.clone(),
+                                                (
+                                                    family.num_params as usize,
+                                                    family.num_indices as usize,
+                                                ),
+                                            );
+                                        }
                                     }
+                                    ExprNode::App { f, a } => pending_exprs.extend([f, a]),
+                                    ExprNode::Lam {
+                                        binder_type, body, ..
+                                    }
+                                    | ExprNode::ForallE {
+                                        binder_type, body, ..
+                                    } => pending_exprs.extend([binder_type, body]),
+                                    ExprNode::LetE {
+                                        type_, value, body, ..
+                                    } => pending_exprs.extend([type_, value, body]),
+                                    ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => {
+                                        pending_exprs.push(expr);
+                                    }
+                                    _ => {}
                                 }
                             }
                         }
                     }
-                    if let Some((name, type_, _, abbreviation)) = declared {
-                        lints.extend(linters::definition_is_proposition(
-                            syntax,
-                            name,
-                            type_,
-                            abbreviation,
-                            engine.environment(),
-                            options,
-                        ));
-                    }
-                    for lint in lints {
-                        warnings.push(SourceWarning {
-                            command_index: command,
-                            at: fln_parse::BytePos(offset.0 + lint.at),
-                            message: lint.message,
-                            severity: SourceSeverity::Warning,
-                            follows_output: true,
-                        });
+                    let mut constructors = unused_variables::Constructors {
+                        names: std::collections::HashSet::new(),
+                        local: local_spellings,
+                        indexed,
+                        families,
+                    };
+                    // Lazily build the full constructor-spelling fallback ONLY if alias/protected
+                    // resolution is unavailable or errors on a command.
+                    let all_spellings =
+                        std::cell::OnceCell::<std::collections::HashSet<String>>::new();
+                    let get_all_spellings = || {
+                        all_spellings.get_or_init(|| {
+                            environment
+                                .ctors_and_inducts()
+                                .filter(|(name, info)| is_pattern_const(name, info))
+                                .filter_map(|(name, _)| spelling(name))
+                                .chain(
+                                    match_patterns
+                                        .iter()
+                                        .filter(|name| environment.contains(name))
+                                        .filter_map(spelling),
+                                )
+                                .collect()
+                        })
+                    };
+                    // Which of a command's atomic identifiers name a constructor or `@[match_pattern]`
+                    // definition where it is, by the pin's `resolveGlobalName`. Without the alias or
+                    // protected tables every pattern constant spelling is kept, which only withholds
+                    // warnings.
+                    let resolution = fln_elab::aliases::AliasTable::read(environment)
+                        .ok()
+                        .zip(fln_elab::protected_names::ProtectedNames::read(environment).ok());
+                    let is_constructor = |name: &Name| {
+                        environment.is_ctor(name) == Some(true)
+                            || (environment.contains(name) && match_patterns.contains(name))
+                    };
+                    for (&(command, _), (offset, syntax, options, _, scope)) in &lint_sites {
+                        constructors.names = match &resolution {
+                            Some((aliases, protected)) => {
+                                unused_variables::atomic_spellings(syntax)
+                                    .into_iter()
+                                    .filter(|text| {
+                                        constructors.local.contains(text)
+                                            || match scope.resolve_with_aliases(
+                                                &Name::from_components([text.as_str()]),
+                                                |declaration| environment.contains(declaration),
+                                                aliases,
+                                                protected,
+                                            ) {
+                                                Ok(found) => found.is_some_and(|name| {
+                                                    is_constructor(&name)
+                                                        && (spelling(&name).as_deref()
+                                                            == Some(text.as_str())
+                                                            || get_all_spellings().contains(text))
+                                                }),
+                                                Err(
+                                                    fln_elab::source::scope::ScopeError::Ambiguous(
+                                                        _,
+                                                        candidates,
+                                                    ),
+                                                ) => candidates.iter().any(|name| {
+                                                    is_constructor(name)
+                                                        && (spelling(name).as_deref()
+                                                            == Some(text.as_str())
+                                                            || get_all_spellings().contains(text))
+                                                }),
+                                                Err(_) => get_all_spellings().contains(text),
+                                            }
+                                    })
+                                    .collect()
+                            }
+                            None => get_all_spellings().clone(),
+                        };
+                        // The documentation linter ran above, before these default-on linters.
+                        let declared = linted_declaration(syntax, &linted, command);
+                        let mut lints: Vec<linters::Lint> = Vec::new();
+                        // The pin runs no linter after a command that logged an error.
+                        let errored = guarded_errors
+                            .iter()
+                            .chain(&command_errors)
+                            .any(|error| error.command_index == command);
+                        if !errored
+                            && !sorry_commands.contains(&command)
+                            && !unused_variables::has_sorry(syntax)
+                        {
+                            // A field filled by its tactic ran one inside the body, so the pin reads
+                            // the body's binders only through its elaborated term.
+                            let body_ran_tactics = declared.is_some_and(|(_, _, value, _)| {
+                                unused_variables::omits_tactic_field(
+                                    syntax,
+                                    value,
+                                    engine.environment(),
+                                )
+                            });
+                            // A command compiled by well-founded recursion proves its decreasing goals
+                            // with tactics after its body, whose metavariable assignments the pin reads
+                            // for the body's binders' uses.
+                            let well_founded = linted
+                                .iter()
+                                .filter(|(index, _)| *index == command)
+                                .any(|(_, declaration)| match declaration {
+                                    Declaration::Defn(value) => {
+                                        unused_variables::applies_well_founded_fixpoint(
+                                            &value.value,
+                                        )
+                                    }
+                                    Declaration::Thm(value) => {
+                                        unused_variables::applies_well_founded_fixpoint(
+                                            &value.value,
+                                        )
+                                    }
+                                    Declaration::Opaque(value) => {
+                                        unused_variables::applies_well_founded_fixpoint(
+                                            &value.value,
+                                        )
+                                    }
+                                    Declaration::Mutual(values) => values.iter().any(|value| {
+                                        unused_variables::applies_well_founded_fixpoint(
+                                            &value.value,
+                                        )
+                                    }),
+                                    _ => false,
+                                });
+                            let mut unused = Vec::new();
+                            if !body_ran_tactics {
+                                // An equation's or alternative's pattern variables are bound once the
+                                // body is elaborated, over no pending metavariable, so the pin still
+                                // warns about them in a well-founded command (upstream
+                                // `elab/issue2925`, a mutual block, warns about its unused `m`).
+                                unused.extend(unused_variables::unused_pattern_variables(
+                                    syntax,
+                                    options,
+                                    &constructors,
+                                    declared.map(|(_, type_, _, _)| type_),
+                                ));
+                            }
+                            if !body_ran_tactics && !well_founded {
+                                unused.extend(unused_variables::unused_fun_binders(
+                                    syntax,
+                                    options,
+                                    &constructors,
+                                ));
+                                unused
+                                    .extend(unused_variables::unused_type_binders(syntax, options));
+                            }
+                            if let Some((_, type_, value, _)) = declared {
+                                unused.extend(unused_variables::unused_signature_binders(
+                                    syntax, type_, value, options,
+                                ));
+                            }
+                            unused.sort_by_key(|unused| unused.at);
+                            lints.extend(unused.into_iter().map(|unused| linters::Lint {
+                                at: unused.at,
+                                message: unused_variables::message(&unused.name),
+                            }));
+                        }
+                        // `linter.checkUnivs`, after the unused-variables warnings and before
+                        // `linter.defProp`, as the pin runs them; like every linter, not after an error.
+                        if !errored {
+                            let rows = linted
+                                .iter()
+                                .filter(|(index, _)| *index == command)
+                                .flat_map(|(_, declaration)| universe_linted(declaration));
+                            let universe_lints = linters::universes_only_together(
+                                syntax,
+                                rows,
+                                environment,
+                                options,
+                            )
+                            .map_err(|feature| {
+                                EngineExecutionError::BatchCommand {
+                                    index: command,
+                                    error: Box::new(EngineExecutionError::NotImplemented {
+                                        feature,
+                                    }),
+                                    at: Some(fln_parse::BytePos(offset.0)),
+                                }
+                            })?;
+                            lints.extend(universe_lints);
+                        }
+                        if let Some((name, type_, _, abbreviation)) = declared {
+                            lints.extend(linters::definition_is_proposition(
+                                syntax,
+                                name,
+                                type_,
+                                abbreviation,
+                                engine.environment(),
+                                options,
+                            ));
+                        }
+                        for lint in lints {
+                            warnings.push(SourceWarning {
+                                command_index: command,
+                                at: fln_parse::BytePos(offset.0 + lint.at),
+                                message: lint.message,
+                                severity: SourceSeverity::Warning,
+                                follows_output: true,
+                            });
+                        }
                     }
                 }
                 // `linter.unusedSimpArgs` runs after `unusedVariables`, `checkUnivs`, and
@@ -8912,7 +9294,7 @@ impl Engine {
         limits: EngineExecutionLimits,
         entry: source_evaluation::Entry,
     ) -> Result<Outcome<DefinitionExecution>, EngineExecutionError> {
-        let prepared = match self.prepare_definition_entry_with_helpers(
+        let (admission, prepared) = match self.prepare_definition_entry_with_helpers(
             declaration,
             helpers,
             options,
@@ -8924,12 +9306,12 @@ impl Engine {
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
         };
         let PreparedDefinition {
-            admission,
             runtime_type,
             io_result_types,
             fir,
             runtime_root,
             computed_family: _,
+            computed_bindings: _,
         } = prepared;
         // Optimization may change cost, never whether the program lowers.
         let lowered = fln_comp::fir::optimize(&fir, limits.ingress.fir)
@@ -8983,11 +9365,10 @@ impl Engine {
         options: &KVMap,
         limits: EngineExecutionLimits,
         entry: source_evaluation::Entry,
-    ) -> Result<Outcome<PreparedDefinition>, EngineExecutionError> {
-        let (expression, declared_type) = match &declaration {
-            Declaration::Defn(definition) => {
-                (definition.value.clone(), definition.base.type_.clone())
-            }
+    ) -> Result<Outcome<(SourceDeclarationAdmission, PreparedDefinition)>, EngineExecutionError>
+    {
+        match &declaration {
+            Declaration::Defn(_) => {}
             Declaration::Axiom(_) => {
                 return Err(EngineExecutionError::UnsupportedDeclaration { kind: "axiom" });
             }
@@ -9012,7 +9393,7 @@ impl Engine {
                     kind: "quotient initialization",
                 });
             }
-        };
+        }
         let admission = match self
             .admit_declaration(declaration, options, limits.admission())
             .map_err(EngineExecutionError::from)?
@@ -9036,55 +9417,87 @@ impl Engine {
             Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
         };
+        let Declaration::Defn(definition) = &admission.declaration else {
+            return Err(EngineExecutionError::UnexpectedPublication {
+                detail: "definition admission did not retain the checked definition",
+            });
+        };
+        let prepared = self.prepare_checked_definition(
+            &admission.engine,
+            definition,
+            CheckedEntry::Admission { helpers, entry },
+            options,
+            limits,
+        )?;
+        Ok(Outcome::Complete((admission, prepared)))
+    }
+
+    /// The compiler needs the checked definition and its actual successor.
+    /// Only callers publishing a transition also retain an admission receipt.
+    fn prepare_checked_definition(
+        &self,
+        successor: &Engine,
+        definition: &DefinitionVal,
+        source: CheckedEntry<'_>,
+        options: &KVMap,
+        limits: EngineExecutionLimits,
+    ) -> Result<PreparedDefinition, EngineExecutionError> {
+        let (helpers, entry, aliases) = match source {
+            CheckedEntry::Admission { helpers, entry } => (helpers, entry, None),
+            CheckedEntry::Alias(aliases) => (
+                &[][..],
+                source_evaluation::Entry::SourceValue,
+                Some(aliases),
+            ),
+        };
         // Structural and well-founded definitions carry their executable
         // companions as helpers. The pin compiles the pre-definition,
         // `f._unsafe_rec`, rather than the logical recursor or fixpoint.
         // Compile that separately checked companion body instead.
-        let companion = match &admission.declaration {
-            Declaration::Defn(definition) if definition.safety == DefinitionSafety::Safe => {
-                let name = Name::str(definition.base.name.clone(), "_unsafe_rec");
-                helpers.iter().find_map(|helper| match helper {
-                    Declaration::Mutual(members)
-                        if members.len() == 1
-                            && members[0].base.name == name
-                            && members[0].safety == DefinitionSafety::Partial
-                            && members[0].base.type_ == definition.base.type_ =>
-                    {
-                        Some(members[0].value.clone())
-                    }
-                    _ => None,
-                })
-            }
-            _ => None,
+        let companion = if definition.safety == DefinitionSafety::Safe {
+            let name = Name::str(definition.base.name.clone(), "_unsafe_rec");
+            helpers.iter().find_map(|helper| match helper {
+                Declaration::Mutual(members)
+                    if members.len() == 1
+                        && members[0].base.name == name
+                        && members[0].safety == DefinitionSafety::Partial
+                        && members[0].base.type_ == definition.base.type_ =>
+                {
+                    Some(members[0].value.clone())
+                }
+                _ => None,
+            })
+        } else {
+            None
         };
-        let expression = companion.clone().unwrap_or(expression);
+        let expression = companion.as_ref().unwrap_or(&definition.value).clone();
+        let declared_type = definition.base.type_.clone();
         // An unsafe recursive definition is its own executable body. Its
         // recursive constant exists only in the checked successor, unlike a
         // safe source definition's already-admitted executable companion.
         // Never use an unchecked header to make the compiler accept the call.
         // A companion body names itself, so it is compiled where both checkers
         // have admitted it.
-        let executable_engine = if companion.is_some()
-            || matches!(&admission.declaration,
-            Declaration::Defn(definition) if definition.safety == DefinitionSafety::Unsafe)
-        {
-            &admission.engine
-        } else {
-            self
-        };
-        let runtime = executable_engine
-            .runtime_environment(limits.ingress)
-            .map_err(EngineExecutionError::Ingress)?;
+        let executable_engine =
+            if companion.is_some() || definition.safety == DefinitionSafety::Unsafe {
+                successor
+            } else {
+                self
+            };
+        let runtime = match aliases {
+            Some(aliases) => aliases.runtime_environment(executable_engine, limits.ingress),
+            None => executable_engine.runtime_environment(limits.ingress),
+        }
+        .map_err(EngineExecutionError::Ingress)?;
         let executable_environment = &runtime.environment;
         // Ordinary safe entries compile against the predecessor, so their
         // newly admitted name is not part of the overlay above. It still must
         // not replace a private imported implementation that source lookup
         // deliberately cannot see. Successor-based entries are checked by the
         // overlay itself before reaching this point.
-        if let Declaration::Defn(definition) = &admission.declaration
-            && !executable_engine
-                .environment()
-                .contains(&definition.base.name)
+        if !executable_engine
+            .environment()
+            .contains(&definition.base.name)
             && executable_environment.contains(&definition.base.name)
         {
             return Err(EngineExecutionError::Ingress(
@@ -9093,17 +9506,22 @@ impl Engine {
                 },
             ));
         }
+        // Profiling observes the caller's budget. In particular, enabling it
+        // with "1" must not reduce a whole declaration to one ingress node.
+        let diag_prof = std::env::var_os("FLN_DIAG_PROF").is_some();
         let runtime_root = executable_environment.logical_root(options);
         let mut preparation = runtime::Preparation::new(executable_environment, limits.ingress)
             .with_kernel_budget(limits.kernel)
             .with_executable_opaques(&runtime.executable_opaques)
             .with_runtime_initializers(&runtime.runtime_initializers);
+        let v0 = preparation.visited;
         let evaluated = match entry {
             source_evaluation::Entry::Value | source_evaluation::Entry::SourceValue => None,
             source_evaluation::Entry::Evaluation => preparation
                 .evaluation_entry(&expression, &declared_type)
                 .map_err(EngineExecutionError::Ingress)?,
         };
+        let v_eval = preparation.visited;
         let (expression, declared_type, io_result_types) = match evaluated {
             Some((expression, type_, types)) => (expression, type_, Some(types)),
             None => (expression, declared_type, None),
@@ -9129,12 +9547,10 @@ impl Engine {
                 .map_or((&expression, &declared_type), |(value, type_)| {
                     (value, type_)
                 });
-            let mut declaration = admission.declaration.clone();
-            if let Declaration::Defn(definition) = &mut declaration {
-                definition.base.type_ = type_.clone();
-                definition.value = value.clone();
-            }
-            declaration
+            let mut view = definition.clone();
+            view.base.type_ = type_.clone();
+            view.value = value.clone();
+            view
         });
         let (expression, declared_type) = source_view.unwrap_or((expression, declared_type));
         let runtime_type = preparation
@@ -9147,10 +9563,12 @@ impl Engine {
         } else {
             None
         };
+        let v_pre_expr = preparation.visited;
         let root_result = preparation.root_result(&runtime_type);
         let expression = preparation
             .expression_at_type(&expression, Some(declared_type.clone()))
             .map_err(EngineExecutionError::Ingress)?;
+        let v_post_expr = preparation.visited;
         let mut catalog = executable_dependencies(
             executable_environment,
             &expression,
@@ -9158,10 +9576,9 @@ impl Engine {
             &mut preparation,
         )
         .map_err(EngineExecutionError::Ingress)?;
+        let v_post_deps = preparation.visited;
         let local_lambda = executable_lambda(
-            source_declaration
-                .as_ref()
-                .unwrap_or(&admission.declaration),
+            source_declaration.as_ref().unwrap_or(definition),
             &expression,
             &mut preparation,
         )
@@ -9172,9 +9589,25 @@ impl Engine {
         preparation
             .refine_expression_captures(&expression)
             .map_err(EngineExecutionError::Ingress)?;
+        let v_post_cap = preparation.visited;
         let interfaces = preparation
             .finalize_callables(&mut catalog.functions, &mut catalog.intrinsics)
             .map_err(EngineExecutionError::Ingress)?;
+        let v_post_fin = preparation.visited;
+        if diag_prof {
+            eprintln!(
+                "[DIAG_PROF] total={} eval={} pre_expr={} expr={} deps={} cap={} fin={} funcs={} lambdas={}",
+                v_post_fin - v0,
+                v_eval - v0,
+                v_pre_expr - v_eval,
+                v_post_expr - v_pre_expr,
+                v_post_deps - v_post_expr,
+                v_post_cap - v_post_deps,
+                v_post_fin - v_post_cap,
+                catalog.functions.len(),
+                preparation.lambdas.len(),
+            );
+        }
         let ingress = fln_comp::ingress::lower_closed_expr_at_result(
             &expression,
             &catalog.scalar_constructors,
@@ -9186,28 +9619,41 @@ impl Engine {
             limits.ingress,
         )
         .map_err(EngineExecutionError::Ingress)?;
-        Ok(Outcome::Complete(PreparedDefinition {
-            admission,
+        Ok(PreparedDefinition {
             runtime_type,
             io_result_types,
             fir: ingress.into_fir(),
             runtime_root,
+            computed_bindings: if computed_family.is_some() {
+                preparation.constructors
+            } else {
+                Vec::new()
+            },
             computed_family,
-        }))
+        })
     }
 }
 
+enum CheckedEntry<'a> {
+    Admission {
+        helpers: &'a [Declaration],
+        entry: source_evaluation::Entry,
+    },
+    Alias(&'a ir::SourceAliases<'a>),
+}
+
 struct PreparedDefinition {
-    admission: SourceDeclarationAdmission,
     runtime_type: Expr,
     io_result_types: Option<source_evaluation::IoResultTypes>,
     fir: fln_comp::fir::ValidatedProgram,
     runtime_root: LogicalRoot,
-    /// A validated computed representation reached by the source ABI itself.
-    /// Private cached values use the compiler's ordinary boxed data layouts;
-    /// their logical or physical representation must not cross this interface.
-    /// Boxed value execution does not use this source-export capability guard.
-    computed_family: Option<Name>,
+    /// First validated family reached by the source ABI. The exporter must
+    /// account for every runtime slot before using its physical cache prefix.
+    /// Families used only inside the body stay private to the FIR program.
+    computed_family: Option<fln_elab::computed_fields::ComputedFamily>,
+    /// Constructor names are erased by FIR. Keep the catalog for the source
+    /// exporter to exclude private layouts aliasing a packed word slot.
+    computed_bindings: Vec<fln_comp::ingress::ConstructorBinding>,
 }
 
 /// Execute a validated FLBC program on the Golem VM with the given option map
@@ -9237,6 +9683,7 @@ pub fn execute_golem_with_options(
 ///
 /// The cache is direct-mapped by call site and holds only immutable validation
 /// metadata, so this bounds its memory, not what can execute.
+#[allow(dead_code)]
 const ENGINE_INLINE_CACHE_SLOTS: usize = 4096;
 
 /// What one `#eval` action may write under the `lean` presentation, which holds the bytes
@@ -9256,19 +9703,13 @@ fn execute_golem_cached(
     executable: &ValidatedProgram,
     options: &KVMap,
     limits: VmExecutionLimits,
-    cache_context: ExecutionCacheContext,
+    _cache_context: ExecutionCacheContext,
 ) -> Outcome<VmExit> {
-    let Ok(mut caches) = InlineCaches::try_new(ENGINE_INLINE_CACHE_SLOTS) else {
-        return execute_golem_with_options(executable, options, limits);
-    };
-    fln_vm::interpreter::execute_cached_with_context(
-        executable,
-        limits,
-        CommandExecutionContext::from_options(options),
-        None,
-        cache_context,
-        &mut caches,
-    )
+    // `execute_golem_with_options` already maintains a run-local direct-indexed
+    // `site_intrinsics[func_idx][pc]` table inside `fln-vm`, resolving every
+    // intrinsic call site once without per-call hash-table probing or counter
+    // bookkeeping that this discarded cache never observed.
+    execute_golem_with_options(executable, options, limits)
 }
 
 /// Derive the compiler catalog from declarations that already passed K1.
@@ -9359,6 +9800,8 @@ fn executable_dependencies(
     let mut scalar_constructors = Vec::new();
     let mut intrinsics = Vec::new();
     let mut functions = Vec::new();
+    let diag_prof = std::env::var_os("FLN_DIAG_PROF").is_some();
+    let mut diag_rows: Vec<(usize, usize, usize, String)> = Vec::new();
     let mut scanned_lambdas = 0;
     loop {
         // A mutual closure group's peers live in the callable catalog, not
@@ -9433,6 +9876,7 @@ fn executable_dependencies(
             intrinsics.push(binding);
             continue;
         }
+        let v_before_dep = preparation.visited;
         let private_signature = match preparation.array_function_signature(&name)? {
             Some(signature) => Some(signature),
             None => match preparation.thunk_function_signature(&name)? {
@@ -9455,7 +9899,17 @@ fn executable_dependencies(
                 signature
             }
         };
+        let v_after_sig = preparation.visited;
         signature.body = preparation.definition_body(&name, &signature.body)?;
+        let v_after_body = preparation.visited;
+        if diag_prof {
+            diag_rows.push((
+                v_after_body - v_before_dep,
+                v_after_sig - v_before_dep,
+                v_after_body - v_after_sig,
+                name.to_display_string(),
+            ));
+        }
         let observed = functions.len().saturating_add(1);
         if observed > maximum_functions {
             return Err(IngressError::ResourceLimit {
@@ -9481,6 +9935,13 @@ fn executable_dependencies(
             result_ownership: signature.result_ownership,
             body: signature.body,
         });
+    }
+    if diag_prof {
+        diag_rows.sort_by_key(|row| std::cmp::Reverse(row.0));
+        eprintln!("[DIAG_PROF] top 30 deps (total, sig, body, name):");
+        for (tot, sig, body, nm) in diag_rows.iter().take(30) {
+            eprintln!("  {:>8} (sig {:>7}, body {:>7})  {}", tot, sig, body, nm);
+        }
     }
     Ok(ExecutableCatalog {
         scalar_constructors,
@@ -9788,13 +10249,10 @@ fn generated_runtime_intrinsic_binding(
 /// supported first-order runtime lambda. This lets the same compiler path
 /// execute the function value itself and expose the checked successor snapshot.
 fn executable_lambda(
-    declaration: &Declaration,
+    definition: &DefinitionVal,
     prepared: &Expr,
     preparation: &mut runtime::Preparation<'_>,
 ) -> Result<Option<LambdaBinding>, IngressError> {
-    let Declaration::Defn(definition) = declaration else {
-        return Ok(None);
-    };
     // Projection lowering can expose an alias's actual function value. Bind
     // that prepared lambda using its checked declaration's interface. A
     // residual Const/App alias is still not a local closure: catalog eta alone
@@ -9915,7 +10373,9 @@ fn executable_signature(
                     }
                     return Ok(None);
                 };
-                if value_binder_type != binder_type {
+                // Two unnamed binders in one type, `β` as `fun _ => β` say, carry different
+                // generated names wherever the type is written, so compare up to those names.
+                if !value_binder_type.is_alpha_equiv(binder_type) {
                     return Ok(None);
                 }
                 let observed = parameters.len().saturating_add(1);
@@ -10505,8 +10965,7 @@ impl SourceCommandBatchExecution {
             .batch
             .engine
             .environment()
-            .constants()
-            .filter(|(name, _)| !self.final_file_base.contains(name))
+            .constants_added_since(&self.final_file_base)
             .map(|(_, info)| info.clone())
             .collect();
         constants.sort_by(|a, b| {
@@ -11138,7 +11597,7 @@ fn invalid_field_type_message(
 /// reducibility warnings of [`linters`] (`warn.classDefReducibility`, vendored
 /// `Lean/Elab/MutualDef.lean:1246-1256`, and `addInstance`'s, `Lean/Meta/Instances.lean:281-289`),
 /// the old `:=` forms' notes (`Lean/Elab/Structure.lean:341`, `Lean/Elab/Inductive.lean:88`),
-/// `@[deprecated]`'s own two warnings (`Lean/Linter/Deprecated.lean:41-44`), and
+/// `@[deprecated]`'s own warnings ([`linters::deprecated_attribute_warnings`]), and
 /// `Linter.checkDeprecated`'s for a constant `environment` records as deprecated
 /// ([`linters::deprecation_message`]). A deprecated option's warning has the same first line
 /// and is not reproduced: its name is no deprecated constant. `addInstance`'s `@[expose]`
@@ -11146,13 +11605,23 @@ fn invalid_field_type_message(
 fn reproduced_warning(line: &str, environment: &Environment) -> bool {
     const CLASS_DEF_SEMIR: &str = "` of class type is semireducible. Most type class instances \
         should be instance-reducible, so consider marking this";
-    const EXACT: [&str; 5] = [
+    const EXACT: [&str; 7] = [
         "warning: `inductive ... :=` has been deprecated in favor of `inductive ... where`",
         "warning: `structure ... :=` has been deprecated in favor of `structure ... where`.",
         "warning: `class ... :=` has been deprecated in favor of `class ... where`.",
         "warning: `[deprecated]` attribute should specify either a new name or a deprecation message",
         "warning: `[deprecated]` attribute should specify the date or library version at which the deprecation was introduced, using `(since := \"...\")`",
+        "warning: The updated constant has a different type:",
+        "warning: The `+typeChanged` marker is not needed because the updated constant has the same type.",
     ];
+    let deprecated_target = || {
+        line.strip_prefix("warning: `")
+            .and_then(|rest| rest.split_once("` is itself deprecated"))
+            .is_some_and(|(_, rest)| {
+                rest.starts_with(", but without an explicit replacement; `")
+                    || rest.starts_with(" in favor of `")
+            })
+    };
     let deprecated_constant = || {
         let Some((name, rest)) = line
             .strip_prefix("warning: `")
@@ -11173,6 +11642,7 @@ fn reproduced_warning(line: &str, environment: &Environment) -> bool {
         || line.starts_with("warning: missing doc string for ")
         || line.starts_with("warning: empty doc string for ")
         || EXACT.contains(&line)
+        || deprecated_target()
         || deprecated_constant()
         || line
             .strip_prefix("warning: Definition `")
@@ -11255,12 +11725,13 @@ fn guard_checks_expected_error(guard: Option<&SourceGuard>, command_index: usize
 /// The pin's `Linter.checkDeprecated` warnings for the uses a command's elaborations published
 /// ([`linters::deprecation_message`], merged by
 /// [`fln_elab::deprecations::UseSink::take`]), in the order they were logged, at the syntax each
-/// use reports, offset by where the command's source starts. A use whose syntax has no position
-/// is refused rather than placed by guessing.
+/// use reports, offset by where the command's `source` starts. A use whose syntax has no
+/// position is refused rather than placed by guessing.
 fn deprecation_warnings(
     uses: Vec<fln_elab::deprecations::DeprecatedUse>,
     command_index: usize,
     offset: fln_parse::BytePos,
+    source: &[u8],
     environment: &Environment,
     scope: &fln_elab::source::scope::SourceScope,
     kernel: Budget,
@@ -11270,28 +11741,81 @@ fn deprecation_warnings(
         error: Box::new(EngineExecutionError::NotImplemented { feature }),
         at: Some(offset),
     };
+    if uses.is_empty() {
+        return Ok(Vec::new());
+    }
+    let text = CommandText::of(offset, source)
+        .ok_or_else(|| refusal("a deprecation warning in a command without readable source"))?;
     let mut warnings = Vec::new();
     for used in uses {
-        let Some((at, _)) = used.span else {
+        let Some((at, end)) = used.span else {
             return Err(refusal(
                 "a deprecation warning at syntax without a source position",
             ));
         };
-        let Some(message) =
-            linters::deprecation_message(environment, scope, &used.constant, kernel)
-                .map_err(refusal)?
-        else {
-            continue;
+        use fln_elab::deprecations::DeprecatedSubject;
+        let message = match used.subject {
+            DeprecatedSubject::Constant(constant) => {
+                let edit = match &used.replacement {
+                    Some(replacement) => Some((
+                        text.slice(at, end)
+                            .ok_or_else(|| refusal("a deprecated name outside its command"))?,
+                        crate::pretty::message_name(replacement),
+                    )),
+                    None => None,
+                };
+                let edit = edit
+                    .as_ref()
+                    .map(|(written, replacement)| (*written, replacement.as_str()));
+                let Some(message) =
+                    linters::deprecation_message(environment, scope, &constant, edit, kernel)
+                        .map_err(refusal)?
+                else {
+                    continue;
+                };
+                message
+            }
+            DeprecatedSubject::LetFun => concat!(
+                "`let_fun` has been deprecated in favor of `have`\n\n",
+                "Note: This linter can be disabled with `set_option linter.deprecated false`"
+            )
+            .to_owned(),
         };
         warnings.push(SourceWarning {
             command_index,
-            at: fln_parse::BytePos(offset.0 + at),
+            at: text.position(at),
             message,
             severity: SourceSeverity::Warning,
             follows_output: false,
         });
     }
     Ok(warnings)
+}
+
+/// A command's source as its syntax's offsets read it: normalized, from `base` in the file.
+struct CommandText {
+    base: fln_parse::BytePos,
+    view: fln_syntax::view::SourceView,
+}
+
+impl CommandText {
+    fn of(base: fln_parse::BytePos, source: &[u8]) -> Option<Self> {
+        let text = fln_syntax::source::SourceText::from_utf8(source).ok()?;
+        Some(Self {
+            base,
+            view: fln_syntax::view::SourceView::of(&text),
+        })
+    }
+
+    /// Where a syntax offset is in the file.
+    fn position(&self, at: usize) -> fln_parse::BytePos {
+        fln_parse::BytePos(self.base.0 + self.view.to_original(fln_parse::BytePos(at)).0)
+    }
+
+    /// The text at `start..end`, two syntax offsets.
+    fn slice(&self, start: usize, end: usize) -> Option<&str> {
+        self.view.normalized().as_str().get(start..end)
+    }
 }
 
 /// Per-declaration `declaration uses \`sorry\`` warnings matching Lean's `warnIfUsesSorry`
@@ -11582,6 +12106,87 @@ type LintSite = (
     fln_elab::source::scope::SourceScope,
 );
 
+/// The text a lint site's syntax offsets are in. A `mutual` member's syntax starts inside its
+/// command's source.
+fn lint_text(
+    command: usize,
+    offset: fln_parse::BytePos,
+    warning_sites: &BTreeMap<usize, (fln_parse::BytePos, &[u8], bool)>,
+) -> Result<CommandText, EngineExecutionError> {
+    warning_sites
+        .get(&command)
+        .and_then(|(base, source, _)| {
+            CommandText::of(offset, source.get(offset.0.checked_sub(base.0)?..)?)
+        })
+        .ok_or_else(|| EngineExecutionError::BatchCommand {
+            index: command,
+            error: Box::new(EngineExecutionError::NotImplemented {
+                feature: "a declaration's warnings without its source",
+            }),
+            at: Some(offset),
+        })
+}
+
+/// The pin's note on the old `:=` form of the data declaration at a lint site
+/// ([`linters::deprecated_assignment_syntax`]).
+fn assignment_warning(
+    command: usize,
+    (offset, syntax, options, _, _): &LintSite,
+    warning_sites: &BTreeMap<usize, (fln_parse::BytePos, &[u8], bool)>,
+) -> Result<Option<SourceWarning>, EngineExecutionError> {
+    let Some(lint) = linters::deprecated_assignment_syntax(syntax, options) else {
+        return Ok(None);
+    };
+    Ok(Some(SourceWarning {
+        command_index: command,
+        at: lint_text(command, *offset, warning_sites)?.position(lint.at),
+        message: lint.message,
+        severity: SourceSeverity::Warning,
+        follows_output: false,
+    }))
+}
+
+/// The [`assignment_warning`]s of a command refused with `error`, at its lint sites from
+/// `first_member` on. The pin logs the note while it reads the declaration's fields
+/// (`structureSyntaxToView`, `inductiveSyntaxToView`), ahead of every refusal but those of
+/// `expandDeclId`: a repeated universe name, or a name `environment` already declares.
+fn refused_assignment_warnings(
+    error: &EngineExecutionError,
+    command: usize,
+    first_member: usize,
+    lint_sites: &BTreeMap<(usize, usize), LintSite>,
+    warning_sites: &BTreeMap<usize, (fln_parse::BytePos, &[u8], bool)>,
+    environment: &Environment,
+) -> Result<Vec<SourceWarning>, EngineExecutionError> {
+    let mut error = error;
+    while let EngineExecutionError::BatchCommand { error: inner, .. } = error {
+        error = inner;
+    }
+    let mut warnings = Vec::new();
+    if matches!(
+        error,
+        EngineExecutionError::Frontend(NatDefinitionFrontendError::Elaborate(
+            fln_elab::NatDefinitionElabError::Inference(
+                fln_elab::source::SourceInferenceError::LevelSyntax(
+                    fln_elab::source::LevelSyntaxError::Duplicate(_)
+                )
+            )
+        ))
+    ) {
+        return Ok(warnings);
+    }
+    for (_, site) in lint_sites.range((command, first_member)..=(command, usize::MAX)) {
+        let (_, syntax, _, _, scope) = site;
+        let declared = linters::declaration_id_name_and_offset(syntax)
+            .and_then(|(name, _)| scope.declaration_name(&name).ok())
+            .is_some_and(|name| environment.contains(&name));
+        if !declared {
+            warnings.extend(assignment_warning(command, site, warning_sites)?);
+        }
+    }
+    Ok(warnings)
+}
+
 /// Per-command state for `linter.unusedSimpArgs` (`fln-unused-simp-args-linter-fdk7`).
 struct SimpArgLintSite<'a> {
     offset: fln_parse::BytePos,
@@ -11594,15 +12199,17 @@ struct SimpArgLintSite<'a> {
 /// The pin's warnings while each declaration command's attributes apply and after, in command
 /// order: in attribute order, the `instance` attributes of its members' own lists that find a
 /// definition unmarked ([`linters::unmarked_instance_attributes`]) and a `@[deprecated]`'s own
-/// warnings (`deprecatedAttr`'s `getParam`, vendored `Lean/Linter/Deprecated.lean:41-44`); then
-/// its members' class-typed `def`s ([`linters::class_definition_reducibility`]), which the pin
-/// checks once every member is elaborated, at a `mutual` block's keyword.
+/// warnings ([`linters::deprecated_attribute_warnings`]); then its members' class-typed `def`s
+/// ([`linters::class_definition_reducibility`]), which the pin checks once every member is
+/// elaborated, at a `mutual` block's keyword.
 fn declaration_reducibility_warnings(
     lint_sites: &BTreeMap<(usize, usize), LintSite>,
+    warning_sites: &BTreeMap<usize, (fln_parse::BytePos, &[u8], bool)>,
     linted: &[(usize, &Declaration)],
     environment: &Environment,
-) -> Vec<SourceWarning> {
-    let mut registry: Option<Option<fln_elab::instances::InstanceRegistry>> = None;
+    kernel: Budget,
+) -> Result<Vec<SourceWarning>, EngineExecutionError> {
+    let mut registry: Option<Option<std::sync::Arc<fln_elab::instances::InstanceRegistry>>> = None;
     let warning = |command_index, at, message| SourceWarning {
         command_index,
         at,
@@ -11614,7 +12221,7 @@ fn declaration_reducibility_warnings(
     // The current command's class-typed definitions, which follow all its members' attributes.
     let mut classes = Vec::new();
     let mut current = None;
-    for (&(command, _), (offset, syntax, options, block, _)) in lint_sites {
+    for (&(command, _), (offset, syntax, options, block, scope)) in lint_sites {
         if current != Some(command) {
             warnings.append(&mut classes);
             current = Some(command);
@@ -11622,6 +12229,12 @@ fn declaration_reducibility_warnings(
         let Some((name, type_, _, _)) = linted_declaration(syntax, linted, command) else {
             continue;
         };
+        let refusal = |feature| EngineExecutionError::BatchCommand {
+            index: command,
+            error: Box::new(EngineExecutionError::NotImplemented { feature }),
+            at: Some(*offset),
+        };
+        let text = lint_text(command, *offset, warning_sites)?;
         let mut attributes: Vec<(usize, String)> = Vec::new();
         if matches!(environment.find(name), Some(ConstantInfo::Defn(_))) {
             attributes.extend(
@@ -11631,32 +12244,44 @@ fn declaration_reducibility_warnings(
             );
         }
         if let Ok(Some(deprecated)) = fln_elab::source::deprecated_registration(syntax) {
+            let written = deprecated
+                .replacement_span
+                .map(|(start, end)| {
+                    text.slice(start, end)
+                        .ok_or_else(|| refusal("a deprecation's replacement outside its command"))
+                })
+                .transpose()?;
             attributes.extend(
-                deprecated
-                    .warnings()
-                    .into_iter()
-                    .map(|message| (deprecated.at, message.to_owned())),
+                linters::deprecated_attribute_warnings(
+                    environment,
+                    scope,
+                    name,
+                    &deprecated,
+                    written,
+                    options,
+                    kernel,
+                )
+                .map_err(refusal)?
+                .into_iter()
+                .map(|message| (deprecated.at, message)),
             );
         }
         if let Ok(deprecated_args) = fln_elab::source::deprecated_arg_registrations(syntax) {
             for entry in deprecated_args {
-                attributes.extend(
-                    entry
-                        .warnings()
-                        .into_iter()
-                        .map(|message| (entry.at, message.to_owned())),
-                );
+                if entry.since.is_none() {
+                    attributes.push((entry.at, linters::missing_since("deprecated_arg")));
+                }
             }
         }
         // Stable: one attribute's own warnings keep their order.
         attributes.sort_by_key(|(at, _)| *at);
         for (at, message) in attributes {
-            warnings.push(warning(command, fln_parse::BytePos(offset.0 + at), message));
+            warnings.push(warning(command, text.position(at), message));
         }
         let is_class = |class: &Name| {
             registry
                 .get_or_insert_with(|| {
-                    fln_elab::instances::InstanceRegistry::read(environment).ok()
+                    fln_elab::instances::InstanceRegistry::read_arc(environment).ok()
                 })
                 .as_ref()
                 .is_some_and(|registry| registry.is_class(class))
@@ -11671,13 +12296,13 @@ fn declaration_reducibility_warnings(
         ) {
             classes.push(warning(
                 command,
-                block.unwrap_or(fln_parse::BytePos(offset.0 + lint.at)),
+                block.unwrap_or_else(|| text.position(lint.at)),
                 lint.message,
             ));
         }
     }
     warnings.append(&mut classes);
-    warnings
+    Ok(warnings)
 }
 
 /// The admitted type and value `command` declares: the declaration named by its `declId`
@@ -12081,6 +12706,77 @@ pub fn build_source_run_flbc_sidecar(
         .map_err(SourceRunSidecarBuildError::Closure)
 }
 
+/// Fingerprints of the exact executable macro inputs read alongside admitted
+/// modules. Keep structural owner names, activation and load order. Neither
+/// paths nor a later read of the files can identify what actually ran.
+#[derive(Clone)]
+pub struct SourceMacroInputs {
+    syntax_modules: Vec<Name>,
+    artifacts: Vec<(Name, MacroPart, Option<MacroPart>)>,
+}
+
+#[derive(Clone)]
+struct MacroPart {
+    len: u64,
+    digest: fln_hash::domain::Digest,
+}
+
+impl MacroPart {
+    fn capture(bytes: &[u8]) -> Self {
+        Self {
+            len: bytes.len() as u64,
+            digest: fln_hash::domain::hash(
+                fln_hash::domain::Domain::ArtifactClosureComponent,
+                bytes,
+            ),
+        }
+    }
+
+    fn write(&self, writer: &mut CanonWriter) {
+        writer.u64(self.len);
+        writer.bytes(&self.digest.0);
+    }
+}
+
+impl SourceMacroInputs {
+    /// The only production partition accepted by VerifiedPartition is the
+    /// exact one named by the generated envelope bound below.
+    pub fn new(syntax_modules: &[Name]) -> Self {
+        Self {
+            syntax_modules: syntax_modules.to_vec(),
+            artifacts: Vec::new(),
+        }
+    }
+
+    pub fn capture_ir(&mut self, module: &Name, ir: &[u8], signature: Option<&[u8]>) {
+        self.artifacts.push((
+            module.clone(),
+            MacroPart::capture(ir),
+            signature.map(MacroPart::capture),
+        ));
+    }
+
+    fn write(&self, writer: &mut CanonWriter) {
+        writer.str("fln.source-program.macro-inputs/1");
+        writer.bytes(include_bytes!(
+            "../../../contracts/EXTERN_BUILTIN_ENVIRONMENT.txt"
+        ));
+        writer.u64(self.syntax_modules.len() as u64);
+        for module in &self.syntax_modules {
+            writer.bytes(&module.to_canonical_bytes());
+        }
+        writer.u64(self.artifacts.len() as u64);
+        for (module, ir, signature) in &self.artifacts {
+            writer.bytes(&module.to_canonical_bytes());
+            ir.write(writer);
+            writer.u8(u8::from(signature.is_some()));
+            if let Some(signature) = signature {
+                signature.write(writer);
+            }
+        }
+    }
+}
+
 /// Bind an explicit import program's final entry execution to every source
 /// module and admitted artifact part that produced it. Module executions keep
 /// their own roots: sibling import worlds are never flattened into a fictitious
@@ -12090,10 +12786,12 @@ pub fn build_source_run_flbc_sidecar(
 /// certificate of source reproducibility or permission to execute the Reference.
 /// The caller must supply the complete artifact inventory used for admission;
 /// the public execution report cannot reconstruct omitted import bytes. The
-/// CLI supplies its resolver's entire retained closure, including companions.
+/// CLI supplies its resolver's entire retained closure, including companions
+/// and the macro inputs whenever a deferred macro registry was enabled.
 pub fn build_source_program_flbc_sidecar(
     sources: &[SourceModuleInput<'_>],
     imports: &[OleanModuleInput<'_>],
+    macros: Option<&SourceMacroInputs>,
     options: &KVMap,
     toolchain_image: &[u8],
     completed: &source_check::modules::execution::SourceProgramExecution,
@@ -12143,7 +12841,25 @@ pub fn build_source_program_flbc_sidecar(
             writer.bytes(source);
         }
     });
-    let semantic_bytes = material_bytes("fln.source-program.semantic-inputs/1", |writer| {
+    let schema = if let Some(inputs) = macros {
+        let mut owners = BTreeSet::new();
+        for (module, _, _) in &inputs.artifacts {
+            if !ordered_imports.contains_key(module) || !owners.insert(module) {
+                return Err(mismatch("missing or duplicate imported macro IR owner"));
+            }
+        }
+        if inputs
+            .syntax_modules
+            .iter()
+            .any(|module| !ordered_imports.contains_key(module))
+        {
+            return Err(mismatch("missing imported syntax module"));
+        }
+        "fln.source-program.semantic-inputs/2"
+    } else {
+        "fln.source-program.semantic-inputs/1"
+    };
+    let semantic_bytes = material_bytes(schema, |writer| {
         writer.u64(ordered_sources.len() as u64);
         for (module, _) in &ordered_sources {
             writer.bytes(&module.module.to_canonical_bytes());
@@ -12175,6 +12891,9 @@ pub fn build_source_program_flbc_sidecar(
                     );
                 }
             }
+        }
+        if let Some(inputs) = macros {
+            inputs.write(writer);
         }
     });
     let coordinates = current_source_run_coordinates(entry.commands.batch.engine.mode())?;
@@ -12586,17 +13305,31 @@ impl EngineExecutionError {
             && let Some((at, mut tag, message)) = self.lean_source_diagnostic(fallback_start)
         {
             let mut at = at.0;
-            if tag == "error"
+            use fln_elab::source::{SourceInferenceError, scope::ScopeError};
+            let names_declaration = matches!(
+                unwrapped,
+                Self::Frontend(NatDefinitionFrontendError::Elaborate(
+                    fln_elab::NatDefinitionElabError::Inference(
+                        SourceInferenceError::NameScope(
+                            ScopeError::ReservedName(_) | ScopeError::AuxiliaryDeclared(_)
+                        ) | SourceInferenceError::InstanceRegistry(
+                            fln_elab::instances::InstanceRegistryError::OutParamDependency { .. }
+                        )
+                    )
+                ))
+            );
+            let noncomputable = tag == "error"
                 && message.starts_with(
                     "failed to compile definition, consider marking it as 'noncomputable'",
-                )
-            {
+                );
+            if noncomputable {
                 tag = "error(lean.dependsOnNoncomputable)";
-                if at == cmd_start
-                    && let Some(name_at) = lean_declaration_name_offset(source, cmd_start)
-                {
-                    at = name_at;
-                }
+            }
+            if (names_declaration || noncomputable)
+                && at == cmd_start
+                && let Some(name_at) = lean_declaration_name_offset(source, cmd_start)
+            {
+                at = name_at;
             }
             return Some((fln_parse::BytePos(at), tag, message));
         }
@@ -12675,6 +13408,9 @@ pub fn lean_parse_diagnostic(
         }
         fln_parse::NatDefinitionParseError::ModuleHeader { at, reason } => {
             Some((*at, "error", reason.to_string()))
+        }
+        fln_parse::NatDefinitionParseError::DocCommentLink { at, message } => {
+            Some((*at, "error", message.clone()))
         }
         fln_parse::NatDefinitionParseError::Lexical { diagnostics }
             if !diagnostics.is_empty() && diagnostics.iter().all(|d| d.message != "token") =>
@@ -12783,9 +13519,21 @@ fn lean_declaration_name_offset(source: &[u8], command_start: usize) -> Option<u
         match &text[word_start..i] {
             "private" | "protected" | "public" | "meta" | "noncomputable" | "unsafe"
             | "partial" | "scoped" | "local" | "nonrec" => continue,
-            "def" | "abbrev" | "theorem" | "opaque" | "axiom" | "instance" | "structure"
-            | "class" | "inductive" => {
+            keyword @ ("def" | "abbrev" | "theorem" | "opaque" | "axiom" | "instance"
+            | "structure" | "class" | "inductive") => {
                 lean_skip_trivia(bytes, &mut i);
+                // `class inductive C` and `class abbrev C` name `C`.
+                if keyword == "class" {
+                    for word in ["inductive", "abbrev"] {
+                        if let Some(rest) = text[i..].strip_prefix(word)
+                            && rest.starts_with(char::is_whitespace)
+                        {
+                            i += word.len();
+                            lean_skip_trivia(bytes, &mut i);
+                            break;
+                        }
+                    }
+                }
                 let next = text[i..].chars().next()?;
                 return (next.is_alphabetic() || next == '_' || next == '«')
                     .then_some(command_start + i);
@@ -17847,6 +18595,7 @@ mod tests {
             super::build_source_program_flbc_sidecar(
                 sources,
                 imports,
+                None,
                 &options,
                 b"exact toolchain image",
                 program,
@@ -17854,6 +18603,44 @@ mod tests {
             .unwrap()
         };
         let original = build(&sources, &imports, &program);
+        let with_macros = |inputs: &super::SourceMacroInputs| {
+            super::build_source_program_flbc_sidecar(
+                &sources,
+                &imports,
+                Some(inputs),
+                &options,
+                b"exact toolchain image",
+                &program,
+            )
+        };
+        let captured = |owner: &Name, ir: &[u8], signature: Option<&[u8]>| {
+            let mut inputs = super::SourceMacroInputs::new(&external_names);
+            inputs.capture_ir(owner, ir, signature);
+            inputs
+        };
+        let mut inputs = captured(&external_names[0], b"code", Some(b"sig"));
+        let bound = with_macros(&inputs).unwrap();
+        assert_ne!(bound.closure_root(), original.closure_root());
+        assert_eq!(bound.product_root(), original.product_root());
+        let mut reordered = inputs.clone();
+        reordered.syntax_modules.reverse();
+        let mut roots = std::collections::BTreeSet::from([bound.closure_root()]);
+        for changed in [
+            reordered,
+            captured(&external_names[1], b"code", Some(b"sig")),
+            captured(&external_names[0], b"Code", Some(b"sig")),
+            captured(&external_names[0], b"code", Some(b"Sig")),
+            captured(&external_names[0], b"code", None),
+            captured(&external_names[0], b"code", Some(b"")),
+        ] {
+            let changed = with_macros(&changed).unwrap();
+            assert!(roots.insert(changed.closure_root()));
+            assert_eq!(changed.product_root(), bound.product_root());
+        }
+        assert!(with_macros(&captured(&names[0], b"code", None)).is_err());
+        assert!(with_macros(&super::SourceMacroInputs::new(&names)).is_err());
+        inputs.capture_ir(&external_names[0], b"more", None);
+        assert!(with_macros(&inputs).is_err());
         let product = &program
             .modules
             .last()
@@ -17931,6 +18718,7 @@ mod tests {
             super::build_source_program_flbc_sidecar(
                 &sources[..2],
                 &imports,
+                None,
                 &options,
                 b"exact toolchain image",
                 &program

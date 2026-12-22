@@ -1,15 +1,27 @@
 //! Extract equality-decision comparison data from the retained pinned Prelude.
 //! Run with `cargo run -p fln --example extract_text_equality -- String` (or Char/Nat).
 //! Nat emits separate sections for its native equality and ordering decisions.
+//! `SourcePrelude <path-to-Init/Prelude.olean> [Nat|Text|Model]` uses all three
+//! artifacts from a native Lake build. It emits the Nat (default) or Text
+//! sections on stdout and scalar and execution fingerprints on stderr.
+//! Given `Init/Prelude.lean` instead, it checks that source and compiles
+//! nothing, so it still works when stale fingerprints stop a native build.
+//! `Model` prints the quotation compiler's `source_model.tsv` with the digests
+//! of this build. It keeps the recorded names, so once a native build works
+//! again, confirm the file with `fln-olean`'s `source_macro_contracts --source-prelude`.
+//! Compare the names and the last three columns before sharing a section
+//! across producers. Keep pin rows separate.
 //! `StringBootstrap` reads `FLN_REFERENCE_LIB` and emits the complete native
 //! String adapter inventory, including the per-operation membership mask.
+//! `NatGcd` uses that same library to emit the complete Nat.gcd inventory.
 //! These modes write to stdout. `AllIntrinsics` and `NatBitwise` regenerate
 //! inventory files in the checkout. No mode changes a logical declaration.
 #![forbid(unsafe_code)]
+use fln::source_check::modules::SourceModuleCheckLimits;
 use fln::source_check::modules::imported::SourceOleanImportLimits;
 use fln::{
-    Budget, Engine, Environment, ExprNode, KVMap, Name, OleanCheckLimits, OleanDecodeLimits,
-    OleanModuleInput,
+    Budget, Engine, EngineAdmissionLimits, Environment, ExprNode, KVMap, Name, OleanCheckLimits,
+    OleanDecodeLimits, OleanModuleInput, SourceCheckLimits, SourceModuleInput,
 };
 use fln_core::name::LeafView;
 use fln_env::constants::{ConstantInfo, DefinitionSafety};
@@ -17,6 +29,33 @@ use fln_olean::region::{OleanView, WalkBudget};
 use fln_olean::source_extensions::{self, ExternEntry};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
+
+#[path = "../src/source_check/grammar/macros/model_encoding.rs"]
+#[allow(dead_code)]
+mod encoding;
+
+/// The recorded quotation model, row for row, with each digest read from `environment`.
+fn refreshed_source_model(environment: &Environment) -> Result<String, String> {
+    let path =
+        fln_core::checked_manifest_dir!().join("src/source_check/grammar/macros/source_model.tsv");
+    let recorded =
+        std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut result = String::new();
+    for line in recorded.lines() {
+        let fields = line.splitn(3, '\t').collect::<Vec<_>>();
+        if let ([label, _, rest], false) = (fields.as_slice(), line.starts_with('#')) {
+            let name = encoding::decode_name(label).ok_or_else(|| format!("bad name {label}"))?;
+            let digest = environment
+                .entry(&name)
+                .map_or_else(|| "-".to_owned(), |entry| entry.digest().to_hex());
+            result.push_str(&format!("{label}\t{digest}\t{rest}\n"));
+        } else {
+            result.push_str(line);
+            result.push('\n');
+        }
+    }
+    Ok(result)
+}
 
 fn n(text: &str) -> Name {
     Name::from_components(text.split('.'))
@@ -547,7 +586,7 @@ fn execution_rows(
 }
 
 fn write_inventory(rel_path: &str, content: &str) -> Result<(), String> {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(rel_path);
+    let path = fln_core::checked_manifest_dir!().join(rel_path);
     std::fs::write(&path, content).map_err(|error| format!("write {}: {error}", path.display()))?;
     eprintln!("wrote {rel_path} ({} rows)", content.lines().count());
     Ok(())
@@ -613,6 +652,10 @@ fn all_intrinsics_inventories() -> Result<(), String> {
     )?;
 
     write_nat_bitwise_inventories(env)?;
+    write_inventory(
+        "src/source_intrinsics/nat_div_mod/gcd_dependencies.txt",
+        &nat_gcd_inventory(env)?,
+    )?;
 
     let fs_bytes = dependency_closure_ex(
         env,
@@ -928,6 +971,11 @@ fn all_intrinsics_inventories() -> Result<(), String> {
     Ok(())
 }
 
+fn nat_gcd_inventory(env: &Environment) -> Result<String, String> {
+    let closure = dependency_closure_ex(env, None, vec![n("Nat.gcd")], false, false)?;
+    Ok(format_two_col(env, &closure))
+}
+
 fn write_nat_bitwise_inventories(env: &Environment) -> Result<(), String> {
     for (root, rel_path) in [
         (
@@ -1027,17 +1075,57 @@ fn string_bootstrap_inventory() -> Result<(), String> {
     Ok(())
 }
 
+fn scalar_closures(environment: &Environment) -> Result<(), String> {
+    use fln_hash::domain::{Domain, DomainHasher};
+    for root in [
+        "mixHash",
+        "String.hash",
+        "String.utf8ByteSize",
+        "String.ofList",
+        "Nat.beq",
+        "Nat.ble",
+        "Nat.mul",
+        "Nat.sub",
+        "Nat.pow",
+        "Nat.div",
+        "Nat.mod",
+    ] {
+        let names = dependency_closure(environment, vec![n(root)])?;
+        let mut digests = names
+            .iter()
+            .map(|name| {
+                environment
+                    .entry(name)
+                    .expect("visited dependency")
+                    .digest()
+            })
+            .collect::<Vec<_>>();
+        digests.sort_unstable();
+        let mut hasher = DomainHasher::new(Domain::ArtifactClosureComponent);
+        hasher.update(b"fln.native-prelude-closure/1\0");
+        for digest in &digests {
+            hasher.update(&digest.0);
+        }
+        eprintln!("{root} {} {}", digests.len(), hasher.finalize());
+    }
+    Ok(())
+}
+
 fn main() -> Result<(), String> {
-    let carrier = std::env::args().nth(1).ok_or_else(|| {
-        "expected String, Char, Nat, StringBootstrap, NatBitwise or AllIntrinsics".to_owned()
-    })?;
+    const USAGE: &str = "expected String, Char, Nat, SourcePrelude, StringBootstrap, NatBitwise, NatGcd or AllIntrinsics";
+    let carrier = std::env::args().nth(1).ok_or_else(|| USAGE.to_owned())?;
     if !matches!(
         carrier.as_str(),
-        "String" | "Char" | "Nat" | "StringBootstrap" | "NatBitwise" | "AllIntrinsics"
+        "String"
+            | "Char"
+            | "Nat"
+            | "SourcePrelude"
+            | "StringBootstrap"
+            | "NatBitwise"
+            | "NatGcd"
+            | "AllIntrinsics"
     ) {
-        return Err(
-            "expected String, Char, Nat, StringBootstrap, NatBitwise or AllIntrinsics".to_owned(),
-        );
+        return Err(USAGE.to_owned());
     }
     std::thread::Builder::new()
         .stack_size(128 << 20)
@@ -1048,36 +1136,106 @@ fn main() -> Result<(), String> {
             if carrier == "NatBitwise" {
                 return nat_bitwise_inventories();
             }
+            if carrier == "NatGcd" {
+                let library = std::env::var_os("FLN_REFERENCE_LIB")
+                    .map(PathBuf::from)
+                    .ok_or_else(|| {
+                        "NatGcd requires FLN_REFERENCE_LIB at the pinned lib/lean".to_owned()
+                    })?;
+                let universe = load_init_universe(&library)?;
+                print!("{}", nat_gcd_inventory(&universe.environment)?);
+                return Ok(());
+            }
             if carrier == "AllIntrinsics" {
                 return all_intrinsics_inventories();
             }
             let module = n("Init.Prelude");
-            let imported = Engine::builder()
-                .build_empty()
-                .import_olean_modules_for_source(
-                    &[OleanModuleInput {
-                        name: &module,
-                        artifact: include_bytes!(
-                            "../../fln-conformance/fixtures/tag_attributes/prelude.olean"
-                        ),
-                        server_artifact: Some(include_bytes!(
-                            "../../fln-conformance/fixtures/tag_attributes/prelude.olean.server"
+            let native = carrier == "SourcePrelude";
+            let native_path = std::env::args_os().nth(2).map(PathBuf::from);
+            let source = native_path
+                .as_ref()
+                .filter(|path| native && path.extension().is_some_and(|kind| kind == "lean"));
+            let source_parts = if native && source.is_none() {
+                let path = native_path
+                    .clone()
+                    .ok_or("SourcePrelude requires a native Init/Prelude.olean or its source")?;
+                let read = |part: &Path| {
+                    std::fs::read(part).map_err(|e| format!("{}: {e}", part.display()))
+                };
+                Some([
+                    read(&path)?,
+                    read(&path.with_extension("olean.server"))?,
+                    read(&path.with_extension("olean.private"))?,
+                ])
+            } else {
+                None
+            };
+            let [artifact, server, private]: [&[u8]; 3] = match &source_parts {
+                Some([artifact, server, private]) => [artifact, server, private],
+                None => [
+                    include_bytes!("../../fln-conformance/fixtures/tag_attributes/prelude.olean"),
+                    include_bytes!(
+                        "../../fln-conformance/fixtures/tag_attributes/prelude.olean.server"
+                    ),
+                    include_bytes!(
+                        "../../fln-conformance/fixtures/tag_attributes/prelude.olean.private"
+                    ),
+                ],
+            };
+            // The source-built three-part module is larger than the retained
+            // pin. Charge its actual bytes, with the same cap as load_init_universe.
+            let byte_limit = if source_parts.is_some() {
+                256 << 20
+            } else {
+                16 << 20
+            };
+            let engine = if let Some(path) = source {
+                let text = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+                Engine::builder()
+                    .build_empty()
+                    .check_source_modules(
+                        &[SourceModuleInput {
+                            name: &module,
+                            source: &text,
+                        }],
+                        &module,
+                        &KVMap::new(),
+                        SourceModuleCheckLimits::new(SourceCheckLimits::new(
+                            EngineAdmissionLimits::new(Budget::for_stack_bytes(128 << 20)),
                         )),
-                        private_artifact: Some(include_bytes!(
-                            "../../fln-conformance/fixtures/tag_attributes/prelude.olean.private"
+                    )
+                    .map_err(|error| format!("check Init.Prelude: {error:?}"))?
+                    .into_complete()
+                    .map_err(|reason| format!("Init.Prelude check incomplete: {reason:?}"))?
+                    .checked
+                    .engine
+            } else {
+                Engine::builder()
+                    .build_empty()
+                    .import_olean_modules_for_source(
+                        &[OleanModuleInput {
+                            name: &module,
+                            artifact,
+                            server_artifact: Some(server),
+                            private_artifact: Some(private),
+                        }],
+                        std::slice::from_ref(&module),
+                        &KVMap::new(),
+                        SourceOleanImportLimits::new(OleanCheckLimits::new(
+                            byte_limit,
+                            Budget::for_stack_bytes(128 << 20),
                         )),
-                    }],
-                    std::slice::from_ref(&module),
-                    &KVMap::new(),
-                    SourceOleanImportLimits::new(OleanCheckLimits::new(
-                        16 << 20,
-                        Budget::for_stack_bytes(128 << 20),
-                    )),
-                )
-                .unwrap()
-                .into_complete()
-                .expect("the actual Prelude must be council-admitted");
-            let environment = imported.engine.environment();
+                    )
+                    .map_err(|error| format!("import Init.Prelude: {error:?}"))?
+                    .into_complete()
+                    .map_err(|reason| format!("Init.Prelude admission incomplete: {reason:?}"))?
+                    .engine
+            };
+            let environment = engine.environment();
+            if native && std::env::args().nth(3).as_deref() == Some("Model") {
+                print!("{}", refreshed_source_model(environment)?);
+                return Ok(());
+            }
             let table = fln_elab::implemented_by::ImplementedByTable::read(environment)
                 .map_err(|e| format!("invalid Prelude implementation journal: {e:?}"))?;
             let implementations = environment
@@ -1088,7 +1246,24 @@ fn main() -> Result<(), String> {
                 .collect::<BTreeMap<_, _>>();
             let externs = fln_elab::externs::ExternTable::read(environment)
                 .map_err(|e| format!("invalid Prelude extern journal: {e:?}"))?;
-            let roots = if carrier == "Nat" {
+            if native {
+                scalar_closures(environment)?;
+            }
+            let sections = carrier == "Nat" || native;
+            let text = match (native, std::env::args().nth(3).as_deref()) {
+                (true, Some("Text")) => true,
+                (true, Some(group)) if group != "Nat" => {
+                    return Err(format!("unknown Prelude group {group}"));
+                }
+                _ => false,
+            };
+            let roots = if text {
+                vec![
+                    "instDecidableEqString".to_owned(),
+                    "instDecidableEqChar".to_owned(),
+                    "Char.ofNatAux".to_owned(),
+                ]
+            } else if sections {
                 vec![
                     "Nat.decEq".to_owned(),
                     "Nat.decLe".to_owned(),
@@ -1102,7 +1277,18 @@ fn main() -> Result<(), String> {
             let groups = roots
                 .into_iter()
                 .map(|root| {
-                    dependencies(environment, &implementations, &root).map(|found| (root, found))
+                    let found = if root == "Char.ofNatAux" {
+                        dependency_closure_ex(
+                            environment,
+                            Some(&implementations),
+                            vec![n(&root)],
+                            false,
+                            true,
+                        )
+                    } else {
+                        dependencies(environment, &implementations, &root)
+                    }?;
+                    Ok::<_, String>((root, found))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             for (index, (root, found)) in groups.into_iter().enumerate() {
@@ -1110,18 +1296,26 @@ fn main() -> Result<(), String> {
                     "{root}: {} logical and executable dependencies",
                     found.len()
                 );
-                if carrier == "Nat" {
+                if sections {
                     if index != 0 {
                         println!();
                     }
                     println!("@{root}");
                 }
-                print!(
-                    "{}",
-                    execution_rows(environment, &implementations, &found, |label| {
-                        externs.get(label).is_some()
-                    })
-                );
+                let rows = execution_rows(environment, &implementations, &found, |label| {
+                    externs.get(label).is_some()
+                });
+                if native {
+                    use fln_hash::domain::{Domain, DomainHasher};
+                    let mut hasher = DomainHasher::new(Domain::ArtifactClosureComponent);
+                    hasher.update(b"fln.native-prelude-execution/1\0");
+                    for line in rows.lines() {
+                        let digest = line.split('\t').nth(1).expect("generated execution row");
+                        hasher.update(digest.as_bytes());
+                    }
+                    eprintln!("{root} {} {}", found.len(), hasher.finalize());
+                }
+                print!("{rows}");
             }
             Ok(())
         })

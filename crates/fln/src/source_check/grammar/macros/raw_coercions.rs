@@ -1,4 +1,5 @@
-//! Standalone macro_rules must convert their final typed syntax to raw Syntax.
+//! Standalone macro_rules project typed syntax to raw Syntax. A keyword
+//! antiquoted into rawStx uses the opposite conversion.
 //! The selected conversion belongs to their source scope. In addition to an
 //! ordinary arbitrary-value query, inspect all potentially applicable
 //! value-dependent instances: a quotation constructs TSyntax.mk and Syntax.nodeN,
@@ -48,7 +49,22 @@ fn local() -> Syntax {
     }
 }
 
-fn query(category: Syntax) -> Syntax {
+#[derive(Clone, Copy)]
+enum Conversion {
+    Project,
+    Inject,
+}
+
+impl Conversion {
+    fn endpoints<T>(self, typed: T, raw: T) -> (T, T) {
+        match self {
+            Self::Project => (typed, raw),
+            Self::Inject => (raw, typed),
+        }
+    }
+}
+
+fn query(category: Syntax, conversion: Conversion) -> Syntax {
     use super::selection::{application, identifier};
     let type_ = application(
         identifier("Lean.TSyntax"),
@@ -57,11 +73,12 @@ fn query(category: Syntax) -> Syntax {
             vec![category, identifier("List.nil")],
         )],
     );
+    let (type_, target) = conversion.endpoints(type_, identifier("Lean.Syntax"));
     let body = Syntax::node(
         name("Lean.Parser.Term.show"),
         vec![
             atom("show"),
-            identifier("Lean.Syntax"),
+            target,
             Syntax::node(
                 name("Lean.Parser.Term.fromTerm"),
                 vec![atom("from"), local()],
@@ -107,6 +124,7 @@ fn refuse_value_dependent(
     environment: &Environment,
     registry: &InstanceRegistry,
     type_: &Expr,
+    target: &Expr,
     work_left: &mut usize,
 ) -> Result<(), EngineExecutionError> {
     for class in ["CoeDep", "CoeT"] {
@@ -116,7 +134,7 @@ fn refuse_value_dependent(
         let goal = [
             type_.clone(),
             Expr::mvar(MVarId(name("_fln_any_quoted_syntax"))),
-            constant("Lean.Syntax"),
+            target.clone(),
         ]
         .into_iter()
         .fold(Expr::const_(name(class), vec![Level::one(); 2]), Expr::app);
@@ -161,7 +179,9 @@ fn rigid_inductive(environment: &Environment, mut value: &Expr) -> Option<Name> 
 fn refuse_section_dependencies(
     environment: &Environment,
     scope: &SourceScope,
+    conversion: Conversion,
 ) -> Result<(), EngineExecutionError> {
+    let (source, target) = conversion.endpoints(name("Lean.TSyntax"), name("Lean.Syntax"));
     for local in scope.variables.declared() {
         if local.binder_info != BinderInfo::InstImplicit {
             continue;
@@ -205,8 +225,8 @@ fn refuse_section_dependencies(
             if (*class == name("CoeDep") || *class == name("CoeT")) && arguments.len() == 3 {
                 let domain = rigid_inductive(environment, arguments[2]);
                 let range = rigid_inductive(environment, arguments[0]);
-                if domain.is_some_and(|domain| domain != name("Lean.TSyntax"))
-                    || range.is_some_and(|range| range != name("Lean.Syntax"))
+                if domain.is_some_and(|domain| domain != source)
+                    || range.is_some_and(|range| range != target)
                 {
                     continue;
                 }
@@ -224,37 +244,52 @@ pub(in crate::source_check::grammar) fn validate(
     scope: &SourceScope,
     budget: Budget,
     categories: &[Name],
+    raw_input: bool,
 ) -> Result<Outcome<()>, EngineExecutionError> {
     const MAX_CATEGORIES: usize = 64;
-    if categories.is_empty() {
+    if categories.is_empty() && !raw_input {
         return Ok(Outcome::Complete(()));
     }
-    if categories.len() > MAX_CATEGORIES {
+    if categories.len().saturating_add(usize::from(raw_input)) > MAX_CATEGORIES {
         return Err(limit("source macro raw result categories", MAX_CATEGORIES));
     }
-    refuse_section_dependencies(environment, scope)?;
+    if !categories.is_empty() {
+        refuse_section_dependencies(environment, scope, Conversion::Project)?;
+    }
+    if raw_input {
+        refuse_section_dependencies(environment, scope, Conversion::Inject)?;
+    }
     let registry = InstanceRegistry::read_with_scopes(environment, &scope.instance_scopes)
         .map_err(registry_error)?;
     let mut work_left = Limits::default().max_nodes;
     let mut usage = Usage { work: 0, bytes: 0 };
-    let mut seen = BTreeSet::new();
-    for category in categories {
+    let projections = categories.iter().collect::<BTreeSet<_>>();
+    let raw = name("rawStx");
+    let conversions = projections
+        .into_iter()
+        .map(|category| (category, Conversion::Project))
+        .chain(raw_input.then_some((&raw, Conversion::Inject)));
+    for (category, conversion) in conversions {
         if category.is_anonymous() {
             return Err(unsupported("an anonymous source macro result category"));
         }
         super::measure_name(category, &mut usage, Limits::default())?;
-        if !seen.insert(category) {
-            continue;
-        }
         let (literal, value) = super::coercions::kind_literal(category);
         let kinds = singleton(value);
-        let type_ = call("Lean.TSyntax", [kinds.clone()]);
-        refuse_value_dependent(environment, &registry, &type_, &mut work_left)?;
+        let (type_, target) = conversion.endpoints(
+            call("Lean.TSyntax", [kinds.clone()]),
+            constant("Lean.Syntax"),
+        );
+        refuse_value_dependent(environment, &registry, &type_, &target, &mut work_left)?;
+        let operation = match conversion {
+            Conversion::Project => "Lean.TSyntax.raw",
+            Conversion::Inject => "Lean.TSyntax.mk",
+        };
         let expected = Expr::lam(
             name("value"),
             type_,
             call(
-                "Lean.TSyntax.raw",
+                operation,
                 [kinds, Expr::bvar(0).expect("fixed raw coercion binder")],
             ),
             BinderInfo::Default,
@@ -263,7 +298,7 @@ pub(in crate::source_check::grammar) fn validate(
             environment,
             scope,
             budget,
-            query(literal),
+            query(literal, conversion),
             expected,
             "an exported macro_rules result with changed raw syntax coercion semantics",
         )? {

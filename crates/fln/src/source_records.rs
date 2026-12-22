@@ -220,9 +220,7 @@ fn reject_unsupported_mutual_attributes(
         {
             return Err(EngineExecutionError::Frontend(
                 DefinitionFrontendError::Elaborate(
-                    fln_elab::NatDefinitionElabError::UnexpectedSyntax {
-                        expected: "a `macro_inline` attribute on a non-recursive definition",
-                    },
+                    fln_elab::source::scope::simp::invalid_macro_inline(member),
                 ),
             ));
         }
@@ -1781,6 +1779,37 @@ impl Engine {
         })
     }
 
+    /// Admit a definition whose body was rejected, with `sorryAx` for the body and its attributes
+    /// applied, as the pin's `elabMutualDef` goes on to do. `None` when the rejection is not the
+    /// body's or the recovered declaration is itself rejected: the caller reports what it has.
+    pub(super) fn admit_recovered_definition(
+        &self,
+        syntax: &fln_syntax::tree::Syntax,
+        options: &KVMap,
+        limits: EngineAdmissionLimits,
+        scope: &fln_elab::source::scope::SourceScope,
+    ) -> Result<Option<Outcome<DeclarationBatchAdmission>>, EngineExecutionError> {
+        let rejected = |error: &EngineExecutionError| source_check::classify(error).2 == 1;
+        let Ok((elaborated, Some(_))) = fln_elab::source::elaborate_definition_with_body_recovery(
+            syntax,
+            self.environment(),
+            limits.kernel,
+            scope,
+            |error| {
+                rejected(&EngineExecutionError::Frontend(
+                    DefinitionFrontendError::Elaborate(error.clone()),
+                ))
+            },
+        ) else {
+            return Ok(None);
+        };
+        match self.admit_scoped_elaboration(syntax, elaborated, options, limits, scope) {
+            Ok(outcome) => Ok(Some(outcome)),
+            Err(error) if rejected(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Auxiliary effects are a checked predecessor of the source owner. Keep
     /// owner-specific metadata on its own batch, then prepend the real receipts
     /// only after every attribute and local helper succeeds.
@@ -1934,7 +1963,7 @@ impl Engine {
             // The pin rejects uninferable instance parameters at declaration
             // time. Reuse the same bounded telescope/index derivation used by
             // native search; an unsupported model cannot become a local effect.
-            let registry = fln_elab::instances::InstanceRegistry::read(engine.environment())
+            let registry = fln_elab::instances::InstanceRegistry::read_arc(engine.environment())
                 .map_err(registry_error)?;
             let mut work_left = usize::try_from(kernel.steps)
                 .unwrap_or(usize::MAX)
@@ -2241,7 +2270,13 @@ impl Engine {
                 fln_elab::NatDefinitionElabError::Inference(reason),
             ))
         };
-        let type_name = scope
+        // The declaration's own modifiers decide its name: `private` hides it even in a file
+        // whose other declarations are public.
+        let declared = scope
+            .for_declaration(&request.syntax)
+            .map_err(DefinitionFrontendError::Elaborate)
+            .map_err(EngineExecutionError::Frontend)?;
+        let type_name = declared
             .declaration_name(&request.type_name)
             .map_err(|error| frontend(fln_elab::source::SourceInferenceError::NameScope(error)))?;
         let mut deriving_scope = scope.clone();
@@ -2249,6 +2284,11 @@ impl Engine {
             batch.engine.environment().find(&type_name),
             Some(ConstantInfo::Defn(_))
         ) {
+            // A private definition's derived instance is private too; at the pin a private
+            // data type's instances keep their ordinary names.
+            if fln_elab::source::scope::SourceScope::is_private_name(&type_name) {
+                deriving_scope = declared;
+            }
             // A suffix elaborates inside the definition's namespace. A later
             // standalone deriving command instead uses its current namespace.
             let mut public_name_scope = scope.clone();
@@ -2374,7 +2414,7 @@ impl Engine {
                     && !delta
                     && matches!(
                         handler,
-                        fln_elab::source::deriving::DerivingHandler::Named(_)
+                        fln_elab::source::deriving::DerivingHandler::Named { .. }
                     )
                 {
                     batch = match self.finish_source_inductive_size_of(

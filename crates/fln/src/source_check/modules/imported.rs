@@ -10,12 +10,15 @@ use fln_admission::reuse::{AdmittedImport, ImportCouncilError, ImportCouncilLimi
 use fln_elab::instances::{self, InstanceRegistryError};
 use fln_olean::region::{OleanView, OpaqueExtensionBlock, SelectedExtensionBlock};
 use fln_olean::source_extensions::{self as metadata, DecodeLimits};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 #[path = "imported/computed_fields.rs"]
 mod computed_fields;
 #[path = "imported/congr.rs"]
 mod congr;
+#[path = "imported/csimp.rs"]
+mod csimp;
 #[path = "imported/custom_eliminators.rs"]
 mod custom_eliminators;
 #[path = "imported/ext.rs"]
@@ -228,6 +231,9 @@ pub struct SourceMetadataReport {
     /// Compatible executable replacements, bound to this module's own checked
     /// declarations and to targets in its actual import closure.
     pub implemented_by: usize,
+    /// Compiler simplification theorems (`Lean.Compiler.CSimp.ext`), validated against
+    /// this module's checked import closure.
+    pub csimps: usize,
     /// Inlining attributes (the pin's `inlineAttrs`). Only the `macro_inline` ones,
     /// which change what code computes, are recorded, for this module's own definitions.
     pub inline: usize,
@@ -250,6 +256,8 @@ pub struct SourceMetadataReport {
     /// `@[deprecated]` entries on this module's own declarations (the pin's `deprecatedAttr`),
     /// which name resolution reports from.
     pub deprecations: usize,
+    /// Ordered linter metadata, independent of parser activation.
+    pub syntax_deprecations: usize,
     /// Number of definition-time equation option maps supplied by this module.
     pub equation_options: usize,
     /// Number of matcher structure rows (`Lean.Meta.Match.Extension.extension`) supplied by this module.
@@ -262,6 +270,8 @@ pub struct SourceMetadataReport {
     pub norm_cast_down_simps: usize,
     pub norm_cast_squash_simps: usize,
     pub push_cast_simps: usize,
+    pub bitvec_to_nat_simps: usize,
+    pub bool_to_prop_simps: usize,
     pub uninterpreted: Vec<Name>,
 }
 
@@ -290,9 +300,84 @@ pub struct SourceOleanImport {
     pub result_logical_root: LogicalRoot,
     /// Actual dependency-first metadata replay order.
     pub modules: Vec<SourceMetadataReport>,
+    /// Per-module owned constant names retained lazily on sealed `fln.baseimg/1`
+    /// snapshots so imported-macro owner classification needs no `DecodedOlean`.
+    pub(super) base_image_module_owners: super::base_image_cache::LazyBaseImageOwners,
 }
 
 impl SourceOleanImport {
+    /// Construct a `SourceOleanImport` backed by a cryptographically verified
+    /// `fln.baseimg/1` mmap snapshot (bead `fln-rc1218-bridge-program-gtxv.13`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn from_base_image_snapshot(
+        contexts: super::contexts::ImportContexts,
+        engine: Engine,
+        checked: CheckedOleanSet,
+        result_logical_root: LogicalRoot,
+        modules: Vec<SourceMetadataReport>,
+        macro_journals: Vec<(Name, Vec<OpaqueExtensionBlock>)>,
+        parser_journals: Vec<(Name, Vec<OpaqueExtensionBlock>)>,
+        base_image_module_owners: super::base_image_cache::LazyBaseImageOwners,
+    ) -> Self {
+        Self {
+            contexts,
+            macro_journals,
+            parser_journals,
+            parser_selection: BTreeSet::new(),
+            engine,
+            checked,
+            result_logical_root,
+            modules,
+            base_image_module_owners,
+        }
+    }
+
+    /// Borrow the checked constant names owned by imported `module` (works on
+    /// both full checked sets and sealed `fln.baseimg/1` snapshots).
+    pub fn owned_constant_names(&self, module: &Name) -> Option<BTreeSet<&Name>> {
+        if let Some(checked) = self.checked.modules.iter().find(|m| &m.name == module) {
+            return Some(
+                checked
+                    .decoded
+                    .constants
+                    .iter()
+                    .map(ConstantInfo::name)
+                    .collect(),
+            );
+        }
+        self.base_image_module_owners
+            .get(module)
+            .map(|names| names.iter().collect())
+    }
+
+    /// Number of imported modules (handles both full checked sets and sealed
+    /// `fln.baseimg/1` snapshots without allocating `DecodedOlean` buffers).
+    pub fn imported_module_count(&self) -> usize {
+        if !self.checked.modules.is_empty() {
+            self.checked.modules.len()
+        } else {
+            self.modules.len()
+        }
+    }
+
+    /// Number of imported declarations (handles both full checked sets and
+    /// sealed `fln.baseimg/1` snapshots).
+    pub fn imported_declaration_count(&self) -> usize {
+        if !self.checked.modules.is_empty() {
+            self.checked
+                .modules
+                .iter()
+                .map(|module| module.declarations.len())
+                .sum()
+        } else if !self.base_image_module_owners.is_empty() {
+            // A proof checked in multiple modules occupies just one environment
+            // entry. The image retains one owner row per checked declaration.
+            self.base_image_module_owners.total_decls()
+        } else {
+            self.engine.environment().len()
+        }
+    }
+
     /// Enable the complete parser journals and checked data aliases of named
     /// admitted artifact modules.
     ///
@@ -787,22 +872,54 @@ impl SourceOleanImportError {
 
 type Result<T> = std::result::Result<T, SourceOleanImportError>;
 
-/// Find complete extension journals that introduce registrations outside the
-/// pinned toolchain census. This is a bounded, data-only preflight: the returned
-/// module names confer no parser or executable authority. Consumers must still
-/// admit the artifacts and validate every selected registration before use.
-///
-/// Native toolchain syntax continues to use its native implementations. User
-/// declarations are identified structurally against the verified census, never
-/// by a module path, namespace prefix, or the source of an artifact filename.
-pub fn discover_imported_user_extensions(
+/// Declaration names from the bounded macro and parser journals, grouped
+/// by module in replay order. These confer no executable or parser authority.
+pub struct ExtensionCandidates(Vec<(Name, Vec<Name>)>);
+
+impl ExtensionCandidates {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Raw registration names in replay order, before ownership classification.
+    pub fn declarations(&self) -> impl Iterator<Item = &Name> {
+        self.0.iter().flat_map(|(_, declarations)| declarations)
+    }
+
+    /// Only the verified census determines whether a declaration or its
+    /// ancestor is native. A module path or namespace cannot decide this.
+    pub fn user_modules(self, partition: &crate::imported_ir::VerifiedPartition) -> Vec<Name> {
+        let outside_census = |mut current: Name| loop {
+            if partition.classify(&current).is_some() {
+                return false;
+            }
+            let parent = current.parent();
+            if parent == current {
+                return true;
+            }
+            current = parent;
+        };
+        self.0
+            .into_iter()
+            .filter_map(|(module, declarations)| {
+                declarations
+                    .into_iter()
+                    .any(outside_census)
+                    .then_some(module)
+            })
+            .collect()
+    }
+}
+
+/// Validate the complete selected journals before deciding whether a census
+/// lookup is needed. The consumer must still admit and check every registration.
+pub fn discover_extension_candidates(
     modules: &[OleanModuleInput<'_>],
     roots: &[Name],
-    partition: &crate::imported_ir::VerifiedPartition,
     limits: SourceOleanImportLimits,
-) -> Result<Vec<Name>> {
+) -> Result<ExtensionCandidates> {
     if modules.is_empty() && roots.is_empty() {
-        return Ok(Vec::new());
+        return Ok(ExtensionCandidates(Vec::new()));
     }
     if roots.is_empty() {
         return Err(SourceOleanImportError::EmptyRoots);
@@ -829,13 +946,11 @@ pub fn discover_imported_user_extensions(
         Name::from_components(metadata::macros::MACRO_EXTENSION.split('.')),
         metadata::parsers::extension_name(),
     ]);
-    let mut macros = metadata::macros::Decoder::new(limits.metadata);
-    let mut parsers = metadata::parsers::Decoder::new(limits.metadata);
     let mut capture_left = limits.max_capture_bytes;
-    let mut selected = Vec::new();
-    for (&index, captured) in order.iter().zip(capture_modules(
+    let captures = order.iter().zip(capture_modules(
         &metadata, &order, &inputs, &limits, &retained, false,
-    )) {
+    ));
+    let journals = captures.map(|(&index, captured)| {
         let module = &metadata[index];
         let mut seen = BTreeSet::new();
         let mut blocks = Vec::new();
@@ -857,44 +972,80 @@ pub fn discover_imported_user_extensions(
                 });
             }
         }
+        Ok((&module.name, blocks))
+    });
+    decode_candidates(limits, journals)
+}
+
+impl SourceOleanImport {
+    /// Admission captures both discovery journals from the same private parts
+    /// and charges all blocks, including unselected ones, in the same order.
+    /// Keep only the two discovery blocks, excluding auxiliary registrations.
+    pub(super) fn image_candidates(
+        &self,
+        limits: SourceOleanImportLimits,
+    ) -> Result<ExtensionCandidates> {
+        let invalid = SourceOleanImportError::Internal("incomplete discovery journals");
+        if self.macro_journals.len() != self.modules.len()
+            || self.parser_journals.len() != self.modules.len()
+        {
+            return Err(invalid);
+        }
+        let macro_name = Name::from_components(metadata::macros::MACRO_EXTENSION.split('.'));
+        let parser_name = metadata::parsers::extension_name();
+        let journals = self
+            .modules
+            .iter()
+            .zip(&self.macro_journals)
+            .zip(&self.parser_journals)
+            .map(|((report, (m, macros)), (p, parsers))| {
+                if m != &report.module || p != m {
+                    return Err(SourceOleanImportError::Internal("discovery journal order"));
+                }
+                let blocks = macros
+                    .iter()
+                    .filter(|block| block.name == macro_name)
+                    .chain(parsers.iter().filter(|block| block.name == parser_name))
+                    .cloned()
+                    .collect();
+                Ok((m, blocks))
+            });
+        decode_candidates(limits, journals)
+    }
+}
+
+fn decode_candidates<'a>(
+    limits: SourceOleanImportLimits,
+    journals: impl Iterator<Item = Result<(&'a Name, Vec<OpaqueExtensionBlock>)>>,
+) -> Result<ExtensionCandidates> {
+    let mut macros = metadata::macros::Decoder::new(limits.metadata);
+    let mut parsers = metadata::parsers::Decoder::new(limits.metadata);
+    let mut selected = Vec::new();
+    for journal in journals {
+        let (name, blocks) = journal?;
         let macro_entries = macros
             .decode(&blocks)
             .map_err(SourceOleanImportError::Decode)?;
         let parser_entries = parsers
             .decode(&blocks)
             .map_err(SourceOleanImportError::Decode)?;
-        let outside_census = |name: &Name| {
-            let mut current = name.clone();
-            loop {
-                if partition.classify(&current).is_some() {
-                    return false;
-                }
-                let parent = current.parent();
-                if parent == current {
-                    return true;
-                }
-                current = parent;
+        use metadata::parsers::ParserEntryKind;
+        let mut declarations: Vec<_> = macro_entries
+            .into_iter()
+            .map(|entry| entry.declaration)
+            .collect();
+        for entry in parser_entries.entries {
+            match entry.kind {
+                ParserEntryKind::Category { declaration, .. }
+                | ParserEntryKind::Parser { declaration, .. } => declarations.push(declaration),
+                ParserEntryKind::Token(_) | ParserEntryKind::Kind(_) => {}
             }
-        };
-        let user_macro = macro_entries
-            .iter()
-            .any(|entry| outside_census(&entry.declaration));
-        let user_parser = parser_entries
-            .entries
-            .iter()
-            .any(|entry| match &entry.kind {
-                metadata::parsers::ParserEntryKind::Category { declaration, .. }
-                | metadata::parsers::ParserEntryKind::Parser { declaration, .. } => {
-                    outside_census(declaration)
-                }
-                metadata::parsers::ParserEntryKind::Token(_)
-                | metadata::parsers::ParserEntryKind::Kind(_) => false,
-            });
-        if user_macro || user_parser {
-            selected.push(module.name.clone());
+        }
+        if !declarations.is_empty() {
+            selected.push((name.clone(), declarations));
         }
     }
-    Ok(selected)
+    Ok(ExtensionCandidates(selected))
 }
 
 impl SourceOleanImportLimits {
@@ -1369,6 +1520,10 @@ fn prepare_source_metadata_view(
             Name::from_components(metadata::NORM_CAST_DOWN_EXTENSION.split('.')),
             Name::from_components(metadata::NORM_CAST_SQUASH_EXTENSION.split('.')),
             Name::from_components(metadata::PUSH_CAST_EXTENSION.split('.')),
+            Name::from_components(metadata::DEPRECATED_SYNTAX_EXTENSION.split('.')),
+            Name::from_components(metadata::CSIMP_EXTENSION.split('.')),
+            Name::from_components(metadata::BITVEC_TO_NAT_EXTENSION.split('.')),
+            Name::from_components(metadata::BOOL_TO_PROP_EXTENSION.split('.')),
         ])
         .collect();
     let mut blocks: Vec<_> = selected
@@ -1463,6 +1618,7 @@ fn prepare_source_metadata_view(
             reducibility_extra: 0,
             externs: 0,
             implemented_by: 0,
+            csimps: 0,
             inline: 0,
             regular_initializers: 0,
             builtin_initializers: 0,
@@ -1474,11 +1630,14 @@ fn prepare_source_metadata_view(
             norm_cast_down_simps: 0,
             norm_cast_squash_simps: 0,
             push_cast_simps: 0,
+            bitvec_to_nat_simps: 0,
+            bool_to_prop_simps: 0,
             pp_anonymous_constructor: 0,
             pp_nodot: 0,
             app_unexpanders: 0,
             coercions: 0,
             deprecations: 0,
+            syntax_deprecations: 0,
             equation_options: 0,
             matcher_infos: 0,
             uninterpreted: Vec::new(),
@@ -1600,6 +1759,10 @@ fn prepare_source_metadata_view(
                     43 => report.norm_cast_down_simps = entries.len(),
                     44 => report.norm_cast_squash_simps = entries.len(),
                     45 => report.push_cast_simps = entries.len(),
+                    46 => report.syntax_deprecations = entries.len(),
+                    47 => report.csimps = entries.len(),
+                    48 => report.bitvec_to_nat_simps = entries.len(),
+                    49 => report.bool_to_prop_simps = entries.len(),
                     _ => {
                         return Err(SourceOleanImportError::Internal(
                             "unknown selected metadata kind",
@@ -1789,6 +1952,8 @@ impl Engine {
             &decoded.implemented_by,
             limits.metadata.max_objects,
         )?;
+        let mut csimp_scopes =
+            csimp::Scopes::new(&checked, &decoded.csimps, limits.metadata.max_objects)?;
         let mut structure_scopes =
             structures::Scopes::new(&checked, &decoded.structures, limits.metadata.max_objects)?;
         let simp_rows = decoded.simps;
@@ -1799,6 +1964,8 @@ impl Engine {
             norm_cast_down_simps: decoded.norm_cast_down_simps,
             norm_cast_squash_simps: decoded.norm_cast_squash_simps,
             push_cast_simps: decoded.push_cast_simps,
+            bitvec_to_nat_simps: decoded.bitvec_to_nat_simps,
+            bool_to_prop_simps: decoded.bool_to_prop_simps,
         };
         let mut structure_rows = decoded.structures.into_iter();
         let mut classes = decoded.classes.into_iter();
@@ -1858,6 +2025,7 @@ impl Engine {
         )?;
         let mut coercions = decoded.coercions.into_iter();
         let mut deprecations = decoded.deprecations.into_iter();
+        let mut syntax_deprecations = decoded.syntax_deprecations.into_iter();
         let mut equation_options = decoded.equation_options.into_iter();
         let mut matcher_infos = decoded.matcher_infos.into_iter();
         let mut reducibility_scopes = reducibility::Scopes::new(
@@ -1869,6 +2037,7 @@ impl Engine {
         let mut reducibility_extra = decoded.reducibility_extra.into_iter();
         let mut externs = decoded.externs.into_iter();
         let mut implementations = decoded.implemented_by.into_iter();
+        let mut csimps = decoded.csimps.into_iter();
         let mut inline = decoded.inline.into_iter();
         let mut regular_initializers = decoded.initializers.regular.into_iter();
         let mut builtin_initializers = decoded.initializers.builtin.into_iter();
@@ -2075,6 +2244,12 @@ impl Engine {
                     reason,
                 }
             })?;
+            let mut attribute_index = AttributeOwnerIndex {
+                constants: &checked.modules[index].decoded.constants,
+                max_declarations: limits.check.max_declarations,
+                max_entries: limits.metadata.max_entries,
+                sorted: None,
+            };
             if report.aux_recursors != 0 {
                 cancelled!("source-olean/auxiliary-recursor");
                 let tagged: Vec<Name> = aux_recursors.by_ref().take(report.aux_recursors).collect();
@@ -2083,12 +2258,7 @@ impl Engine {
                         "auxiliary-recursor count changed during decode",
                     ));
                 }
-                let mut owners = AttributeOwners::new(
-                    &checked.modules[index].decoded.constants,
-                    report.aux_recursors,
-                    limits.check.max_declarations,
-                    limits.metadata.max_entries,
-                )?;
+                let mut owners = attribute_index.family(report.aux_recursors)?;
                 for declaration in &tagged {
                     cancelled!("source-olean/auxiliary-recursor-owner");
                     owners.validate(activation.environment(), &report.module, declaration)?;
@@ -2108,12 +2278,7 @@ impl Engine {
                         "original-const-kind count changed during decode",
                     ));
                 }
-                let mut owners = AttributeOwners::new(
-                    &checked.modules[index].decoded.constants,
-                    report.original_const_kinds,
-                    limits.check.max_declarations,
-                    limits.metadata.max_entries,
-                )?;
+                let mut owners = attribute_index.family(report.original_const_kinds)?;
                 let mut mapped = Vec::with_capacity(rows.len());
                 for row in rows {
                     cancelled!("source-olean/original-const-kind-owner");
@@ -2153,12 +2318,7 @@ impl Engine {
                 // A tag attribute names this module's own declaration; an unexpander's key
                 // may be any admitted constant.
                 for tagged in [&anonymous, &nodot] {
-                    let mut owners = AttributeOwners::new(
-                        &checked.modules[index].decoded.constants,
-                        tagged.len(),
-                        limits.check.max_declarations,
-                        limits.metadata.max_entries,
-                    )?;
+                    let mut owners = attribute_index.family(tagged.len())?;
                     for declaration in tagged {
                         cancelled!("source-olean/delaborator-tag-owner");
                         owners.validate(activation.environment(), &report.module, declaration)?;
@@ -2251,12 +2411,7 @@ impl Engine {
                         reason: "equation option map is not in Lean name search order",
                     });
                 }
-                let mut owners = AttributeOwners::new(
-                    &checked.modules[index].decoded.constants,
-                    rows.len(),
-                    limits.check.max_declarations,
-                    limits.metadata.max_entries,
-                )?;
+                let mut owners = attribute_index.family(rows.len())?;
                 for (declaration, _) in &rows {
                     cancelled!("source-olean/equation-option-owner");
                     owners.validate(activation.environment(), &report.module, declaration)?;
@@ -2281,12 +2436,7 @@ impl Engine {
                         "missing matcher info rows",
                     ));
                 }
-                let mut owners = AttributeOwners::new(
-                    &checked.modules[index].decoded.constants,
-                    rows.len(),
-                    limits.check.max_declarations,
-                    limits.metadata.max_entries,
-                )?;
+                let mut owners = attribute_index.family(rows.len())?;
                 let mut imported_rows = Vec::new();
                 for row in rows {
                     cancelled!("source-olean/matcher-info-owner");
@@ -2332,6 +2482,35 @@ impl Engine {
                             })?;
                 }
             }
+            if report.syntax_deprecations != 0 {
+                cancelled!("source-olean/deprecated-syntax");
+                let entries: Vec<_> = syntax_deprecations
+                    .by_ref()
+                    .take(report.syntax_deprecations)
+                    .map(|entry| fln_elab::deprecations::SyntaxDeprecation {
+                        kind: entry.kind,
+                        text: entry.text,
+                        since: entry.since,
+                    })
+                    .collect();
+                if entries.len() != report.syntax_deprecations {
+                    return Err(SourceOleanImportError::Internal(
+                        "syntax deprecation count changed during decode",
+                    ));
+                }
+                activation = activation.register_syntax_deprecations(&entries).map_err(
+                    |error| match error {
+                        fln_elab::deprecations::DeprecationError::Limit => {
+                            SourceOleanImportError::Limit("syntax deprecation journal")
+                        }
+                        _ => SourceOleanImportError::Metadata {
+                            module: report.module.clone(),
+                            declaration: report.module.clone(),
+                            reason: "invalid syntax deprecation journal",
+                        },
+                    },
+                )?;
+            }
             if report.deprecations != 0 {
                 cancelled!("source-olean/deprecations");
                 let entries: Vec<_> = deprecations
@@ -2351,12 +2530,7 @@ impl Engine {
                 }
                 // `ParametricAttribute.setParam` sets a parameter only on the module's own
                 // declaration.
-                let mut owners = AttributeOwners::new(
-                    &checked.modules[index].decoded.constants,
-                    entries.len(),
-                    limits.check.max_declarations,
-                    limits.metadata.max_entries,
-                )?;
+                let mut owners = attribute_index.family(entries.len())?;
                 for entry in &entries {
                     cancelled!("source-olean/deprecation-owner");
                     owners.validate(
@@ -2383,12 +2557,7 @@ impl Engine {
                     })?;
             }
             if report.noncomputable != 0 {
-                let mut owners = AttributeOwners::new(
-                    &checked.modules[index].decoded.constants,
-                    report.noncomputable,
-                    limits.check.max_declarations,
-                    limits.metadata.max_entries,
-                )?;
+                let mut owners = attribute_index.family(report.noncomputable)?;
                 for _ in 0..report.noncomputable {
                     cancelled!("source-olean/noncomputable");
                     let declaration =
@@ -2404,12 +2573,7 @@ impl Engine {
                 }
             }
             if report.unbox != 0 {
-                let mut owners = AttributeOwners::new(
-                    &checked.modules[index].decoded.constants,
-                    report.unbox,
-                    limits.check.max_declarations,
-                    limits.metadata.max_entries,
-                )?;
+                let mut owners = attribute_index.family(report.unbox)?;
                 for _ in 0..report.unbox {
                     cancelled!("source-olean/unbox");
                     let declaration = unbox.next().ok_or(SourceOleanImportError::Internal(
@@ -2422,12 +2586,7 @@ impl Engine {
                 }
             }
             if report.never_extract != 0 {
-                let mut owners = AttributeOwners::new(
-                    &checked.modules[index].decoded.constants,
-                    report.never_extract,
-                    limits.check.max_declarations,
-                    limits.metadata.max_entries,
-                )?;
+                let mut owners = attribute_index.family(report.never_extract)?;
                 for _ in 0..report.never_extract {
                     cancelled!("source-olean/never_extract");
                     let declaration =
@@ -2443,12 +2602,7 @@ impl Engine {
                 }
             }
             if report.coe_decls != 0 {
-                let mut owners = AttributeOwners::new(
-                    &checked.modules[index].decoded.constants,
-                    report.coe_decls,
-                    limits.check.max_declarations,
-                    limits.metadata.max_entries,
-                )?;
+                let mut owners = attribute_index.family(report.coe_decls)?;
                 for _ in 0..report.coe_decls {
                     cancelled!("source-olean/coe_decl");
                     let declaration = coe_decls.next().ok_or(SourceOleanImportError::Internal(
@@ -2461,12 +2615,7 @@ impl Engine {
                 }
             }
             if report.tagged_returns != 0 {
-                let mut owners = AttributeOwners::new(
-                    &checked.modules[index].decoded.constants,
-                    report.tagged_returns,
-                    limits.check.max_declarations,
-                    limits.metadata.max_entries,
-                )?;
+                let mut owners = attribute_index.family(report.tagged_returns)?;
                 for _ in 0..report.tagged_returns {
                     cancelled!("source-olean/tagged_return");
                     let declaration =
@@ -2488,12 +2637,7 @@ impl Engine {
                     SourceOleanImportError::Limit("computed-field recovery ownership allocation")
                 })?;
             if report.computed_fields != 0 {
-                let mut owners = AttributeOwners::new(
-                    &checked.modules[index].decoded.constants,
-                    report.computed_fields,
-                    limits.check.max_declarations,
-                    limits.metadata.max_entries,
-                )?;
+                let mut owners = attribute_index.family(report.computed_fields)?;
                 for _ in 0..report.computed_fields {
                     cancelled!("source-olean/computed-field");
                     let declaration =
@@ -2510,12 +2654,7 @@ impl Engine {
                 }
             }
             if report.match_patterns != 0 {
-                let mut owners = AttributeOwners::new(
-                    &checked.modules[index].decoded.constants,
-                    report.match_patterns,
-                    limits.check.max_declarations,
-                    limits.metadata.max_entries,
-                )?;
+                let mut owners = attribute_index.family(report.match_patterns)?;
                 for _ in 0..report.match_patterns {
                     cancelled!("source-olean/match-pattern");
                     let declaration =
@@ -2531,12 +2670,7 @@ impl Engine {
                 }
             }
             if report.defeq != 0 {
-                let mut owners = AttributeOwners::new(
-                    &checked.modules[index].decoded.constants,
-                    report.defeq,
-                    limits.check.max_declarations,
-                    limits.metadata.max_entries,
-                )?;
+                let mut owners = attribute_index.family(report.defeq)?;
                 for _ in 0..report.defeq {
                     cancelled!("source-olean/defeq");
                     let declaration = defeq.next().ok_or(SourceOleanImportError::Internal(
@@ -2552,12 +2686,7 @@ impl Engine {
                 }
             }
             if report.backward_defeq != 0 {
-                let mut owners = AttributeOwners::new(
-                    &checked.modules[index].decoded.constants,
-                    report.backward_defeq,
-                    limits.check.max_declarations,
-                    limits.metadata.max_entries,
-                )?;
+                let mut owners = attribute_index.family(report.backward_defeq)?;
                 for _ in 0..report.backward_defeq {
                     cancelled!("source-olean/backward-defeq");
                     let declaration =
@@ -2841,12 +2970,7 @@ impl Engine {
                 if count == 0 {
                     continue;
                 }
-                let mut owners = AttributeOwners::new(
-                    &checked.modules[index].decoded.constants,
-                    count,
-                    limits.check.max_declarations,
-                    limits.metadata.max_entries,
-                )?;
+                let mut owners = attribute_index.family(count)?;
                 let rows = match kind {
                     fln_elab::eliminator_tags::TagKind::ElabAsElim => &mut elab_as_elim,
                     fln_elab::eliminator_tags::TagKind::SparseCasesOn => &mut sparse_cases_on,
@@ -2870,12 +2994,7 @@ impl Engine {
             }
             if report.externs != 0 {
                 cancelled!("source-olean/extern-owner-index");
-                let mut owners = AttributeOwners::new(
-                    &checked.modules[index].decoded.constants,
-                    report.externs,
-                    limits.check.max_declarations,
-                    limits.metadata.max_entries,
-                )?;
+                let mut owners = attribute_index.family(report.externs)?;
                 for _ in 0..report.externs {
                     cancelled!("source-olean/extern");
                     let row = externs.next().ok_or(SourceOleanImportError::Internal(
@@ -2892,12 +3011,7 @@ impl Engine {
             }
             if report.implemented_by != 0 {
                 cancelled!("source-olean/implemented-by-owner-index");
-                let mut owners = AttributeOwners::new(
-                    &checked.modules[index].decoded.constants,
-                    report.implemented_by,
-                    limits.check.max_declarations,
-                    limits.metadata.max_entries,
-                )?;
+                let mut owners = attribute_index.family(report.implemented_by)?;
                 for _ in 0..report.implemented_by {
                     cancelled!("source-olean/implemented-by");
                     let row = implementations
@@ -2920,18 +3034,33 @@ impl Engine {
                         })?;
                 }
             }
+            if report.csimps != 0 {
+                for _ in 0..report.csimps {
+                    cancelled!("source-olean/csimp");
+                    let row = csimps.next().ok_or(SourceOleanImportError::Internal(
+                        "csimp count changed during decode",
+                    ))?;
+                    csimp_scopes.validate_row(
+                        &checked,
+                        &self.environment,
+                        activation.environment(),
+                        index,
+                        &row,
+                    )?;
+                    if row.scope.is_none() {
+                        activation = activation
+                            .register_imported_csimp(&row.thm_name)
+                            .map_err(|error| csimp::error(&report.module, &row.thm_name, error))?;
+                    }
+                }
+            }
             // Enumeration attributes, like parametric ones, can be set only in the
             // declaring module (Lean/Attributes.lean, registerEnumAttributes), so each
             // `macro_inline` row must name this module's own checked declaration.
             let mut computed_inline = BTreeMap::new();
             if report.inline != 0 {
                 cancelled!("source-olean/inline-owner-index");
-                let mut owners = AttributeOwners::new(
-                    &checked.modules[index].decoded.constants,
-                    report.inline,
-                    limits.check.max_declarations,
-                    limits.metadata.max_entries,
-                )?;
+                let mut owners = attribute_index.family(report.inline)?;
                 for _ in 0..report.inline {
                     cancelled!("source-olean/inline");
                     let row = inline.next().ok_or(SourceOleanImportError::Internal(
@@ -3001,12 +3130,7 @@ impl Engine {
                 if count == 0 {
                     continue;
                 }
-                let mut owners = AttributeOwners::new(
-                    &checked.modules[index].decoded.constants,
-                    count,
-                    limits.check.max_declarations,
-                    limits.metadata.max_entries,
-                )?;
+                let mut owners = attribute_index.family(count)?;
                 for _ in 0..count {
                     cancelled!("source-olean/initializer");
                     let row = rows.next().ok_or(SourceOleanImportError::Internal(
@@ -3046,6 +3170,7 @@ impl Engine {
         // Validate the complete graph once. A later registration can introduce
         // a cycle through an earlier module; no partial activation escapes it.
         implemented_by::validate_journal(&engine.environment)?;
+        csimp::validate_journal(&engine.environment)?;
         fln_elab::aux_recursors::AuxRecursors::read(&engine.environment)
             .map_err(|error| auxiliary_error(&roots.first().cloned().unwrap_or_default(), error))?;
         fln_elab::original_const_kinds::OriginalConstKinds::read(&engine.environment).map_err(
@@ -3146,12 +3271,14 @@ impl Engine {
             || app_unexpanders.next().is_some()
             || coercions.next().is_some()
             || deprecations.next().is_some()
+            || syntax_deprecations.next().is_some()
             || equation_options.next().is_some()
             || matcher_infos.next().is_some()
             || reducibility.next().is_some()
             || reducibility_extra.next().is_some()
             || externs.next().is_some()
             || implementations.next().is_some()
+            || csimps.next().is_some()
             || inline.next().is_some()
             || regular_initializers.next().is_some()
             || builtin_initializers.next().is_some()
@@ -3226,6 +3353,7 @@ impl Engine {
             result_logical_root,
             modules: reports,
             contexts,
+            base_image_module_owners: Default::default(),
         }))
     }
 }
@@ -3434,7 +3562,7 @@ fn capture_modules(
 
 /// Bound retained results as well as active workers. A whole-closure result
 /// vector would retain every opaque payload even on the serial path.
-fn capture_batches<T: Send + Sync>(
+fn capture_batches<T: Send>(
     order: &[usize],
     jobs: OleanFrontierJobs,
     capture: impl Fn(usize) -> T + Sync,
@@ -3446,20 +3574,30 @@ fn capture_batches<T: Send + Sync>(
                 .map(|&index| capture(index))
                 .collect::<Vec<_>>();
         }
-        let slots: Vec<std::sync::OnceLock<T>> =
-            batch.iter().map(|_| std::sync::OnceLock::new()).collect();
+        let mut slots: Vec<Option<T>> = batch.iter().map(|_| None).collect();
         std::thread::scope(|scope| {
-            for (slot, &index) in slots.iter().zip(batch) {
+            // Count the caller as one reader. A failed thread reservation
+            // leaves that slot and the remaining suffix for serial capture.
+            let (first, rest) = slots.split_at_mut(1);
+            for (slot, &index) in rest.iter_mut().zip(&batch[1..]) {
                 let capture = &capture;
-                scope.spawn(move || {
-                    let _ = slot.set(capture(index));
-                });
+                let mut worker = std::thread::Builder::new();
+                if jobs.worker_stack_bytes != 0 {
+                    worker = worker.stack_size(jobs.worker_stack_bytes);
+                }
+                if worker
+                    .spawn_scoped(scope, move || *slot = Some(capture(index)))
+                    .is_err()
+                {
+                    break;
+                }
             }
+            first[0] = Some(capture(batch[0]));
         });
         slots
             .into_iter()
             .zip(batch)
-            .map(|(slot, &index)| slot.into_inner().unwrap_or_else(|| capture(index)))
+            .map(|(slot, &index)| slot.unwrap_or_else(|| capture(index)))
             .collect()
     })
 }
@@ -3525,6 +3663,10 @@ trait Registrar: Sized {
     fn register_deprecations(
         self,
         entries: &[fln_elab::deprecations::Deprecation],
+    ) -> std::result::Result<Self, fln_elab::deprecations::DeprecationError>;
+    fn register_syntax_deprecations(
+        self,
+        entries: &[fln_elab::deprecations::SyntaxDeprecation],
     ) -> std::result::Result<Self, fln_elab::deprecations::DeprecationError>;
     fn register_noncomputable(
         self,
@@ -3606,6 +3748,10 @@ trait Registrar: Sized {
         declaration: &Name,
         implementation: &Name,
     ) -> std::result::Result<Self, fln_elab::implemented_by::ImplementedByError>;
+    fn register_imported_csimp(
+        self,
+        proof: &Name,
+    ) -> std::result::Result<Self, fln_elab::csimp::Error>;
     fn recover_computed_family(
         self,
         family: &Name,
@@ -3713,6 +3859,12 @@ impl Registrar for instances::imported::ImportActivation {
         entries: &[fln_elab::deprecations::Deprecation],
     ) -> std::result::Result<Self, fln_elab::deprecations::DeprecationError> {
         self.register_deprecations(entries)
+    }
+    fn register_syntax_deprecations(
+        self,
+        entries: &[fln_elab::deprecations::SyntaxDeprecation],
+    ) -> std::result::Result<Self, fln_elab::deprecations::DeprecationError> {
+        self.register_syntax_deprecations(entries)
     }
     fn register_noncomputable(
         self,
@@ -3832,6 +3984,12 @@ impl Registrar for instances::imported::ImportActivation {
     ) -> std::result::Result<Self, fln_elab::implemented_by::ImplementedByError> {
         self.register_implemented_by(declaration, implementation)
     }
+    fn register_imported_csimp(
+        self,
+        proof: &Name,
+    ) -> std::result::Result<Self, fln_elab::csimp::Error> {
+        self.register_imported_csimp(proof)
+    }
     fn register_macro_inline(
         self,
         declaration: &Name,
@@ -3910,12 +4068,37 @@ fn defeq_error(
     }
 }
 
+/// One replay of one module. Build the immutable index at the first family,
+/// keeping each family's duplicate set and checks against the active environment local.
+struct AttributeOwnerIndex<'a> {
+    constants: &'a [ConstantInfo],
+    max_declarations: usize,
+    max_entries: usize,
+    sorted: Option<Vec<&'a ConstantInfo>>,
+}
+
+impl AttributeOwnerIndex<'_> {
+    fn family(&mut self, rows: usize) -> Result<AttributeOwners<'_>> {
+        AttributeOwners::check_limits(
+            self.constants.len(),
+            rows,
+            self.max_declarations,
+            self.max_entries,
+        )?;
+        let declarations = match &mut self.sorted {
+            Some(sorted) => sorted,
+            slot @ None => slot.insert(AttributeOwners::index(self.constants)?),
+        };
+        AttributeOwners::from_index(Cow::Borrowed(declarations), rows)
+    }
+}
+
 /// Parametric attributes cannot be applied to an imported declaration at the pin.
 /// Retain the exact checked owner, rather than accepting any ambient name that
 /// happens to have the expected spelling. Both allocations are bounded before
 /// construction; the index exists only for a module with selected attribute rows.
 struct AttributeOwners<'a> {
-    declarations: Vec<&'a ConstantInfo>,
+    declarations: Cow<'a, [&'a ConstantInfo]>,
     seen: HashSet<Name>,
 }
 
@@ -3926,7 +4109,17 @@ impl<'a> AttributeOwners<'a> {
         max_declarations: usize,
         max_entries: usize,
     ) -> Result<Self> {
-        if constants.len() > max_declarations {
+        Self::check_limits(constants.len(), rows, max_declarations, max_entries)?;
+        Self::from_index(Cow::Owned(Self::index(constants)?), rows)
+    }
+
+    fn check_limits(
+        declarations: usize,
+        rows: usize,
+        max_declarations: usize,
+        max_entries: usize,
+    ) -> Result<()> {
+        if declarations > max_declarations {
             return Err(SourceOleanImportError::Limit(
                 "attribute declaration ownership index",
             ));
@@ -3934,6 +4127,10 @@ impl<'a> AttributeOwners<'a> {
         if rows > max_entries {
             return Err(SourceOleanImportError::Limit("attribute ownership rows"));
         }
+        Ok(())
+    }
+
+    fn index(constants: &'a [ConstantInfo]) -> Result<Vec<&'a ConstantInfo>> {
         let mut declarations = Vec::new();
         declarations
             .try_reserve_exact(constants.len())
@@ -3952,6 +4149,10 @@ impl<'a> AttributeOwners<'a> {
                 "checked module repeats an attribute owner declaration",
             ));
         }
+        Ok(declarations)
+    }
+
+    fn from_index(declarations: Cow<'a, [&'a ConstantInfo]>, rows: usize) -> Result<Self> {
         let mut seen = HashSet::new();
         seen.try_reserve(rows)
             .map_err(|_| SourceOleanImportError::Limit("attribute ownership allocation"))?;
@@ -4569,6 +4770,80 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn attribute_families_share_only_the_checked_declaration_index() {
+        on_import_stack(|| {
+            let module = n("Owner");
+            let name = n("sortAlias");
+            let artifacts = [(
+                module.clone(),
+                [namespace_fixture(&[], &[], true), vec![], vec![]],
+            )];
+            let imported = import(
+                &inputs(&artifacts),
+                std::slice::from_ref(&module),
+                limits(1),
+            )
+            .unwrap()
+            .into_complete()
+            .unwrap();
+            let env = imported.engine.environment();
+            let constants = &imported.checked.modules[0].decoded.constants;
+            let mut index = AttributeOwnerIndex {
+                constants,
+                max_declarations: 1,
+                max_entries: 2,
+                sorted: None,
+            };
+            assert!(matches!(
+                index.family(3),
+                Err(SourceOleanImportError::Limit("attribute ownership rows"))
+            ));
+            assert!(index.sorted.is_none());
+            let mut first = index.family(2).unwrap();
+            first.validate(env, &module, &name).unwrap();
+            assert!(matches!(
+                first.validate(env, &module, &name),
+                Err(SourceOleanImportError::Metadata {
+                    reason: "duplicate attribute for one module declaration",
+                    ..
+                })
+            ));
+            let sorted_address = first.declarations.as_ptr().addr();
+            drop(first);
+            assert!(matches!(
+                index.family(3),
+                Err(SourceOleanImportError::Limit("attribute ownership rows"))
+            ));
+            let mut second = index.family(1).unwrap();
+            assert_eq!(second.declarations.as_ptr().addr(), sorted_address);
+            second.validate(env, &module, &name).unwrap();
+
+            let headers = [ConstantInfo::Axiom(fln_env::constants::AxiomVal {
+                base: constants[0].constant_val().clone(),
+                is_unsafe: false,
+            })];
+            let mut public = AttributeOwnerIndex {
+                constants: &headers,
+                max_declarations: 1,
+                max_entries: 1,
+                sorted: None,
+            };
+            public
+                .family(1)
+                .unwrap()
+                .validate_constant_val(env, &module, &name)
+                .unwrap();
+            assert!(matches!(
+                public.family(1).unwrap().validate(env, &module, &name),
+                Err(SourceOleanImportError::Metadata {
+                    reason: "an attribute owner differs from its active admitted declaration",
+                    ..
+                })
+            ));
+        });
+    }
+
+    #[test]
     fn coercion_registrations_require_the_recording_modules_actual_import_closure() {
         use fln_olean::source_extensions::{CoeEntry, CoeFnKind};
         use fln_olean::write::source::{SourceMetadata, encode_module_with_source_metadata};
@@ -4739,6 +5014,62 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn discovery_preserves_registration_order_and_the_first_bad_companion() {
+        let Some(lib) = pinned_lib() else {
+            return;
+        };
+        let roots = [n("Init.Tactics")];
+        let mut artifacts = closure(&lib, &["Init.Tactics"]);
+        let discover = |artifacts: &[(Name, [Vec<u8>; 3])], threads| {
+            let mut bounds = limits(1);
+            bounds.read_jobs = limits(threads).read_jobs;
+            discover_extension_candidates(&inputs(artifacts), &roots, bounds)
+        };
+        let serial = discover(&artifacts, 1).unwrap();
+        for name in ["Init.Notation", "Init.Tactics"] {
+            assert!(
+                serial
+                    .0
+                    .iter()
+                    .any(|(module, names)| *module == n(name) && !names.is_empty()),
+                "missing registrations from {name}"
+            );
+        }
+        for threads in [2, 8] {
+            assert_eq!(discover(&artifacts, threads).unwrap().0, serial.0);
+        }
+        on_import_stack(|| {
+            let mut checked = import(&inputs(&artifacts), &roots, limits(1))
+                .unwrap()
+                .into_complete()
+                .unwrap();
+            assert_eq!(checked.image_candidates(limits(1)).unwrap().0, serial.0);
+            checked.parser_journals.reverse();
+            assert!(checked.image_candidates(limits(1)).is_err());
+            checked.parser_journals.reverse();
+            checked.macro_journals.pop();
+            assert!(checked.image_candidates(limits(1)).is_err());
+        });
+
+        // Input order starts at the root. Its dependency must fail first,
+        // even when both private parts fail in the same wave.
+        for (module, parts) in &mut artifacts {
+            if *module == n("Init.Notation") || *module == n("Init.Tactics") {
+                parts[2][0] ^= 1;
+            }
+        }
+        for threads in [1, 2, 8] {
+            assert!(matches!(
+                discover(&artifacts, threads),
+                Err(SourceOleanImportError::Capture {
+                    module,
+                    error: OleanRegionError::BadMagic,
+                }) if module == n("Init.Notation")
+            ));
+        }
+    }
+
+    #[test]
     fn unretained_metadata_keeps_order_and_charges_the_full_capture_budget() {
         use fln_olean::extension_write::{ModuleExtensionInput, encode_module_with_extensions};
         use fln_rt::obj::Obj;
@@ -4820,6 +5151,11 @@ pub(super) mod tests {
         for threads in [1, 4] {
             let mut bounds = limits(threads);
             bounds.max_capture_bytes = captured_bytes;
+            assert!(
+                discover_extension_candidates(&modules, std::slice::from_ref(&main), bounds)
+                    .unwrap()
+                    .is_empty()
+            );
             let prepared =
                 prepare_source_metadata(&modules, std::slice::from_ref(&main), bounds, None)
                     .unwrap()
@@ -4850,6 +5186,10 @@ pub(super) mod tests {
             }
             assert_eq!(prepared.decoded, metadata::SourceExtensions::default());
             bounds.max_capture_bytes -= 1;
+            assert!(matches!(
+                discover_extension_candidates(&modules, std::slice::from_ref(&main), bounds),
+                Err(SourceOleanImportError::Limit("captured extension bytes"))
+            ));
             assert!(matches!(
                 prepare_source_metadata(&modules, std::slice::from_ref(&main), bounds, None),
                 Err(SourceOleanImportError::Limit("captured extension bytes"))
@@ -5192,6 +5532,9 @@ pub(super) mod tests {
         use fln_rt::obj::Obj;
         struct NoStoreAccess;
         impl ImportReuseStore for NoStoreAccess {
+            fn base_image_path(&self, _: ImportClosureKey) -> Option<std::path::PathBuf> {
+                panic!("malformed metadata must be refused before a base image lookup")
+            }
             fn load(&self, _: ImportClosureKey) -> std::result::Result<Option<Vec<u8>>, String> {
                 panic!("malformed metadata must be refused before a reuse lookup")
             }
@@ -5229,24 +5572,26 @@ pub(super) mod tests {
         }];
         let engine = Engine::from_environment(Environment::new());
         let before = engine.logical_root(&KVMap::new());
-        for posture in [
-            ImportPostureRequest::Recheck,
-            ImportPostureRequest::ReuseVerified(ReuseVerified {
-                checker: CheckerIdentity::of_executable(b"metadata-preflight"),
-                store: &NoStoreAccess,
-            }),
-        ] {
-            assert!(matches!(
-                engine.import_olean_modules_with_posture(
-                    &input,
-                    std::slice::from_ref(&root),
-                    &KVMap::new(),
-                    limits(1),
-                    posture,
-                    None
-                ),
-                Err(SourceOleanImportError::Decode(_))
-            ));
+        for threads in [1, 8, 32] {
+            for posture in [
+                ImportPostureRequest::Recheck,
+                ImportPostureRequest::ReuseVerified(ReuseVerified {
+                    checker: CheckerIdentity::of_executable(b"metadata-preflight"),
+                    store: &NoStoreAccess,
+                }),
+            ] {
+                assert!(matches!(
+                    engine.import_olean_modules_with_posture(
+                        &input,
+                        std::slice::from_ref(&root),
+                        &KVMap::new(),
+                        limits(threads),
+                        posture,
+                        None
+                    ),
+                    Err(SourceOleanImportError::Decode(_))
+                ));
+            }
         }
         assert_eq!(engine.logical_root(&KVMap::new()), before);
         let cancelled = std::sync::atomic::AtomicBool::new(true);
@@ -6130,6 +6475,12 @@ pub(super) mod tests {
         ) -> std::result::Result<Self, fln_elab::deprecations::DeprecationError> {
             fln_elab::deprecations::register_module(&self.0, entries).map(Sequential)
         }
+        fn register_syntax_deprecations(
+            self,
+            entries: &[fln_elab::deprecations::SyntaxDeprecation],
+        ) -> std::result::Result<Self, fln_elab::deprecations::DeprecationError> {
+            fln_elab::deprecations::register_syntax(&self.0, entries).map(Sequential)
+        }
         fn register_noncomputable(
             self,
             declaration: &Name,
@@ -6250,6 +6601,12 @@ pub(super) mod tests {
             implementation: &Name,
         ) -> std::result::Result<Self, fln_elab::implemented_by::ImplementedByError> {
             fln_elab::implemented_by::register(&self.0, declaration, implementation).map(Sequential)
+        }
+        fn register_imported_csimp(
+            self,
+            proof: &Name,
+        ) -> std::result::Result<Self, fln_elab::csimp::Error> {
+            fln_elab::csimp::register_imported(&self.0, proof).map(Sequential)
         }
         fn register_macro_inline(
             self,

@@ -5,6 +5,7 @@ use super::persisted::{
     PendingRecord, PersistedModules, SourceModuleKey, SourceModuleRecord,
 };
 use super::*;
+use crate::source_check::inspect::OriginSyntax;
 use std::sync::Arc;
 
 /// Retention limits, independent of checking limits. These count source bytes and
@@ -29,6 +30,9 @@ struct CachedModule {
     /// transitively or recursively drop a dependency-shaped chain of snapshots.
     stamp: Arc<()>,
     dependencies: Vec<(Name, Arc<()>)>,
+    /// Editor-only syntax. Follows this exact snapshot through dependency
+    /// hits and disappears with it on a miss, eviction or clear.
+    ilean_origins: Vec<Option<OriginSyntax>>,
     engine: Engine,
     public_environment: Option<Environment>,
     public_scope: Option<fln_elab::source::scope::SourceScope>,
@@ -77,13 +81,17 @@ impl CachedModule {
 /// an answer for different source bytes or dependency identities.
 pub struct SourceModuleSession {
     base: Engine,
-    contexts: Option<Box<contexts::ImportContexts>>,
+    contexts: Option<Arc<contexts::ImportContexts>>,
     implicit_init: bool,
     options: KVMap,
     limits: SourceModuleCheckLimits,
     retention: SourceModuleCacheLimits,
     entries: BTreeMap<Name, Arc<CachedModule>>,
+    images: artifacts::LogicalImages,
+    projection: Option<Arc<contexts::DeclarationProjection>>,
     source_bytes: usize,
+    /// Only editor batches reuse a previous artifact's dependency prefix.
+    editor_order: Option<Vec<Name>>,
 }
 
 #[derive(Debug)]
@@ -107,7 +115,10 @@ impl SourceModuleSession {
             limits,
             retention,
             entries: BTreeMap::new(),
+            images: artifacts::LogicalImages::default(),
+            projection: None,
             source_bytes: 0,
+            editor_order: None,
         }
     }
     /// Bind reuse to a private council-checked import receipt. Every module
@@ -120,9 +131,13 @@ impl SourceModuleSession {
         limits: SourceModuleCheckLimits,
         retention: SourceModuleCacheLimits,
     ) -> Self {
-        let contexts = imported.contexts;
+        let mut contexts = imported.contexts;
         let mut session = Self::new(contexts.complete.clone(), options, limits, retention);
-        session.contexts = Some(Box::new(contexts));
+        let seed = contexts.session_seed.take();
+        if retention.max_modules != 0 && retention.max_source_bytes != 0 {
+            session.projection = seed.and_then(std::sync::OnceLock::into_inner);
+        }
+        session.contexts = Some(Arc::new(contexts));
         session
     }
 
@@ -159,6 +174,38 @@ impl SourceModuleSession {
     /// Header-only editor observations use this session's fixed checking budget.
     pub(in crate::source_check) fn inspection_kernel_budget(&self) -> Budget {
         self.limits.source.admission.kernel
+    }
+
+    /// Only a complete, import-free entry can populate this slot. Its graph
+    /// contains just this module, so at most one retained snapshot has rows.
+    pub(in crate::source_check) fn retain_ilean_origins(
+        &mut self,
+        entry: &Name,
+        source: &[u8],
+        rows: Vec<Option<OriginSyntax>>,
+    ) {
+        if self.editor_order.is_some()
+            && self.entries.len() == 1
+            && let Some(cached) = self.entries.get_mut(entry).and_then(Arc::get_mut)
+            && cached.artifact.is_none()
+            && cached.commands == rows.len()
+            && cached.matches(source, &[])
+        {
+            cached.ilean_origins = rows;
+        }
+    }
+
+    pub(in crate::source_check) fn dependency_origins(
+        &self,
+        module: &Name,
+        source: &[u8],
+    ) -> &[Option<OriginSyntax>] {
+        match self.entries.get(module) {
+            Some(cached) if !cached.ilean_origins.is_empty() && cached.matches(source, &[]) => {
+                &cached.ilean_origins
+            }
+            _ => &[],
+        }
     }
 
     pub(in crate::source_check) fn imported_declaration_owners(
@@ -235,7 +282,11 @@ impl SourceModuleSession {
             RunOptions {
                 cache: Some(CacheView {
                     entries: &self.entries,
+                    projection: self.projection.clone(),
                     limits: self.retention,
+                    observe_entry: None,
+                    editor_order: None,
+                    origins: OriginPass::None,
                 }),
                 collect_artifacts: true,
                 implicit_init: true,
@@ -253,8 +304,17 @@ impl SourceModuleSession {
             Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
         };
-        let artifacts = match artifacts::encode_pending(&run.artifacts, write_budget, cancellation)?
-        {
+        let mut images = run.images;
+        let artifacts = match artifacts::encode_pending_with(
+            &run.artifacts,
+            write_budget,
+            cancellation,
+            |pending, budget| {
+                images.encode(&self.images, pending, budget, |name| {
+                    run.entries.contains_key(name)
+                })
+            },
+        )? {
             Outcome::Complete(artifacts) => artifacts,
             Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
@@ -285,6 +345,8 @@ impl SourceModuleSession {
             }
         }
         self.entries = run.entries;
+        self.images = images;
+        self.projection = run.projection;
         self.source_bytes = run.source_bytes;
         Ok(Outcome::Complete(SourceModuleBuild {
             checked: run.result.checked,
@@ -302,8 +364,49 @@ impl SourceModuleSession {
     pub fn retained_source_bytes(&self) -> usize {
         self.source_bytes
     }
+
+    /// Start a bounded editor batch with this session's immutable checking
+    /// inputs. Share the external receipt and its checked declaration projection
+    /// only. Neither source snapshots nor compiler images cross this boundary.
+    pub fn editor_session(&self) -> Self {
+        Self {
+            contexts: self.contexts.clone(),
+            implicit_init: self.implicit_init,
+            projection: self.projection.clone(),
+            editor_order: Some(Vec::new()),
+            ..Self::new(
+                self.base.clone(),
+                self.options.clone(),
+                self.limits,
+                self.retention,
+            )
+        }
+    }
+
+    /// Editor observations replay source without artifact-mode header and
+    /// extension checks. Give them their own temporary cache when a compiler
+    /// snapshot is live. Neither mode may use the other's entries as hits.
+    pub(in crate::source_check) fn observing_metadata<T>(
+        &mut self,
+        observe: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        if !self.entries.values().any(|entry| entry.artifact.is_some()) {
+            return observe(self);
+        }
+        observe(&mut self.editor_session())
+    }
+
+    pub fn set_trace_sink(&mut self, sink: Option<fln_core::trace_port::TraceSinkHandle>) {
+        self.base = self.base.with_trace_sink(sink);
+    }
+
     pub fn clear(&mut self) {
         self.entries.clear();
+        if let Some(order) = &mut self.editor_order {
+            order.clear();
+        }
+        self.images = artifacts::LogicalImages::default();
+        self.projection = None;
         self.source_bytes = 0;
     }
     pub fn check(
@@ -319,11 +422,128 @@ impl SourceModuleSession {
         entry: &Name,
         cancellation: Option<&dyn CancellationProbe>,
     ) -> Result<Outcome<SourceModuleSessionCheck>, SourceModuleCheckError> {
+        self.check_observing(modules, entry, cancellation, None)
+    }
+
+    pub(in crate::source_check) fn check_observing(
+        &mut self,
+        modules: &[SourceModuleInput<'_>],
+        entry: &Name,
+        cancellation: Option<&dyn CancellationProbe>,
+        observe_entry: Option<&mut dyn FnMut(crate::source_check::CommandPrefix<'_>)>,
+    ) -> Result<Outcome<SourceModuleSessionCheck>, SourceModuleCheckError> {
+        self.check_and_retain(
+            modules,
+            entry,
+            cancellation,
+            observe_entry,
+            OriginPass::None,
+        )
+    }
+
+    /// Lend the entry's imports to the origin walk. Observe a cache miss
+    /// opportunistically, without turning an entry hit into a miss.
+    pub(in crate::source_check) fn check_for_ilean(
+        &mut self,
+        modules: &[SourceModuleInput<'_>],
+        entry: &Name,
+        observe: &mut dyn FnMut(crate::source_check::CommandPrefix<'_>),
+    ) -> Result<Outcome<(SourceModuleSessionCheck, OriginPrefix)>, SourceModuleCheckError> {
+        let mut prefix = None;
+        let run = self.check_and_retain(
+            modules,
+            entry,
+            None,
+            Some(observe),
+            OriginPass::Capture(&mut prefix),
+        )?;
+        Ok(run.map_complete(|checked| (checked, OriginPrefix(prefix))))
+    }
+
+    fn check_and_retain(
+        &mut self,
+        modules: &[SourceModuleInput<'_>],
+        entry: &Name,
+        cancellation: Option<&dyn CancellationProbe>,
+        observe_entry: Option<&mut dyn FnMut(crate::source_check::CommandPrefix<'_>)>,
+        origins: OriginPass<'_>,
+    ) -> Result<Outcome<SourceModuleSessionCheck>, SourceModuleCheckError> {
+        let outcome = self.check_run(
+            modules,
+            entry,
+            cancellation,
+            observe_entry,
+            self.retention,
+            origins,
+        )?;
+        Ok(outcome.map_complete(|run| {
+            if let Some(order) = &mut self.editor_order {
+                order.clear();
+                order.extend(
+                    run.result
+                        .checked
+                        .module_order
+                        .iter()
+                        .take_while(|name| run.entries.contains_key(*name))
+                        .cloned(),
+                );
+            }
+            self.entries = run.entries;
+            self.images = run.images;
+            self.projection = run.projection;
+            self.source_bytes = run.source_bytes;
+            run.result
+        }))
+    }
+
+    /// Origin queries truncate one module to its header to reconstruct the
+    /// grammar at file entry. Read and charge exact dependency hits as usual,
+    /// but never evict complete modules or retain a synthetic header snapshot.
+    pub(in crate::source_check) fn check_import_prefix(
+        &self,
+        modules: &[SourceModuleInput<'_>],
+        entry: &Name,
+        prefix: Option<&mut OriginPrefix>,
+    ) -> Result<Outcome<Engine>, SourceModuleCheckError> {
+        let transient = SourceModuleCacheLimits {
+            max_modules: 0,
+            max_source_bytes: 0,
+        };
+        let origins = prefix.map_or(OriginPass::None, |prefix| {
+            OriginPass::Consume(&mut prefix.0)
+        });
+        Ok(self
+            .check_run(modules, entry, None, None, transient, origins)?
+            .map_complete(|run| run.result.checked.checked.engine))
+    }
+
+    fn check_run(
+        &self,
+        modules: &[SourceModuleInput<'_>],
+        entry: &Name,
+        cancellation: Option<&dyn CancellationProbe>,
+        mut observe_entry: Option<&mut dyn FnMut(crate::source_check::CommandPrefix<'_>)>,
+        retention: SourceModuleCacheLimits,
+        origins: OriginPass<'_>,
+    ) -> Result<Outcome<Run>, SourceModuleCheckError> {
+        let capture = matches!(origins, OriginPass::Capture(_));
         let view = CacheView {
             entries: &self.entries,
-            limits: self.retention,
+            projection: self.projection.clone(),
+            limits: retention,
+            origins,
+            // Only the first complete check can consume another artifact's
+            // snapshots. Header queries and observation use that check's closure.
+            editor_order: if (capture || observe_entry.is_none()) && retention.max_modules != 0 {
+                self.editor_order.as_deref()
+            } else {
+                None
+            },
+            observe_entry: observe_entry
+                .as_mut()
+                .map(|observer| observer as &mut dyn FnMut(crate::source_check::CommandPrefix<'_>)),
         };
-        let outcome = run_collecting(
+        run_collecting(
             &self.base,
             modules,
             entry,
@@ -338,22 +558,66 @@ impl SourceModuleSession {
                 records: None,
                 macros: None,
             },
-        )?;
-        Ok(match outcome {
-            Outcome::Complete(run) => {
-                self.entries = run.entries;
-                self.source_bytes = run.source_bytes;
-                Outcome::Complete(run.result)
-            }
-            Outcome::Inconclusive(reason) => Outcome::Inconclusive(reason),
-            Outcome::InternalFault(fault) => Outcome::InternalFault(fault),
-        })
+        )
+    }
+}
+
+pub(in crate::source_check) struct OriginPrefix(Option<Box<OriginImports>>);
+
+enum OriginPass<'a> {
+    None,
+    Capture(&'a mut Option<Box<OriginImports>>),
+    Consume(&'a mut Option<Box<OriginImports>>),
+}
+
+/// A successful entry's import replay, before its first command. Compare the
+/// entire ordered predecessor list, including sources hidden from name lookup
+/// that still contribute private implementations. Each nonempty stamp list
+/// also pins the session's immutable base, receipt, options and checking limits.
+struct OriginImports {
+    entry: Name,
+    header: SourceHeader,
+    predecessors: Vec<Arc<()>>,
+    private: Engine,
+    public: Option<Engine>,
+    work: usize,
+    bytes: usize,
+    replayed: usize,
+}
+
+impl OriginImports {
+    fn matches(
+        &self,
+        module: SourceModuleInput<'_>,
+        plan: &graph::Plan,
+        stamps: &BTreeMap<usize, Arc<()>>,
+        imports: &Meter,
+    ) -> bool {
+        module.name == &self.entry
+            && module.source.len() == self.header.body_start.0
+            && plan.headers[plan.entry] == self.header
+            && stamps.len() == self.predecessors.len()
+            && self
+                .predecessors
+                .iter()
+                .zip(&plan.order)
+                .all(|(old, index)| stamps.get(index).is_some_and(|new| Arc::ptr_eq(old, new)))
+            && self.work <= imports.limits.max_work.saturating_sub(imports.work)
+            && self.bytes
+                <= imports
+                    .limits
+                    .max_extension_bytes
+                    .saturating_sub(imports.bytes)
     }
 }
 
 pub(super) struct CacheView<'a> {
     entries: &'a BTreeMap<Name, Arc<CachedModule>>,
+    projection: Option<Arc<contexts::DeclarationProjection>>,
     limits: SourceModuleCacheLimits,
+    editor_order: Option<&'a [Name]>,
+    origins: OriginPass<'a>,
+    observe_entry: Option<&'a mut dyn FnMut(crate::source_check::CommandPrefix<'_>)>,
 }
 pub(super) struct RunOptions<'a> {
     pub(super) cache: Option<CacheView<'a>>,
@@ -373,7 +637,9 @@ pub(super) struct RecordOptions<'a> {
 pub(super) struct Run {
     pub(super) result: SourceModuleSessionCheck,
     pub(super) artifacts: Vec<Arc<artifacts::PendingArtifact>>,
+    images: artifacts::LogicalImages,
     entries: BTreeMap<Name, Arc<CachedModule>>,
+    projection: Option<Arc<contexts::DeclarationProjection>>,
     source_bytes: usize,
     pub(super) persisted_modules: usize,
     pub(super) provenance: Vec<ModuleProvenance>,
@@ -419,7 +685,7 @@ pub(super) fn run_collecting(
     run_options: RunOptions<'_>,
 ) -> Result<Outcome<Run>, SourceModuleCheckError> {
     let RunOptions {
-        cache,
+        mut cache,
         collect_artifacts,
         implicit_init,
         contexts,
@@ -463,10 +729,15 @@ pub(super) fn run_collecting(
         });
     }
     let mut artifacts = Vec::new();
+    let mut images = artifacts::LogicalImages::default();
     let base_logical_root = base.logical_root(options);
-    let mut exports: BTreeMap<usize, Arc<replay::Export>> = BTreeMap::new();
+    let mut replay =
+        contexts::ImportReplay::new(base, contexts, &plan, modules, options, cancellation);
     let mut stamps: BTreeMap<usize, Arc<()>> = BTreeMap::new();
     let mut pending = BTreeMap::new();
+    // Like the checked modules, this is a candidate until the entire graph
+    // succeeds, including artifact encoding and the final cancellation poll.
+    let mut projection = cache.as_ref().and_then(|view| view.projection.clone());
     let mut retained_bytes = 0usize;
     let mut commands = 0usize;
     let mut theorems = 0usize;
@@ -484,7 +755,12 @@ pub(super) fn run_collecting(
     let mut entry_exported_declarations = None;
     let mut entry_public_environment = None;
     let mut entry_public_scope = None;
-    for &index in &plan.order {
+    // Source declarations replay in global postorder. A changed sibling can
+    // also change the remaining command budget for the next file's partition.
+    // Stop sharing at the first miss, even for independent siblings.
+    let editor_order = cache.as_ref().and_then(|view| view.editor_order);
+    let mut matching_prefix = true;
+    for (position, &index) in plan.order.iter().enumerate() {
         if cancellation.is_some_and(CancellationProbe::is_cancelled) {
             return Ok(Outcome::Inconclusive(Inconclusive::cancelled(
                 "source-modules/before-module",
@@ -494,23 +770,8 @@ pub(super) fn run_collecting(
             Some(contexts) => contexts.order(index, &plan, modules, &mut imports)?,
             None => contexts::source_order(index, &plan, modules, &mut imports, false)?,
         };
-        // Loading implementations for a legacy root does not grant source access
-        // to their private names. Modern `all` flags already describe the exact
-        // transitive import closure, including later upgrades of an earlier edge.
-        let import_all_modules: Vec<_> = if plan.headers[index].module_system {
-            steps
-                .iter()
-                .filter_map(|step| match step {
-                    contexts::Step::Source(dependency, true) => {
-                        Some(modules[*dependency].name.clone())
-                    }
-                    contexts::Step::External(name, true) => Some(name.clone()),
-                    _ => None,
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let import_all_modules =
+            contexts::import_all_modules(plan.headers[index].module_system, &steps, modules);
         let dependencies: Vec<_> = steps
             .iter()
             .filter_map(|step| match step {
@@ -534,24 +795,41 @@ pub(super) fn run_collecting(
         } else {
             Vec::new()
         };
-        let (imported_base, complete_external_replayed) = match contexts {
+        let (imported_base, complete_external_replayed, local_declarations) = match contexts {
             Some(contexts) => {
                 match contexts.project_complete(&steps, &mut imports, cancellation)? {
-                    Some(Outcome::Complete(engine)) => (engine, true),
+                    Some(Outcome::Complete(engine)) => (engine, true, None),
                     Some(Outcome::Inconclusive(reason)) => {
                         return Ok(Outcome::Inconclusive(reason));
                     }
                     Some(Outcome::InternalFault(fault)) => {
                         return Ok(Outcome::InternalFault(fault));
                     }
-                    None => match contexts.project(&steps, options, &mut imports, cancellation)? {
-                        Outcome::Complete(engine) => (engine, false),
-                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-                    },
+                    None => {
+                        match contexts.project_for_session(
+                            &steps,
+                            options,
+                            &mut imports,
+                            cancellation,
+                            &mut projection,
+                        )? {
+                            Outcome::Complete((engine, local)) => (engine, false, local),
+                            Outcome::Inconclusive(reason) => {
+                                return Ok(Outcome::Inconclusive(reason));
+                            }
+                            Outcome::InternalFault(fault) => {
+                                return Ok(Outcome::InternalFault(fault));
+                            }
+                        }
+                    }
                 }
             }
-            None => (base.clone(), false),
+            None => (base.clone(), false, None),
+        };
+        let imported_base = if base.trace_sink().is_some() {
+            imported_base.with_trace_sink(base.trace_sink().cloned())
+        } else {
+            imported_base
         };
         if collect_artifacts {
             artifacts::validate_import_scope(
@@ -577,13 +855,56 @@ pub(super) fn run_collecting(
             Vec::new()
         };
         let module = modules[index];
+        // A required observation needs a fresh entry. The initial metadata
+        // check instead observes only on a miss, and only if a second check
+        // would hit every predecessor, charging exactly its original work,
+        // extension bytes and command count before reaching this same entry.
+        let capture = cache
+            .as_ref()
+            .is_some_and(|view| matches!(view.origins, OriginPass::Capture(_)));
+        let mut observe = if index == plan.entry {
+            cache
+                .as_mut()
+                .filter(|_| !capture || pending.len() == position)
+                .and_then(|view| view.observe_entry.take())
+        } else {
+            None
+        };
         let hit = cache
             .as_ref()
+            .filter(|_| capture || observe.is_none())
             .and_then(|view| view.entries.get(module.name))
             .filter(|cached| {
                 cached.artifact.is_some() == collect_artifacts
                     && cached.matches(module.source, &identities)
+                    // At a budget boundary let cold elaboration decide which
+                    // stop wins, including its module and source diagnostics.
+                    && editor_order.is_none_or(|order| {
+                        matching_prefix
+                            && order.get(position) == Some(module.name)
+                            && cached.work <= limits.max_work.saturating_sub(meter.work)
+                            && cached.bytes <= limits.max_extension_bytes.saturating_sub(meter.bytes)
+                    })
             });
+        matching_prefix &= hit.is_some();
+        if let Some(sink) = base.trace_sink() {
+            let mod_name = module.name.to_display_string();
+            sink.emit(
+                fln_core::trace_port::TraceRecord::new(
+                    fln_core::trace_port::TracePhaseTag::Build,
+                    fln_core::trace_port::TraceEventKind::BuildFacet,
+                    fln_core::trace_port::TraceCompleteness::Observed,
+                    if hit.is_some() {
+                        "cache_hit"
+                    } else {
+                        "cache_miss"
+                    },
+                )
+                .with_module(mod_name)
+                .with_target(module.name.clone())
+                .with_accepted(hit.is_some()),
+            );
+        }
         let keep = cache.as_ref().is_some_and(|view| {
             pending.len() < view.limits.max_modules
                 && retained_bytes
@@ -600,7 +921,7 @@ pub(super) fn run_collecting(
             if let Some(artifact) = &cached.artifact {
                 artifacts.push(Arc::clone(artifact));
             }
-            exports.insert(index, Arc::clone(&cached.export));
+            replay.insert(index, Arc::clone(&cached.export));
             stamps.insert(index, Arc::clone(&cached.stamp));
             if keep {
                 pending.insert(module.name.clone(), Arc::clone(cached));
@@ -649,130 +970,158 @@ pub(super) fn run_collecting(
                     &steps,
                 )
             });
-            let mut imported = imported_base;
-            let source_views: BTreeMap<_, _> = steps
-                .iter()
-                .filter_map(|step| match step {
-                    contexts::Step::Source(dependency, private) => Some((*dependency, *private)),
-                    contexts::Step::External(_, _) => None,
-                })
-                .collect();
-            for dependency in &plan.order {
-                let Some(&private) = source_views.get(dependency) else {
-                    continue;
-                };
-                let export = exports
-                    .get(dependency)
-                    .expect("postorder predecessor")
-                    .for_import(private);
-                imported = match export.replay_declarations(
+            // The prefix plan and all dependency hits have already run. Only
+            // the last, header-only module may consume the same checked
+            // private and public import worlds, once, before export checks.
+            let saved = match cache.as_mut().map(|view| &mut view.origins) {
+                Some(OriginPass::Consume(slot))
+                    if index == plan.entry
+                        && slot.as_ref().is_some_and(|previous| {
+                            previous.matches(module, &plan, &stamps, &imports)
+                        }) =>
+                {
+                    slot.take()
+                }
+                _ => None,
+            };
+            let (imported, public_imports) = if let Some(saved) = saved {
+                imports.work(saved.work)?;
+                imports.bytes(saved.bytes)?;
+                replayed_declarations += saved.replayed;
+                (saved.private, saved.public)
+            } else {
+                let prior_work = imports.work;
+                let prior_bytes = imports.bytes;
+                let prior_replay = replayed_declarations;
+                let (mut imported, replayed) =
+                    match replay.declarations(imported_base, &steps, false, &mut imports)? {
+                        Outcome::Complete(result) => result,
+                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                    };
+                replayed_declarations += replayed;
+                if !complete_external_replayed {
+                    let mut remaining = steps.as_slice();
+                    if let Some(contexts) = contexts {
+                        match contexts.replay_image_prefix(
+                            &steps,
+                            &mut imported,
+                            &mut imports,
+                            cancellation,
+                        )? {
+                            Outcome::Complete(n) => remaining = &steps[n..],
+                            Outcome::Inconclusive(reason) => {
+                                return Ok(Outcome::Inconclusive(reason));
+                            }
+                            Outcome::InternalFault(fault) => {
+                                return Ok(Outcome::InternalFault(fault));
+                            }
+                        }
+                    }
+                    for step in remaining {
+                        if cancellation.is_some_and(CancellationProbe::is_cancelled) {
+                            return Ok(Outcome::Inconclusive(Inconclusive::cancelled(
+                                "source-modules/before-import",
+                            )));
+                        }
+                        let replayed = match step {
+                            contexts::Step::Source(dependency, private) => replay
+                                .export(*dependency)
+                                .for_import(*private)
+                                .replay_metadata(
+                                    imported,
+                                    modules[*dependency].name,
+                                    &mut imports,
+                                    cancellation,
+                                )?,
+                            contexts::Step::External(name, private) => contexts
+                                .expect("external steps require import contexts")
+                                .replay_metadata(
+                                    name,
+                                    *private,
+                                    imported,
+                                    &mut imports,
+                                    cancellation,
+                                )?,
+                        };
+                        imported = match replayed {
+                            Outcome::Complete(engine) => engine,
+                            Outcome::Inconclusive(reason) => {
+                                return Ok(Outcome::Inconclusive(reason));
+                            }
+                            Outcome::InternalFault(fault) => {
+                                return Ok(Outcome::InternalFault(fault));
+                            }
+                        };
+                    }
+                }
+                imported = match contexts::finish_imports(
                     imported,
-                    modules[*dependency].name,
-                    options,
+                    &mut replay,
+                    index,
+                    false,
                     &mut imports,
-                    cancellation,
                 )? {
                     Outcome::Complete(engine) => engine,
                     Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
                     Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
                 };
-                replayed_declarations += export.declarations.len();
-            }
-            if !complete_external_replayed {
-                for step in &steps {
-                    if cancellation.is_some_and(CancellationProbe::is_cancelled) {
-                        return Ok(Outcome::Inconclusive(Inconclusive::cancelled(
-                            "source-modules/before-import",
-                        )));
-                    }
-                    let replayed = match step {
-                        contexts::Step::Source(dependency, private) => exports
-                            .get(dependency)
-                            .expect("postorder predecessor")
-                            .for_import(*private)
-                            .replay_metadata(
-                                imported,
-                                modules[*dependency].name,
-                                &mut imports,
-                                cancellation,
-                            )?,
-                        contexts::Step::External(name, private) => contexts
-                            .expect("external steps require import contexts")
-                            .replay_metadata(
-                                name,
-                                *private,
-                                imported,
-                                &mut imports,
-                                cancellation,
-                            )?,
-                    };
-                    imported = match replayed {
-                        Outcome::Complete(engine) => engine,
+                // Header-only modules and persisted hits still import a grammar
+                // world. Receipt-bound macro runs perform this check below after
+                // binding the physical category prerequisites for native replay;
+                // those runs cannot consult caches or persisted records.
+                if plan.headers[index].module_system && macros.is_none() {
+                    grammar::SourceGrammar::for_environment(
+                        imported.environment(),
+                        Some(module.name),
+                        true,
+                    )
+                    .map_err(|error| SourceModuleCheckError::Source {
+                        module: module.name.clone(),
+                        error: SourceCheckError::Command {
+                            file: 0,
+                            command: 0,
+                            offset: plan.headers[index].body_start.0,
+                            error: Box::new(error),
+                        },
+                    })?;
+                }
+                let public_imports = if plan.headers[index].module_system {
+                    match visibility::imports(&mut replay, local_declarations, index, &mut imports)?
+                    {
+                        Outcome::Complete((engine, replayed)) => {
+                            replayed_declarations += replayed;
+                            Some(engine)
+                        }
                         Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
                         Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-                    };
-                }
-            }
-            imported = match contexts::finish_imports(
-                imported,
-                contexts::ImportReplay {
-                    base,
-                    contexts,
-                    index,
-                    plan: &plan,
-                    modules,
-                    options,
-                    cancellation,
-                    exported_roots: false,
-                },
-                |dependency| &exports[&dependency],
-                &mut imports,
-            )? {
-                Outcome::Complete(engine) => engine,
-                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-            };
-            // Header-only modules and persisted hits still import a grammar
-            // world. Receipt-bound macro runs perform this check below after
-            // binding the physical category prerequisites for native replay;
-            // those runs cannot consult caches or persisted records.
-            if plan.headers[index].module_system && macros.is_none() {
-                grammar::SourceGrammar::for_environment(
-                    imported.environment(),
-                    Some(module.name),
-                    true,
-                )
-                .map_err(|error| SourceModuleCheckError::Source {
-                    module: module.name.clone(),
-                    error: SourceCheckError::Command {
-                        file: 0,
-                        command: 0,
-                        offset: plan.headers[index].body_start.0,
-                        error: Box::new(error),
-                    },
-                })?;
-            }
-            let public_imports = if plan.headers[index].module_system {
-                match visibility::imports(
-                    base,
-                    contexts,
-                    index,
-                    &plan,
-                    modules,
-                    |dependency| exports[&dependency].as_ref(),
-                    options,
-                    &mut imports,
-                    cancellation,
-                )? {
-                    Outcome::Complete((engine, replayed)) => {
-                        replayed_declarations += replayed;
-                        Some(engine)
                     }
-                    Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                    Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                } else {
+                    None
+                };
+                if index == plan.entry
+                    && position != 0
+                    && pending.len() == position
+                    && editor_order.is_some()
+                    && module.source.len() > plan.headers[index].body_start.0
+                    && let Some(OriginPass::Capture(slot)) =
+                        cache.as_mut().map(|view| &mut view.origins)
+                {
+                    **slot = Some(Box::new(OriginImports {
+                        entry: module.name.clone(),
+                        header: plan.headers[index].clone(),
+                        predecessors: plan.order[..position]
+                            .iter()
+                            .map(|index| Arc::clone(&stamps[index]))
+                            .collect(),
+                        private: imported.clone(),
+                        public: public_imports.clone(),
+                        work: imports.work - prior_work,
+                        bytes: imports.bytes - prior_bytes,
+                        replayed: replayed_declarations - prior_replay,
+                    }));
                 }
-            } else {
-                None
+                (imported, public_imports)
             };
             let after_steps_work = meter.work;
             let after_steps_bytes = meter.bytes;
@@ -821,8 +1170,12 @@ pub(super) fn run_collecting(
                     },
                 };
             }
-            if let Some(hit) = recorded {
+            if let Some(mut hit) = recorded {
+                replay.insert_record(index, &mut hit);
                 artifacts.push(Arc::clone(&hit.artifact));
+                if keep {
+                    images.retain(hit.image);
+                }
                 if plan.headers[index].module_system {
                     replayed_declarations += hit.export.declarations.len();
                 }
@@ -872,6 +1225,7 @@ pub(super) fn run_collecting(
                                 source: Arc::from(module.source),
                                 stamp,
                                 dependencies: identities,
+                                ilean_origins: Vec::new(),
                                 engine: hit.engine,
                                 public_environment: hit.public_environment,
                                 public_scope: None,
@@ -891,7 +1245,6 @@ pub(super) fn run_collecting(
                         retained_bytes += module.source.len();
                     }
                 }
-                exports.insert(index, hit.export);
                 persisted_modules += 1;
                 provenance.push(ModuleProvenance {
                     name: module.name.clone(),
@@ -971,6 +1324,7 @@ pub(super) fn run_collecting(
                             session,
                             collect_artifacts,
                             cancellation,
+                            observe.take(),
                         )
                     }
                 };
@@ -1077,6 +1431,7 @@ pub(super) fn run_collecting(
                                 source: Arc::from(module.source),
                                 stamp,
                                 dependencies: identities,
+                                ilean_origins: Vec::new(),
                                 engine: checked.engine.clone(),
                                 public_environment: public_environment.clone(),
                                 public_scope: public_scope.clone(),
@@ -1121,7 +1476,7 @@ pub(super) fn run_collecting(
                     record_write: ModuleRecordWrite::NotAttempted,
                     result_root: checked.result_logical_root,
                 });
-                exports.insert(index, export);
+                replay.insert(index, export);
                 elaborated_modules += 1;
                 checked
             }
@@ -1163,6 +1518,7 @@ pub(super) fn run_collecting(
     }
     Ok(Outcome::Complete(Run {
         artifacts,
+        images,
         result: SourceModuleSessionCheck {
             checked: SourceModuleCheck {
                 checked: entry_result.expect("entry is last in its postorder"),
@@ -1182,10 +1538,217 @@ pub(super) fn run_collecting(
             reused_modules,
             elaborated_modules,
         },
+        projection: if pending.is_empty() { None } else { projection },
         entries: pending,
         source_bytes: retained_bytes,
         persisted_modules,
         provenance,
         pending_records,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editor_batch_origin_imports_require_the_same_header_and_predecessors() {
+        let base = Name::from_components(["Base"]);
+        let top = Name::from_components(["Top"]);
+        let mut inputs = [
+            SourceModuleInput {
+                name: &base,
+                source: b"module\nprelude\npublic axiom T : Type\nprivate axiom hidden : T\n",
+            },
+            SourceModuleInput {
+                name: &top,
+                source: b"module\nprelude\npublic import Base\npublic axiom first : T\n",
+            },
+        ];
+        let mut editor = SourceModuleSession::from_lean_imports(
+            imported::SourceOleanImport::empty(&KVMap::new()),
+            KVMap::new(),
+            SourceModuleCheckLimits::new(SourceCheckLimits::new(EngineAdmissionLimits::new(
+                Budget::for_stack_bytes(2 * 1024 * 1024),
+            ))),
+            SourceModuleCacheLimits::default(),
+        )
+        .editor_session();
+        let (_, mut prefix) = editor
+            .check_for_ilean(&inputs, &top, &mut |_| {})
+            .unwrap()
+            .into_complete()
+            .unwrap();
+        let hidden = editor.entries[&base]
+            .entry_declarations
+            .iter()
+            .find(|name| fln_elab::source::scope::SourceScope::is_private_name(name))
+            .unwrap();
+        let check = |inputs: &[SourceModuleInput<'_>], prefix: Option<&mut OriginPrefix>| {
+            editor
+                .check_import_prefix(inputs, &top, prefix)
+                .unwrap()
+                .into_complete()
+                .unwrap()
+        };
+        // Same header length and module name, but a different private view.
+        inputs[1].source = b"module\nprelude\nimport all Base   \n";
+        assert_eq!(
+            inputs[1].source.len(),
+            prefix.0.as_ref().unwrap().header.body_start.0
+        );
+        assert!(
+            check(&inputs, Some(&mut prefix))
+                .environment()
+                .contains(hidden)
+        );
+        assert!(prefix.0.is_some());
+        // Same entry header and dependency name, different declaration.
+        inputs[1].source = b"module\nprelude\npublic import Base\n";
+        let original = inputs[0].source;
+        inputs[0].source = b"module\nprelude\npublic axiom U : Type\nprivate axiom hidden : U\n";
+        let changed = check(&inputs, Some(&mut prefix));
+        assert!(
+            changed
+                .environment()
+                .contains(&Name::from_components(["U"]))
+        );
+        assert!(prefix.0.is_some());
+        inputs[0].source = original;
+        let replay = check(&inputs, None);
+        let hit = check(&inputs, Some(&mut prefix));
+        assert!(
+            prefix.0.is_none(),
+            "the identical prefix consumed its import worlds"
+        );
+        assert_eq!(
+            hit.logical_root(&KVMap::new()),
+            replay.logical_root(&KVMap::new())
+        );
+        assert!(hit.environment().contains(&Name::from_components(["T"])));
+        assert!(!hit.environment().contains(hidden));
+        assert!(
+            !hit.environment()
+                .contains(&Name::from_components(["first"]))
+        );
+    }
+
+    #[test]
+    fn editor_batch_rechecks_later_siblings_with_the_remaining_partition_budget() {
+        let left = Name::from_components(["Left"]);
+        let right = Name::from_components(["Right"]);
+        let top = Name::from_components(["Top"]);
+        let mut inputs = [
+            SourceModuleInput {
+                name: &left,
+                source: b"prelude\naxiom L : Type\n",
+            },
+            SourceModuleInput {
+                name: &right,
+                source: b"prelude\naxiom R : Type\n/-! Details -/\naxiom S : Type\n",
+            },
+            SourceModuleInput {
+                name: &top,
+                source: b"prelude\nimport Left\nimport Right\n",
+            },
+        ];
+        let mut limits = SourceCheckLimits::new(EngineAdmissionLimits::new(
+            Budget::for_stack_bytes(2 * 1024 * 1024),
+        ));
+        limits.max_commands = 4;
+        let compiler = SourceModuleSession::new(
+            Engine::builder().build_empty(),
+            KVMap::new(),
+            SourceModuleCheckLimits::new(limits),
+            SourceModuleCacheLimits::default(),
+        );
+        let mut editor = compiler.editor_session();
+        editor
+            .ilean(&inputs, &top, Default::default())
+            .unwrap()
+            .into_complete()
+            .unwrap();
+        // Right's module doc counts in its partition but not in its final
+        // command count. A hit charging just the two axioms would now pass.
+        assert_eq!(editor.entries[&right].commands, 2);
+        inputs[0].source = b"prelude\naxiom L : Type\naxiom M : Type\n";
+        for session in [&mut compiler.editor_session(), &mut editor] {
+            assert!(matches!(
+                session.ilean(&inputs, &top, Default::default()),
+                Err(SourceModuleCheckError::Source {
+                    module,
+                    error: SourceCheckError::Limit {
+                        resource: "commands",
+                        limit: 2,
+                    },
+                }) if module == right
+            ));
+        }
+    }
+
+    #[test]
+    fn editor_batch_reuses_only_checked_dependency_snapshots() {
+        let base = Name::from_components(["Base"]);
+        let top = Name::from_components(["Top"]);
+        let mut inputs = [
+            SourceModuleInput {
+                name: &base,
+                source: b"prelude\nnoncomputable def identity (A : Type) (a : A) : A := a\n",
+            },
+            SourceModuleInput {
+                name: &top,
+                source: b"prelude\nimport Base\nnoncomputable def again (A : Type) (a : A) : A := identity A a\n",
+            },
+        ];
+        let mut compiler = SourceModuleSession::from_lean_imports(
+            imported::SourceOleanImport::empty(&KVMap::new()),
+            KVMap::new(),
+            SourceModuleCheckLimits::new(SourceCheckLimits::new(EngineAdmissionLimits::new(
+                Budget::for_stack_bytes(2 * 1024 * 1024),
+            ))),
+            SourceModuleCacheLimits::default(),
+        );
+        let build = compiler
+            .compile(&inputs, &top, OleanWriteBudget::default())
+            .unwrap()
+            .into_complete()
+            .unwrap();
+        let mut editor = compiler.editor_session();
+        assert_eq!(editor.retained_modules(), 0);
+        let metadata = |session: &mut SourceModuleSession, inputs: &[SourceModuleInput<'_>]| {
+            let entry = inputs.last().unwrap().name;
+            let result = session
+                .ilean(inputs, entry, Default::default())
+                .unwrap()
+                .into_complete()
+                .unwrap();
+            crate::encode_ilean(&result, Default::default()).unwrap()
+        };
+        metadata(&mut editor, &inputs[..1]);
+        let cached = Arc::clone(&editor.entries[&base]);
+        assert!(cached.artifact.is_none());
+        assert!(compiler.entries[&base].artifact.is_some());
+        let cold = metadata(&mut compiler, &inputs);
+        assert_eq!(metadata(&mut editor, &inputs), cold);
+        // A fresh elaboration of identical bytes would have a new snapshot.
+        assert!(Arc::ptr_eq(&cached, &editor.entries[&base]));
+        let previous_entry = Arc::clone(&editor.entries[&top]);
+        assert_eq!(metadata(&mut editor, &inputs), cold);
+        assert!(!Arc::ptr_eq(&previous_entry, &editor.entries[&top]));
+        let warm = compiler
+            .compile(&inputs, &top, OleanWriteBudget::default())
+            .unwrap()
+            .into_complete()
+            .unwrap();
+        assert_eq!((warm.reused_modules, warm.elaborated_modules), (2, 0));
+        for (original, current) in build.artifacts.iter().zip(&warm.artifacts) {
+            assert_eq!(original.bytes, current.bytes);
+        }
+        inputs[0].source = b"prelude\nnoncomputable def renamed (A : Type) (a : A) : A := a\n";
+        assert!(matches!(
+            editor.ilean(&inputs, &top, Default::default()),
+            Err(SourceModuleCheckError::Source { module, .. }) if module == top
+        ));
+        assert!(Arc::ptr_eq(&cached, &editor.entries[&base]));
+    }
 }

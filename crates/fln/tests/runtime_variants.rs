@@ -138,6 +138,8 @@ fn variant_motives_that_select_runtime_representations_are_refused() {
 #[test]
 fn fully_applied_variant_functions_keep_stage_work_and_argument_order() {
     let base = engine();
+    // Both operands must use the result. An unused let is erased by the
+    // pinned compiler before the call and cannot measure argument work.
     let definitions = r#"
 inductive Choice where
   | empty
@@ -151,6 +153,10 @@ def use (choice : Choice) (stage before after : Nat) : Nat :=
     | .offset value => fun (x : Nat) => by
       let spent := expensive stage
       exact fun (y : Nat) => x * 10 + y + value + spent) : Nat -> Nat -> Nat)
+    (by let spent := expensive before; exact Nat.add 4 spent)
+    (by let spent := expensive after; exact Nat.add 2 spent)
+def unusedOperands (before after : Nat) : Nat :=
+  (fun (x y : Nat) => x * 10 + y)
     (by let spent := expensive before; exact 4)
     (by let spent := expensive after; exact 2)
 "#;
@@ -167,6 +173,11 @@ def use (choice : Choice) (stage before after : Nat) : Nat :=
     let staged = steps("use (Choice.offset 5) 0 0 0", "47");
     let work = steps("expensive 20", "0") - steps("expensive 0", "0");
     assert!(work > 20);
+    assert_eq!(
+        steps("unusedOperands 100000 100000", "42"),
+        steps("unusedOperands 0 0", "42"),
+        "unused lets must not force either operand's recursive call"
+    );
     for arguments in ["20 0 0", "0 20 0", "0 0 20"] {
         assert_eq!(
             steps(&format!("use (Choice.offset 5) {arguments}"), "47") - staged,
@@ -203,8 +214,8 @@ def prefixed (choice : Choice) (setupFuel stage before after : Nat) : Nat :=
           let spent := expensive stage
           exact fun (y : Nat) => x * 10 + y + value + setup + spent
     ) : Nat -> Nat -> Nat) : Nat -> Nat -> Nat)
-    (by let spent := expensive before; exact 4)
-    (by let spent := expensive after; exact 2)
+    (by let spent := expensive before; exact Nat.add 4 spent)
+    (by let spent := expensive after; exact Nat.add 2 spent)
 "#;
     let options = KVMap::new();
     let base = engine()

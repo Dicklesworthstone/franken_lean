@@ -120,6 +120,10 @@ fn scalar_rule_export_retains_concrete_guards_and_one_complete_registration() {
 fn whole_sequence_export_keeps_type_metadata_without_runtime_shape_guards() {
     for (parser, registration) in [
         (
+            "syntax (name := repeated) \"repeated![\" (num)? \"]\" : term",
+            "macro_rules | `(repeated![$(xs)?]) => `(repeated![$(xs)?])",
+        ),
+        (
             "syntax (name := repeated) \"repeated![\" term:max* \"]\" : term",
             "macro_rules | `(repeated![$xs*]) => `(Nat.add $xs*)",
         ),
@@ -272,7 +276,7 @@ fn whole_sequence_export_refuses_changed_families_kinds_and_unproved_splices() {
         rule: normalized,
     };
     validate_shape(&base, Limits::default()).unwrap();
-    for mutation in 0..6 {
+    for mutation in 0..7 {
         let mut changed = base.clone();
         let rule = Arc::make_mut(&mut changed.rule);
         if mutation == 0 {
@@ -308,6 +312,10 @@ fn whole_sequence_export_refuses_changed_families_kinds_and_unproved_splices() {
                     *kind = name("ident.antiquot");
                 }
                 5 => args.push(Syntax::Missing),
+                6 => {
+                    *kind = name("optional.antiquot_suffix_splice");
+                    args[1] = Syntax::atom(fln_syntax::source::SourceInfo::None, "?");
+                }
                 _ => unreachable!(),
             }
         }
@@ -421,6 +429,29 @@ fn scalar_rule_export_retains_nested_literal_identifier_and_null_patterns() {
             .unwrap().as_slice(),
         [ScalarGuard::Null { path, arity: 2 }] if path == &[1]
     ));
+}
+
+#[test]
+fn indented_tactic_splice_exports_a_separated_array() {
+    let (key, original) = rule(
+        "syntax (name := probe) \"probe! \" term : term",
+        "macro_rules | `(probe! (by $tacs*)) => `(by $tacs*)",
+    );
+    let normalized = scalar_registration(&key, original.cases()).unwrap();
+    let program = pattern_program(
+        &key,
+        &normalized,
+        &mut Usage { work: 0, bytes: 0 },
+        Limits::default(),
+    )
+    .unwrap();
+    let [(_, variable)] = normalized.variables.as_slice() else {
+        panic!("expected the single tactic sequence capture");
+    };
+    assert_eq!(
+        program.sequences[variable].family,
+        sequences::SequenceFamily::Separated(String::new())
+    );
 }
 
 #[test]
@@ -615,6 +646,22 @@ fn checked_scoped_macro_program_replays_and_expands_all_clauses() {
         }
         library.observe(&control("end Replay"));
         let recorded = library.record(engine.environment()).unwrap();
+        let [producer] = library.own_macros.as_slice() else {
+            panic!("one checked macro with two clauses")
+        };
+        let height = producer_height(&recorded, producer).unwrap();
+        validate_imported(producer, height, &recorded, Limits::default()).unwrap();
+        let mut changed = producer.clone();
+        assert_eq!(changed.rule.fallbacks.len(), 1);
+        Arc::make_mut(&mut changed.rule).fallbacks.clear();
+        for (candidate, hint) in [(producer, height + 1), (&changed, height)] {
+            assert!(matches!(
+                validate_imported(candidate, hint, &recorded, Limits::default()),
+                Err(EngineExecutionError::NotImplemented {
+                    feature: "a source macro journal differs from its checked producer"
+                })
+            ));
+        }
         let mut loaded = SourceGrammar::for_environment_with_header(&recorded,
             Some(&name("Consumer")), true, true, &imports).unwrap();
         let key = name("Replay.replayed");

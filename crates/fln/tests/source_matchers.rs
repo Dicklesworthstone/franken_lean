@@ -62,6 +62,86 @@ fn with_unit() -> Engine {
 const PRED: &str = "def pred1 : Nat → Nat\n  | 0 => 0\n  | n+1 => n";
 
 #[test]
+fn functional_cases_and_induction_bind_only_the_selected_branch_fields() {
+    // The source seed omits the equality helpers from Init.Prelude and Init.Core.
+    // Admit their proofs before deriving the principles, including Eq.mpr.{0}.
+    let base = check(
+        &with_unit(),
+        r#"
+theorem Eq.symm.{u} {α : Sort u} {a b : α} (h : a = b) : b = a := by
+  cases h
+  rfl
+theorem congrArg.{u, v} {α : Sort u} {β : Sort v} {a b : α}
+    (f : α → β) (h : a = b) : f a = f b :=
+  Eq.rec (motive := fun x _ => f a = f x) rfl h
+def Eq.mpr.{u} {α β : Sort u} (h : α = β) (b : β) : α := by
+  cases h
+  exact b
+
+def mark (n : Nat) : Nat :=
+  match n with
+  | 0 => 0
+  | Nat.succ _ => 0
+def eraseCount : Nat → Nat
+  | 0 => 0
+  | Nat.succ k => eraseCount k
+def climb : Nat → Nat
+  | 0 => 0
+  | Nat.succ k => Nat.succ (climb k)
+"#,
+    );
+    let options = KVMap::new();
+    let before = base.logical_root(&options);
+    for (source, reason) in [
+        (
+            "theorem bad (n : Nat) : mark n = 1 := by fun_cases mark n <;> rfl",
+            "not_def_eq",
+        ),
+        (
+            "theorem bad (n : Nat) : eraseCount n = 1 := by\n  fun_induction eraseCount n with\n  | case1 => rfl\n  | case2 k ih => exact ih",
+            "not_def_eq",
+        ),
+        (
+            "theorem bad (n : Nat) : eraseCount n = 0 := by\n  fun_induction eraseCount n with\n  | case1 => rfl\n  | case2 extra k ih => exact ih",
+            "excessive binder names",
+        ),
+    ] {
+        let Err(error) = base.check_source_files(&[source.as_bytes()], &options, limits()) else {
+            panic!("expected a proof refusal for {source}");
+        };
+        assert_eq!(error.disposition().2, 1, "{error}");
+        assert!(error.to_string().contains(reason), "{error}");
+        assert_eq!(base.logical_root(&options), before);
+        assert!(!base.environment().contains(&name("eraseCount.eq_def")));
+    }
+
+    let after = check(
+        &base,
+        r#"
+theorem twice (m n : Nat) : mark m = mark n := by
+  fun_cases mark m <;> fun_cases mark n <;> rfl
+theorem erased (n : Nat) : eraseCount n = 0 := by
+  fun_induction eraseCount with
+  | case1 => rfl
+  | case2 k ih => exact ih
+theorem climb_id (n : Nat) : climb n = n := by
+  fun_induction climb n with
+  | case1 => rfl
+  | case2 k ih => exact congrArg Nat.succ ih
+"#,
+    );
+    for theorem in ["twice", "erased", "climb_id", "eraseCount.eq_def"] {
+        assert!(
+            matches!(
+                after.environment().find(&name(theorem)),
+                Some(ConstantInfo::Thm(_))
+            ),
+            "{theorem}"
+        );
+    }
+}
+
+#[test]
 fn a_definition_by_matching_declares_its_matcher_before_it() {
     let after = check(&with_unit(), PRED);
     let environment = after.environment();

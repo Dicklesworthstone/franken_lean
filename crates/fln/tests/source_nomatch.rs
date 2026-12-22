@@ -78,6 +78,41 @@ fn false_elimination_keeps_the_admitted_recursor() {
 }
 
 #[test]
+fn a_contradiction_already_proving_false_needs_no_second_elimination() {
+    let result = check("def absurdProp (h : False) : False := nomatch h");
+    let Some(ConstantInfo::Defn(definition)) = result
+        .engine
+        .environment()
+        .find(&Name::from_components(["absurdProp"]))
+    else {
+        panic!("checked definition");
+    };
+    // The empty match asks its leaves for a proof of False. Re-eliminating
+    // that proof into False changes the bodies of checked Prelude helpers.
+    let used = constants(&definition.value);
+    assert!(!used.contains(&Name::from_components(["False", "rec"])));
+    assert!(!used.contains(&Name::from_components(["sorryAx"])));
+}
+
+#[test]
+fn indexed_contradiction_keeps_the_indexed_recursor() {
+    let result = check(
+        "inductive AtZero : Nat → Prop where | intro : AtZero 0\n\
+         theorem absurdIndex (h : AtZero 1) : False := by contradiction",
+    );
+    let Some(ConstantInfo::Thm(theorem)) = result
+        .engine
+        .environment()
+        .find(&Name::from_components(["absurdIndex"]))
+    else {
+        panic!("checked theorem");
+    };
+    let used = constants(&theorem.value);
+    assert!(used.contains(&Name::from_components(["AtZero", "rec"])));
+    assert!(!used.contains(&Name::from_components(["False", "rec"])));
+}
+
+#[test]
 fn empty_elimination_supports_dependent_and_function_valued_results() {
     for source in [
         "def absurdProp (h : False) : False := nomatch h",
@@ -162,6 +197,12 @@ fn an_impossible_branch_can_coexist_with_a_computing_branch() {
          theorem chosen : choose Abortable.done = 42 := by rfl",
     );
     assert_eq!(result.theorems, 1);
+    let env = result.engine.environment();
+    assert!(matches!(
+        env.find(&Name::from_components(["chosen"])),
+        Some(ConstantInfo::Thm(_))
+    ));
+    assert!(!env.contains(&Name::from_components(["choose", "_proof_1"])));
 }
 
 #[test]

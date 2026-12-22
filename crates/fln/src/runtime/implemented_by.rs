@@ -58,6 +58,28 @@ impl Preparation<'_> {
                 }
             }
         }
+        // This is inert parser data, never a request to execute an override
+        // or change its ABI. Native Prelude has its own complete generated
+        // closure. A mismatch within that closure must not try another model.
+        self.tick()?;
+        if let Some(initializers) = self.runtime_initializers
+            && let Some(work) = crate::source_check::grammar::validate_native_parser_names(
+                self.environment,
+                initializers,
+                self.limits.max_nodes.saturating_sub(self.visited),
+            )
+            .map_err(|error| match error {
+                EngineExecutionError::SourceScopeLimit { .. } => {
+                    IngressError::MetadataResourceExhausted {
+                        kind: "native parser Name model",
+                    }
+                }
+                _ => unsupported("native parser Name implementation differs from its model"),
+            })?
+        {
+            self.visited += work;
+            return Ok((true, self.visited, bytes));
+        }
         let matched = self.logical_name_implementation(requested)?;
         Ok((matched, self.visited, bytes))
     }
@@ -178,6 +200,36 @@ impl Preparation<'_> {
             self.name_model_checked = true;
         }
         Ok(true)
+    }
+
+    /// `List.attachWith` and its `Array`, `Option` and `Vector` forms (vendored
+    /// `Init/Data/List/Attach.lean:37-47`) are implemented at the pin by `unsafeCast`: there a
+    /// subtype `{x // p x}` is stored as `x` itself. Here it is a record holding `x`, so the cast
+    /// would hand out the wrong representation. The checked definition builds the same list with
+    /// `pmap Subtype.mk`, in linear time instead of constant. Only the pin's own four edges
+    /// select it; any other `unsafeCast` implementation is still refused.
+    fn logical_attach_implementation(&mut self, requested: &Name) -> Result<bool, IngressError> {
+        const OWNERS: [&str; 4] = ["List", "Array", "Option", "Vector"];
+        if !matches!(
+            requested.leaf_view(),
+            fln_core::name::LeafView::Str("attachWith")
+        ) {
+            return Ok(false);
+        }
+        let Some(owner) = OWNERS
+            .into_iter()
+            .find(|owner| requested.parent() == name(owner))
+        else {
+            return Ok(false);
+        };
+        let private = Name::num(name(&format!("_private.Init.Data.{owner}.Attach")), 0);
+        let cast = Name::str(Name::str(private, owner), "attachWithImpl");
+        if self.implementations()?.get(requested) != Some(&cast) {
+            return Ok(false);
+        }
+        // `Init/Data/List/Attach.lean` itself later replaces `pmap` by a function that calls
+        // `attachWith`. Under that rule the definition would call itself forever.
+        Ok(self.csimp_target(&name("List.pmap"))?.is_none())
     }
 
     /// Lean v4.36+ (`Lean/Meta/Constructions/CtorIdx.lean:40-69,129-140`) attaches
@@ -422,9 +474,11 @@ impl Preparation<'_> {
     /// complete pinned `ctorIdx -> ctorIdx._impl -> getObjTagNat` contract and
     /// return `<T>.ctorIdx`'s safe kernel-checked logical definition whose ABI
     /// and constructor-tag semantics are provably identical.
+    /// Defer the fresh runtime preparation until the name qualifies.
+    /// Other leaves need no initializer lookup and consume zero work.
     pub(crate) fn checked_logical_ctor_idx_for_impl(
-        mut self,
         impl_name: &Name,
+        prepare: impl FnOnce() -> Self,
     ) -> Result<(Option<fln_env::constants::DefinitionVal>, usize), IngressError> {
         if !matches!(
             impl_name.leaf_view(),
@@ -433,13 +487,14 @@ impl Preparation<'_> {
             return Ok((None, 0));
         }
         let ctor_idx = impl_name.parent();
-        if !self.logical_ctor_idx_implementation(&ctor_idx)? {
-            return Ok((None, self.visited));
+        let mut preparation = prepare();
+        if !preparation.logical_ctor_idx_implementation(&ctor_idx)? {
+            return Ok((None, preparation.visited));
         }
-        let Some(ConstantInfo::Defn(logical)) = self.environment.find(&ctor_idx) else {
-            return Ok((None, self.visited));
+        let Some(ConstantInfo::Defn(logical)) = preparation.environment.find(&ctor_idx) else {
+            return Ok((None, preparation.visited));
         };
-        Ok((Some(logical.clone()), self.visited))
+        Ok((Some(logical.clone()), preparation.visited))
     }
 
     /// Lean v4.36+ marks `Bool.and`, `Bool.or`, and `Bool.not` `noncomputable`
@@ -539,6 +594,33 @@ impl Preparation<'_> {
         self.bool_internal_csimp_target(requested)
     }
 
+    pub(super) fn imported_csimp_target(
+        &mut self,
+        requested: &Name,
+    ) -> Result<Option<Name>, IngressError> {
+        if self.imported_csimp.is_none() {
+            self.compiler_metadata_work(&fln_elab::csimp::imported_journal_name())?;
+            let rules =
+                fln_elab::csimp::read_imported(self.environment).map_err(|error| match error {
+                    fln_elab::csimp::Error::Limit => IngressError::MetadataResourceExhausted {
+                        kind: "imported csimp journal capacity",
+                    },
+                    _ => unsupported("invalid imported csimp constant replacement"),
+                })?;
+            self.imported_csimp = Some(rules);
+        }
+        if let Some(rules) = &self.imported_csimp
+            && let Some(target) = rules.resolve(None, requested).map_err(|_| {
+                IngressError::MetadataResourceExhausted {
+                    kind: "imported csimp replacement depth",
+                }
+            })?
+        {
+            return Ok(Some(target));
+        }
+        Ok(None)
+    }
+
     /// Compiler simplification precedes implementation lookup. The admitted fixpoint equation is
     /// consulted only for its exact source, and a present recursive companion
     /// retains ordinary linkage validation and selection at the call site.
@@ -550,7 +632,13 @@ impl Preparation<'_> {
             Some(target) => Ok(Some(target)),
             None => match self.implementation_target(requested)? {
                 Some(target) => Ok(Some(target)),
-                None => self.well_founded_fix_target(requested),
+                None => match self.well_founded_fix_target(requested)? {
+                    Some(target) => Ok(Some(target)),
+                    None if self.is_noncomputable_name(requested)? => {
+                        self.imported_csimp_target(requested)
+                    }
+                    None => Ok(None),
+                },
             },
         }
     }
@@ -565,6 +653,7 @@ impl Preparation<'_> {
     ) -> Result<Option<Name>, IngressError> {
         if self.logical_name_implementation(requested)?
             || self.logical_ctor_idx_implementation(requested)?
+            || self.logical_attach_implementation(requested)?
         {
             return Ok(None);
         }
@@ -954,6 +1043,20 @@ mod tests {
     }
 
     #[test]
+    fn ctor_idx_skips_preparation_for_non_impl_leaves() {
+        for export in [
+            name("Bool.ctorIdx"),
+            Name::str(name("Bool"), "ctorIdx._impl"),
+            Name::num(name("Bool.ctorIdx._impl"), 0),
+        ] {
+            let result = Preparation::checked_logical_ctor_idx_for_impl(&export, || {
+                panic!("unexpected runtime preparation for {export:?}")
+            });
+            assert_eq!(result.unwrap(), (None, 0));
+        }
+    }
+
+    #[test]
     fn pinned_ctor_idx_impls_use_logical_body_unless_mutated_or_redirected() {
         use crate::runtime::array_iteration::replace;
         use fln_elab::implemented_by;
@@ -1095,8 +1198,11 @@ mod tests {
                     .unwrap(),
                 Some(name("Bool.ctorIdx"))
             );
-            let (resolved, work) = Preparation::new(environment, IngressLimits::default())
-                .checked_logical_ctor_idx_for_impl(&name("Bool.ctorIdx._impl"))
+            let implementation = name("Bool.ctorIdx._impl");
+            let (resolved, work) =
+                Preparation::checked_logical_ctor_idx_for_impl(&implementation, || {
+                    Preparation::new(environment, IngressLimits::default())
+                })
                 .unwrap();
             assert!(work > 0);
             assert_eq!(
@@ -1104,12 +1210,31 @@ mod tests {
                 Some(name("Bool.ctorIdx"))
             );
             assert_eq!(
-                Preparation::new(&bad_logical_env, IngressLimits::default())
-                    .checked_logical_ctor_idx_for_impl(&name("Bool.ctorIdx._impl"))
-                    .unwrap()
-                    .0,
+                Preparation::checked_logical_ctor_idx_for_impl(&implementation, || {
+                    Preparation::new(&bad_logical_env, IngressLimits::default())
+                })
+                .unwrap()
+                .0,
                 None
             );
+            let limited = IngressLimits {
+                max_nodes: 0,
+                ..IngressLimits::default()
+            };
+            let check = |initializers| {
+                Preparation::checked_logical_ctor_idx_for_impl(&implementation, || {
+                    Preparation::new(environment, limited).with_runtime_initializers(initializers)
+                })
+            };
+            assert_eq!(check(&initializers).unwrap(), (None, 0));
+            assert!(matches!(
+                check(&BTreeSet::new()),
+                Err(IngressError::ResourceLimit {
+                    resource: IngressResource::Nodes,
+                    limit: 0,
+                    observed: 1,
+                })
+            ));
 
             // Zero-constructor inductives (e.g., `Empty`) also qualify when their
             // pinned `ctorIdx -> ctorIdx._impl -> getObjTagNat` contract is intact.

@@ -21,6 +21,7 @@ use modules::{
 pub use navigation::{
     DefinitionLookupLimits, SourceDeclarationLocation, SourceDefinition, SourceNavigationInspection,
 };
+pub(super) use symbols::OriginSyntax;
 pub use symbols::{DocumentSymbolLimits, SourceCheckedDeclarationOrigin, SourceDocumentSymbol};
 pub use tokens::{SemanticTokenKind, SemanticTokenLimits, SourceSemanticToken};
 

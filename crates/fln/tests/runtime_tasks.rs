@@ -293,6 +293,9 @@ fn fixture(test: impl FnOnce(&Engine, &Path) + Send + 'static) {
                     // IO.hasFinished's sparse matcher carries a Nat.hasNotBit proof.
                     "Init/Data/Nat/Bitwise/Basic",
                     "Init/GetElem",
+                    // Ref.set discards the value returned by Ref.swap via
+                    // Functor.discard, defined in this imported module.
+                    "Init/Control/Basic",
                     "Init/System/ST",
                     "Init/System/IOError",
                     "Init/System/IO",

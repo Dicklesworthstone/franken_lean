@@ -41,28 +41,33 @@ fn limits() -> SourceModuleCheckLimits {
     SourceModuleCheckLimits::new(SourceCheckLimits::new(admission()))
 }
 
+fn reference_library() -> Option<PathBuf> {
+    let library = std::env::var_os("FLN_REFERENCE_LIB")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| {
+                PathBuf::from(home).join(".elan/toolchains/leanprover--lean4---v4.36.0/lib/lean")
+            })
+        })
+        .filter(|path| path.is_dir());
+    if library.is_none() {
+        assert!(
+            std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
+            "actual pinned Hashable and UInt64 declarations are required"
+        );
+        eprintln!("SKIP: pinned Reference lib/lean unavailable");
+    }
+    library
+}
+
 fn foundation() -> Option<&'static Engine> {
     static ENGINE: OnceLock<Option<Engine>> = OnceLock::new();
     ENGINE
         .get_or_init(|| {
-            let library = std::env::var_os("FLN_REFERENCE_LIB")
-                .map(PathBuf::from)
-                .or_else(|| {
-                    std::env::var_os("HOME").map(|home| {
-                        PathBuf::from(home)
-                            .join(".elan/toolchains/leanprover--lean4---v4.36.0/lib/lean")
-                    })
-                })
-                .filter(|path| path.is_dir());
-            let Some(library) = library else {
-                assert!(
-                    std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
-                    "actual pinned Hashable and UInt64 declarations are required"
-                );
-                eprintln!("SKIP: pinned Reference lib/lean unavailable");
-                return None;
-            };
-            Some(fixture::admitted(&library))
+            let library = reference_library()?;
+            // Item.mk.noConfusion converts Eq to HEq after identifying A on both sides.
+            // Hashable's own dependency closure does not require this theorem.
+            Some(fixture::admitted(&library, &["heq_of_eq"]))
         })
         .as_ref()
 }
@@ -145,13 +150,54 @@ fn item_api(exposed: bool, standalone: bool) -> String {
 }
 
 #[test]
+fn missing_constructor_proof_dependency_rejects_the_entire_structure() {
+    with_foundation(|_| {
+        let base = fixture::admitted(&reference_library().unwrap(), &[]);
+        assert!(!base.environment().contains(&name("heq_of_eq")));
+        let api = item_api(false, false);
+        let error = check(&base, &[("Api", &api)]).unwrap_err();
+        let SourceModuleCheckError::Source {
+            module,
+            error: fln::SourceCheckError::Command { error, .. },
+        } = error
+        else {
+            panic!("expected an Api command failure, got {error:?}");
+        };
+        assert_eq!(module, name("Api"));
+        let fln::EngineExecutionError::BatchCommand { error, .. } = *error else {
+            panic!("expected a generated declaration failure, got {error:?}");
+        };
+        assert!(
+            matches!(*error, fln::EngineExecutionError::KernelRejected {
+            class: fln::RejectClass::UnknownConstant, ref message
+        } if message.contains("heq_of_eq")),
+            "{error:?}"
+        );
+        for label in ["Item", "Item.mk.noConfusion", "instHashableItem"] {
+            assert!(!base.environment().contains(&name(label)));
+        }
+    });
+}
+
+#[test]
 fn hash_helpers_stay_hidden_while_dictionaries_remain_exposed_for_both_deriving_forms() {
     with_foundation(|base| {
+        let conversion = name("heq_of_eq");
+        assert!(matches!(
+            base.environment().find(&conversion),
+            Some(ConstantInfo::Thm(_))
+        ));
         for exposed in [false, true] {
             for standalone in [false, true] {
                 let api = item_api(exposed, standalone);
                 let local = checked(base, &[("Api", &api)]);
                 let environment = local.checked.engine.environment();
+                let Some(ConstantInfo::Defn(specialization)) =
+                    environment.find(&name("Item.mk.noConfusion"))
+                else {
+                    panic!("the parameterized constructor needs its checked specialization");
+                };
+                assert!(references(&specialization.value, &conversion));
                 let helper_name = name("instHashableItem.hash");
                 let dictionary_name = name("instHashableItem");
                 let Some(ConstantInfo::Defn(helper)) = environment.find(&helper_name) else {
