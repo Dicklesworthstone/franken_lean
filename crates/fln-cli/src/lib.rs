@@ -18,6 +18,9 @@
 mod cache_cli;
 mod capsule;
 mod docs_cli;
+mod doctor_sql_cli;
+mod export_cli;
+mod galaxy_brain_cli;
 mod goal_traces;
 #[cfg(test)]
 mod guard_filter_tests;
@@ -27,9 +30,12 @@ mod guard_spec_tests;
 mod imported_ir;
 mod lake_build;
 mod lean_deps;
+mod mcp_extensions;
 pub mod mcp_server;
 mod output;
+mod policy_flags;
 mod receipt_coverage;
+mod repair_cli;
 mod replay_cli;
 pub mod runtime_plane;
 mod search_cli;
@@ -98,7 +104,7 @@ const OLEAN_CHECK_KERNEL_STACK_BYTES: usize = 64 * 1024 * 1024;
 /// only trades wall time against a shared host: each worker holds one module's
 /// council and a 64 MiB stack, and a closure's width, not the core count, bounds
 /// the useful parallelism.
-const DEFAULT_IMPORT_JOBS_CAP: std::num::NonZeroUsize = std::num::NonZeroUsize::new(8).unwrap();
+const DEFAULT_IMPORT_JOBS_CAP: std::num::NonZeroUsize = std::num::NonZeroUsize::new(16).unwrap();
 
 /// The `--jobs` the source front doors use when none is given: the available
 /// parallelism, at most [`DEFAULT_IMPORT_JOBS_CAP`].
@@ -210,8 +216,9 @@ const MERGE_SORT_COMPANION_ONLY_UNSAFE_REC_RESIDUALS: [&str; 3] = [
 
 const USAGE: &str = concat!(
     "Usage:\n",
-    "  fln check-olean [--json] [--olean-epoch TAG] [--policy standard|release|paranoid|compat-bench] [--receipts PATH | --verify-receipts PATH] [--continue [--provisional [--provisional-jobs N]] [--progress]] [--jobs N] [--max-bytes BYTES] [--max-steps N] PATH [ROOT...]\n",
-    "  fln check-source [--json] [--max-bytes BYTES] [--jobs N] [--import-posture P] [--imported-macros PARTITION.tsv [--macro-max-bytes BYTES] [--imported-syntax MODULE]...] PATH...\n",
+    "  fln check-olean [--json] [--olean-epoch TAG] [--policy standard|release|paranoid|compat-bench] [--receipts PATH | --verify-receipts PATH] [--transparency-log DIR [--witness-seed ID:HEX]...] [--continue [--provisional [--provisional-jobs N]] [--progress]] [--jobs N] [--max-bytes BYTES] [--max-steps N] PATH [ROOT...]\n",
+    "  fln check-source [--json] [--max-bytes BYTES] [--max-modules N] [--jobs N] [--import-posture P] [--imported-macros PARTITION.tsv [--macro-max-bytes BYTES] [--imported-syntax MODULE]...] PATH...\n",
+    "    --max-modules bounds a local import closure, including its entry (1 to 4096, default 256).\n",
     "    Check definitions and theorems without executing code. An import with no\n",
     "    source file under the entry's directory is read as an .olean from\n",
     "    LEAN_PATH or the toolchain's lib/lean. Its whole closure is\n",
@@ -259,42 +266,44 @@ const USAGE: &str = concat!(
     "  fln diff [--json] [--max-bytes BYTES] LEFT RIGHT\n",
     "  fln diff --source [--json] [--max-bytes BYTES] LEFT.lean RIGHT.lean\n",
     "  fln diff --merge [--json] [--max-bytes BYTES] BASE.lean LEFT.lean RIGHT.lean\n",
-    "  fln search [--text | --pattern] [--limit N] [--max-bytes BYTES] [--json] QUERY FILE...\n",
+    "  fln search [--text | --pattern] [--verify] [--diverse] [--limit N] [--max-bytes BYTES] [--json] QUERY FILE...\n",
+    "  fln repair [--apply] [--json] [--max-bytes BYTES] FILE.lean\n",
+    "  fln counterfactual [--without-import MOD | --minimal-simp] [--json] [--max-bytes BYTES] FILE.lean\n",
     "  fln goals [--json | --tui [--no-color | --assistive] [--cols N] [--rows N] | --robot-ndjson] [--max-bytes BYTES] [--offset OFFSET | --line LINE [--col COL]] PATH[:LINE[:COL]]\n",
     "  fln docs [--out DIR] [--format html|pdf|both] [--title TITLE] [--incremental] [--no-graphs] [--no-source] [--max-bytes BYTES] [--json] FILE...\n",
     "  fln olean verify-rebuild [--json] [--max-bytes BYTES] PATH\n",
     "  fln ilean inspect [--json] [--max-bytes BYTES] PATH\n",
-    "  fln ir inspect [--json] [--declarations] [--max-bytes BYTES] PATH\n",
+    "  fln ir inspect [--json] [--declarations [--declaration-offset N]] [--max-bytes BYTES] PATH\n",
     "  fln ir run (--entry NAME | --entry-key KEY) --partition PATH [--nat N | --string TEXT | --float64-bits HEX16 | --float32-bits HEX8 | --erased] [--user NAME | --user-key KEY] [--initialize-globals | --initialize-modules] [--capture-output BYTES] [--stdin-text TEXT | --stdin-file PATH] [--json] [--max-bytes BYTES] [--fln-max-steps N] [--fln-max-frames N] IR_PATH...\n",
     "    Or replace IR_PATH... with --module NAME --search-path DIR (repeatable).\n",
     "  fln audit --tcb [--json] [--max-bytes BYTES] [--olean-epoch TAG] PATH\n",
     "  fln audit --receipt [--json] [--max-bytes BYTES] PATH\n",
-    "  fln audit --transparency-log [--json] DIR\n",
+    "  fln audit --transparency-log [--witness-key ID:HEX]... [--quorum N] [--json] DIR\n",
     "  fln audit --audit-bundle [--json] [--max-bytes BYTES] PATH\n",
     "  fln why-trusts [--json] [--max-bytes BYTES] [--max-nodes N] [--olean-epoch TAG] NAME PATH [ROOT...]\n",
     "  fln identity [--json]\n",
-    "  fln serve-lsp\n",
-    "  fln doctor [--json]\n",
-    "  fln serve-mcp [--cache-dir DIR] [--max-bytes BYTES] [--allow-write-tools]\n",
-    "  fln replay [--json] [--max-bytes BYTES] [--blame NODE_ID] [--impact NODE_ID] [--trust-cone DECL] PATH\n",
+    "  fln serve-lsp [--record-session PATH]\n",
+    "  fln doctor [--json] | --sql [--db PATH] [--query SQL] [--json]\n",
+    "  fln serve-mcp [--listen 127.0.0.1:PORT] [--workspace-root DIR] [--cache-dir DIR] [--max-bytes BYTES] [--allow-write-tools]\n",
+    "  fln replay [--json] [--steps] [--server-session] [--pack-repro OUT.flnrepro] [--max-bytes BYTES] [--blame NODE_ID] [--impact NODE_ID] [--trust-cone DECL] PATH\n",
     "  fln cache [stats | inspect | put | verify | clear] [--dir DIR] [--json]\n",
-    "  fln build explain\n",
+    "  fln build explain [--dir DIR] [--ledger] [--json] [--max-bytes BYTES] [--max-modules N] [TARGET]\n",
     "  fln seal-capsule [--json] [--max-bytes BYTES] --output PATH MODULE_DIR\n",
     "  fln verify-capsule [--json] [--require-semantic] [--max-bytes BYTES] PATH\n",
     "  fln --help\n",
     "  fln --version\n",
     "\n",
-    "`diff` compares two pinned-format .oleans (alias for `olean diff`), or with `--source` / `--merge` runs Palimpsest multi-level semantic diff / 3-way conflict-aware semantic merge over kernel-checked Lean source files.\n",
+    "`diff` compares two pinned-format .oleans (alias for `olean diff`), or with `--source` / `--level` / `--merge` / `--blame` runs Palimpsest multi-level semantic diff, 3-way conflict-aware semantic merge, or Pearl do-calculus interventional blame over kernel-checked Lean source files.\n",
     "`search` indexes declarations from Lean `.lean` files and/or `.olean` artifacts into Bloodhound for lexical or Loogle-style `--pattern` type-shape search.\n",
     "`goals` inspects provisional proof goals using one-based lines and Unicode scalar columns or a zero-based byte offset.\n",
     "JSON goals are null outside a tactic observation and [] when no obligations remain. Neither certifies a proof.\n",
     "`docs` elaborates and kernel-checks Lean source files and publishes receipt-bound Folio HTML/PDF documentation.\n",
     "`doctor` probes the local toolchain environment (pinned Reference toolchain,\n",
     "pin agreement, census shards, optional D2 tools, a live kernel admission) and\n",
-    "lists registered commands separately from missing features. The SQL view\n",
-    "(`doctor --sql`) is unavailable and exits 5.\n",
-    "`serve-mcp` runs Envoy over stdin/stdout pipes. Network listening (--listen)\n",
-    "and writing files through MCP are unavailable.\n",
+    "lists registered commands separately from missing features. `doctor --sql`\n",
+    "executes strict read-only SQL queries over Palimpsest & Ledger diagnostic views.\n",
+    "`serve-mcp` runs Envoy over stdin/stdout pipes or loopback HTTP/1.1 (--listen 127.0.0.1:PORT).\n",
+    "Guarded atomic file writes require explicit --allow-write-tools plus SHA-256 preconditions.\n",
     "`replay` verifies SHA-256 Palimpsest replay bundles (FLNRPLY1) / trace streams (FLNTRCE1)\n",
     "and rebuilds the Welding-Law CausalProofGraph for blame/impact/trust queries.\n",
     "`cache` manages the FL-INV-05 crash-safe DiskCasStore (stats, inspect, put, verify, clear).\n",
@@ -336,7 +345,8 @@ const USAGE: &str = concat!(
     "`ir inspect` budget-decodes the compiled declarations stored in one\n",
     "pinned-format .ir file, or in an .olean that carries its own, and reports\n",
     "how many there are, which are extern, and which names they call;\n",
-    "--declarations lists them. With --json, declarationKeys gives the matching\n",
+    "--declarations lists up to 64 entries from a zero-based --declaration-offset.\n",
+    "With --json, declarationNextOffset is null on the last page. declarationKeys gives the matching\n",
     "--entry-key and --user-key spellings, with null for names outside the\n",
     "runner's limits. Inspection executes nothing and does not establish\n",
     "that FrankenLean can run any of them.\n",
@@ -508,7 +518,8 @@ const LEAN_USAGE: &str = concat!(
     "not require native IR. Paired -o/-i outputs share one rollback transaction.\n",
     "The metadata pass checks the captured source and imports without executing\n",
     "commands; mixed command files and unsupported reference forms are refused.\n",
-    "Imported-macro output and --stdin output are unavailable.\n",
+    "With imported macro execution, -o can export the checked module.\n",
+    "Editor output (-i) is unavailable in that mode. --stdin takes no output paths.\n",
     "Import-free #check commands may appear anywhere among supported definitions\n",
     "and #eval commands. Each is inferred and admitted through\n",
     "K1 plus the independent checker in a discarded scratch successor, then\n",
@@ -615,7 +626,7 @@ enum ReceiptRequest {
 enum MultiplexerCommand {
     SourceCheck {
         paths: Vec<PathBuf>,
-        max_bytes: usize,
+        budget: SourceBudget,
         json: bool,
         /// `.olean` closure modules checked at once; `None` takes
         /// [`default_import_jobs`].
@@ -634,6 +645,8 @@ enum MultiplexerCommand {
         json: bool,
         policy: fln::VerificationPolicy,
         receipts: Option<ReceiptRequest>,
+        transparency_log: Option<PathBuf>,
+        witness_seeds: Vec<(String, [u8; 32])>,
         continue_on_failure: bool,
         provisional: Option<std::num::NonZeroUsize>,
         progress: bool,
@@ -684,7 +697,7 @@ enum MultiplexerCommand {
         path: PathBuf,
         max_bytes: usize,
         json: bool,
-        declarations: bool,
+        declaration_offset: Option<usize>,
     },
     IrRun(imported_ir::Arguments),
     Identity {
@@ -704,11 +717,15 @@ enum MultiplexerCommand {
     AuditTransparencyLog {
         path: PathBuf,
         json: bool,
+        witness_keys: Vec<(String, [u8; 32])>,
+        quorum: Option<usize>,
     },
     AuditTransparencyBundle {
         path: PathBuf,
         max_bytes: usize,
         json: bool,
+        witness_keys: Vec<(String, [u8; 32])>,
+        quorum: Option<usize>,
     },
     WhyTrusts {
         name: String,
@@ -719,13 +736,21 @@ enum MultiplexerCommand {
         json: bool,
         olean_epoch: Option<String>,
     },
-    ServeLsp,
+    ServeLsp {
+        record_session: Option<PathBuf>,
+    },
     ServeMcp(mcp_server::McpServerConfig),
     Replay(replay_cli::ReplayCommand),
+    Export(export_cli::ExportCommand),
+    BaseImage(export_cli::BaseImageCommand),
+    Iron(export_cli::IronCommand),
     Cache(cache_cli::CacheSubcommand),
     Docs(docs_cli::DocsCommand),
+    DoctorSql(doctor_sql_cli::DoctorSqlCommand),
     SemanticDiff(semantic_diff_cli::SemanticDiffCommand),
     Search(search_cli::SearchCommand),
+    Repair(repair_cli::RepairCommand),
+    Counterfactual(repair_cli::CounterfactualCommand),
     Goals {
         path: PathBuf,
         line: Option<usize>,
@@ -737,6 +762,7 @@ enum MultiplexerCommand {
     CapabilityNotice {
         command: String,
         json: bool,
+        galaxy_brain: fln_core::galaxy_brain::GalaxyBrainConfig,
     },
     VerifyCapsule {
         path: PathBuf,
@@ -751,10 +777,13 @@ enum MultiplexerCommand {
         json: bool,
     },
     BuildExplain {
+        budget: SourceBudget,
         target: Option<String>,
         dir: Option<PathBuf>,
         faithful_invalidation: bool,
+        ledger: bool,
         json: bool,
+        galaxy_brain: fln_core::galaxy_brain::GalaxyBrainConfig,
     },
 }
 
@@ -1007,6 +1036,71 @@ fn parse_path_options(
         return Err(UsageError(format!("{command} requires PATH")));
     }
     Ok(Some((paths, max_bytes, json)))
+}
+
+/// One local source closure. Explicit increases do not raise import edge,
+/// configuration, artifact, cache retention or checker work limits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SourceBudget {
+    bytes: Option<usize>,
+    modules: Option<usize>,
+}
+
+impl SourceBudget {
+    fn with_bytes(bytes: usize) -> Self {
+        Self {
+            bytes: Some(bytes),
+            ..Self::default()
+        }
+    }
+
+    fn take(
+        &mut self,
+        argument: &str,
+        arguments: &mut impl Iterator<Item = OsString>,
+    ) -> Result<bool, UsageError> {
+        let (name, attached) = argument
+            .split_once('=')
+            .map_or((argument, None), |(name, value)| (name, Some(value)));
+        let (slot, ceiling) = match name {
+            "--max-bytes" => (&mut self.bytes, 64 * 1024 * 1024),
+            "--max-modules" => (&mut self.modules, 4096),
+            _ => return Ok(false),
+        };
+        if slot.is_some() {
+            return Err(UsageError(format!("{name} may be supplied at most once")));
+        }
+        let value = attached.map(OsString::from).or_else(|| arguments.next());
+        let count = value
+            .as_deref()
+            .and_then(std::ffi::OsStr::to_str)
+            .filter(|text| text.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|text| text.parse::<usize>().ok())
+            .filter(|count| (1..=ceiling).contains(count))
+            .ok_or_else(|| UsageError(format!("{name} requires an integer from 1 to {ceiling}")))?;
+        *slot = Some(count);
+        Ok(true)
+    }
+
+    fn max_bytes(self) -> usize {
+        self.bytes.unwrap_or(SOURCE_RUN_DEFAULT_MAX_BYTES)
+    }
+
+    fn max_modules(self) -> usize {
+        self.modules.unwrap_or(256)
+    }
+
+    fn check_limits(
+        self,
+        admission: fln::EngineAdmissionLimits,
+        jobs: std::num::NonZeroUsize,
+    ) -> fln::source_check::modules::SourceModuleCheckLimits {
+        let mut source = fln::SourceCheckLimits::new(admission).with_worker_threads(jobs.get());
+        source.max_bytes = self.max_bytes();
+        let mut limits = fln::source_check::modules::SourceModuleCheckLimits::new(source);
+        limits.max_modules = self.max_modules();
+        limits
+    }
 }
 
 /// Explicit execution ceilings belong to Golem, not to elaboration heartbeats.
@@ -1332,6 +1426,8 @@ fn validate_olean_epoch_tag(value: &OsString) -> Result<String, UsageError> {
 
 fn parse_check_olean(arguments: Vec<OsString>) -> Result<MultiplexerCommand, UsageError> {
     let mut receipts = None;
+    let mut transparency_log = None;
+    let mut witness_seeds: Vec<(String, [u8; 32])> = Vec::new();
     let mut policy: Option<fln::VerificationPolicy> = None;
     let mut olean_epoch: Option<String> = None;
     let mut continue_on_failure = false;
@@ -1504,6 +1600,68 @@ fn parse_check_olean(arguments: Vec<OsString>) -> Result<MultiplexerCommand, Usa
             });
             continue;
         }
+        if options
+            && let Some(val) = if argument == "--transparency-log" {
+                Some(arguments.next().ok_or_else(|| {
+                    UsageError("--transparency-log requires a directory path".to_owned())
+                })?)
+            } else {
+                argument
+                    .to_str()
+                    .and_then(|s| s.strip_prefix("--transparency-log="))
+                    .map(OsString::from)
+            }
+        {
+            if val.is_empty() {
+                return Err(UsageError(
+                    "--transparency-log path must not be empty".to_owned(),
+                ));
+            }
+            if transparency_log.is_some() {
+                return Err(UsageError(
+                    "--transparency-log may be supplied at most once".to_owned(),
+                ));
+            }
+            transparency_log = Some(PathBuf::from(val));
+            continue;
+        }
+        if options
+            && let Some(val) = if argument == "--witness-seed" {
+                Some(arguments.next().ok_or_else(|| {
+                    UsageError("--witness-seed requires <WITNESS_ID>:<HEX_64_SEED>".to_owned())
+                })?)
+            } else {
+                argument
+                    .to_str()
+                    .and_then(|s| s.strip_prefix("--witness-seed="))
+                    .map(OsString::from)
+            }
+        {
+            let text = val
+                .to_str()
+                .ok_or_else(|| UsageError("--witness-seed must be valid UTF-8".to_owned()))?;
+            let Some((id, hex_seed)) = text.split_once(':') else {
+                return Err(UsageError(
+                    "--witness-seed must have form <WITNESS_ID>:<HEX_64_SEED>".to_owned(),
+                ));
+            };
+            if id.is_empty() || hex_seed.len() != 64 {
+                return Err(UsageError(
+                    "--witness-seed requires non-empty witness ID and 64-hex-char Ed25519 seed"
+                        .to_owned(),
+                ));
+            }
+            let mut seed = [0u8; 32];
+            for (idx, chunk) in hex_seed.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+                let pair = std::str::from_utf8(chunk)
+                    .map_err(|_| UsageError("invalid UTF-8 in --witness-seed hex".to_owned()))?;
+                seed[idx] = u8::from_str_radix(pair, 16).map_err(|_| {
+                    UsageError(format!("invalid hex byte `{pair}` in --witness-seed"))
+                })?;
+            }
+            witness_seeds.push((id.to_owned(), seed));
+            continue;
+        }
         filtered.push(argument);
     }
     let Some((paths, max_bytes, json)) =
@@ -1536,14 +1694,26 @@ fn parse_check_olean(arguments: Vec<OsString>) -> Result<MultiplexerCommand, Usa
             "--verify-receipts requires a release check at the pinned epoch, without --provisional or --olean-epoch".to_owned(),
         ));
     }
+    if !witness_seeds.is_empty() && transparency_log.is_none() {
+        return Err(UsageError(
+            "--witness-seed requires --transparency-log DIR".to_owned(),
+        ));
+    }
     let jobs = jobs.unwrap_or(std::num::NonZeroUsize::MIN);
     Ok(MultiplexerCommand::CheckOlean {
         roots: paths,
         max_bytes,
         max_steps,
         json,
-        policy: policy.unwrap_or(fln::VerificationPolicy::Release),
+        policy: policy.unwrap_or_else(|| match policy_flags::active_cli_policy().trust_explicit {
+            Some(policy_flags::CliTrustLevel::Standard) => fln::VerificationPolicy::Standard,
+            Some(policy_flags::CliTrustLevel::Release) => fln::VerificationPolicy::Release,
+            Some(policy_flags::CliTrustLevel::Paranoid) => fln::VerificationPolicy::Paranoid,
+            None => fln::VerificationPolicy::Release,
+        }),
         receipts,
+        transparency_log,
+        witness_seeds,
         continue_on_failure,
         provisional: provisional.then_some(provisional_jobs.unwrap_or(jobs)),
         progress,
@@ -1566,6 +1736,8 @@ fn parse_audit(arguments: Vec<OsString>) -> Result<MultiplexerCommand, UsageErro
     }
     let mut scope: Option<AuditScope> = None;
     let mut olean_epoch: Option<String> = None;
+    let mut witness_keys: Vec<(String, [u8; 32])> = Vec::new();
+    let mut quorum: Option<usize> = None;
     let mut filtered = Vec::new();
     let mut options = true;
     let mut args = arguments.into_iter();
@@ -1576,6 +1748,67 @@ fn parse_audit(arguments: Vec<OsString>) -> Result<MultiplexerCommand, UsageErro
             continue;
         }
         if options {
+            let witness_key_val = if argument == "--witness-key" {
+                Some(args.next().ok_or_else(|| {
+                    UsageError("--witness-key requires <WITNESS_ID>:<HEX_64_PUBKEY>".to_owned())
+                })?)
+            } else {
+                argument
+                    .to_str()
+                    .and_then(|value| value.strip_prefix("--witness-key="))
+                    .map(OsString::from)
+            };
+            if let Some(value) = witness_key_val {
+                let text = value
+                    .to_str()
+                    .ok_or_else(|| UsageError("--witness-key must be valid UTF-8".to_owned()))?;
+                let (witness_id, hex_pk) = text.split_once(':').ok_or_else(|| {
+                    UsageError(
+                        "--witness-key must have form <WITNESS_ID>:<HEX_64_PUBKEY>".to_owned(),
+                    )
+                })?;
+                if witness_id.is_empty() || hex_pk.len() != 64 {
+                    return Err(UsageError(
+                        "--witness-key requires non-empty witness ID and 64-hex-char Ed25519 public key"
+                            .to_owned(),
+                    ));
+                }
+                let mut pk = [0u8; 32];
+                for (i, slot) in pk.iter_mut().enumerate() {
+                    let pair = &hex_pk[2 * i..2 * i + 2];
+                    *slot = u8::from_str_radix(pair, 16).map_err(|_| {
+                        UsageError(format!(
+                            "invalid hex byte `{pair}` in --witness-key public key"
+                        ))
+                    })?;
+                }
+                witness_keys.push((witness_id.to_owned(), pk));
+                continue;
+            }
+            let quorum_val =
+                if argument == "--quorum" {
+                    Some(args.next().ok_or_else(|| {
+                        UsageError("--quorum requires a positive integer".to_owned())
+                    })?)
+                } else {
+                    argument
+                        .to_str()
+                        .and_then(|value| value.strip_prefix("--quorum="))
+                        .map(OsString::from)
+                };
+            if let Some(value) = quorum_val {
+                let text = value
+                    .to_str()
+                    .ok_or_else(|| UsageError("--quorum must be valid UTF-8".to_owned()))?;
+                let parsed = text
+                    .parse::<usize>()
+                    .map_err(|_| UsageError(format!("invalid --quorum `{text}`")))?;
+                if parsed == 0 {
+                    return Err(UsageError("--quorum must be at least 1".to_owned()));
+                }
+                quorum = Some(parsed);
+                continue;
+            }
             let epoch_value = if argument == "--olean-epoch" {
                 Some(args.next().ok_or_else(|| {
                     UsageError("--olean-epoch requires a recognized Lean 4 tag".to_owned())
@@ -1627,6 +1860,13 @@ fn parse_audit(arguments: Vec<OsString>) -> Result<MultiplexerCommand, UsageErro
             "--olean-epoch is only supported with audit --tcb".to_owned(),
         ));
     }
+    if (!witness_keys.is_empty() || quorum.is_some())
+        && !matches!(scope, AuditScope::AuditBundle | AuditScope::TransparencyLog)
+    {
+        return Err(UsageError(
+            "--witness-key and --quorum are only supported with audit --audit-bundle or --transparency-log".to_owned(),
+        ));
+    }
     let (label, default_max_bytes) = match scope {
         AuditScope::Tcb => ("audit --tcb", OLEAN_INSPECT_DEFAULT_MAX_BYTES),
         AuditScope::Receipt => ("audit --receipt", 4 * 1024 * 1024),
@@ -1665,6 +1905,8 @@ fn parse_audit(arguments: Vec<OsString>) -> Result<MultiplexerCommand, UsageErro
         return Ok(MultiplexerCommand::AuditTransparencyLog {
             path: path.clone(),
             json,
+            witness_keys,
+            quorum,
         });
     }
     let Some((paths, max_bytes, json)) = parse_path_options(filtered, label, default_max_bytes)?
@@ -1692,6 +1934,8 @@ fn parse_audit(arguments: Vec<OsString>) -> Result<MultiplexerCommand, UsageErro
             path: path.clone(),
             max_bytes,
             json,
+            witness_keys,
+            quorum,
         },
         AuditScope::TransparencyLog => unreachable!("handled above"),
     })
@@ -1969,22 +2213,46 @@ fn parse_ilean_inspect(arguments: Vec<OsString>) -> Result<MultiplexerCommand, U
 
 fn parse_ir_inspect(arguments: Vec<OsString>) -> Result<MultiplexerCommand, UsageError> {
     let mut declarations = false;
-    let filtered: Vec<OsString> = arguments
-        .into_iter()
-        .filter(|argument| {
-            if argument.to_string_lossy() == "--declarations" {
-                declarations = true;
-                false
-            } else {
-                true
+    let mut offset = None;
+    let mut filtered = Vec::new();
+    let mut arguments = arguments.into_iter();
+    while let Some(argument) = arguments.next() {
+        if argument == "--" {
+            filtered.push(argument);
+            filtered.extend(arguments);
+            break;
+        } else if argument == "--declarations" {
+            declarations = true;
+        } else if argument == "--declaration-offset" {
+            if offset.is_some() {
+                return Err(UsageError(
+                    "--declaration-offset may be supplied only once".into(),
+                ));
             }
-        })
-        .collect();
+            let value = arguments.next();
+            offset = Some(
+                value
+                    .as_deref()
+                    .and_then(std::ffi::OsStr::to_str)
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .ok_or_else(|| {
+                        UsageError("--declaration-offset requires an unsigned integer".into())
+                    })?,
+            );
+        } else {
+            filtered.push(argument);
+        }
+    }
     let Some((paths, max_bytes, json)) =
         parse_path_options(filtered, "ir inspect", OLEAN_INSPECT_DEFAULT_MAX_BYTES)?
     else {
         return Ok(MultiplexerCommand::Help);
     };
+    if offset.is_some() && !declarations {
+        return Err(UsageError(
+            "--declaration-offset requires --declarations".into(),
+        ));
+    }
     let [path] = paths.as_slice() else {
         return Err(UsageError(
             "ir inspect accepts exactly one input path".to_owned(),
@@ -1994,7 +2262,7 @@ fn parse_ir_inspect(arguments: Vec<OsString>) -> Result<MultiplexerCommand, Usag
         path: path.clone(),
         max_bytes,
         json,
-        declarations,
+        declaration_offset: declarations.then_some(offset.unwrap_or(0)),
     })
 }
 
@@ -2194,6 +2462,7 @@ fn parse_capability_notice(
     command: String,
     arguments: Vec<OsString>,
 ) -> Result<MultiplexerCommand, UsageError> {
+    let (arguments, galaxy_brain) = galaxy_brain_cli::take_galaxy_brain_option(arguments)?;
     let mut json = false;
     for arg in arguments {
         if arg == "--help" || arg == "-h" || arg == "help" {
@@ -2203,30 +2472,36 @@ fn parse_capability_notice(
             json = true;
         }
     }
-    Ok(MultiplexerCommand::CapabilityNotice { command, json })
+    Ok(MultiplexerCommand::CapabilityNotice {
+        command,
+        json,
+        galaxy_brain,
+    })
 }
 
 fn parse_doctor(arguments: Vec<OsString>) -> Result<MultiplexerCommand, UsageError> {
+    let (arguments, galaxy_brain) = galaxy_brain_cli::take_galaxy_brain_option(arguments)?;
+    if arguments.iter().any(|arg| arg == "--sql") {
+        let cmd = doctor_sql_cli::parse_args(arguments, galaxy_brain)?;
+        return Ok(MultiplexerCommand::DoctorSql(cmd));
+    }
     let mut json = false;
-    let mut sql = false;
     for arg in arguments {
         if arg == "--help" || arg == "-h" || arg == "help" {
             return Ok(MultiplexerCommand::Help);
         } else if arg == "--json" {
             json = true;
-        } else if arg == "--sql" {
-            sql = true;
         } else {
             return Err(UsageError(format!(
-                "doctor accepts only --json (and the unimplemented --sql), got {:?}",
+                "doctor accepts only --json, --sql [--db PATH] [--query SQL], --galaxy-brain[=on|off], --galaxy-brain-max-cards=N, got {:?}",
                 arg.to_string_lossy()
             )));
         }
     }
-    let command = if sql { "doctor --sql" } else { "doctor" };
     Ok(MultiplexerCommand::CapabilityNotice {
-        command: command.to_owned(),
+        command: "doctor".to_owned(),
         json,
+        galaxy_brain,
     })
 }
 
@@ -2235,9 +2510,12 @@ fn parse_verify_capsule(arguments: Vec<OsString>) -> Result<MultiplexerCommand, 
 }
 
 fn parse_build_explain(arguments: Vec<OsString>) -> Result<MultiplexerCommand, UsageError> {
+    let (arguments, galaxy_brain) = galaxy_brain_cli::take_galaxy_brain_option(arguments)?;
+    let mut budget = SourceBudget::default();
     let mut dir: Option<PathBuf> = None;
     let mut target: Option<String> = None;
     let mut faithful_invalidation = false;
+    let mut ledger = false;
     let mut json = false;
     let mut iter = arguments.into_iter();
 
@@ -2252,6 +2530,13 @@ fn parse_build_explain(arguments: Vec<OsString>) -> Result<MultiplexerCommand, U
         }
         if s == "--faithful-invalidation" {
             faithful_invalidation = true;
+            continue;
+        }
+        if s == "--ledger" {
+            ledger = true;
+            continue;
+        }
+        if budget.take(&s, &mut iter)? {
             continue;
         }
         if s == "--dir" || s == "-d" {
@@ -2286,10 +2571,13 @@ fn parse_build_explain(arguments: Vec<OsString>) -> Result<MultiplexerCommand, U
     }
 
     Ok(MultiplexerCommand::BuildExplain {
+        budget,
         target,
         dir,
         faithful_invalidation,
+        ledger,
         json,
+        galaxy_brain,
     })
 }
 
@@ -2325,7 +2613,7 @@ fn parse_command(
         return parse_identity(arguments.collect());
     }
     if command == "serve-lsp" {
-        return Ok(MultiplexerCommand::ServeLsp);
+        return parse_serve_lsp(arguments.collect());
     }
     if command == "flbc" {
         let Some(subcommand) = arguments.next() else {
@@ -2389,6 +2677,13 @@ fn parse_command(
     if command == "search" {
         return search_cli::parse(arguments.collect()).map(MultiplexerCommand::Search);
     }
+    if command == "repair" {
+        return repair_cli::parse_repair(arguments.collect()).map(MultiplexerCommand::Repair);
+    }
+    if command == "counterfactual" {
+        return repair_cli::parse_counterfactual(arguments.collect())
+            .map(MultiplexerCommand::Counterfactual);
+    }
     if command == "goals" {
         return parse_goals(arguments.collect());
     }
@@ -2406,6 +2701,16 @@ fn parse_command(
     }
     if command == "replay" {
         return replay_cli::parse(arguments.collect()).map(MultiplexerCommand::Replay);
+    }
+    if command == "export" {
+        return export_cli::parse_export(arguments.collect()).map(MultiplexerCommand::Export);
+    }
+    if command == "base-image" {
+        return export_cli::parse_base_image(arguments.collect())
+            .map(MultiplexerCommand::BaseImage);
+    }
+    if command == "iron" {
+        return export_cli::parse_iron(arguments.collect()).map(MultiplexerCommand::Iron);
     }
     if command == "cache" {
         return cache_cli::parse(arguments.collect()).map(MultiplexerCommand::Cache);
@@ -2523,9 +2828,10 @@ fn parse_lean_command(
     let mut import_headers = false;
     let mut olean_output = None;
     let mut ilean_output = None;
-    // Every ordinary Lean input imports Init. Keep the default admission
-    // footprint to one council worker; -j/--threads opts into parallelism.
-    let mut import_jobs = std::num::NonZeroUsize::MIN;
+    // Every ordinary Lean input imports Init. Default to bounded parallel
+    // admission (`min(available_parallelism, 16)`) so default `lean file.lean`
+    // never stalls serial; explicit `-j 0` / `-j 1` selects serial admission.
+    let mut import_jobs = default_import_jobs();
     let mut vm_options = VmLimitOptions::default();
     let mut options = true;
     let mut arguments = std::iter::once(first).chain(arguments);
@@ -2927,8 +3233,26 @@ fn read_bounded_from<R: Read + ?Sized>(
     max_bytes: usize,
     subject: &'static str,
 ) -> Result<Vec<u8>, BoundedReadFailure> {
+    read_bounded_from_with_hint(reader, max_bytes, 0, subject)
+}
+
+fn read_bounded_from_with_hint<R: Read + ?Sized>(
+    reader: &mut R,
+    max_bytes: usize,
+    size_hint: usize,
+    subject: &'static str,
+) -> Result<Vec<u8>, BoundedReadFailure> {
     let mut bytes = Vec::new();
-    let mut chunk = [0_u8; 8192];
+    let initial_cap = size_hint.min(max_bytes);
+    if initial_cap > 0 {
+        bytes
+            .try_reserve_exact(initial_cap)
+            .map_err(|_| BoundedReadFailure::Allocation {
+                subject,
+                requested: initial_cap,
+            })?;
+    }
+    let mut chunk = [0_u8; 65_536];
     loop {
         let read = match reader.read(&mut chunk) {
             Ok(read) => read,
@@ -2951,12 +3275,18 @@ fn read_bounded_from<R: Read + ?Sized>(
                 limit: max_bytes,
             });
         }
-        bytes
-            .try_reserve_exact(read)
-            .map_err(|_| BoundedReadFailure::Allocation {
-                subject,
-                requested: observed,
-            })?;
+        if bytes.capacity().saturating_sub(bytes.len()) < read {
+            // Geometric 2x growth strictly capped at `max_bytes` avoids O(N^2)
+            // realloc/memcpy while never over-allocating beyond the caller's cap.
+            let remaining_cap = max_bytes.saturating_sub(bytes.len());
+            let grow = bytes.len().max(read).min(remaining_cap);
+            bytes
+                .try_reserve_exact(grow)
+                .map_err(|_| BoundedReadFailure::Allocation {
+                    subject,
+                    requested: bytes.len().saturating_add(grow),
+                })?;
+        }
         bytes.extend_from_slice(&chunk[..read]);
     }
 }
@@ -2970,7 +3300,13 @@ fn read_bounded(
         subject,
         detail: format!("cannot open {}: {error}", path.display()),
     })?;
-    read_bounded_from(&mut file, max_bytes, subject)
+    let size_hint = file
+        .metadata()
+        .ok()
+        .filter(|meta| meta.is_file())
+        .and_then(|meta| usize::try_from(meta.len()).ok())
+        .unwrap_or(0);
+    read_bounded_from_with_hint(&mut file, max_bytes, size_hint, subject)
 }
 
 fn read_bounded_cumulative(
@@ -4041,7 +4377,7 @@ fn inspect_ir_bytes(
     json: bool,
     declarations: bool,
 ) -> MultiplexerOutput {
-    inspect_ir_bytes_with_sig(bytes, None, max_bytes, json, declarations)
+    inspect_ir_bytes_with_sig(bytes, None, max_bytes, json, declarations.then_some(0))
 }
 
 fn inspect_ir_bytes_with_sig(
@@ -4049,7 +4385,7 @@ fn inspect_ir_bytes_with_sig(
     sig: Option<&[u8]>,
     max_bytes: usize,
     json: bool,
-    declarations: bool,
+    declaration_offset: Option<usize>,
 ) -> MultiplexerOutput {
     use fln::IrDecl;
     let module = match fln::imported_ir::decode_ir_artifact_with_sig(bytes, sig, max_bytes) {
@@ -4082,10 +4418,15 @@ fn inspect_ir_bytes_with_sig(
         let (extern_names, externs_omitted) = ir_name_list(externs.iter().copied());
         let (outside_names, outside_omitted) = ir_name_list(outside.iter().copied());
         let (other_tables, tables_omitted) = ir_name_list(module.uninterpreted.iter());
-        let listing = if declarations {
-            let (names, omitted) = ir_name_list(module.decls.iter().map(IrDecl::name));
-            let keys = module
-                .decls
+        let listing = if let Some(offset) = declaration_offset {
+            let rest = module.decls.get(offset..).unwrap_or_default();
+            let (names, omitted) = ir_name_list(rest.iter().map(IrDecl::name));
+            let next = if omitted == 0 {
+                "null".to_owned()
+            } else {
+                (module.decls.len() - omitted).to_string()
+            };
+            let keys = rest
                 .iter()
                 .take(IR_INSPECT_LISTED_NAMES)
                 .map(|decl| {
@@ -4095,7 +4436,7 @@ fn inspect_ir_bytes_with_sig(
                 .collect::<Vec<_>>()
                 .join(",");
             format!(
-                ",\"declarationNames\":{names},\"declarationNamesOmitted\":{omitted},\"declarationKeys\":[{keys}]"
+                ",\"declarationNames\":{names},\"declarationNamesOmitted\":{omitted},\"declarationKeys\":[{keys}],\"declarationOffset\":{offset},\"declarationNextOffset\":{next}"
             )
         } else {
             String::new()
@@ -4163,15 +4504,21 @@ fn inspect_ir_bytes_with_sig(
         };
         group("extern: ", &mut externs.iter().copied());
         group("table not read: ", &mut module.uninterpreted.iter());
-        if declarations {
-            group("declaration: ", &mut module.decls.iter().map(IrDecl::name));
+        if let Some(offset) = declaration_offset {
+            let rest = module.decls.get(offset..).unwrap_or_default();
+            group("declaration: ", &mut rest.iter().map(IrDecl::name));
         }
         out
     };
     MultiplexerOutput::success(stdout)
 }
 
-fn inspect_ir(path: &Path, max_bytes: usize, json: bool, declarations: bool) -> MultiplexerOutput {
+fn inspect_ir(
+    path: &Path,
+    max_bytes: usize,
+    json: bool,
+    declaration_offset: Option<usize>,
+) -> MultiplexerOutput {
     let bytes = match read_bounded(path, max_bytes, ".ir artifact") {
         Ok(bytes) => bytes,
         Err(error) => return ir_inspect_failure(IrInspectFailure::Read(error), json),
@@ -4207,7 +4554,7 @@ fn inspect_ir(path: &Path, max_bytes: usize, json: bool, declarations: bool) -> 
             );
         }
     };
-    inspect_ir_bytes_with_sig(&bytes, sig.as_deref(), max_bytes, json, declarations)
+    inspect_ir_bytes_with_sig(&bytes, sig.as_deref(), max_bytes, json, declaration_offset)
 }
 
 #[derive(Debug)]
@@ -11768,6 +12115,8 @@ fn doctor_commands() -> Vec<(&'static str, &'static str)> {
         "goals --tui FILE.lean",
         "search --text QUERY FILE.lean",
         "search --pattern QUERY FILE.lean",
+        "repair FILE.lean",
+        "counterfactual FILE.lean",
         "cache stats",
         "replay PATH",
         "diff --source LEFT.lean RIGHT.lean",
@@ -11777,17 +12126,25 @@ fn doctor_commands() -> Vec<(&'static str, &'static str)> {
     .filter_map(|args| {
         let command = parse_command(args.split_ascii_whitespace().map(OsString::from)).ok()?;
         let detail = match command {
-            MultiplexerCommand::ServeMcp(_) => "Envoy MCP over stdin and stdout pipes",
+            MultiplexerCommand::ServeMcp(_) => "Envoy MCP over stdio or loopback --listen HTTP",
             MultiplexerCommand::Docs(_) => "Folio HTML and PDF from checked source",
             MultiplexerCommand::Goals {
                 output_mode: source_check::GoalsOutputMode::Tui { .. },
                 ..
             } => "terminal InfoView for a source position",
             MultiplexerCommand::Search(_) => "Bloodhound lexical and type-pattern search",
+            MultiplexerCommand::Repair(_) => "Crucible-checked Bloodhound proof repair",
+            MultiplexerCommand::Counterfactual(_) => {
+                "Crucible counterfactual import/simp minimization"
+            }
             MultiplexerCommand::Cache(_) => "local content-addressed cache statistics",
-            MultiplexerCommand::Replay(_) => "Palimpsest replay bundles and trace streams",
+            MultiplexerCommand::Replay(_) => {
+                "Palimpsest replay bundles, trace streams, and LSP sessions"
+            }
             MultiplexerCommand::SemanticDiff(_) => "semantic diff of checked sources",
-            MultiplexerCommand::ServeLsp => "language server over stdio",
+            MultiplexerCommand::ServeLsp { .. } => {
+                "language server over stdio (supports --record-session)"
+            }
             _ => return None,
         };
         Some((args, detail))
@@ -11810,14 +12167,6 @@ const DOCTOR_NOT_IMPLEMENTED: &[(&str, &str)] = &[
         "atp CAS cache federation and cross-epoch reuse",
         "franken_lean-kna",
     ),
-    (
-        "Palimpsest re-elaboration from a source position",
-        "franken_lean-0tn",
-    ),
-    (
-        "serve-mcp --listen and MCP file writes",
-        "franken_lean-87av",
-    ),
     ("Bloodhound semantic premise ranking", "franken_lean-xqb"),
     (
         "Lake-integrated Folio documentation facet",
@@ -11825,7 +12174,6 @@ const DOCTOR_NOT_IMPLEMENTED: &[(&str, &str)] = &[
     ),
     ("live daemon-backed terminal InfoView", "fln-in1"),
     ("Iron native codegen and JIT backend", "fln-o0j"),
-    ("doctor --sql build database", "franken_lean-05g"),
 ];
 
 /// The K2 row of `fln doctor`'s not-implemented list, derived from the engines the
@@ -11844,7 +12192,20 @@ fn doctor_not_implemented() -> Vec<(&'static str, &'static str)> {
     planned
 }
 
+#[cfg(test)]
 fn render_doctor(json: bool, probe: &[u8]) -> MultiplexerOutput {
+    render_doctor_with_galaxy_brain(
+        json,
+        probe,
+        fln_core::galaxy_brain::GalaxyBrainConfig::disabled(),
+    )
+}
+
+pub(crate) fn render_doctor_with_galaxy_brain(
+    json: bool,
+    probe: &[u8],
+    galaxy_brain: fln_core::galaxy_brain::GalaxyBrainConfig,
+) -> MultiplexerOutput {
     let reference_tag = env!("FLN_IDENTITY_REFERENCE_TAG");
     let reference_commit = env!("FLN_IDENTITY_REFERENCE_COMMIT");
     let corpus_commit = env!("FLN_IDENTITY_CORPUS_COMMIT");
@@ -11961,6 +12322,23 @@ fn render_doctor(json: bool, probe: &[u8]) -> MultiplexerOutput {
             "doctor: all required checks passed.\n"
         });
         text
+    };
+    let required_total = checks.iter().filter(|check| check.required).count();
+    let required_passed = checks
+        .iter()
+        .filter(|check| check.required && check.status == "ok")
+        .count();
+    let gb_report = galaxy_brain_cli::build_doctor_report(
+        galaxy_brain,
+        required_total,
+        required_passed,
+        checks.len(),
+        reference_tag,
+    );
+    let stdout = if json {
+        galaxy_brain_cli::attach_json_report(&stdout, &gb_report)
+    } else {
+        galaxy_brain_cli::append_human_report(&stdout, &gb_report)
     };
     MultiplexerOutput {
         stdout,
@@ -12338,9 +12716,17 @@ fn doctor_path_tool(tool: &'static str, role: &str) -> DoctorCheck {
     }
 }
 
-fn render_capability_notice(command: &str, json: bool) -> MultiplexerOutput {
+fn render_capability_notice(
+    command: &str,
+    json: bool,
+    galaxy_brain: fln_core::galaxy_brain::GalaxyBrainConfig,
+) -> MultiplexerOutput {
     if command == "doctor" {
-        return render_doctor(json, b"def doctorProbe : Nat := 6 * 7");
+        return render_doctor_with_galaxy_brain(
+            json,
+            b"def doctorProbe : Nat := 6 * 7",
+            galaxy_brain,
+        );
     }
     // Plain `doctor` returns above; only `doctor --sql` and `build` without `explain` reach this
     // notice. Every other verb has its own parser and implementation.
@@ -13199,7 +13585,79 @@ fn audit_receipt(path: &Path, max_bytes: usize, json: bool) -> MultiplexerOutput
     }
 }
 
-fn audit_transparency_log(path: &Path, json: bool) -> MultiplexerOutput {
+fn append_check_olean_transparency_log(
+    log_dir: &Path,
+    policy: fln::VerificationPolicy,
+    stdout_payload: &str,
+    witness_seeds: &[(String, [u8; 32])],
+) -> Result<(), String> {
+    if policy == fln::VerificationPolicy::CompatBench {
+        return Err(
+            "compat-bench checks are observational-only and cannot enter an attestable transparency log"
+                .to_owned(),
+        );
+    }
+    let mut never_cancel = || false;
+    let log_id = "frankenlean.check-olean/1";
+    let (mut store, _) = match fln_hash::transparency::TransparencyLogStoreV1::open_and_recover(
+        log_dir,
+        log_id,
+        fln_hash::transparency::TransparencyStorageLimits::default(),
+        &mut never_cancel,
+    ) {
+        fln_core::outcome::Outcome::Complete(Ok(pair)) => pair,
+        fln_core::outcome::Outcome::Complete(Err(e)) => {
+            return Err(format!("transparency log open failed: {e:?}"));
+        }
+        other => return Err(format!("transparency log open stopped: {other:?}")),
+    };
+    let receipt_root =
+        fln_hash::domain::hash(fln_hash::domain::Domain::Receipt, stdout_payload.as_bytes());
+    match store.append_durable(
+        receipt_root,
+        fln_core::mode::EpochId::new(4_360_000),
+        Mode::Sound,
+        fln_core::mode::ContentRoot::new(receipt_root.0),
+        &mut never_cancel,
+    ) {
+        fln_core::outcome::Outcome::Complete(Ok(_)) => {}
+        fln_core::outcome::Outcome::Complete(Err(e)) => {
+            return Err(format!("transparency log append failed: {e:?}"));
+        }
+        other => return Err(format!("transparency log append stopped: {other:?}")),
+    }
+
+    let mut cp = fln_hash::transparency::SignedCheckpointV1 {
+        authority: fln_hash::transparency::TransparencyAuthorityV1::HistoryAttestationOnly,
+        log_id: log_id.to_owned(),
+        tree_size: store.log().tree_size(),
+        root_hash: store.log().root_hash(),
+        signatures: Vec::new(),
+    };
+    let mut ring = fln_hash::transparency::Ed25519WitnessRing::new();
+    for (witness_id, seed) in witness_seeds {
+        let rec = ring.register_seed(witness_id.clone(), *seed, 0);
+        if let Some(sig) = ring.sign_checkpoint(witness_id, rec.key_id, &cp) {
+            cp.signatures.push(sig);
+        }
+    }
+    match store.persist_checkpoint(cp, &mut never_cancel) {
+        fln_core::outcome::Outcome::Complete(Ok(())) => Ok(()),
+        fln_core::outcome::Outcome::Complete(Err(e)) => {
+            Err(format!("transparency checkpoint persist failed: {e:?}"))
+        }
+        other => Err(format!(
+            "transparency checkpoint persist stopped: {other:?}"
+        )),
+    }
+}
+
+fn audit_transparency_log(
+    path: &Path,
+    json: bool,
+    witness_keys: &[(String, [u8; 32])],
+    quorum: Option<usize>,
+) -> MultiplexerOutput {
     let mut never_cancel = || false;
     let info = match fln_hash::transparency::TransparencyLogStoreV1::inspect_read_only(
         path,
@@ -13235,6 +13693,98 @@ fn audit_transparency_log(path: &Path, json: bool) -> MultiplexerOutput {
             );
         }
     };
+
+    let (witness_signatures_verified, verified_witness_ids) = if !witness_keys.is_empty() {
+        if !info.checkpoint_present || !info.checkpoint_verified {
+            return audit_error_output(
+                AUDIT_TRANSPARENCY_LOG_SCHEMA,
+                "witness_verification_failed",
+                "transparency log has no verified checkpoint.bin for Ed25519 witness verification",
+                1,
+                json,
+            );
+        }
+        let cp_path = path.join("checkpoint.bin");
+        let cp_bytes = match std::fs::read(&cp_path) {
+            Ok(b) => b,
+            Err(err) => {
+                return audit_error_output(
+                    AUDIT_TRANSPARENCY_LOG_SCHEMA,
+                    "witness_verification_failed",
+                    &format!("failed reading {}: {err}", cp_path.display()),
+                    1,
+                    json,
+                );
+            }
+        };
+        let cp = match fln_hash::transparency::SignedCheckpointV1::from_canonical_bytes_budgeted(
+            &cp_bytes,
+            DecodeBudget::new(4 * 1024 * 1024, 1_000_000),
+        ) {
+            fln_core::outcome::Outcome::Complete(Ok(c)) => c,
+            other => {
+                return audit_error_output(
+                    AUDIT_TRANSPARENCY_LOG_SCHEMA,
+                    "witness_verification_failed",
+                    &format!("failed decoding checkpoint.bin: {other:?}"),
+                    1,
+                    json,
+                );
+            }
+        };
+        let mut registry = fln_hash::transparency::WitnessRegistryV1::default();
+        for (witness_id, pk) in witness_keys {
+            let key_id = fln_hash::transparency::Ed25519WitnessVerifier::key_id_for_public_key(
+                witness_id, pk,
+            );
+            let record = fln_hash::transparency::WitnessKeyRecordV1 {
+                witness_id: witness_id.clone(),
+                key_id,
+                algorithm: fln_hash::transparency::WitnessAlgorithmV1::ExternalEd25519V1,
+                public_material: pk.to_vec(),
+                valid_from_tree_size: 0,
+                revoked_at_tree_size: None,
+                superseded_by: None,
+            };
+            if let Err(err) = registry.register_key(record) {
+                return audit_error_output(
+                    AUDIT_TRANSPARENCY_LOG_SCHEMA,
+                    "invalid_witness_registry",
+                    &format!("{err:?}"),
+                    1,
+                    json,
+                );
+            }
+        }
+        let required_quorum = quorum.unwrap_or(1);
+        match registry.verify_checkpoint(
+            &cp,
+            &fln_hash::transparency::Ed25519WitnessVerifier::new(),
+            required_quorum,
+        ) {
+            Ok(verified) => (true, verified.verified_witness_ids),
+            Err(err) => {
+                return audit_error_output(
+                    AUDIT_TRANSPARENCY_LOG_SCHEMA,
+                    "witness_verification_failed",
+                    &format!("{err:?}"),
+                    1,
+                    json,
+                );
+            }
+        }
+    } else if quorum.is_some() {
+        return audit_error_output(
+            AUDIT_TRANSPARENCY_LOG_SCHEMA,
+            "witness_verification_failed",
+            "--quorum requires at least one --witness-key",
+            1,
+            json,
+        );
+    } else {
+        (false, Vec::new())
+    };
+
     let clean = info.torn_tail_bytes == 0 && (!info.checkpoint_present || info.checkpoint_verified);
     let exit_code = if clean { 0 } else { 1 };
     if json {
@@ -13245,9 +13795,13 @@ fn audit_transparency_log(path: &Path, json: bool) -> MultiplexerOutput {
         let cp_size = info
             .checkpoint_tree_size
             .map_or_else(|| "null".to_owned(), |n| n.to_string());
+        let witness_ids_json: Vec<String> = verified_witness_ids
+            .iter()
+            .map(|id| json_string(id))
+            .collect();
         MultiplexerOutput {
             stdout: format!(
-                "{{\"schema\":{},\"ok\":{},\"clean\":{},\"readOnly\":true,\"authority\":\"history_attestation_only\",\"treeSize\":{},\"rootHash\":{},\"tornTailBytes\":{},\"walPresent\":{},\"checkpointPresent\":{},\"checkpointLogId\":{cp_log_id},\"checkpointTreeSize\":{cp_size},\"checkpointSignaturesPresent\":{},\"checkpointVerified\":{}}}\n",
+                "{{\"schema\":{},\"ok\":{},\"clean\":{},\"readOnly\":true,\"authority\":\"history_attestation_only\",\"treeSize\":{},\"rootHash\":{},\"tornTailBytes\":{},\"walPresent\":{},\"checkpointPresent\":{},\"checkpointLogId\":{cp_log_id},\"checkpointTreeSize\":{cp_size},\"checkpointSignaturesPresent\":{},\"checkpointVerified\":{},\"witnessSignaturesVerified\":{},\"verifiedWitnessIds\":[{}]}}\n",
                 json_string(AUDIT_TRANSPARENCY_LOG_SCHEMA),
                 clean,
                 clean,
@@ -13258,13 +13812,24 @@ fn audit_transparency_log(path: &Path, json: bool) -> MultiplexerOutput {
                 info.checkpoint_present,
                 info.checkpoint_signatures,
                 info.checkpoint_verified,
+                witness_signatures_verified,
+                witness_ids_json.join(","),
             ),
             stderr: String::new(),
             exit_code,
         }
     } else {
+        let witness_line = if witness_signatures_verified {
+            format!(
+                "witness signatures: verified ({} RFC 8032 Ed25519 witnesses: {})\n",
+                verified_witness_ids.len(),
+                verified_witness_ids.join(", ")
+            )
+        } else {
+            String::new()
+        };
         let stdout = format!(
-            "transparency log audit (read-only): {}\nauthority: history_attestation_only\ntree size: {}\nroot hash: {}\ntorn tail bytes: {}\ncheckpoint present: {} (verified={}, signatures_present={})\n",
+            "transparency log audit (read-only): {}\nauthority: history_attestation_only\ntree size: {}\nroot hash: {}\ntorn tail bytes: {}\ncheckpoint present: {} (verified={}, signatures_present={})\n{witness_line}",
             if clean { "clean" } else { "unclean" },
             info.tree_size,
             info.root_hash.to_hex(),
@@ -13281,7 +13846,13 @@ fn audit_transparency_log(path: &Path, json: bool) -> MultiplexerOutput {
     }
 }
 
-fn audit_transparency_bundle(path: &Path, max_bytes: usize, json: bool) -> MultiplexerOutput {
+fn audit_transparency_bundle(
+    path: &Path,
+    max_bytes: usize,
+    json: bool,
+    witness_keys: &[(String, [u8; 32])],
+    quorum: Option<usize>,
+) -> MultiplexerOutput {
     let bytes = match read_bounded(path, max_bytes, "transparency audit bundle") {
         Ok(b) => b,
         Err(err) => {
@@ -13372,9 +13943,67 @@ fn audit_transparency_bundle(path: &Path, max_bytes: usize, json: bool) -> Multi
         false
     };
 
+    let (witness_signatures_verified, verified_witness_ids) = if !witness_keys.is_empty() {
+        let mut registry = fln_hash::transparency::WitnessRegistryV1::default();
+        for (witness_id, pk) in witness_keys {
+            let key_id = fln_hash::transparency::Ed25519WitnessVerifier::key_id_for_public_key(
+                witness_id, pk,
+            );
+            let record = fln_hash::transparency::WitnessKeyRecordV1 {
+                witness_id: witness_id.clone(),
+                key_id,
+                algorithm: fln_hash::transparency::WitnessAlgorithmV1::ExternalEd25519V1,
+                public_material: pk.to_vec(),
+                valid_from_tree_size: 0,
+                revoked_at_tree_size: None,
+                superseded_by: None,
+            };
+            if let Err(err) = registry.register_key(record) {
+                return audit_error_output(
+                    AUDIT_TRANSPARENCY_BUNDLE_SCHEMA,
+                    "invalid_witness_registry",
+                    &format!("{err:?}"),
+                    1,
+                    json,
+                );
+            }
+        }
+        let required_quorum = quorum.unwrap_or(1);
+        match registry.verify_checkpoint(
+            &bundle.checkpoint,
+            &fln_hash::transparency::Ed25519WitnessVerifier::new(),
+            required_quorum,
+        ) {
+            Ok(verified) => (true, verified.verified_witness_ids),
+            Err(err) => {
+                return audit_error_output(
+                    AUDIT_TRANSPARENCY_BUNDLE_SCHEMA,
+                    "witness_verification_failed",
+                    &format!("{err:?}"),
+                    1,
+                    json,
+                );
+            }
+        }
+    } else if quorum.is_some() {
+        return audit_error_output(
+            AUDIT_TRANSPARENCY_BUNDLE_SCHEMA,
+            "witness_verification_failed",
+            "--quorum requires at least one --witness-key",
+            1,
+            json,
+        );
+    } else {
+        (false, Vec::new())
+    };
+
     if json {
+        let verified_ids_json: Vec<String> = verified_witness_ids
+            .iter()
+            .map(|id| json_string(id))
+            .collect();
         MultiplexerOutput::success(format!(
-            "{{\"schema\":{},\"ok\":true,\"authority\":\"history_attestation_only\",\"logId\":{},\"treeSize\":{},\"rootHash\":{},\"entryLogIndex\":{},\"receiptRoot\":{},\"declarationRoot\":{},\"inclusionProofVerified\":true,\"consistencyProofPresent\":{},\"consistencyProofVerified\":{},\"witnessSignaturesPresent\":{},\"witnessSignaturesVerified\":false}}\n",
+            "{{\"schema\":{},\"ok\":true,\"authority\":\"history_attestation_only\",\"logId\":{},\"treeSize\":{},\"rootHash\":{},\"entryLogIndex\":{},\"receiptRoot\":{},\"declarationRoot\":{},\"inclusionProofVerified\":true,\"consistencyProofPresent\":{},\"consistencyProofVerified\":{},\"witnessSignaturesPresent\":{},\"witnessSignaturesVerified\":{},\"verifiedWitnessCount\":{},\"verifiedWitnessIds\":[{}]}}\n",
             json_string(AUDIT_TRANSPARENCY_BUNDLE_SCHEMA),
             json_string(&bundle.checkpoint.log_id),
             bundle.checkpoint.tree_size,
@@ -13385,10 +14014,22 @@ fn audit_transparency_bundle(path: &Path, max_bytes: usize, json: bool) -> Multi
             bundle.consistency.is_some(),
             consistency_verified,
             bundle.checkpoint.signatures.len(),
+            witness_signatures_verified,
+            verified_witness_ids.len(),
+            verified_ids_json.join(","),
         ))
     } else {
+        let witness_note = if witness_signatures_verified {
+            format!(
+                "verified ({} RFC 8032 Ed25519 witnesses: {})",
+                verified_witness_ids.len(),
+                verified_witness_ids.join(", ")
+            )
+        } else {
+            "not verified without trusted witness registry".to_owned()
+        };
         MultiplexerOutput::success(format!(
-            "transparency audit bundle: merkle proofs verified\nauthority: history_attestation_only\nlog id: {}\ntree size: {}\nroot hash: {}\nentry index: {}\nreceipt root: {}\ninclusion proof: verified\nconsistency proof: {}\nwitness signatures present: {} (not verified without trusted witness registry)\n",
+            "transparency audit bundle: merkle proofs verified\nauthority: history_attestation_only\nlog id: {}\ntree size: {}\nroot hash: {}\nentry index: {}\nreceipt root: {}\ninclusion proof: verified\nconsistency proof: {}\nwitness signatures present: {} ({})\n",
             bundle.checkpoint.log_id,
             bundle.checkpoint.tree_size,
             bundle.checkpoint.root_hash.to_hex(),
@@ -13400,6 +14041,7 @@ fn audit_transparency_bundle(path: &Path, max_bytes: usize, json: bool) -> Multi
                 "absent"
             },
             bundle.checkpoint.signatures.len(),
+            witness_note,
         ))
     }
 }
@@ -13438,6 +14080,83 @@ fn why_trusts(
                 subject: "trust-surface root",
                 detail: format!("refusing symlink {}", path.display()),
             }));
+        }
+        if metadata.is_file() && path.extension().is_some_and(|e| e == "lean") && roots.is_empty() {
+            let path_owned = path.to_path_buf();
+            let view = std::thread::Builder::new()
+                .name("fln-why-trusts-source".to_owned())
+                .stack_size(SOURCE_RUN_KERNEL_STACK_BYTES)
+                .spawn(move || {
+                    source_check::checked_module::check_file(
+                        &path_owned,
+                        source_check::checked_module::CheckedModuleOptions {
+                            max_bytes,
+                            jobs: default_import_jobs(),
+                            posture: ImportPosture::ReuseVerified,
+                            cancellation: None,
+                        },
+                    )
+                })
+                .map_err(|e| {
+                    TrustSurfaceError::Read(BoundedReadFailure::Input {
+                        subject: "why-trusts source worker",
+                        detail: format!("failed to spawn source trust worker: {e}"),
+                    })
+                })?
+                .join()
+                .map_err(|_| {
+                    TrustSurfaceError::Read(BoundedReadFailure::Input {
+                        subject: "why-trusts source worker",
+                        detail: "source trust worker panicked".to_owned(),
+                    })
+                })?
+                .map_err(|err| {
+                    TrustSurfaceError::Read(BoundedReadFailure::Input {
+                        subject: "Lean source",
+                        detail: err.detail,
+                    })
+                })?;
+
+            let (actual_name, target_info) = view
+                .declarations
+                .iter()
+                .find(|d| d.display_name == wanted || d.admitted_name == wanted)
+                .map(|d| (d.admitted_name.clone(), &d.info))
+                .or_else(|| {
+                    view.environment
+                        .find(&wanted)
+                        .map(|info| (wanted.clone(), info))
+                })
+                .ok_or_else(|| TrustSurfaceError::ConstantNotFound(wanted_display.clone()))?;
+
+            let closure = fln::axioms::collect(
+                &actual_name,
+                |name| view.environment.find(name),
+                max_nodes,
+                usize::MAX,
+            );
+            let mut axioms: Vec<_> = closure
+                .axioms
+                .iter()
+                .map(fln::Name::to_display_string)
+                .collect();
+            axioms.sort();
+            let report = WhyTrustsReport {
+                target: wanted_display,
+                module: view.identity.module_name.to_display_string(),
+                kind: target_info.kind_name(),
+                axioms,
+                visited: closure.visited,
+                unresolved_total: closure.unresolved.len(),
+                unresolved_sample: closure
+                    .unresolved
+                    .iter()
+                    .take(WHY_TRUSTS_MAX_UNRESOLVED_SAMPLE)
+                    .map(fln::Name::to_display_string)
+                    .collect(),
+                truncated: closure.truncated,
+            };
+            return Ok(render_why_trusts(&report, json));
         }
         let decoded = if metadata.is_dir() || metadata.is_file() && !roots.is_empty() {
             decode_why_trusts_directories(
@@ -13511,13 +14230,26 @@ fn why_trusts(
 }
 
 fn render_why_trusts(report: &WhyTrustsReport, json: bool) -> MultiplexerOutput {
+    let uses_native_decide = report.axioms.iter().any(|a| {
+        a == "Lean.ofReduceBool"
+            || a == "Lean.trustCompiler"
+            || a.ends_with(".ofReduceBool")
+            || a.ends_with(".trustCompiler")
+            || a.contains("._native.native_decide.")
+            || a.contains("native_decide")
+    });
+    let completeness = if report.truncated || report.unresolved_total > 0 {
+        "Conservative"
+    } else {
+        "Complete"
+    };
     if json {
         return why_trusts_output(
             report,
             format!(
                 concat!(
                     "{{\"schema\":{},\"target\":{},\"module\":{},\"kind\":{},",
-                    "\"axioms\":[{}],\"visited\":{},",
+                    "\"axioms\":[{}],\"usesNativeDecide\":{},\"completeness\":{},\"visited\":{},",
                     "\"unresolvedTotal\":{},\"unresolvedSample\":[{}],",
                     "\"truncated\":{}}}\n"
                 ),
@@ -13531,6 +14263,8 @@ fn render_why_trusts(report: &WhyTrustsReport, json: bool) -> MultiplexerOutput 
                     .map(|axiom| json_string(axiom))
                     .collect::<Vec<_>>()
                     .join(","),
+                uses_native_decide,
+                json_string(completeness),
                 report.visited,
                 report.unresolved_total,
                 report
@@ -14463,25 +15197,6 @@ fn render_lean_source_check_line(
     observations: fln::SourceCommandObservation<'_>,
     printer: &mut fln::pretty::Printer<'_>,
 ) -> Result<String, MultiplexerOutput> {
-    let Some(term) = checked.parsed.query_term_normalized() else {
-        return Err(source_failure(
-            "internal-fault",
-            "completed source check did not retain its query term",
-            false,
-            SourcePresentation::Lean,
-            4,
-        ));
-    };
-    let term = term.trim_ascii();
-    if term.is_empty() {
-        return Err(source_failure(
-            "internal-fault",
-            "completed source check retained an empty query term",
-            false,
-            SourcePresentation::Lean,
-            4,
-        ));
-    }
     let kind = checked
         .parsed
         .syntax()
@@ -14563,7 +15278,25 @@ fn render_lean_source_check_line(
         // The pin lays out the whole `e : type` line at its width, so the two are composed
         // before rendering.
         (None, Some((value, type_))) => printer.typed(value, type_),
-        (None, None) => printer.typed_text(term, &checked.checked_type),
+        // A generated check has an elaborated value but no term span in the
+        // invocation. Only the text-only fallback needs source coverage.
+        (None, None) => {
+            let term = checked
+                .parsed
+                .query_term_normalized()
+                .map(str::trim_ascii)
+                .filter(|term| !term.is_empty())
+                .ok_or_else(|| {
+                    source_failure(
+                        "internal-fault",
+                        "completed source check retained neither a value nor a query term",
+                        false,
+                        SourcePresentation::Lean,
+                        4,
+                    )
+                })?;
+            printer.typed_text(term, &checked.checked_type)
+        }
     };
     match rendered {
         Ok(line) => Ok(format!("{line}\n")),
@@ -15932,19 +16665,20 @@ where
         }
         source_refs = ordered;
     }
-    let Some(commands) = completed
-        .executions
-        .len()
-        .checked_add(completed.source_admissions.len())
-    else {
-        return source_failure(
-            "internal-fault",
-            "source command count overflowed",
-            false,
-            presentation,
-            4,
-        );
-    };
+    // An executed command whose predecessors were admitted first, as a recursive definition's
+    // are, has an entry in both lists and is still one command.
+    let commands = completed
+        .source_execution_command_indices
+        .iter()
+        .copied()
+        .chain(
+            completed
+                .source_admissions
+                .iter()
+                .map(|command| command.command_index),
+        )
+        .collect::<BTreeSet<_>>()
+        .len();
     let Some(checked_admissions) = completed
         .source_admissions
         .iter()
@@ -17252,18 +17986,104 @@ fn run_sources(
     )
 }
 
+struct SessionTeeReader<R> {
+    inner: R,
+    recorder: std::fs::File,
+}
+
+impl<R: std::io::Read> std::io::Read for SessionTeeReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.inner.read(buf)?;
+        if count > 0 {
+            let _ = std::io::Write::write_all(&mut self.recorder, &buf[..count]);
+            let _ = std::io::Write::flush(&mut self.recorder);
+        }
+        Ok(count)
+    }
+}
+
+fn parse_serve_lsp(arguments: Vec<OsString>) -> Result<MultiplexerCommand, UsageError> {
+    let mut record_session = None;
+    let mut iter = arguments.into_iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--record-session" {
+            let Some(path) = iter.next() else {
+                return Err(UsageError(
+                    "--record-session requires an output PATH".to_owned(),
+                ));
+            };
+            record_session = Some(PathBuf::from(path));
+        } else if let Some(val) = arg
+            .to_str()
+            .and_then(|s| s.strip_prefix("--record-session="))
+        {
+            if val.is_empty() {
+                return Err(UsageError(
+                    "--record-session requires a non-empty output PATH".to_owned(),
+                ));
+            }
+            record_session = Some(PathBuf::from(val));
+        } else {
+            return Err(UsageError(format!(
+                "unknown argument `{}` for `fln serve-lsp`",
+                arg.to_string_lossy()
+            )));
+        }
+    }
+    Ok(MultiplexerCommand::ServeLsp { record_session })
+}
+
 /// Run the shared native proof-checking LSP session on process standard streams,
 /// backed by an `asupersync` `Cx`-region effect plane with active generation
 /// cancellation on superseding edits (bead `fln-otk7`).
 pub fn serve_lsp() -> MultiplexerOutput {
+    serve_lsp_with_record(None)
+}
+
+/// Run the native LSP session over process standard streams, optionally
+/// teeing raw incoming Content-Length frames to `record_session` for
+/// deterministic replay via `fln replay --server-session PATH`.
+pub fn serve_lsp_with_record(record_session: Option<PathBuf>) -> MultiplexerOutput {
     use std::io::{BufReader, BufWriter, Write};
-    let reader = BufReader::new(std::io::stdin());
     let stdout = std::io::stdout();
     let mut writer = BufWriter::new(stdout.lock());
     let counters = std::sync::Arc::new(runtime_plane::RegionCounters::new());
     let sink = runtime_plane::RuntimeEventSink::from_env();
 
-    let outcome = serve_lsp_with_streams(reader, &mut writer, counters, sink);
+    let outcome = if let Some(path) = record_session {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(error) = std::fs::create_dir_all(parent)
+        {
+            return MultiplexerOutput::failure(
+                format!(
+                    "fln serve-lsp: failed to create session directory {}: {error}\n",
+                    parent.display()
+                ),
+                1,
+            );
+        }
+        let recorder = match std::fs::File::create(&path) {
+            Ok(file) => file,
+            Err(error) => {
+                return MultiplexerOutput::failure(
+                    format!(
+                        "fln serve-lsp: failed to open session recording {}: {error}\n",
+                        path.display()
+                    ),
+                    1,
+                );
+            }
+        };
+        let reader = BufReader::new(SessionTeeReader {
+            inner: std::io::stdin(),
+            recorder,
+        });
+        serve_lsp_with_streams(reader, &mut writer, counters, sink)
+    } else {
+        let reader = BufReader::new(std::io::stdin());
+        serve_lsp_with_streams(reader, &mut writer, counters, sink)
+    };
     if let Err(error) = writer.flush() {
         return MultiplexerOutput::failure(
             format!("fln serve-lsp: transport flush error: {error}\n"),
@@ -17344,15 +18164,18 @@ pub fn run_lake_build_in_region(
     sink: &runtime_plane::RuntimeEventSink,
 ) -> MultiplexerOutput {
     lake_build::run_in_asupersync_region(
-        directory,
-        targets,
+        lake_build::BuildRequest::new(
+            directory,
+            targets,
+            lake_build::BuildCommand::Build {
+                quiet: false,
+                allow_empty: false,
+            },
+            SourceBudget::default(),
+        ),
         json,
         jobs,
         ImportPosture::ReuseVerified,
-        lake_build::BuildCommand::Build {
-            quiet: false,
-            allow_empty: false,
-        },
         cancel_rx,
         counters,
         sink,
@@ -17372,9 +18195,124 @@ fn source_position_at(source: &[u8], offset: usize) -> Option<fln_core::pos::Pos
     Some(fln_core::pos::FileMap::of_string(text).to_position(fln_core::pos::RawPos::new(offset)))
 }
 
+/// Strip `--no-base-image` before `--` from interactive `fln` subcommands
+/// (`check-source`, `run`), leaving `check-olean` untouched so G1 authority
+/// commands never accept cache bypass options.
+fn take_fln_no_base_image(args: Vec<OsString>) -> Result<(Vec<OsString>, bool), UsageError> {
+    let subcommand = args.first().and_then(|s| s.to_str());
+    if !matches!(subcommand, Some("check-source" | "run")) {
+        return Ok((args, false));
+    }
+    let mut no_base_image = false;
+    let mut kept = Vec::with_capacity(args.len());
+    let mut options = true;
+    for (idx, arg) in args.into_iter().enumerate() {
+        if idx == 0 {
+            kept.push(arg);
+            continue;
+        }
+        if options && arg == "--" {
+            options = false;
+            kept.push(arg);
+            continue;
+        }
+        if options && arg == "--no-base-image" {
+            if no_base_image {
+                return Err(UsageError(
+                    "--no-base-image may be supplied at most once".to_owned(),
+                ));
+            }
+            no_base_image = true;
+            continue;
+        }
+        kept.push(arg);
+    }
+    Ok((kept, no_base_image))
+}
+
+/// Strip `--no-base-image` and `--import-posture P`/`--import-posture=P` from
+/// `lean` personality arguments before `--` or `--run`/`-r`.
+fn take_lean_import_overrides(
+    args: Vec<OsString>,
+) -> Result<
+    (
+        Vec<OsString>,
+        source_check::imports::reuse::CliImportOverrides,
+    ),
+    UsageError,
+> {
+    let mut overrides = source_check::imports::reuse::CliImportOverrides::default();
+    let mut kept = Vec::with_capacity(args.len());
+    let mut options = true;
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        if options && (arg == "--" || arg == "--run" || arg == "-r") {
+            options = false;
+            kept.push(arg);
+            continue;
+        }
+        if options && arg == "--no-base-image" {
+            if overrides.no_base_image {
+                return Err(UsageError(
+                    "--no-base-image may be supplied at most once".to_owned(),
+                ));
+            }
+            overrides.no_base_image = true;
+            continue;
+        }
+        let posture_val = if options && arg == "--import-posture" {
+            let next = iter.next().ok_or_else(|| {
+                UsageError("--import-posture requires `recheck` or `reuse-verified`".to_owned())
+            })?;
+            Some(next)
+        } else if options {
+            arg.to_str()
+                .and_then(|s| s.strip_prefix("--import-posture="))
+                .map(OsString::from)
+        } else {
+            None
+        };
+        if let Some(value) = posture_val {
+            if overrides.posture_override.is_some() {
+                return Err(UsageError(
+                    "--import-posture may be supplied at most once".to_owned(),
+                ));
+            }
+            let text = value
+                .to_str()
+                .ok_or_else(|| UsageError("--import-posture is not UTF-8".to_owned()))?;
+            let parsed = fln::source_check::modules::reuse::ImportPosture::parse(text)
+                .map_err(UsageError)?;
+            overrides.posture_override = Some(parsed);
+            continue;
+        }
+        kept.push(arg);
+    }
+    Ok((kept, overrides))
+}
+
 /// Run the native `fln` multiplexer without touching process-global arguments
 /// or streams. The binary is a thin adapter over this testable entry point.
 pub fn run(arguments: impl IntoIterator<Item = OsString>) -> MultiplexerOutput {
+    let raw: Vec<OsString> = arguments.into_iter().collect();
+    let (raw, cli_policy) = match policy_flags::take_global_policy_flags(raw, false) {
+        Ok(parsed) => parsed,
+        Err(error) => return MultiplexerOutput::failure(format!("fln: {error}\n\n{USAGE}"), 2),
+    };
+    let (arguments, no_base_image) = match take_fln_no_base_image(raw) {
+        Ok(parsed) => parsed,
+        Err(error) => return MultiplexerOutput::failure(format!("fln: {error}\n\n{USAGE}"), 2),
+    };
+    let overrides = source_check::imports::reuse::CliImportOverrides {
+        no_base_image,
+        posture_override: None,
+    };
+    policy_flags::with_cli_policy(cli_policy, || {
+        source_check::imports::reuse::with_cli_import_overrides(overrides, || run_inner(arguments))
+    })
+}
+
+fn run_inner(arguments: impl IntoIterator<Item = OsString>) -> MultiplexerOutput {
     match parse_command(arguments) {
         Ok(MultiplexerCommand::Help) => MultiplexerOutput::success(USAGE.to_owned()),
         Ok(MultiplexerCommand::Version) => {
@@ -17387,24 +18325,57 @@ pub fn run(arguments: impl IntoIterator<Item = OsString>) -> MultiplexerOutput {
             json,
             policy,
             receipts,
+            transparency_log,
+            witness_seeds,
             continue_on_failure,
             provisional,
             progress,
             jobs,
             olean_epoch,
-        }) => check_olean(
-            &roots,
-            max_bytes,
-            max_steps,
-            policy,
-            olean_epoch,
-            json,
-            receipts,
-            continue_on_failure,
-            provisional,
-            progress,
-            jobs,
-        ),
+        }) => {
+            if transparency_log.is_some() && policy == fln::VerificationPolicy::CompatBench {
+                return check_olean_failure_with_policy(
+                    "policy",
+                    "compat-bench checks are observational-only and cannot enter an attestable transparency log",
+                    false,
+                    Some(policy),
+                    json,
+                    1,
+                );
+            }
+            let out = check_olean(
+                &roots,
+                max_bytes,
+                max_steps,
+                policy,
+                olean_epoch,
+                json,
+                receipts,
+                continue_on_failure,
+                provisional,
+                progress,
+                jobs,
+            );
+            if out.exit_code == 0
+                && let Some(tlog_dir) = transparency_log
+                && let Err(detail) = append_check_olean_transparency_log(
+                    &tlog_dir,
+                    policy,
+                    &out.stdout,
+                    &witness_seeds,
+                )
+            {
+                return check_olean_failure_with_policy(
+                    "transparency-log",
+                    &detail,
+                    false,
+                    Some(policy),
+                    json,
+                    1,
+                );
+            }
+            out
+        }
         Ok(MultiplexerCommand::Identity { json }) => render_identity(json),
         Ok(MultiplexerCommand::AuditTcb {
             path,
@@ -17417,14 +18388,19 @@ pub fn run(arguments: impl IntoIterator<Item = OsString>) -> MultiplexerOutput {
             max_bytes,
             json,
         }) => audit_receipt(&path, max_bytes, json),
-        Ok(MultiplexerCommand::AuditTransparencyLog { path, json }) => {
-            audit_transparency_log(&path, json)
-        }
+        Ok(MultiplexerCommand::AuditTransparencyLog {
+            path,
+            json,
+            witness_keys,
+            quorum,
+        }) => audit_transparency_log(&path, json, &witness_keys, quorum),
         Ok(MultiplexerCommand::AuditTransparencyBundle {
             path,
             max_bytes,
             json,
-        }) => audit_transparency_bundle(&path, max_bytes, json),
+            witness_keys,
+            quorum,
+        }) => audit_transparency_bundle(&path, max_bytes, json, &witness_keys, quorum),
         Ok(MultiplexerCommand::WhyTrusts {
             name,
             path,
@@ -17444,14 +18420,14 @@ pub fn run(arguments: impl IntoIterator<Item = OsString>) -> MultiplexerOutput {
         ),
         Ok(MultiplexerCommand::SourceCheck {
             paths,
-            max_bytes,
+            budget,
             json,
             jobs,
             import_posture,
             imported_macros,
         }) => source_check::run(
             paths,
-            max_bytes,
+            budget,
             json,
             jobs.unwrap_or_else(default_import_jobs),
             import_posture,
@@ -17539,16 +18515,24 @@ pub fn run(arguments: impl IntoIterator<Item = OsString>) -> MultiplexerOutput {
             path,
             max_bytes,
             json,
-            declarations,
-        }) => inspect_ir(&path, max_bytes, json, declarations),
+            declaration_offset,
+        }) => inspect_ir(&path, max_bytes, json, declaration_offset),
         Ok(MultiplexerCommand::IrRun(arguments)) => imported_ir::run(arguments),
-        Ok(MultiplexerCommand::ServeLsp) => serve_lsp(),
+        Ok(MultiplexerCommand::ServeLsp { record_session }) => {
+            serve_lsp_with_record(record_session)
+        }
         Ok(MultiplexerCommand::ServeMcp(config)) => mcp_server::run(config),
         Ok(MultiplexerCommand::Replay(command)) => replay_cli::run(command),
+        Ok(MultiplexerCommand::Export(command)) => export_cli::run_export(command),
+        Ok(MultiplexerCommand::BaseImage(command)) => export_cli::run_base_image(command),
+        Ok(MultiplexerCommand::Iron(command)) => export_cli::run_iron(command),
         Ok(MultiplexerCommand::Cache(command)) => cache_cli::run(command),
         Ok(MultiplexerCommand::Docs(command)) => docs_cli::run(command),
+        Ok(MultiplexerCommand::DoctorSql(command)) => doctor_sql_cli::run(command),
         Ok(MultiplexerCommand::SemanticDiff(command)) => semantic_diff_cli::run(command),
         Ok(MultiplexerCommand::Search(command)) => search_cli::run(command),
+        Ok(MultiplexerCommand::Repair(command)) => repair_cli::run_repair(command),
+        Ok(MultiplexerCommand::Counterfactual(command)) => repair_cli::run_counterfactual(command),
         Ok(MultiplexerCommand::Goals {
             path,
             line,
@@ -17557,9 +18541,11 @@ pub fn run(arguments: impl IntoIterator<Item = OsString>) -> MultiplexerOutput {
             max_bytes,
             output_mode,
         }) => source_check::run_goals(path, line, col, offset, max_bytes, output_mode),
-        Ok(MultiplexerCommand::CapabilityNotice { command, json }) => {
-            render_capability_notice(&command, json)
-        }
+        Ok(MultiplexerCommand::CapabilityNotice {
+            command,
+            json,
+            galaxy_brain,
+        }) => render_capability_notice(&command, json, galaxy_brain),
         Ok(MultiplexerCommand::VerifyCapsule {
             path,
             max_bytes,
@@ -17573,15 +18559,21 @@ pub fn run(arguments: impl IntoIterator<Item = OsString>) -> MultiplexerOutput {
             json,
         }) => capsule::seal(directory, output, max_bytes, json),
         Ok(MultiplexerCommand::BuildExplain {
+            budget,
             target,
             dir,
             faithful_invalidation,
+            ledger,
             json,
+            galaxy_brain,
         }) => run_build_explain(
             target.as_deref(),
             dir.as_deref(),
+            budget,
             faithful_invalidation,
+            ledger,
             json,
+            galaxy_brain,
         ),
         Err(error) => MultiplexerOutput::failure(format!("fln: {error}\n\n{USAGE}"), 2),
     }
@@ -17590,12 +18582,26 @@ pub fn run(arguments: impl IntoIterator<Item = OsString>) -> MultiplexerOutput {
 fn run_build_explain(
     target: Option<&str>,
     dir: Option<&Path>,
+    budget: SourceBudget,
     // The Reference decision is already the faithful file-cone model; the flag
     // selects nothing further (bead `franken_lean-z8j.1.2`).
     _faithful_invalidation: bool,
+    ledger: bool,
     json: bool,
+    galaxy_brain: fln_core::galaxy_brain::GalaxyBrainConfig,
 ) -> MultiplexerOutput {
-    lake_build::explain(dir, target, json)
+    let mut output = policy_flags::with_build_explain_ledger(ledger, || {
+        lake_build::explain(dir, target, budget, json)
+    });
+    if galaxy_brain.enabled {
+        let report = galaxy_brain_cli::build_explain_report(galaxy_brain, output.exit_code, target);
+        output.stdout = if json {
+            galaxy_brain_cli::attach_json_report(&output.stdout, &report)
+        } else {
+            galaxy_brain_cli::append_human_report(&output.stdout, &report)
+        };
+    }
+    output
 }
 
 /// The pinned CLI census (`scripts/extract/gen_cli_lake_census.py`), embedded so
@@ -17722,6 +18728,30 @@ fn lake_operation_failure(
 }
 
 fn run_lean_with_optional_input(
+    arguments: impl IntoIterator<Item = OsString>,
+    input: Option<&mut dyn Read>,
+) -> MultiplexerOutput {
+    let raw: Vec<OsString> = arguments.into_iter().collect();
+    let (raw, cli_policy) = match policy_flags::take_global_policy_flags(raw, true) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            return MultiplexerOutput::failure(format!("lean: {error}\n\n{LEAN_USAGE}"), 2);
+        }
+    };
+    let (arguments, overrides) = match take_lean_import_overrides(raw) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            return MultiplexerOutput::failure(format!("lean: {error}\n\n{LEAN_USAGE}"), 2);
+        }
+    };
+    policy_flags::with_cli_policy(cli_policy, || {
+        source_check::imports::reuse::with_cli_import_overrides(overrides, || {
+            run_lean_with_optional_input_inner(arguments, input)
+        })
+    })
+}
+
+fn run_lean_with_optional_input_inner(
     arguments: impl IntoIterator<Item = OsString>,
     input: Option<&mut dyn Read>,
 ) -> MultiplexerOutput {
@@ -17917,6 +18947,8 @@ const LEANC_USAGE: &str = concat!(
     "Options:\n",
     "  --help       display this help and exit\n",
     "  --version    display compiler version information\n",
+    "  --print-cflags   display the installation's C compiler flags\n",
+    "  --print-ldflags  display the installation's compiler and linker flags\n",
     "  -v           display the programs invoked by the compiler\n",
 );
 
@@ -17925,7 +18957,17 @@ const LEANC_USAGE: &str = concat!(
 /// Drives the host C compiler for `--backend c` artifact emission, or explains
 /// its absence when unavailable (constitutional Rule D2).
 pub fn run_leanc(arguments: impl IntoIterator<Item = OsString>) -> MultiplexerOutput {
-    let arguments: Vec<OsString> = arguments.into_iter().collect();
+    let raw: Vec<OsString> = arguments.into_iter().collect();
+    let (arguments, cli_policy) = match policy_flags::take_global_policy_flags(raw, false) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            return MultiplexerOutput::failure(format!("leanc: {error}\n\n{LEANC_USAGE}"), 2);
+        }
+    };
+    policy_flags::with_cli_policy(cli_policy, || run_leanc_inner(arguments))
+}
+
+fn run_leanc_inner(arguments: Vec<OsString>) -> MultiplexerOutput {
     if arguments.is_empty() {
         return MultiplexerOutput::failure("leanc: no input files\n".to_owned(), 1);
     }
@@ -17989,19 +19031,24 @@ pub fn run_leanc(arguments: impl IntoIterator<Item = OsString>) -> MultiplexerOu
             return MultiplexerOutput::success(leanc_ldflags(&paths.prefix));
         }
     }
-    // Every other argument belongs to the C compiler, as at the pin, whose
-    // `leanc` hands its arguments to its bundled clang: an option the compiler
-    // does not know is the compiler's refusal, in the compiler's words. All
-    // spawns go through the single sanctioned Rule-D2 subprocess capsule
-    // (`fln_lake::d2_capsule`, bead `fln-7k0`).
+    // Keep the user's argument positions intact for atomic output detection.
+    // Unknown compiler options still reach the compiler through the D2 capsule.
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let cc_override = std::env::var_os("LEAN_CC")
         .filter(|value| !value.is_empty())
         .map(PathBuf::from);
+    let atomic_output = detect_leanc_atomic_output(&arguments, &cwd);
+    let mut arguments = arguments;
+    if let Ok(executable) = std::env::current_exe()
+        && let Ok(paths) = derive_lean_installation_paths(&executable)
+        && has_marrow_header(&paths.prefix)
+    {
+        append_marrow_flags(&mut arguments, &paths);
+    }
     let mut request = fln_lake::d2_capsule::D2JobRequest::new(
         fln_lake::d2_capsule::D2ToolKind::SystemCCompiler,
         cwd.clone(),
-        arguments.clone(),
+        arguments,
     );
     request.executable_override = cc_override;
     if request.executable_override.is_none() {
@@ -18018,7 +19065,7 @@ pub fn run_leanc(arguments: impl IntoIterator<Item = OsString>) -> MultiplexerOu
             request.extra_allowlisted_env.push((key.to_owned(), value));
         }
     }
-    request.atomic_output = detect_leanc_atomic_output(&arguments, &cwd);
+    request.atomic_output = atomic_output;
 
     let mut never_cancel = || false;
     match fln_lake::d2_capsule::D2SubprocessCapsule::run(&request, &mut never_cancel) {
@@ -18156,6 +19203,43 @@ fn detect_leanc_atomic_output(
     })
 }
 
+// Only the --with-marrow installation publishes this contract. A development
+// binary or a foreign sysroot keeps its compiler's normal search paths.
+fn has_marrow_header(prefix: &Path) -> bool {
+    prefix.join("include/lean/fln_abi.h").is_file()
+}
+
+fn append_marrow_flags(arguments: &mut Vec<OsString>, paths: &LeanInstallationPaths) {
+    // Arguments after -- are filenames. Never insert a library before its
+    // users or turn a compiler flag into an input filename.
+    if arguments.iter().any(|arg| arg == "--") || arguments.last().is_some_and(|arg| arg == "-o") {
+        return;
+    }
+    let link = !arguments.iter().any(|arg| {
+        matches!(
+            arg.to_str(),
+            Some(
+                "-c" | "-E"
+                    | "-S"
+                    | "-M"
+                    | "-MM"
+                    | "-fsyntax-only"
+                    | "-nostdlib"
+                    | "-nodefaultlibs"
+            )
+        )
+    });
+    arguments.push("-isystem".into());
+    arguments.push(paths.prefix.join("include").into_os_string());
+    if link {
+        // Use the exact archive even if the caller added another -L first.
+        // Passing it to the linker also keeps a preceding -x off the archive.
+        arguments.push("-Xlinker".into());
+        arguments.push(paths.libdir.join("libfln_unsafe_abi.a").into_os_string());
+        arguments.extend(["-lm", "-ldl", "-pthread"].map(OsString::from));
+    }
+}
+
 fn leanc_cflags(prefix: &Path) -> String {
     #[cfg(target_os = "linux")]
     {
@@ -18184,6 +19268,12 @@ fn leanc_cflags(prefix: &Path) -> String {
 fn leanc_ldflags(prefix: &Path) -> String {
     let cflags = leanc_cflags(prefix);
     let cflags_trimmed = cflags.trim_end_matches(['\n', '\r']);
+    if has_marrow_header(prefix) {
+        return format!(
+            "{cflags_trimmed} -L {}/lib/lean -lfln_unsafe_abi -lm -ldl -pthread\n",
+            prefix.display()
+        );
+    }
     #[cfg(target_os = "linux")]
     {
         format!(
@@ -18284,9 +19374,11 @@ const LAKE_USAGE: &str = concat!(
     "+Module:olean.server, +Module:olean.private and +Module:ir.sig.\n",
     "Supported TOML/Lean fields cover package paths, library roots and executable\n",
     "roots. Lean terms are checked against real Init and evaluated by Golem.\n",
-    "Default library, native executable and other build facets remain unavailable.\n",
+    "Named and default libraries build legacy leanArts for supported C and editor output.\n",
+    "Native executable linking remains unavailable.\n",
     "lake exe runs configured roots and local Lean/TOML package libraries on Golem.\n",
     "lake test and lake lint run configured executable drivers with args after --.\n",
+    "lake test also builds a configured library driver without arguments.\n",
     "lake query builds supported module facets and prints their artifact paths.\n",
     "lake update resolves the local dependency graph and atomically writes its manifest.\n",
     "Builds recheck source. Imports default to --import-posture reuse-verified:\n",
@@ -18310,6 +19402,10 @@ const LAKE_HELP_BUILD: &str = concat!(
     "See `lake help <command>` for more information on a specific command.\n",
     "\n+Module:lean checks the source path without compiling the module.\n",
     "With no target or default, --allow-empty suppresses the empty build warning.\n",
+    "Use lake build --watch=stdin to build now and again on each blank input line.\n",
+    "EOF returns the last status. With --json each result goes to stdout.\n",
+    "--max-bytes N and --max-modules N bound local sources per build.\n",
+    "Defaults are 1048576 bytes and 256 modules. Maxima are 67108864 and 4096.\n",
     "FrankenLean supports +Module:olean, +Module:ilean and supported +Module:ir\n",
     "exports for modules owned by a declared lean_lib.\n",
     "Module-system files also support +Module:olean.server, +Module:olean.private\n",
@@ -18326,11 +19422,14 @@ const LAKE_HELP_BUILD: &str = concat!(
     "Init) are read from LEAN_PATH and the toolchain library and admitted by K1\n",
     "and the independent checker, or under the default --import-posture\n",
     "reuse-verified rebuilt from an earlier admission of the same bytes by the\n",
-    "same admission authority and re-proved by logical root. Outputs are in\n",
-    "buildDir/lib/lean.\n",
+    "same admission authority and re-proved by logical root. Module artifacts\n",
+    "go to buildDir/lib/lean. Bare builds use configured defaults. Named libraries\n",
+    "and Library:leanArts also produce C and setup files under buildDir/ir,\n",
+    "hashes and traces. Legacy C supports modules without runtime declarations\n",
+    "and selected string and natural number constants.\n",
     "All selected sources must check and encode before any output is replaced.\n",
     "Source is bounded to 1 MiB and 256 modules; artifacts to 64 MiB.\n",
-    "Default leanArts, executable facets, custom build\n",
+    "Executable facets, custom build\n",
     "settings and distinct external-import scopes remain unavailable.\n",
     "--jobs N checks up to N external modules at once (default: available\n",
     "cores, at most 8); the build does not depend on N.\n",
@@ -18356,7 +19455,9 @@ const LAKE_HELP_QUERY: &str = concat!(
     "duplicates. +Module:lean returns the source path. +Module:imports and\n",
     "+Module:transImports list direct and transitive workspace imports.\n",
     "Library:modules lists the library's modules in dependency order for\n",
-    "declared roots and exact module globs. Directory globs are unavailable.\n",
+    "declared roots and module globs, including directory globs.\n",
+    "--max-bytes N and --max-modules N bound local sources across all requests.\n",
+    "Defaults are 1048576 bytes and 256 modules. Maxima are 67108864 and 4096.\n",
     "JSON emits one path string or module name array per request.\n",
 );
 
@@ -18403,7 +19504,8 @@ const LAKE_HELP_TEST: &str = concat!(
     "An unqualified driver belongs to the root package; package/name selects\n",
     "a dependency's executable. Main is checked and executed once on Golem;\n",
     "its stdout, stderr and exit status are preserved. No native binary is emitted.\n",
-    "Script drivers and default library build facets remain unavailable.\n",
+    "A library driver builds its leanArts targets and accepts no arguments.\n",
+    "Script drivers remain unavailable.\n",
     "The source execution, environment and resource bounds of lake exe apply.\n",
 );
 
@@ -18457,7 +19559,14 @@ fn lake_forwarded_arguments(arguments: &mut Vec<OsString>) -> (Vec<OsString>, Ve
         if options && argument.starts_with('-') && argument != "-" {
             let takes_value = matches!(
                 argument.as_ref(),
-                "--import-posture" | "--jobs" | "--fln-max-steps" | "--fln-max-frames"
+                "--import-posture"
+                    | "--jobs"
+                    | "--max-bytes"
+                    | "--max-modules"
+                    | "--fln-max-steps"
+                    | "--fln-max-frames"
+                    | "--mode"
+                    | "--trust"
             ) || lake_option_takes_next_argument(&argument);
             index += 1 + usize::from(takes_value);
             continue;
@@ -18487,6 +19596,22 @@ pub fn run_lake(arguments: impl IntoIterator<Item = OsString>) -> MultiplexerOut
         return MultiplexerOutput::success(LAKE_USAGE.to_owned());
     }
     let (executable_arguments, environment_arguments) = lake_forwarded_arguments(&mut arguments);
+    let (arguments, cli_policy) = match policy_flags::take_global_policy_flags(arguments, false) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            return MultiplexerOutput::failure(format!("lake: {error}\n\n{LAKE_USAGE}"), 2);
+        }
+    };
+    policy_flags::with_cli_policy(cli_policy, || {
+        run_lake_inner(arguments, executable_arguments, environment_arguments)
+    })
+}
+
+fn run_lake_inner(
+    arguments: Vec<OsString>,
+    executable_arguments: Vec<OsString>,
+    environment_arguments: Vec<OsString>,
+) -> MultiplexerOutput {
     // Parse posture only at actual Lake option positions. A pre-pass would
     // steal option-like directory values and miss options after a global `--`.
     let mut import_posture = None;
@@ -18498,6 +19623,9 @@ pub fn run_lake(arguments: impl IntoIterator<Item = OsString>) -> MultiplexerOut
     let mut driver_arguments = Vec::new();
     let mut is_json = false;
     let mut allow_empty = false;
+    let mut watch_stdin = false;
+    let mut native_backend: Option<lake_build::NativeBuildBackend> = None;
+    let mut budget = SourceBudget::default();
     let mut quiet = None;
     let mut ignored_options = Vec::new();
     // `lake build --jobs N`: external `.olean` closure modules checked at once.
@@ -18535,6 +19663,18 @@ pub fn run_lake(arguments: impl IntoIterator<Item = OsString>) -> MultiplexerOut
                 command_args.push(s.to_owned());
             }
             continue;
+        }
+        match budget.take(s, &mut iter) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(UsageError(detail)) => {
+                let schema = if command.as_deref() == Some("query") {
+                    "fln.lake-query/1"
+                } else {
+                    "fln.lake-build/2"
+                };
+                return lake_operation_failure(schema, &detail, false, is_json);
+            }
         }
         let posture_value = if s == "--import-posture" {
             let Some(value) = iter.next() else {
@@ -18606,6 +19746,7 @@ pub fn run_lake(arguments: impl IntoIterator<Item = OsString>) -> MultiplexerOut
         }
         if s == "--help" || s == "-h" {
             let help = match command.as_deref() {
+                Some("build") => LAKE_HELP_BUILD,
                 Some("exe" | "exec") => LAKE_HELP_EXE,
                 Some("lean") => LAKE_HELP_LEAN,
                 Some("query") => LAKE_HELP_QUERY,
@@ -18657,6 +19798,57 @@ pub fn run_lake(arguments: impl IntoIterator<Item = OsString>) -> MultiplexerOut
         }
         if s == "--allow-empty" {
             allow_empty = true;
+            continue;
+        }
+        if s == "--watch=stdin" && command.as_deref() == Some("build") {
+            if watch_stdin {
+                return lake_operation_failure(
+                    "fln.lake-build/2",
+                    "--watch=stdin may be supplied at most once",
+                    false,
+                    is_json,
+                );
+            }
+            watch_stdin = true;
+            continue;
+        }
+        if (s == "--backend" || s.starts_with("--backend=")) && command.as_deref() == Some("build")
+        {
+            let value = if let Some(rest) = s.strip_prefix("--backend=") {
+                rest.to_owned()
+            } else {
+                match iter.next().and_then(|v| v.to_str().map(str::to_owned)) {
+                    Some(v) => v,
+                    None => {
+                        return lake_operation_failure(
+                            "fln.lake-build-native/1",
+                            "--backend requires a value (`iron` or `c`)",
+                            false,
+                            is_json,
+                        );
+                    }
+                }
+            };
+            let parsed = match value.as_str() {
+                "iron" => lake_build::NativeBuildBackend::Iron,
+                "c" => lake_build::NativeBuildBackend::C,
+                other => {
+                    return lake_operation_failure(
+                        "fln.lake-build-native/1",
+                        &format!("unsupported --backend `{other}`; expected `iron` or `c`"),
+                        false,
+                        is_json,
+                    );
+                }
+            };
+            if native_backend.replace(parsed).is_some() {
+                return lake_operation_failure(
+                    "fln.lake-build-native/1",
+                    "--backend may be supplied at most once",
+                    false,
+                    is_json,
+                );
+            }
             continue;
         }
         if let Some(refusal) = lake_unknown_option(s) {
@@ -18732,6 +19924,14 @@ pub fn run_lake(arguments: impl IntoIterator<Item = OsString>) -> MultiplexerOut
         return MultiplexerOutput::success(LAKE_USAGE.to_owned());
     }
 
+    if budget != SourceBudget::default() && !matches!(cmd.as_str(), "build" | "query") {
+        return lake_operation_failure(
+            "fln.lake-build/2",
+            "--max-bytes and --max-modules require lake build or lake query",
+            false,
+            is_json,
+        );
+    }
     if vm_options.supplied() && !matches!(cmd.as_str(), "exe" | "exec" | "lean" | "test" | "lint") {
         return lake_operation_failure(
             "fln.lake-exe/1",
@@ -18757,20 +19957,48 @@ pub fn run_lake(arguments: impl IntoIterator<Item = OsString>) -> MultiplexerOut
                 );
             }
             let target_dir = dir.unwrap_or_else(|| PathBuf::from("."));
-            lake_build::run(
-                target_dir,
-                command_args,
+            if cmd == "build"
+                && let Some(backend) = native_backend
+            {
+                if command_args.len() > 1 {
+                    return lake_operation_failure(
+                        "fln.lake-build-native/1",
+                        "lake build --backend accepts at most one lean_exe target",
+                        false,
+                        is_json,
+                    );
+                }
+                return lake_build::build_native(
+                    target_dir,
+                    command_args.first().cloned(),
+                    backend,
+                    is_json,
+                    jobs.unwrap_or_else(default_import_jobs),
+                    import_posture,
+                );
+            }
+            let run = if watch_stdin {
+                lake_build::run_stdin
+            } else {
+                lake_build::run
+            };
+            run(
+                lake_build::BuildRequest::new(
+                    target_dir,
+                    command_args,
+                    if cmd == "query" {
+                        lake_build::BuildCommand::Query
+                    } else {
+                        lake_build::BuildCommand::Build {
+                            quiet: quiet.is_some(),
+                            allow_empty,
+                        }
+                    },
+                    budget,
+                ),
                 is_json,
                 jobs.unwrap_or_else(default_import_jobs),
                 import_posture,
-                if cmd == "query" {
-                    lake_build::BuildCommand::Query
-                } else {
-                    lake_build::BuildCommand::Build {
-                        quiet: quiet.is_some(),
-                        allow_empty,
-                    }
-                },
             )
         }
         "clean" => {
@@ -20080,7 +21308,7 @@ mod tests {
     #[test]
     fn ir_inspect_reports_a_real_pinned_ir_file_in_human_and_robot_forms() {
         let robot =
-            inspect_ir_bytes_with_sig(PINNED_IR, Some(PINNED_IR_SIG), PINNED_IR.len(), true, false);
+            inspect_ir_bytes_with_sig(PINNED_IR, Some(PINNED_IR_SIG), PINNED_IR.len(), true, None);
         assert_eq!(robot.exit_code, 0, "{}", robot.stderr);
         assert!(robot.stderr.is_empty());
         for expected in [
@@ -20105,8 +21333,13 @@ mod tests {
         assert!(!robot.stdout.contains("declarationNames"));
         assert!(!robot.stdout.contains("declarationKeys"));
 
-        let listed =
-            inspect_ir_bytes_with_sig(PINNED_IR, Some(PINNED_IR_SIG), PINNED_IR.len(), true, true);
+        let listed = inspect_ir_bytes_with_sig(
+            PINNED_IR,
+            Some(PINNED_IR_SIG),
+            PINNED_IR.len(),
+            true,
+            Some(0),
+        );
         assert_eq!(listed.exit_code, 0, "{}", listed.stderr);
         assert!(
             listed
@@ -20120,13 +21353,8 @@ mod tests {
                 .contains(r#""declarationKeys":["a/s\"Lean\"/s\"profileit\"","#)
         );
 
-        let human = inspect_ir_bytes_with_sig(
-            PINNED_IR,
-            Some(PINNED_IR_SIG),
-            PINNED_IR.len(),
-            false,
-            false,
-        );
+        let human =
+            inspect_ir_bytes_with_sig(PINNED_IR, Some(PINNED_IR_SIG), PINNED_IR.len(), false, None);
         assert_eq!(human.exit_code, 0, "{}", human.stderr);
         assert!(
             human
@@ -20141,9 +21369,76 @@ mod tests {
         assert!(human.stdout.contains("direct call edges: 56\n"));
         assert!(human.stdout.contains("extern: Lean.profileit\n"));
         assert!(!human.stdout.contains("declaration: "));
-        let human_listed =
-            inspect_ir_bytes_with_sig(PINNED_IR, Some(PINNED_IR_SIG), PINNED_IR.len(), false, true);
+        let human_listed = inspect_ir_bytes_with_sig(
+            PINNED_IR,
+            Some(PINNED_IR_SIG),
+            PINNED_IR.len(),
+            false,
+            Some(0),
+        );
         assert_eq!(human_listed.stdout.matches("declaration: ").count(), 45);
+    }
+
+    #[test]
+    fn ir_inspect_pages_keep_declaration_keys_aligned_and_preserve_terminator() {
+        let path = repository_path("crates/fln-olean/fixtures/ir/Init.Data.Nat.Basic.ir");
+        let invoke = |args: &[&str]| {
+            run(["ir", "inspect", "--json"]
+                .into_iter()
+                .chain(args.iter().copied())
+                .map(OsString::from)
+                .chain([path.clone().into_os_string()]))
+        };
+        let page = invoke(&["--declaration-offset", "1", "--declarations"]);
+        assert_eq!(page.exit_code, 0, "{}", page.stderr);
+        assert!(page.stdout.contains("\"declarations\":34,"));
+        assert!(
+            page.stdout
+                .contains("\"declarationOffset\":1,\"declarationNextOffset\":null")
+        );
+        let complete = invoke(&["--declarations"]);
+        for field in ["declarationNames", "declarationKeys"] {
+            let array = |output: &str| {
+                output
+                    .split_once(&format!("\"{field}\":["))
+                    .unwrap()
+                    .1
+                    .split_once(']')
+                    .unwrap()
+                    .0
+                    .to_owned()
+            };
+            assert_eq!(
+                array(&page.stdout),
+                array(&complete.stdout).split_once(',').unwrap().1
+            );
+        }
+        let end = invoke(&[
+            "--declarations",
+            "--declaration-offset",
+            &usize::MAX.to_string(),
+        ]);
+        assert_eq!(end.exit_code, 0);
+        assert!(end.stdout.contains(
+            "\"declarationNames\":[],\"declarationNamesOmitted\":0,\"declarationKeys\":[]"
+        ));
+        for invalid in [
+            &["--declaration-offset", "1"][..],
+            &["--declarations", "--declaration-offset", "-1"],
+            &[
+                "--declarations",
+                "--declaration-offset",
+                "1",
+                "--declaration-offset",
+                "2",
+            ],
+        ] {
+            assert_eq!(invoke(invalid).exit_code, 2);
+        }
+        assert!(
+            matches!(super::parse_ir_inspect(vec!["--".into(), "--declarations".into()]),
+            Ok(super::MultiplexerCommand::IrInspect { path, declaration_offset: None, .. }) if path == Path::new("--declarations"))
+        );
     }
 
     #[test]
@@ -20172,11 +21467,11 @@ mod tests {
 
         // The capture allowance is 64 times the byte allowance: one byte of the
         // latter cannot hold this file's entries.
-        let exhausted = inspect_ir_bytes_with_sig(PINNED_IR, Some(PINNED_IR_SIG), 1, true, false);
+        let exhausted = inspect_ir_bytes_with_sig(PINNED_IR, Some(PINNED_IR_SIG), 1, true, None);
         assert_eq!(exhausted.exit_code, 3, "{}", exhausted.stderr);
         assert!(exhausted.stdout.is_empty());
         assert!(exhausted.stderr.contains("\"class\":\"resource\""));
-        let human = inspect_ir_bytes_with_sig(PINNED_IR, Some(PINNED_IR_SIG), 1, false, false);
+        let human = inspect_ir_bytes_with_sig(PINNED_IR, Some(PINNED_IR_SIG), 1, false, None);
         assert_eq!(human.exit_code, 3);
         assert!(human.stderr.starts_with("fln ir inspect: resource: "));
 
@@ -21034,6 +22329,37 @@ mod tests {
     }
 
     #[test]
+    fn leanc_marrow_flags_preserve_input_order_and_compile_only_modes() {
+        let prefix = PathBuf::from("my build");
+        let paths = super::LeanInstallationPaths {
+            libdir: prefix.join("lib/lean"),
+            prefix,
+        };
+        for mode in ["-c", "-E", "-S", "-M", "-MM", "-fsyntax-only", "-nostdlib"] {
+            let mut args = vec![mode.into(), "source.c".into()];
+            super::append_marrow_flags(&mut args, &paths);
+            assert_eq!(args, [mode, "source.c", "-isystem", "my build/include"]);
+        }
+        let mut args = vec!["-x".into(), "c".into(), "source.c".into()];
+        super::append_marrow_flags(&mut args, &paths);
+        assert_eq!(
+            args,
+            [
+                "-x",
+                "c",
+                "source.c",
+                "-isystem",
+                "my build/include",
+                "-Xlinker",
+                "my build/lib/lean/libfln_unsafe_abi.a",
+                "-lm",
+                "-ldl",
+                "-pthread",
+            ]
+        );
+    }
+
+    #[test]
     fn lean_installation_queries_require_the_conventional_bin_layout() {
         let executable = PathBuf::from("toolchain").join("bin").join("lean");
         let paths = derive_lean_installation_paths(&executable)
@@ -21053,7 +22379,7 @@ mod tests {
     #[test]
     fn lean_thread_options_reach_sources_and_stop_before_script_arguments() {
         for (flags, expected) in [
-            (vec![], 1),
+            (vec![], super::default_import_jobs().get()),
             (vec!["-j", "0"], 1),
             (vec!["-j3"], 3),
             (vec!["--threads", "2"], 2),

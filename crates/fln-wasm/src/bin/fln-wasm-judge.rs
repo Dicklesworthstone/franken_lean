@@ -21,11 +21,12 @@ use std::process::ExitCode;
 use fln_core::name::Name;
 use fln_hash::domain::Digest;
 use fln_wasm::{
-    AxiomPolicy, BrowseError, BrowseQuery, CapsuleError, ConsumerBudget, ConsumerPolicy,
-    DEFAULT_MAX_DEP_SLICE_DEPTH, DEFAULT_MAX_DEP_SLICE_NODES, DeclarationKind, OfflineJudgment,
-    PIN_COMMIT, PIN_TAG, PINNED_EPOCH, SCHEMA_OFFLINE_CAPSULE_JUDGMENT, SCHEMA_WASM_JUDGE_VERDICT,
-    StatementExpectation, Verdict, VerificationBudget, inspect_flnpack_capsule,
-    judge_flnpack_capsule, judge_olean_parts, verify_flnpack_capsule, verify_olean_parts,
+    AxiomPolicy, BrowseError, BrowseQuery, CapsuleError, ConsensusVerdict, ConsumerBudget,
+    ConsumerPolicy, DEFAULT_MAX_DEP_SLICE_DEPTH, DEFAULT_MAX_DEP_SLICE_NODES, DeclarationKind,
+    OfflineJudgment, PIN_COMMIT, PIN_TAG, PINNED_EPOCH, SCHEMA_OFFLINE_CAPSULE_JUDGMENT,
+    SCHEMA_WASM_JUDGE_VERDICT, StatementExpectation, Verdict, VerificationBudget,
+    inspect_flnpack_capsule, judge_flnpack_capsule, judge_olean_parts, verify_flnpack_capsule,
+    verify_flnpack_capsule_dual_seat, verify_olean_parts, verify_olean_parts_dual_seat,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -37,6 +38,7 @@ enum InputMode {
 
 enum OutputMode {
     Verdict,
+    DualSeat,
     Qualify(Box<ConsumerPolicy>),
     Browse(BrowseQuery),
     Deps {
@@ -139,6 +141,7 @@ where
 {
     let mut mode: Option<InputMode> = None;
     let mut budget = VerificationBudget::default();
+    let mut want_dual_seat = false;
     let mut max_declarations_override: Option<u32> = None;
     let mut max_payload_bytes_override: Option<u64> = None;
     let mut max_steps_override: Option<u64> = None;
@@ -191,6 +194,9 @@ where
                     return Err("select one verifier input mode".to_owned());
                 }
                 mode = Some(selected);
+            }
+            "--dual-seat" => {
+                want_dual_seat = true;
             }
             "--qualify" => {
                 want_qualify = true;
@@ -352,10 +358,14 @@ where
         }
     }
 
-    let mode_count =
-        usize::from(want_qualify) + usize::from(want_browse) + usize::from(deps_root.is_some());
+    let mode_count = usize::from(want_qualify)
+        + usize::from(want_dual_seat)
+        + usize::from(want_browse)
+        + usize::from(deps_root.is_some());
     if mode_count > 1 {
-        return Err("--qualify, --browse, and --deps are mutually exclusive".to_owned());
+        return Err(
+            "--qualify, --dual-seat, --browse, and --deps are mutually exclusive".to_owned(),
+        );
     }
     let has_qualify_opts = !allowed_axioms.is_empty()
         || standard_axioms
@@ -441,6 +451,8 @@ where
             max_nodes: max_nodes.unwrap_or(DEFAULT_MAX_DEP_SLICE_NODES),
             max_depth: max_depth.unwrap_or(DEFAULT_MAX_DEP_SLICE_DEPTH),
         }
+    } else if want_dual_seat {
+        OutputMode::DualSeat
     } else {
         OutputMode::Verdict
     };
@@ -473,6 +485,16 @@ fn emit_verdict(verdict: &Verdict) -> ExitCode {
     emit_json_line(&verdict.to_json(), verdict.exit_code())
 }
 
+fn emit_consensus_verdict(verdict: &ConsensusVerdict) -> ExitCode {
+    let code = match verdict {
+        ConsensusVerdict::Accepted { .. } => 0,
+        ConsensusVerdict::Rejected { .. } | ConsensusVerdict::DisagreementHalt { .. } => 1,
+        ConsensusVerdict::Malformed { .. } | ConsensusVerdict::SeatMissing { .. } => 2,
+        ConsensusVerdict::Inconclusive { .. } => 3,
+    };
+    emit_json_line(&verdict.to_json(), code)
+}
+
 fn emit_judgment(judgment: &OfflineJudgment) -> ExitCode {
     emit_json_line(&judgment.to_json(), judgment.exit_code())
 }
@@ -490,7 +512,7 @@ fn main() -> ExitCode {
         Action::Help => {
             let _ = writeln!(
                 io::stdout(),
-                "Usage: fln-wasm-judge [--flnpack | --olean | --olean-parts PUBLIC_BYTES SERVER_BYTES] [--qualify [--allow-axiom NAME]... [--standard-axioms] [--allow-unsafe] [--allow-partial] [--no-verify-roots] [--require-statement NAME[=DIGEST]]... [--max-memory-bytes N] [--max-reductions N] [--max-time-ms N] | --browse [--offset N] [--page-size N] [--module M] [--prefix P] [--kind K] | --deps DECL [--max-nodes N] [--max-depth N]] [--max-declarations N] [--max-payload-bytes N] [--max-steps N] < input"
+                "Usage: fln-wasm-judge [--flnpack | --olean | --olean-parts PUBLIC_BYTES SERVER_BYTES] [--qualify [--allow-axiom NAME]... [--standard-axioms] [--allow-unsafe] [--allow-partial] [--no-verify-roots] [--require-statement NAME[=DIGEST]]... [--max-memory-bytes N] [--max-reductions N] [--max-time-ms N] | --dual-seat | --browse [--offset N] [--page-size N] [--module M] [--prefix P] [--kind K] | --deps DECL [--max-nodes N] [--max-depth N]] [--max-declarations N] [--max-payload-bytes N] [--max-steps N] < input"
             );
             ExitCode::SUCCESS
         }
@@ -564,6 +586,29 @@ fn main() -> ExitCode {
                 }
 
                 match other_output {
+                    OutputMode::DualSeat => {
+                        let consensus = match mode {
+                            InputMode::Flnpack => verify_flnpack_capsule_dual_seat(&bytes, budget),
+                            InputMode::Olean => verify_olean_parts_dual_seat(&[&bytes], budget),
+                            InputMode::OleanParts { public, server } => {
+                                let parts = || {
+                                    let (p, rest) =
+                                        bytes.split_at_checked(usize::try_from(public).ok()?)?;
+                                    let (s, private) =
+                                        rest.split_at_checked(usize::try_from(server).ok()?)?;
+                                    (!private.is_empty()).then_some([p, s, private])
+                                };
+                                match parts() {
+                                    Some(parts) => verify_olean_parts_dual_seat(&parts, budget),
+                                    None => {
+                                        let v = Verdict::Malformed(CapsuleError::Truncated);
+                                        fln_wasm::reconcile_two_seat_verdicts(Some(&v), Some(&v))
+                                    }
+                                }
+                            }
+                        };
+                        emit_consensus_verdict(&consensus)
+                    }
                     OutputMode::Verdict => {
                         let verdict = match mode {
                             InputMode::Flnpack => verify_flnpack_capsule(&bytes, budget),

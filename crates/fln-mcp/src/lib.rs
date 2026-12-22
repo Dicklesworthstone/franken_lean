@@ -15,6 +15,7 @@
 #![forbid(unsafe_code)]
 
 pub mod capability;
+pub mod cycle_voi;
 pub mod orchestration;
 pub mod snapshot;
 mod snapshot_live;

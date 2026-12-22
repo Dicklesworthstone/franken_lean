@@ -178,8 +178,9 @@ structure D :=
 ";
 
 /// `linter.checkUnivs`: universe parameters that occur only together in a `max`, never alone, in
-/// a definition's, a theorem's, a structure's and an inductive type's own type, between the
-/// unused-variables warnings and `linter.defProp` of the same command, as at the pin. Each
+/// a definition's, a theorem's and an inductive type's own type, between the
+/// unused-variables warnings and `linter.defProp` of the same command. Lean 4.36 also
+/// reads the constructor domains, so the separate fields of `S` keep it silent. Each
 /// parameter alone somewhere (`good`), or beside one that is (`dominated`), is no warning;
 /// `set_option linter.checkUnivs false in` silences one command (upstream `783`, `9541` and
 /// `linterCheckUnivs`).
@@ -588,9 +589,9 @@ fn signature_binder_warnings_match_the_pin_and_are_never_invented() {
             "{ours}"
         );
     }
-    // The universes program exercises `linter.checkUnivs` four times and silences it once.
+    // Check the actual warning targets, including silence on S and on the scoped J.
     let (ours, _) = outputs(&lib, &root, "universes", UNIVERSES);
-    assert_eq!(ours.matches("only occur together").count(), 4, "{ours}");
+    assert_eq!(universe_warnings(&ours), ["badProp", "I", "thm"], "{ours}");
     for (name, program) in SUBSET {
         let (ours, pinned) = outputs(&lib, &root, name, program);
         let pinned = messages(&pinned);
@@ -601,6 +602,70 @@ fn signature_binder_warnings_match_the_pin_and_are_never_invented() {
             );
         }
     }
+}
+
+fn universe_warnings(output: &str) -> Vec<&str> {
+    output
+        .lines()
+        .filter(|line| line.contains("only occur together"))
+        .map(|line| line.split('`').nth(1).expect("quoted declaration name"))
+        .collect()
+}
+
+#[test]
+fn constructor_domains_and_authored_projections_determine_universe_warnings() {
+    let Some(lib) = pinned_toolchain() else {
+        return;
+    };
+    let root = workspace();
+    let program = "universe u v
+structure Split where
+  left : Type u
+  right : Type v
+inductive Both : Type (max u v + 1) where
+  | mk (x : Type (max u v))
+inductive Neither : Type (max u v + 1) where
+  | mk
+inductive Separate : Type (max u v + 1) where
+  | left (x : Type u)
+  | right (y : Type v)
+inductive OnlyOne : Type (max u v + 1) where
+  | mk (x : Type u)
+structure PairFields where
+  x : Type (max u v)
+  y : Type (max u v)
+structure Explicit where
+  create ::
+  x : Type (max u v)
+inductive BadMulti : Type (max u v + 1) where
+  | left (x : Type (max u v))
+  | right (y : Type (max u v))
+";
+    let (ours, pin) = outputs_under(
+        &lib,
+        &root,
+        "ConstructorLevels",
+        "prelude\nimport Init.Core\n",
+        program,
+    );
+    assert_eq!(ours, pin, "{program}");
+    assert_eq!(
+        universe_warnings(&ours),
+        [
+            "Both",
+            "Both.mk",
+            "Neither",
+            "PairFields.x",
+            "PairFields.y",
+            "PairFields",
+            "Explicit.x",
+            "Explicit",
+            "Explicit.create",
+            "BadMulti",
+            "BadMulti.left",
+            "BadMulti.right",
+        ]
+    );
 }
 
 /// `simp_all` keeps no hypothesis it leaves as `True` (`SimpAll.main`), so its goal shows

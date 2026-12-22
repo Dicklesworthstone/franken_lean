@@ -10,8 +10,8 @@
 //! Every program was run through the pinned `lean` v4.32.0 with the same header first
 //! (2026-10-23), and is compared with the pinned binary's output again when that is present. The
 //! pin writes `dbg_trace` text into the command's message on stdout (`stderrAsMessages`), and so
-//! does this `lean`: its stdout must be the pin's, byte for byte, and its stderr empty. A refusal
-//! is compared by its verdict, not by the pin's wording.
+//! does this `lean`: its stdout must be the pin's, byte for byte, and its stderr empty. So must a
+//! refusal's: the pin's message at the pin's position, on stdout, with exit code 1.
 #![forbid(unsafe_code)]
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -84,46 +84,39 @@ def viaHigher (f : Bool → Bool → Bool) : Bool := f true (dbg_trace "higher";
     pin_stdout: "true\nuser rhs\nfalse\nargument\nargument\n6\nhigher\ntrue\n",
 };
 
-/// Programs the pin refuses, with the pin's first error after the file name and position, and the
-/// reason this `lean` gives.
-const REFUSALS: &[(&str, &str, &str)] = &[
+/// Programs the pin refuses, with its whole stdout after the file name.
+const REFUSALS: &[(&str, &str)] = &[
     (
         "@[macro_inline] def d : Nat → Nat\n  | 0 => 0\n  | n + 1 => d n\n",
-        "error: Cannot add `[macro_inline]` attribute to `d`: This attribute does not support this \
-         kind of declaration; only non-recursive definitions are supported",
-        "a `macro_inline` attribute on a non-recursive definition",
+        "4:2: error: Cannot add `[macro_inline]` attribute to `d`: This attribute does not support \
+         this kind of declaration; only non-recursive definitions are supported",
     ),
     (
         "@[macro_inline] def wf (n : Nat) : Nat := if h : n = 0 then 0 else wf (n / 2)\n\
          termination_by n\n\
          decreasing_by exact Nat.div_lt_self (Nat.pos_of_ne_zero h) (by decide)\n",
-        "error: Cannot add `[macro_inline]` attribute to `wf`: This attribute does not support \
+        "4:2: error: Cannot add `[macro_inline]` attribute to `wf`: This attribute does not support \
          this kind of declaration; only non-recursive definitions are supported",
-        "a `macro_inline` attribute on a non-recursive definition",
     ),
     (
         "mutual\n@[macro_inline] def ev : Nat → Bool\n  | 0 => true\n  | n + 1 => od n\n\
          def od : Nat → Bool\n  | 0 => false\n  | n + 1 => ev n\nend\n",
-        "error: Cannot add `[macro_inline]` attribute to `ev`: This attribute does not support \
+        "5:2: error: Cannot add `[macro_inline]` attribute to `ev`: This attribute does not support \
          this kind of declaration; only non-recursive definitions are supported",
-        "a `macro_inline` attribute on a non-recursive definition",
     ),
     (
         "@[macro_inline] partial def d (n : Nat) : Nat := if n = 0 then 0 else d (n - 1)\n",
-        "error: Cannot add `[macro_inline]` attribute to `d`: This attribute does not support this \
-         kind of declaration; only non-recursive definitions are supported",
-        "a `macro_inline` attribute on a non-recursive definition",
+        "4:2: error: Cannot add `[macro_inline]` attribute to `d`: This attribute does not support \
+         this kind of declaration; only non-recursive definitions are supported",
     ),
     (
         "@[macro_inline] opaque d : Nat\n",
-        "error: Cannot add `[macro_inline]` attribute to `d`: This attribute does not support this \
-         kind of declaration; only non-recursive definitions are supported",
-        "a `macro_inline` attribute on a non-recursive definition",
+        "4:2: error: Cannot add `[macro_inline]` attribute to `d`: This attribute does not support \
+         this kind of declaration; only non-recursive definitions are supported",
     ),
     (
         "@[local macro_inline] def d (n : Nat) : Nat := n\n",
-        "error: Invalid attribute scope: Attribute `[macro_inline]` must be global, not `local`",
-        "global compiler hint",
+        "4:8: error: Invalid attribute scope: Attribute `[macro_inline]` must be global, not `local`",
     ),
 ];
 
@@ -235,14 +228,15 @@ fn a_source_macro_inline_definition_unfolds_over_its_unevaluated_arguments() {
 fn macro_inline_is_refused_where_the_pin_refuses_it() {
     let Some(lib) = pinned_lib() else { return };
     let root = workspace();
-    for (body, pin, reason) in REFUSALS {
+    for (body, pin) in REFUSALS {
         let (code, stdout, stderr) = ours(&lib, &root, body);
+        let entry = root.join("MacroInline.lean");
+        let expected = format!("{}:{pin}\n", entry.display());
         assert_eq!(code, Some(1), "{body}\n{stderr}");
-        assert_eq!(stdout, "", "{body}");
-        assert!(stderr.contains(reason), "{body}\n{stderr}");
-        if let Some((code, stdout)) = pinned(&lib, &root.join("MacroInline.lean")) {
+        assert_eq!((stdout.as_str(), stderr.as_str()), (expected.as_str(), ""));
+        if let Some((code, stdout)) = pinned(&lib, &entry) {
             assert_eq!(code, 1, "{body}");
-            assert!(stdout.contains(pin), "the pin moved: {body}\n{stdout}");
+            assert_eq!(stdout, expected, "the pin moved: {body}");
         }
     }
 }

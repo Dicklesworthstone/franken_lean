@@ -126,20 +126,29 @@ fn doctor_separates_registered_commands_from_health_and_missing_features() {
             "Envoy MCP server" | "Folio native documentation facet" | "Terminal InfoView TUI"
         ));
     }
-    for feature in [
-        "serve-mcp --listen",
-        "doctor --sql",
-        "Lake-integrated Folio",
-    ] {
-        assert!(
-            missing
-                .iter()
-                .any(|row| row["subsystem"].as_str().unwrap().contains(feature))
-        );
-    }
+    assert!(
+        !missing.iter().any(|row| row["subsystem"]
+            .as_str()
+            .unwrap()
+            .contains("serve-mcp --listen")),
+        "serve-mcp --listen is now implemented and must not appear in not_implemented"
+    );
+    assert!(missing.iter().any(|row| {
+        row["subsystem"]
+            .as_str()
+            .unwrap()
+            .contains("Lake-integrated Folio")
+    }));
     assert_eq!(std::fs::read_dir(&outside.0).unwrap().count(), 0);
+    // Bare `--listen` without a loopback address is a usage error (RC=2).
     assert_eq!(run(&["serve-mcp", "--listen"]).status.code(), Some(2));
-    assert_eq!(run(&["doctor", "--sql"]).status.code(), Some(5));
+    // `fln doctor --sql` is now implemented (bead fln-rc1218-bridge-program-gtxv.27):
+    // read-only SELECT succeeds (RC=0) and write DDL/DML is refused (RC=2).
+    let sql_ok = run(&["doctor", "--sql", "--json"]);
+    assert_eq!(sql_ok.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&sql_ok.stdout).contains("\"schema\":\"fln.doctor.sql/1\""));
+    let sql_bad = run(&["doctor", "--sql", "--query", "DROP TABLE v_slowest_decls"]);
+    assert_eq!(sql_bad.status.code(), Some(2));
 }
 
 #[test]
@@ -285,36 +294,51 @@ fn doctor_reports_present_missing_and_tampered_mathlib_corpus() {
 
 #[test]
 fn unimplemented_verbs_exit_five_with_a_typed_notice() {
-    for (args, expected_gate) in [(vec!["doctor", "--sql"], "G5"), (vec!["build"], "G2")] {
+    let run = |args: &[&str]| {
         let output = Command::new(env!("CARGO_BIN_EXE_fln"))
-            .args(&args)
+            .args(args)
             .output()
             .expect("run verb");
         assert_eq!(output.status.code(), Some(5), "{args:?}");
-        let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
-        assert!(stderr.contains("not implemented"), "{args:?}: {stderr}");
-        assert!(stderr.contains(expected_gate), "{args:?}: {stderr}");
+        String::from_utf8(output.stderr).expect("utf8 stderr")
+    };
+    let stderr = run(&["build"]);
+    assert!(stderr.contains("not implemented"), "{stderr}");
+    assert!(stderr.contains("G2"), "{stderr}");
+    let json_stderr = run(&["build", "--json"]);
+    assert!(json_stderr.contains("\"schema\":\"fln.capability-notice/2\""));
+    assert!(json_stderr.contains("\"status\":\"not_implemented\""));
+    assert!(json_stderr.contains("\"exit_code\":5"));
 
-        let mut json_args = args.clone();
-        json_args.push("--json");
-        let json_output = Command::new(env!("CARGO_BIN_EXE_fln"))
-            .args(&json_args)
-            .output()
-            .expect("run verb --json");
-        assert_eq!(json_output.status.code(), Some(5), "{json_args:?}");
-        let json_stderr = String::from_utf8(json_output.stderr).expect("utf8 stderr");
-        assert!(json_stderr.contains("\"schema\":\"fln.capability-notice/2\""));
-        assert!(json_stderr.contains("\"status\":\"not_implemented\""));
-        assert!(json_stderr.contains("\"exit_code\":5"));
-    }
-
-    // A3: the --sql refusal points at the bead that owns the build database.
+    // `fln doctor --sql` answers read-only queries over the trace views, lists
+    // the views when no query is given, and refuses writes.
+    let views = Command::new(env!("CARGO_BIN_EXE_fln"))
+        .args(["doctor", "--sql", "--json"])
+        .output()
+        .expect("run doctor --sql without a query");
+    assert_eq!(views.status.code(), Some(0));
+    let views_stdout = String::from_utf8_lossy(&views.stdout);
+    assert!(views_stdout.contains("\"view\":\"sqlite_master\""));
+    assert!(views_stdout.contains("\"name\":\"v_slowest_decls\""));
     let sql = Command::new(env!("CARGO_BIN_EXE_fln"))
-        .args(["doctor", "--sql"])
+        .args([
+            "doctor",
+            "--sql",
+            "--query",
+            "SELECT * FROM v_slowest_decls LIMIT 5",
+            "--json",
+        ])
         .output()
         .expect("run doctor --sql");
-    assert_eq!(sql.status.code(), Some(5));
-    assert!(String::from_utf8_lossy(&sql.stderr).contains("franken_lean-05g"));
+    assert_eq!(sql.status.code(), Some(0));
+    let sql_stdout = String::from_utf8_lossy(&sql.stdout);
+    assert!(sql_stdout.contains("\"schema\":\"fln.doctor.sql/1\""));
+    assert!(sql_stdout.contains("\"read_only\":true"));
+    let sql_write = Command::new(env!("CARGO_BIN_EXE_fln"))
+        .args(["doctor", "--sql", "--query", "DELETE FROM v_slowest_decls"])
+        .output()
+        .expect("run doctor --sql write refusal");
+    assert_eq!(sql_write.status.code(), Some(2));
 }
 
 #[test]

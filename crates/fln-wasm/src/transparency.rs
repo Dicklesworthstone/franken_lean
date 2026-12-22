@@ -710,3 +710,80 @@ pub fn verify_receipt_attestation(
         consistency_verified_from,
     })
 }
+
+/// Offline public-key-only RFC 8032 Ed25519 verification of a
+/// [`fln_hash::transparency::SignedCheckpointV1`] inside the browser WASM Judge
+/// (zero WASI filesystem syscalls, zero secret keys).
+pub fn verify_ed25519_signed_checkpoint(
+    registry: &fln_hash::transparency::WitnessRegistryV1,
+    checkpoint: &fln_hash::transparency::SignedCheckpointV1,
+    min_distinct_witnesses: usize,
+) -> Result<
+    fln_hash::transparency::CheckpointVerificationV1,
+    fln_hash::transparency::CheckpointVerifyError,
+> {
+    registry.verify_checkpoint(
+        checkpoint,
+        &fln_hash::transparency::Ed25519WitnessVerifier::new(),
+        min_distinct_witnesses,
+    )
+}
+
+/// Detect a split-view equivocation between two signed checkpoints of the same
+/// transparency log: returns `true` iff both checkpoints claim the same
+/// `log_id` and `tree_size` with strictly different `root_hash`es (constant-time
+/// digest comparison).
+pub fn detect_split_view_equivocation(first: &LogCheckpoint, second: &LogCheckpoint) -> bool {
+    first.log_id == second.log_id
+        && first.tree_size == second.tree_size
+        && !ct_eq_32(&first.root_hash.0, &second.root_hash.0)
+}
+
+#[cfg(test)]
+mod ed25519_wasm_tests {
+    use super::*;
+    use fln_hash::transparency::{
+        Ed25519WitnessRing, SignedCheckpointV1, TransparencyAuthorityV1, WitnessRegistryV1,
+    };
+
+    #[test]
+    fn offline_wasm_ed25519_checkpoint_and_equivocation_detection() {
+        let mut ring = Ed25519WitnessRing::new();
+        let rec = ring.register_seed("browser-auditor", [0x42u8; 32], 1);
+        let mut registry = WitnessRegistryV1::new();
+        registry.register_key(rec.clone()).unwrap();
+
+        let mut cp = SignedCheckpointV1 {
+            authority: TransparencyAuthorityV1::HistoryAttestationOnly,
+            log_id: "fln.tlog.release".to_owned(),
+            tree_size: 7,
+            root_hash: hash_domain(Domain::TransparencyNode, b"tree-7"),
+            signatures: Vec::new(),
+        };
+        let sig = ring
+            .sign_checkpoint("browser-auditor", rec.key_id, &cp)
+            .expect("sign checkpoint");
+        cp.signatures.push(sig);
+
+        let verified = verify_ed25519_signed_checkpoint(&registry, &cp, 1)
+            .expect("valid Ed25519 checkpoint passes offline");
+        assert_eq!(verified.verified_witness_ids, vec!["browser-auditor"]);
+
+        let mut forged = cp.clone();
+        forged.signatures[0].signature[0] ^= 0x01;
+        assert!(verify_ed25519_signed_checkpoint(&registry, &forged, 1).is_err());
+
+        let lc_a = LogCheckpoint {
+            log_id: "fln.tlog.release".to_owned(),
+            tree_size: 7,
+            root_hash: cp.root_hash,
+        };
+        let lc_b = LogCheckpoint {
+            log_id: "fln.tlog.release".to_owned(),
+            tree_size: 7,
+            root_hash: hash_domain(Domain::TransparencyNode, b"evil-fork-7"),
+        };
+        assert!(!detect_split_view_equivocation(&lc_a, &lc_a));
+        assert!(detect_split_view_equivocation(&lc_a, &lc_b));
+    }
+}

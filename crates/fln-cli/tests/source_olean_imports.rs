@@ -33,20 +33,63 @@ fn check_source(case: &str) -> (i32, String, String) {
     )
 }
 
+fn pinned_prelude() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from).map(|home| {
+        home.join(".elan/toolchains")
+            .join(format!("leanprover--lean4---{}", fln::OLEAN_PIN_TAG))
+            .join("lib/lean/Init/Prelude.olean")
+    })
+}
+
 fn pinned_prelude_present() -> bool {
-    let present = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .map(|home| {
-            home.join(".elan/toolchains")
-                .join(format!("leanprover--lean4---{}", fln::OLEAN_PIN_TAG))
-                .join("lib/lean/Init/Prelude.olean")
-        })
-        .is_some_and(|prelude| prelude.is_file());
+    let present = pinned_prelude().is_some_and(|prelude| prelude.is_file());
     assert!(
         present || std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
         "FLN_REQUIRE_REFERENCE is set but the pinned Reference Init.Prelude is absent"
     );
     present
+}
+
+/// The logical roots of the pinned `Init.Prelude`'s declarations once both kernels admit them,
+/// under the first encoding (`logical_root_v1`) and the current one (`pmap-merkle/2`).
+fn council_checked_prelude_roots() -> (String, String) {
+    const STACK: usize = 64 * 1024 * 1024;
+    let public = pinned_prelude().expect("the pinned Init.Prelude");
+    let read = |extension| std::fs::read(public.with_extension(extension)).unwrap();
+    let parts = ["olean", "olean.server", "olean.private"].map(read);
+    let check = move || {
+        let name = fln::Name::from_components(["Init", "Prelude"]);
+        let options = fln::KVMap::new();
+        let input = fln::OleanModuleInput {
+            name: &name,
+            artifact: &parts[0],
+            server_artifact: Some(&parts[1]),
+            private_artifact: Some(&parts[2]),
+        };
+        let checked = fln::Engine::from_environment(fln::Environment::new())
+            .check_olean_modules_scheduled(
+                &[input],
+                &options,
+                fln::OleanCheckLimits::new(1 << 28, fln::Budget::for_stack_bytes(STACK)),
+                fln::OleanFrontierJobs::SERIAL,
+                None,
+            )
+            .expect("both kernels admit the pinned Prelude");
+        let fln::Outcome::Complete(checked) = checked else {
+            panic!("the Prelude check did not complete");
+        };
+        let environment = checked.engine.environment();
+        (
+            environment.logical_root_v1(&options).to_string(),
+            environment.logical_root(&options).to_string(),
+        )
+    };
+    std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(check)
+        .unwrap()
+        .join()
+        .unwrap()
 }
 
 #[test]
@@ -65,11 +108,20 @@ fn a_real_prelude_import_is_council_admitted_and_journaled() {
     // The v4.36.0 private inventory is recorded in council-v4.36.0.tsv.
     // The declaration-only root is the release-policy check-olean result
     // for that module, before native metadata replay changes the base root.
+    // The first encoding's root shows that the declarations are still those; the
+    // report carries the current encoding's.
     assert_eq!(fln::OLEAN_PIN_TAG, "v4.36.0");
+    let (first, current) = council_checked_prelude_roots();
+    assert_eq!(
+        first,
+        "70d08966568e2c8c6315b179d0207d6bac8213b707331daaf71facb3c899ece8"
+    );
+    assert_eq!(
+        current,
+        "7fecf138da0f47b9aa2505ee36bceb53baec23279fd9d0d6094f54be51b6f9c4"
+    );
     assert!(
-        stdout.contains(
-            "\"declarationLogicalRoot\":\"70d08966568e2c8c6315b179d0207d6bac8213b707331daaf71facb3c899ece8\""
-        ),
+        stdout.contains(&format!("\"declarationLogicalRoot\":\"{current}\"")),
         "{stdout}"
     );
     assert!(
@@ -1639,8 +1691,8 @@ fn installed_imported_macros_drive_checked_source_and_runtime_commands() {
     assert_eq!(stdout.matches("\"event\":\"check\"").count(), 2, "{stdout}");
     assert_imported_macro_provenance(&stdout);
 
-    // A source sidecar currently binds source and olean inputs, but not the
-    // imported executable macro IR. Refuse it before publishing either file.
+    // The sidecar binds the imported macro code captured by this execution.
+    // The paired product must still replay without a frontend or a policy.
     let flbc = project.root.join("macro.flbc");
     let sidecar = project.root.join("macro.sidecar");
     let output = Command::new(env!("CARGO_BIN_EXE_fln"))
@@ -1662,18 +1714,24 @@ fn installed_imported_macros_drive_checked_source_and_runtime_commands() {
         .env("FLN_MACRO_PARTITION", &project.partition)
         .output()
         .unwrap();
-    assert_macro_program_refusal(
-        output,
-        5,
-        "capability",
-        false,
-        "source-closure sidecars do not yet bind imported macro IR",
-    );
-    assert!(
-        !flbc.exists(),
-        "a refused sidecar published executable bytes"
-    );
-    assert!(!sidecar.exists(), "a refused sidecar published a manifest");
+    assert!(output.status.success(), "{output:?}");
+    let report = String::from_utf8(output.stdout).unwrap();
+    assert_imported_macro_provenance(&report);
+    assert!(report.contains("\"emittedSidecar\":{\"path\":"), "{report}");
+    let manifest = std::fs::read(&sidecar).unwrap();
+    let replay = Command::new(env!("CARGO_BIN_EXE_fln"))
+        .args(["flbc", "run", "--json", "--sidecar"])
+        .arg(&sidecar)
+        .arg(&flbc)
+        .current_dir(&project.root)
+        .env_remove("LEAN_PATH")
+        .env_remove("FLN_MACRO_PARTITION")
+        .output()
+        .unwrap();
+    assert!(replay.status.success(), "{replay:?}");
+    let replay = String::from_utf8(replay.stdout).unwrap();
+    assert!(replay.contains("\"returnValue\":13,"), "{replay}");
+    assert!(replay.contains("\"verified\":true"), "{replay}");
 
     // Raw FLBC retains the final evaluation after its imported macro expanded.
     // Replaying it needs neither the source frontend nor the macro policy.
@@ -1734,7 +1792,8 @@ fn installed_imported_macros_drive_checked_source_and_runtime_commands() {
         "already exists; no artifact was published",
     );
     assert_eq!(std::fs::read(&product).unwrap(), product_bytes);
-    assert!(!flbc.exists() && !sidecar.exists());
+    assert_eq!(std::fs::read(&flbc).unwrap(), product_bytes);
+    assert_eq!(std::fs::read(&sidecar).unwrap(), manifest);
 
     // Opt-in is not permission to accept a bad expansion result or false proof.
     for source in [
@@ -1789,6 +1848,21 @@ fn installed_imported_macros_drive_checked_source_and_runtime_commands() {
     assert_eq!(project.check(IMPORTED_MACRO_DECLARATIONS), accepted);
 
     std::fs::write(&ir, b"not a Lean IR artifact").unwrap();
+    let failed_product = project.root.join("invalid-macro.flbc");
+    let failed_manifest = project.root.join("invalid-macro.sidecar");
+    let invalid = Command::new(env!("CARGO_BIN_EXE_fln"))
+        .args(["run", "--json", "--emit-flbc"])
+        .arg(&failed_product)
+        .arg("--emit-sidecar")
+        .arg(&failed_manifest)
+        .arg(project.source(&executable))
+        .current_dir(project.root.join("client"))
+        .env("LEAN_PATH", project.search_path())
+        .env("FLN_MACRO_PARTITION", &project.partition)
+        .output()
+        .unwrap();
+    assert_macro_program_refusal(invalid, 1, "codec", false, "AdmittedSourceMacro.ir:");
+    assert!(!failed_product.exists() && !failed_manifest.exists());
     assert_macro_refusal(
         project.native(
             "check-source",
@@ -2158,6 +2232,89 @@ fn installed_default_imported_extensions_work_through_ordinary_source_doors() {
 }
 
 #[test]
+fn installed_default_lean_exports_the_checked_imported_macro_command_stream() {
+    let Some(project) =
+        ImportedMacroProject::prepare_with_source(&imported_syntax_provider_source())
+    else {
+        return;
+    };
+    let policy = project.install_default_partition();
+    let client = project.root.join("client");
+    let objects = project.root.join("objects");
+    let artifact = objects.join("Main.olean");
+    let source = format!("{IMPORTED_SYNTAX_DECLARATIONS}#check chosenMacroValue\n");
+    let oracle = project.oracle(&source);
+    assert!(oracle.status.success(), "{oracle:?}");
+    assert_eq!(oracle.stdout, b"chosenMacroValue : Nat\n");
+    let compile = |source: &str, output: &std::path::Path, options: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_lean"))
+            .current_dir(&client)
+            .env("LEAN_PATH", project.search_path())
+            .env("LEAN_SYSROOT", project.root.join("sysroot"))
+            .env("FLN_IMPORT_REUSE_DIR", project.root.join("records"))
+            .env_remove("FLN_MACRO_PARTITION")
+            .env_remove("FLN_SYNTAX_MODULES")
+            .args(options)
+            .arg("-o")
+            .arg(output)
+            .arg(project.source(source))
+            .output()
+            .unwrap()
+    };
+    // A combined request must fail before any command or file is published.
+    let unsupported = compile(&source, &artifact, &["-i", "Main.ilean"]);
+    assert_eq!(unsupported.status.code(), Some(5), "{unsupported:?}");
+    assert!(unsupported.stdout.is_empty());
+    assert!(!artifact.exists() && !client.join("Main.ilean").exists());
+    let built = compile(&source, &artifact, &["-j1"]);
+    assert!(built.status.success(), "{built:?}; {:?}", project.root);
+    assert_eq!(built.stdout, oracle.stdout);
+    assert_eq!(built.stderr, oracle.stderr);
+    let bytes = std::fs::read(&artifact).unwrap();
+    assert!(!bytes.is_empty());
+
+    // No Main.lean is visible here. Both frontends must recover the expanded
+    // values and the exported theorem from the physical object.
+    let consumer = project.root.join("consumer");
+    std::fs::create_dir(&consumer).unwrap();
+    std::fs::write(
+        consumer.join("Use.lean"),
+        concat!(
+            "prelude\nimport Main\n",
+            "theorem useChosen : Eq chosenMacroValue 23 := Eq.refl chosenMacroValue\n",
+            "theorem useScoped : Eq scopedMacroValue 29 := scopedMacroValue_eq\n",
+        ),
+    )
+    .unwrap();
+    for mut frontend in [
+        Command::new(env!("CARGO_BIN_EXE_lean")),
+        Command::new(&project.reference),
+    ] {
+        let checked = frontend
+            .arg("Use.lean")
+            .current_dir(&consumer)
+            .env("LEAN_PATH", project.search_path())
+            .env(
+                "FLN_IMPORT_REUSE_DIR",
+                project.root.join("consumer-records"),
+            )
+            .env_remove("LEAN_SYSROOT")
+            .env_remove("FLN_MACRO_PARTITION")
+            .env_remove("FLN_SYNTAX_MODULES")
+            .output()
+            .unwrap();
+        assert!(checked.status.success(), "{checked:?}; {:?}", project.root);
+        assert!(checked.stdout.is_empty() && checked.stderr.is_empty());
+    }
+    let alias = compile(&source, &policy, &[]);
+    assert!(ImportedMacroProject::refused(alias).contains("replace an imported artifact"));
+    let bad = format!("{source}theorem bad : Eq chosenMacroValue 17 := Eq.refl chosenMacroValue\n");
+    let refused = compile(&bad, &artifact, &[]);
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert_eq!(std::fs::read(&artifact).unwrap(), bytes);
+}
+
+#[test]
 fn installed_default_lake_imports_user_extensions_and_keeps_ordinary_records() {
     let Some(project) =
         ImportedMacroProject::prepare_with_source(&imported_syntax_provider_source())
@@ -2190,6 +2347,37 @@ fn installed_default_lake_imports_user_extensions_and_keeps_ordinary_records() {
     let output = client.join(".lake/build/lib/lean/Main.olean");
     let artifact = std::fs::read(&output).unwrap();
     assert!(!artifact.is_empty());
+
+    let mixed = format!("{IMPORTED_SYNTAX_DECLARATIONS}#check chosenMacroValue\n");
+    let oracle = project.oracle(&mixed);
+    assert!(oracle.status.success(), "{oracle:?}");
+    assert_eq!(oracle.stdout, b"chosenMacroValue : Nat\n");
+    for _ in 0..2 {
+        let checked = project.lake(&["+Main:olean"], false, &[]);
+        assert!(checked.status.success(), "{checked:?}");
+        assert!(checked.stderr.is_empty(), "{checked:?}");
+        let report = String::from_utf8(checked.stdout).unwrap();
+        assert_imported_macro_provenance(&report);
+        assert!(
+            report.contains("\"module_records\":\"disabled-imported-macros\""),
+            "{report}"
+        );
+        assert!(
+            report.contains("\"commandOutput\":\"chosenMacroValue : Nat\\n\""),
+            "{report}"
+        );
+        assert_eq!(std::fs::read(&output).unwrap(), artifact);
+    }
+    project.source(&format!("{mixed}#check notDeclaredInMain\n"));
+    let refused = project.lake(&["+Main:olean"], false, &[]);
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert!(refused.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("notDeclaredInMain"),
+        "{refused:?}"
+    );
+    assert_eq!(std::fs::read(&output).unwrap(), artifact);
+    project.source(IMPORTED_SYNTAX_DECLARATIONS);
 
     let ordinary = project.lake(&["+Plain:olean"], false, &[]);
     assert!(ordinary.status.success(), "{ordinary:?}");

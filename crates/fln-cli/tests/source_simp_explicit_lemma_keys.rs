@@ -208,35 +208,46 @@ const OFFSET_CLOSED: &[(&str, &str)] = &[
     ),
 ];
 
-/// Left open at the pin and here: the offsets differ, or the heads do.
-const OFFSET_OPEN: &[(&str, &str)] = &[
+/// Refused at the pin and here: the offsets differ, or the heads do. The third column is the
+/// whole reason given here. The pin's, in order: "`simp` made no progress" twice, "unsolved
+/// goals", "`simp` made no progress" twice, and "Tactic `rfl` failed: The left-hand side
+/// 1 + 1 is not definitionally equal to the right-hand side 3" (`x + 2` and `x.succ` in the
+/// last row).
+const OFFSET_OPEN: &[(&str, &str, &str)] = &[
     (
         "other_numeral",
         "example : g (1 + 1) = g 3 := by simp only\n",
+        "simp only made no progress",
     ),
     (
         "other_successor",
         "example (x : Nat) : g (x + 2) = g (Nat.succ x) := by simp only\n",
+        "simp only made no progress",
     ),
     (
         "rw_other_numeral",
         "example (a : Nat) (h : a = 1 + 1) : g a = g 3 := by rw [h]\n",
+        "proof script left 1 unsolved goals",
     ),
     (
         "other_head",
         "def k (n : Nat) : Nat := n\nexample : g 2 = k 2 := by simp only\n",
+        "simp only made no progress",
     ),
     (
         "literal_under_app_mismatch",
         "example (f : Nat → Nat) : f (2 + 2) = f 5 := by simp only []\n",
+        "simp only made no progress",
     ),
     (
         "with_reducible_rfl_mismatch",
         "example : (1 + 1 : Nat) = 3 := by with_reducible rfl\n",
+        "natural number offsets cannot be equal",
     ),
     (
         "with_reducible_rfl_ascribed_offset_mismatch",
         "example (x : Nat) : (x + 2 : Nat) = Nat.succ x := by with_reducible rfl\n",
+        "natural number offsets cannot be equal",
     ),
 ];
 
@@ -251,13 +262,11 @@ fn a_reflexive_close_compares_nat_offsets_under_any_head() {
         assert_eq!(code, 0, "{name}: {program}\n{stderr}");
         assert_eq!(pinned.unwrap_or(0), 0, "{name}: the pinned lean rejects it");
     }
-    for (name, program) in OFFSET_OPEN {
+    for (name, program, reason) in OFFSET_OPEN {
         let (code, stderr, pinned) = check(&lib, &root, name, program);
         assert_ne!(code, 0, "{name}: accepted {program}");
         assert!(
-            stderr.contains("made no progress")
-                || stderr.contains("unsolved goals")
-                || stderr.contains("UnsupportedEquation"),
+            stderr.ends_with(&format!("elaboration refused source: {reason}\n")),
             "{name}: not the tactic's own failure\n{stderr}"
         );
         assert_ne!(pinned.unwrap_or(1), 0, "{name}: the pinned lean accepts it");

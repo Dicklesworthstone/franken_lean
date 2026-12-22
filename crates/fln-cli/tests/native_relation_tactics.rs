@@ -148,5 +148,9 @@ fn change_remains_contextual_and_refuses_unsupported_locations() {
     accepted(
         "def change (a : Nat) : Nat := a\ntheorem useChange (a : Nat) : change a = a := by rfl\n",
     );
-    refused("theorem unsupportedChange (P : Prop) (h : P) : P := by\n  change P at h\n  exact h\n");
+    // The pin's `change` takes a location; it refuses one that names no hypothesis.
+    accepted("theorem changeAt (P : Prop) (h : P) : P := by\n  change P at h\n  exact h\n");
+    refused(
+        "theorem unsupportedChange (P : Prop) (h : P) : P := by\n  change P at missing\n  exact h\n",
+    );
 }

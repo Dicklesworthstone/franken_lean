@@ -91,10 +91,16 @@ fn workspace() -> PathBuf {
     path
 }
 
-/// `fln check-source` on `HEADER` + `program`, and the pinned binary's exit code when present.
-fn check(lib: &Path, root: &Path, name: &str, program: &str) -> (i32, String, Option<i32>) {
+/// `fln check-source` on `header` + `program`, and the pinned binary's exit code when present.
+fn check(
+    lib: &Path,
+    root: &Path,
+    name: &str,
+    header: &str,
+    program: &str,
+) -> (i32, String, Option<i32>) {
     let entry = root.join(format!("{name}.lean"));
-    std::fs::write(&entry, format!("{HEADER}{program}")).unwrap();
+    std::fs::write(&entry, format!("{header}{program}")).unwrap();
     let ours = Command::new(env!("CARGO_BIN_EXE_fln"))
         .arg("check-source")
         .arg(&entry)
@@ -131,13 +137,42 @@ fn a_local_instance_attribute_holds_to_the_end_of_its_scope() {
     };
     let root = workspace();
     for (name, program) in ACCEPTED {
-        let (code, stderr, pinned) = check(&lib, &root, name, program);
+        let (code, stderr, pinned) = check(&lib, &root, name, HEADER, program);
         assert_eq!(code, 0, "{name}: {program}\n{stderr}");
         assert_eq!(pinned.unwrap_or(0), 0, "{name}: the pinned lean refuses it");
     }
     for (name, program) in REFUSED {
-        let (code, _, pinned) = check(&lib, &root, name, program);
+        let (code, _, pinned) = check(&lib, &root, name, HEADER, program);
         assert_ne!(code, 0, "{name}: accepted {program}");
         assert_ne!(pinned.unwrap_or(1), 0, "{name}: the pinned lean accepts it");
+    }
+}
+
+/// `Decidable ?p` from `Decidable (¬ ?p)` fits every goal with an open `?p`, so a search that
+/// tried it before `?p` was known never ended. The pin stops such a search and retries it once
+/// the caller has fixed `?p`; `Init/Classical.lean` depends on that.
+#[test]
+fn a_search_that_would_fix_an_unknown_of_its_caller_waits_for_it() {
+    let Some(lib) = pinned_lib() else {
+        return;
+    };
+    let root = workspace();
+    for (name, swapped, verdict) in [("holds", "y x", 0), ("false_statement", "x y", 1)] {
+        let program = format!(
+            "attribute [local instance] Classical.decidable_of_decidable_not in\n             theorem t {{α : Sort _}} (p : Prop) [i : Decidable (¬ p)] (x y : α) :\n                 ite (¬p) x y = @ite α p (Classical.decidable_of_decidable_not p) {swapped} :=\n               Classical.dite_not (fun _ => x) (fun _ => y)\n"
+        );
+        let (code, stderr, pinned) = check(
+            &lib,
+            &root,
+            name,
+            "prelude\nimport Init.Classical\n",
+            &program,
+        );
+        assert_eq!(code, verdict, "{name}: {program}\n{stderr}");
+        assert_eq!(
+            pinned.unwrap_or(verdict),
+            verdict,
+            "{name}: the pin differs"
+        );
     }
 }

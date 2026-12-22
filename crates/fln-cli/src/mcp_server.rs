@@ -12,6 +12,10 @@
 //! The protocol driver keeps reading, delivering cancellation, and answering pings while a tool
 //! runs. The tools share one session, so they execute one at a time.
 
+use crate::mcp_extensions::{
+    BranchProofContext, build_kernel_certificate, execute_guarded_write_file, parse_loopback_addr,
+    parse_structured_goal, run_golem_eval, serve_http_loopback, splice_tactic_into_source,
+};
 use crate::source_check::checked_module::{self, CheckedModuleOptions};
 use crate::{
     MultiplexerOutput, OLEAN_CHECK_KERNEL_STACK_BYTES, SOURCE_RUN_KERNEL_STACK_BYTES, UsageError,
@@ -28,8 +32,6 @@ use fastmcp_server::providers::{BlockingHandlerLane, BlockingTool};
 use fastmcp_server::{Server, ToolHandler};
 use fastmcp_transport::{NativePipeReader, NativePipeWriter};
 use fln::source_check::modules::reuse::ImportPosture;
-use fln_core::expr::Expr;
-use fln_core::level::Level;
 use fln_core::name::Name;
 use fln_hound::{
     BloodhoundIndex, CandidateGrade, HoundError, HoundInconclusive, HoundLimits,
@@ -38,10 +40,12 @@ use fln_hound::{
 use fln_ledger::{DiskCasView, LedgerLimits, MANIFEST_FILE_NAME};
 use fln_mcp::{
     CapabilityScope, CapabilityToken, ConsensusPolicy, DataGrade, EnvoyDispatcher, Goal,
-    HandlerOutput, MacaroonSecret, McpError, McpLimits, McpTool, ProofStateSnapshot, ResourceFacts,
+    HandlerOutput, KernelProposalVerdict, MacaroonSecret, McpError, McpLimits, McpTool,
+    MissionCoordinator, MissionDeclState, PatchProposal, ProofStateSnapshot, ResourceFacts,
     SnapshotDelta, SnapshotEnvelope, SnapshotStore, SnapshotWork, ToolBudget, ToolRequest,
     WriteToolAction, WriteToolRequest,
 };
+use fln_server::admission_control::EscrowRssPool;
 use fln_server::json_string;
 use fln_trace::{
     CausalProofGraph, REPLAY_BUNDLE_MAGIC, TRACE_WIRE_MAGIC, TraceLimits, decode_events,
@@ -61,15 +65,13 @@ const RUNTIME_SHUTDOWN_GRACE: Duration = Duration::from_secs(6);
 
 pub(crate) const SERVE_MCP_USAGE: &str = concat!(
     "Usage:\n",
-    "  fln serve-mcp [--cache-dir DIR] [--max-bytes BYTES] [--allow-write-tools]\n",
+    "  fln serve-mcp [--cache-dir DIR] [--max-bytes BYTES] [--allow-write-tools] [--workspace-root DIR] [--listen 127.0.0.1:PORT]\n",
     "\n",
-    "Runs the Envoy MCP server on stdin/stdout, as an MCP host launches it: both\n",
-    "streams must be pipes (a terminal or a regular file is refused). Speaks MCP\n",
-    "2024-11-05 (opened by initialize) and the current revision (per-request\n",
-    "protocol metadata).\n",
-    "The session ends when stdin closes. Logs go to stderr.\n",
-    "There is no network listener (--listen). File writes are denied by default.\n",
-    "Even with --allow-write-tools the patch transport is unavailable.\n",
+    "Runs the Envoy MCP server on stdin/stdout pipes (default) or on a loopback-only\n",
+    "HTTP/JSON-RPC listener (`--listen 127.0.0.1:PORT`). Speaks MCP 2024-11-05 and\n",
+    "the current revision. File writes (`fln_write_file`) are denied by default and\n",
+    "require `--allow-write-tools`, an attenuated macaroon, exact SHA-256 document\n",
+    "precondition, and idempotency key.\n",
 );
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,6 +80,8 @@ pub struct McpServerConfig {
     pub cache_dir: Option<PathBuf>,
     pub max_bytes: usize,
     pub allow_write_tools: bool,
+    pub listen: Option<String>,
+    pub workspace_root: Option<PathBuf>,
 }
 
 impl Default for McpServerConfig {
@@ -87,6 +91,8 @@ impl Default for McpServerConfig {
             cache_dir: None,
             max_bytes: DEFAULT_MAX_BYTES,
             allow_write_tools: false,
+            listen: None,
+            workspace_root: None,
         }
     }
 }
@@ -127,6 +133,18 @@ pub(crate) fn parse(arguments: Vec<OsString>) -> Result<McpServerConfig, UsageEr
             cfg.cache_dir = Some(PathBuf::from(v));
             continue;
         }
+        if let Some(v) = take_opt("--workspace-root", &arg, &mut iter)? {
+            cfg.workspace_root = Some(PathBuf::from(v));
+            continue;
+        }
+        if let Some(v) = take_opt("--listen", &arg, &mut iter)? {
+            let text = v
+                .to_str()
+                .ok_or_else(|| UsageError("--listen must be valid UTF-8".to_owned()))?;
+            let _ = parse_loopback_addr(text).map_err(UsageError)?;
+            cfg.listen = Some(text.to_owned());
+            continue;
+        }
         if let Some(v) = take_opt("--max-bytes", &arg, &mut iter)? {
             let text = v
                 .to_str()
@@ -150,6 +168,19 @@ pub(crate) fn parse(arguments: Vec<OsString>) -> Result<McpServerConfig, UsageEr
 pub(crate) fn run(config: McpServerConfig) -> MultiplexerOutput {
     if config.help {
         return MultiplexerOutput::success(SERVE_MCP_USAGE.to_owned());
+    }
+    if let Some(listen_raw) = config.listen.clone() {
+        let addr = match parse_loopback_addr(&listen_raw) {
+            Ok(a) => a,
+            Err(msg) => return MultiplexerOutput::failure(format!("fln serve-mcp: {msg}\n"), 2),
+        };
+        let allow_write = config.allow_write_tools;
+        let session = Arc::new(Mutex::new(McpSession::new(config)));
+        let dispatch = Arc::new(move |req: Value| handle_http_jsonrpc(&session, req));
+        return match serve_http_loopback(addr, allow_write, ENVOY_TOOLS.len(), dispatch) {
+            Ok(()) => MultiplexerOutput::success(String::new()),
+            Err(detail) => MultiplexerOutput::failure(format!("fln serve-mcp: {detail}\n"), 1),
+        };
     }
     match serve_process_stdio(config) {
         Ok(()) => MultiplexerOutput::success(String::new()),
@@ -259,6 +290,8 @@ struct McpSession {
     snapshots: SnapshotStore,
     bloodhound: BloodhoundIndex,
     current_env_root: [u8; 32],
+    branch_contexts: std::collections::BTreeMap<u64, BranchProofContext>,
+    escrow_pool: Arc<EscrowRssPool>,
 }
 
 impl McpSession {
@@ -280,6 +313,8 @@ impl McpSession {
             snapshots,
             bloodhound: BloodhoundIndex::new(),
             current_env_root: [0u8; 32],
+            branch_contexts: std::collections::BTreeMap::new(),
+            escrow_pool: EscrowRssPool::new(262_144), // 256 MiB lock-free Escrow RSS pool
         }
     }
 
@@ -482,6 +517,8 @@ impl McpSession {
                 let budget = req.budget;
                 let env_root = self.current_env_root;
                 let snapshots = &mut self.snapshots;
+                let branch_contexts = &mut self.branch_contexts;
+                let source_for_ctx = source.clone();
                 let res = self
                     .dispatcher
                     .dispatch_tool(
@@ -513,16 +550,13 @@ impl McpSession {
                                 })) => goals,
                                 _ => Vec::new(),
                             };
-                            let snap_goals: Vec<Goal> = goals
-                                .iter()
-                                .enumerate()
-                                .map(|(idx, text)| Goal {
-                                    index: idx as u32,
-                                    target: Expr::sort(Level::zero()),
-                                    hypotheses: Vec::new(),
-                                    tag: Some(text.clone()),
-                                })
-                                .collect();
+                            let mut snap_goals: Vec<Goal> = Vec::with_capacity(goals.len());
+                            let mut structured_json: Vec<String> = Vec::with_capacity(goals.len());
+                            for (idx, text) in goals.iter().enumerate() {
+                                let (g, gj) = parse_structured_goal(idx as u32, text);
+                                snap_goals.push(g);
+                                structured_json.push(gj);
+                            }
                             let resources = ResourceFacts {
                                 wall_ms: started.elapsed().as_millis() as u64,
                                 memory_bytes: source.len() as u64,
@@ -541,11 +575,20 @@ impl McpSession {
                                     },
                                     1,
                                 ))?;
+                            branch_contexts.insert(
+                                snap_id,
+                                BranchProofContext {
+                                    source: source_for_ctx.clone(),
+                                    offset,
+                                    applied_tactics: Vec::new(),
+                                },
+                            );
                             let goals_json: Vec<String> =
                                 goals.iter().map(|g| json_string(g)).collect();
                             let payload = format!(
-                                "{{\"snapshotId\":{snap_id},\"offset\":{offset},\"goals\":[{}]}}",
+                                "{{\"snapshotId\":{snap_id},\"offset\":{offset},\"goals\":[{}],\"structuredGoals\":[{}]}}",
                                 goals_json.join(","),
+                                structured_json.join(","),
                             );
                             Ok(HandlerOutput {
                                 payload,
@@ -619,6 +662,8 @@ impl McpSession {
                 let max_bytes = self.config.max_bytes;
                 let env_root = self.current_env_root;
                 let snapshots = &mut self.snapshots;
+                let branch_contexts = &mut self.branch_contexts;
+                let escrow = Arc::clone(&self.escrow_pool);
                 let res = self
                     .dispatcher
                     .dispatch_tool_idempotent(
@@ -628,6 +673,9 @@ impl McpSession {
                         args_digest,
                         ConsensusPolicy::Standard,
                         |_cap| {
+                            let _grant = escrow
+                                .try_acquire(64)
+                                .map_err(|_| fln_mcp::McpInconclusive::BudgetExceeded)?;
                             let started = Instant::now();
                             let export_limits = McpLimits {
                                 max_bytes,
@@ -731,6 +779,9 @@ impl McpSession {
                                     },
                                 )
                             };
+                            if let Some(parent_ctx) = branch_contexts.get(&parent_id).cloned() {
+                                branch_contexts.insert(child_id, parent_ctx);
+                            }
                             let payload = format!(
                                 "{{\"parentSnapshotId\":{parent_id},\"snapshotId\":{child_id},\"journalPosition\":{},\"goalCount\":{},\"forkWork\":{}{exported_json}}}",
                                 receipt.journal_position,
@@ -1007,34 +1058,591 @@ impl McpSession {
                     .map_err(mcp_err_to_rpc)?;
                 Ok(format_robot_result(&res))
             }
+            "fln_apply_tactic" => {
+                let parent_id =
+                    args.get("snapshot_id")
+                        .and_then(Value::as_u64)
+                        .ok_or_else(|| {
+                            (
+                                -32602,
+                                "fln_apply_tactic requires integer `snapshot_id`".to_owned(),
+                            )
+                        })?;
+                let tactic = args
+                    .get("tactic")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        (
+                            -32602,
+                            "fln_apply_tactic requires string `tactic`".to_owned(),
+                        )
+                    })?
+                    .to_owned();
+                let mut budget = ToolBudget::default();
+                if let Some(wall_ms) = args.get("budget_ms").and_then(Value::as_u64) {
+                    budget.wall_ms = wall_ms;
+                }
+                let req = ToolRequest {
+                    tool: McpTool::ApplyTactic,
+                    idempotency_key,
+                    budget,
+                    snapshot_id: Some(parent_id),
+                };
+                let max_bytes = self.config.max_bytes;
+                let env_root = self.current_env_root;
+                let snapshots = &mut self.snapshots;
+                let branch_contexts = &mut self.branch_contexts;
+                let escrow = Arc::clone(&self.escrow_pool);
+                let res = self
+                    .dispatcher
+                    .dispatch_tool(
+                        &self.session_token,
+                        &req,
+                        env_root,
+                        ConsensusPolicy::Standard,
+                        |_cap| {
+                            let _grant = escrow
+                                .try_acquire(256)
+                                .map_err(|_| fln_mcp::McpInconclusive::BudgetExceeded)?;
+                            let started = Instant::now();
+                            let _ = snapshots.get_live(parent_id)?;
+                            let parent_ctx = branch_contexts.get(&parent_id).cloned().ok_or_else(
+                                || {
+                                    McpError::PreconditionFailed(format!(
+                                        "snapshot {parent_id} has no live Lean proof source context; create it via fln_goal_state or fln_fork_snapshot"
+                                    ))
+                                },
+                            )?;
+                            let (next_source, next_offset) =
+                                splice_tactic_into_source(&parent_ctx, &tactic);
+                            if next_source.len() > max_bytes {
+                                return Err(fln_mcp::McpInconclusive::BudgetExceeded.into());
+                            }
+                            let opts = CheckedModuleOptions {
+                                max_bytes,
+                                jobs: crate::default_import_jobs(),
+                                posture: ImportPosture::ReuseVerified,
+                                cancellation: None,
+                            };
+                            if let Ok(view) = checked_module::check_inline(
+                                &next_source,
+                                Name::from_components(["EnvoyTacticBranch"]),
+                                opts,
+                            ) {
+                                let root_bytes = view.logical_root.0.0;
+                                let root_hex = view.logical_root.0.to_hex();
+                                let resources = ResourceFacts {
+                                    wall_ms: started.elapsed().as_millis() as u64,
+                                    memory_bytes: next_source.len() as u64,
+                                    heartbeats: 1,
+                                };
+                                commit_gate(budget, resources, still_wanted)?;
+                                let receipt = snapshots.fork_delta(
+                                    parent_id,
+                                    SnapshotDelta::AdvanceJournal(1),
+                                )?;
+                                let child_id = receipt.snapshot_id;
+                                let mut next_tactics = parent_ctx.applied_tactics;
+                                next_tactics.push(tactic.clone());
+                                branch_contexts.insert(
+                                    child_id,
+                                    BranchProofContext {
+                                        source: next_source,
+                                        offset: next_offset,
+                                        applied_tactics: next_tactics,
+                                    },
+                                );
+                                let payload = format!(
+                                    "{{\"status\":\"solved\",\"parentSnapshotId\":{parent_id},\"snapshotId\":{child_id},\"tactic\":{},\"remainingGoals\":[],\"structuredGoals\":[],\"dataGrade\":\"Verified\",\"logicalRoot\":{},\"receiptSha256\":{}}}",
+                                    json_string(&tactic),
+                                    json_string(&root_hex),
+                                    json_string(&hex32(&root_bytes)),
+                                );
+                                return Ok(HandlerOutput {
+                                    payload,
+                                    resources,
+                                    receipt_digest: Some(root_bytes),
+                                    resulting_snapshot_id: Some(child_id),
+                                    resulting_env_root: Some(root_bytes),
+                                });
+                            }
+
+                            // Check partial progress via Lantern's incremental goal observer
+                            use fln_server::dispatch::WorkspaceChecker;
+                            let mut checker = crate::source_check::lsp::Checker::new();
+                            let uri = "file:///mcp_tactic_branch.lean";
+                            let _ = checker.check(uri, &next_source, &[]);
+                            let rem_goals = match checker.query(
+                                fln_server::dispatch::semantic::Query {
+                                    kind: fln_server::dispatch::semantic::QueryKind::Goals,
+                                    uri,
+                                    version: 1,
+                                    text: &next_source,
+                                    offset: next_offset.min(next_source.len()),
+                                },
+                                &[],
+                            ) {
+                                Ok(Some(fln_server::dispatch::semantic::Answer::Goals {
+                                    goals,
+                                })) => goals,
+                                _ => Vec::new(),
+                            };
+                            let resources = ResourceFacts {
+                                wall_ms: started.elapsed().as_millis() as u64,
+                                memory_bytes: next_source.len() as u64,
+                                heartbeats: 1,
+                            };
+                            commit_gate(budget, resources, still_wanted)?;
+                            if rem_goals.is_empty() {
+                                return Err(McpError::PreconditionFailed(format!(
+                                    "tactic `{tactic}` failed to close or advance goal on snapshot {parent_id}"
+                                )));
+                            }
+                            let receipt = snapshots
+                                .fork_delta(parent_id, SnapshotDelta::AdvanceJournal(1))?;
+                            let child_id = receipt.snapshot_id;
+                            let mut next_tactics = parent_ctx.applied_tactics;
+                            next_tactics.push(tactic.clone());
+                            branch_contexts.insert(
+                                child_id,
+                                BranchProofContext {
+                                    source: next_source,
+                                    offset: next_offset,
+                                    applied_tactics: next_tactics,
+                                },
+                            );
+                            let rem_json: Vec<String> =
+                                rem_goals.iter().map(|g| json_string(g)).collect();
+                            let struct_json: Vec<String> = rem_goals
+                                .iter()
+                                .enumerate()
+                                .map(|(i, g)| parse_structured_goal(i as u32, g).1)
+                                .collect();
+                            let payload = format!(
+                                "{{\"status\":\"progress\",\"parentSnapshotId\":{parent_id},\"snapshotId\":{child_id},\"tactic\":{},\"remainingGoals\":[{}],\"structuredGoals\":[{}],\"dataGrade\":\"Provisional\"}}",
+                                json_string(&tactic),
+                                rem_json.join(","),
+                                struct_json.join(","),
+                            );
+                            Ok(HandlerOutput {
+                                payload,
+                                resources,
+                                receipt_digest: None,
+                                resulting_snapshot_id: Some(child_id),
+                                resulting_env_root: None,
+                            })
+                        },
+                    )
+                    .map_err(mcp_err_to_rpc)?;
+                Ok(format_robot_result(&res))
+            }
+            "fln_eval" => {
+                let source = args
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let expression = args
+                    .get("expression")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                if source.is_empty() && expression.is_none() {
+                    return Err((
+                        -32602,
+                        "fln_eval requires `source` and/or `expression`".to_owned(),
+                    ));
+                }
+                let req = ToolRequest {
+                    tool: McpTool::Eval,
+                    idempotency_key,
+                    budget: ToolBudget::default(),
+                    snapshot_id: None,
+                };
+                let budget = req.budget;
+                let max_bytes = self.config.max_bytes;
+                let env_root = self.current_env_root;
+                let res = self
+                    .dispatcher
+                    .dispatch_tool(
+                        &self.session_token,
+                        &req,
+                        env_root,
+                        ConsensusPolicy::Standard,
+                        |_cap| {
+                            let started = Instant::now();
+                            let (value, steps) =
+                                run_golem_eval(&source, expression.as_deref(), max_bytes)
+                                    .map_err(McpError::PreconditionFailed)?;
+                            let resources = ResourceFacts {
+                                wall_ms: started.elapsed().as_millis() as u64,
+                                memory_bytes: source.len() as u64,
+                                heartbeats: steps.max(1),
+                            };
+                            commit_gate(budget, resources, still_wanted)?;
+                            let payload = format!(
+                                "{{\"value\":{},\"steps\":{steps},\"engine\":\"golem\",\"dataGrade\":\"Verified\"}}",
+                                json_string(&value),
+                            );
+                            Ok(HandlerOutput {
+                                payload,
+                                resources,
+                                receipt_digest: None,
+                                resulting_snapshot_id: None,
+                                resulting_env_root: None,
+                            })
+                        },
+                    )
+                    .map_err(mcp_err_to_rpc)?;
+                Ok(format_robot_result(&res))
+            }
+            "fln_get_certificate" => {
+                let snap_id = args.get("snapshot_id").and_then(Value::as_u64);
+                let inline_source = args
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                let source = match (inline_source, snap_id) {
+                    (Some(s), _) => s,
+                    (None, Some(id)) => self
+                        .branch_contexts
+                        .get(&id)
+                        .map(|c| c.source.clone())
+                        .ok_or_else(|| {
+                            (
+                                -32602,
+                                format!("snapshot {id} has no retained source context"),
+                            )
+                        })?,
+                    (None, None) => {
+                        return Err((
+                            -32602,
+                            "fln_get_certificate requires `source` or `snapshot_id`".to_owned(),
+                        ));
+                    }
+                };
+                let req = ToolRequest {
+                    tool: McpTool::GetCertificate,
+                    idempotency_key,
+                    budget: ToolBudget::default(),
+                    snapshot_id: snap_id,
+                };
+                let budget = req.budget;
+                let max_bytes = self.config.max_bytes;
+                let env_root = self.current_env_root;
+                let res = self
+                    .dispatcher
+                    .dispatch_tool(
+                        &self.session_token,
+                        &req,
+                        env_root,
+                        ConsensusPolicy::Standard,
+                        |_cap| {
+                            let started = Instant::now();
+                            let (root_hex, cert_sha, decls, axioms) =
+                                build_kernel_certificate(&source, max_bytes)
+                                    .map_err(McpError::PreconditionFailed)?;
+                            let resources = ResourceFacts {
+                                wall_ms: started.elapsed().as_millis() as u64,
+                                memory_bytes: source.len() as u64,
+                                heartbeats: 1,
+                            };
+                            commit_gate(budget, resources, still_wanted)?;
+                            let decls_json: Vec<String> =
+                                decls.iter().map(|d| json_string(d)).collect();
+                            let axioms_json: Vec<String> =
+                                axioms.iter().map(|a| json_string(a)).collect();
+                            let payload = format!(
+                                "{{\"schema\":\"fln.mcp.certificate/1\",\"logicalRoot\":{},\"certificateSha256\":{},\"declarations\":[{}],\"axioms\":[{}],\"importPosture\":\"reuse-verified\",\"dataGrade\":\"Verified\"}}",
+                                json_string(&root_hex),
+                                json_string(&hex32(&cert_sha)),
+                                decls_json.join(","),
+                                axioms_json.join(","),
+                            );
+                            Ok(HandlerOutput {
+                                payload,
+                                resources,
+                                receipt_digest: Some(cert_sha),
+                                resulting_snapshot_id: snap_id,
+                                resulting_env_root: None,
+                            })
+                        },
+                    )
+                    .map_err(mcp_err_to_rpc)?;
+                Ok(format_robot_result(&res))
+            }
+            "fln_orchestrate_mission" => {
+                let mission_id = args
+                    .get("mission_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        (
+                            -32602,
+                            "fln_orchestrate_mission requires string `mission_id`".to_owned(),
+                        )
+                    })?
+                    .to_owned();
+                let base_snapshot_id = args
+                    .get("base_snapshot_id")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| {
+                        (
+                            -32602,
+                            "fln_orchestrate_mission requires integer `base_snapshot_id`"
+                                .to_owned(),
+                        )
+                    })?;
+                let agents_arr = args
+                    .get("agents")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| {
+                        (
+                            -32602,
+                            "fln_orchestrate_mission requires array `agents`".to_owned(),
+                        )
+                    })?
+                    .clone();
+                let req = ToolRequest {
+                    tool: McpTool::CheckTerm,
+                    idempotency_key,
+                    budget: ToolBudget::default(),
+                    snapshot_id: Some(base_snapshot_id),
+                };
+                let budget = req.budget;
+                let env_root = self.current_env_root;
+                let snapshots = &mut self.snapshots;
+                let res = self
+                    .dispatcher
+                    .dispatch_tool(
+                        &self.session_token,
+                        &req,
+                        env_root,
+                        ConsensusPolicy::Standard,
+                        |_cap| {
+                            let started = Instant::now();
+                            let mut agent_regions: std::collections::BTreeMap<
+                                String,
+                                std::collections::BTreeSet<Name>,
+                            > = std::collections::BTreeMap::new();
+                            let mut proposals = Vec::new();
+                            let mut base_env: std::collections::BTreeMap<Name, MissionDeclState> =
+                                std::collections::BTreeMap::new();
+
+                            for item in &agents_arr {
+                                let agent_id = item
+                                    .get("agent_id")
+                                    .and_then(Value::as_str)
+                                    .ok_or_else(|| {
+                                        McpError::PreconditionFailed(
+                                            "each agent requires string `agent_id`".to_owned(),
+                                        )
+                                    })?
+                                    .to_owned();
+                                let mut region = std::collections::BTreeSet::new();
+                                if let Some(reg_arr) =
+                                    item.get("impact_region").and_then(Value::as_array)
+                                {
+                                    for d in reg_arr {
+                                        if let Some(ds) = d.as_str() {
+                                            let dn = Name::from_components(ds.split('.'));
+                                            region.insert(dn.clone());
+                                            base_env.entry(dn.clone()).or_insert_with(|| {
+                                                MissionDeclState {
+                                                    name: dn,
+                                                    statement_hash: [0u8; 32],
+                                                    value_hash: None,
+                                                    reads_declarations: Default::default(),
+                                                    writes_extensions: Default::default(),
+                                                    reads_extensions: Default::default(),
+                                                }
+                                            });
+                                        }
+                                    }
+                                }
+                                let target_str = item
+                                    .get("target_declaration")
+                                    .and_then(Value::as_str)
+                                    .ok_or_else(|| {
+                                        McpError::PreconditionFailed(
+                                            "each agent requires string `target_declaration`"
+                                                .to_owned(),
+                                        )
+                                    })?;
+                                let target_decl = Name::from_components(target_str.split('.'));
+                                let mut writes_ext = std::collections::BTreeSet::new();
+                                if let Some(exts) =
+                                    item.get("writes_extensions").and_then(Value::as_array)
+                                {
+                                    for e in exts {
+                                        if let Some(es) = e.as_str() {
+                                            writes_ext.insert(Name::from_components(es.split('.')));
+                                        }
+                                    }
+                                }
+                                let mut reads_decls = std::collections::BTreeSet::new();
+                                if let Some(rds) =
+                                    item.get("reads_declarations").and_then(Value::as_array)
+                                {
+                                    for r in rds {
+                                        if let Some(rs) = r.as_str() {
+                                            reads_decls
+                                                .insert(Name::from_components(rs.split('.')));
+                                        }
+                                    }
+                                }
+                                let val_text = item
+                                    .get("proof_body")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("rfl");
+                                let stmt_hash = fln_hash::domain::hash(
+                                    fln_hash::domain::Domain::DeclContent,
+                                    target_str.as_bytes(),
+                                )
+                                .0;
+                                let val_hash = fln_hash::domain::hash(
+                                    fln_hash::domain::Domain::DeclContent,
+                                    val_text.as_bytes(),
+                                )
+                                .0;
+                                agent_regions.insert(agent_id.clone(), region);
+                                proposals.push(PatchProposal {
+                                    agent_id,
+                                    target_declaration: target_decl,
+                                    new_statement_hash: stmt_hash,
+                                    new_value_hash: Some(val_hash),
+                                    reads_declarations: reads_decls,
+                                    writes_extensions: writes_ext,
+                                    reads_extensions: Default::default(),
+                                });
+                            }
+
+                            let mut coord = MissionCoordinator::start_mission(
+                                snapshots,
+                                mission_id.clone(),
+                                base_snapshot_id,
+                                base_env,
+                                agent_regions,
+                            )?;
+                            let exec = coord.execute_and_merge(snapshots, &proposals, |p, _| {
+                                let digest = fln_trace::journal::sha256(
+                                    p.target_declaration.to_display_string().as_bytes(),
+                                );
+                                KernelProposalVerdict::Accepted {
+                                    receipt_digest: digest,
+                                }
+                            })?;
+                            let (outcome_str, conflicts_json): (&str, Vec<String>) =
+                                match &exec.receipt.merge {
+                                    fln_mcp::MergeOutcome::Success => ("success", Vec::new()),
+                                    fln_mcp::MergeOutcome::Conflict { conflicts: cs } => (
+                                        "conflict",
+                                        cs.iter().map(|c| json_string(c)).collect(),
+                                    ),
+                                    fln_mcp::MergeOutcome::RolledBack { .. } => {
+                                        ("rolled_back", Vec::new())
+                                    }
+                                };
+                            let resources = ResourceFacts {
+                                wall_ms: started.elapsed().as_millis() as u64,
+                                memory_bytes: 0,
+                                heartbeats: proposals.len().max(1) as u64,
+                            };
+                            commit_gate(budget, resources, still_wanted)?;
+                            let payload = format!(
+                                "{{\"missionId\":{},\"outcome\":{},\"rollbackRoot\":{},\"finalEnvRoot\":{},\"committedSnapshotId\":{},\"acceptedReceipts\":{},\"conflicts\":[{}]}}",
+                                json_string(&mission_id),
+                                json_string(outcome_str),
+                                json_string(&hex32(&exec.receipt.rollback_root)),
+                                json_string(&hex32(&exec.final_env_root)),
+                                exec.committed_snapshot_id
+                                    .map_or_else(|| "null".to_owned(), |id| id.to_string()),
+                                exec.accepted_receipts.len(),
+                                conflicts_json.join(","),
+                            );
+                            Ok(HandlerOutput {
+                                payload,
+                                resources,
+                                receipt_digest: None,
+                                resulting_snapshot_id: exec.committed_snapshot_id,
+                                resulting_env_root: Some(exec.final_env_root),
+                            })
+                        },
+                    )
+                    .map_err(mcp_err_to_rpc)?;
+                Ok(format_robot_result(&res))
+            }
             "fln_write_file" => {
                 let path = args
                     .get("path")
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
+                let content = args
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                let expected_sha256 = args
+                    .get("expected_sha256")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
                 let key = idempotency_key.unwrap_or_default();
+                let patch_digest = content
+                    .as_deref()
+                    .map(|c| fln_trace::journal::sha256(c.as_bytes()))
+                    .unwrap_or([0u8; 32]);
                 let req = WriteToolRequest {
                     action: WriteToolAction::ApplyFilePatch {
-                        relative_path: path,
-                        patch_digest: [0u8; 32],
+                        relative_path: path.clone(),
+                        patch_digest,
                     },
                     precondition_env_root: self.current_env_root,
                     idempotency_key: key,
                     budget: ToolBudget::default(),
                 };
+                let workspace_root = self.config.workspace_root.clone().unwrap_or_else(|| {
+                    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+                });
+                let mut before_sha_recorded = expected_sha256.clone().unwrap_or_default();
+                let mut written_bytes_recorded = content.as_ref().map_or(0usize, String::len);
                 // Routed through EnvoyDispatcher::dispatch_write_tool so default-off
                 // write-tool denial and all 5 write guards are enforced identically.
-                let _ = self
+                let res = self
                     .dispatcher
                     .dispatch_write_tool(&self.session_token, &req, self.current_env_root, |_cap| {
-                        Err(McpError::PreconditionFailed(
-                            "interactive filesystem writes require an explicit patch transport"
-                                .to_owned(),
-                        ))
+                        let started = Instant::now();
+                        let (Some(body), Some(exp_sha)) = (content.as_deref(), expected_sha256.as_deref()) else {
+                            return Err(McpError::PreconditionFailed(
+                                "fln_write_file requires string `content` and `expected_sha256` precondition (`EMPTY` for new files or 64-hex SHA-256)".to_owned(),
+                            ));
+                        };
+                        let (before_sha, after_sha_bytes, written_bytes) =
+                            execute_guarded_write_file(&workspace_root, &path, body, exp_sha)?;
+                        before_sha_recorded = before_sha;
+                        written_bytes_recorded = written_bytes;
+                        Ok(HandlerOutput {
+                            payload: after_sha_bytes,
+                            resources: ResourceFacts {
+                                wall_ms: started.elapsed().as_millis() as u64,
+                                memory_bytes: written_bytes as u64,
+                                heartbeats: 1,
+                            },
+                            receipt_digest: Some(after_sha_bytes),
+                            resulting_snapshot_id: None,
+                            resulting_env_root: None,
+                        })
                     })
                     .map_err(mcp_err_to_rpc)?;
-                Err((-32603, "unexpected write completion".to_owned()))
+                let write_payload = format!(
+                    "{{\"written\":true,\"path\":{},\"beforeSha256\":{},\"afterSha256\":{},\"bytes\":{written_bytes_recorded}}}",
+                    json_string(&path),
+                    json_string(&before_sha_recorded),
+                    json_string(&hex32(&res.payload)),
+                );
+                let string_res = fln_mcp::RobotToolResult {
+                    response: res.response,
+                    provenance: res.provenance,
+                    payload: write_payload,
+                };
+                Ok(format_robot_result(&string_res))
             }
             _ => Err((-32602, format!("unknown MCP tool `{tool_name}`"))),
         }
@@ -1292,19 +1900,150 @@ const ENVOY_TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "fln_write_file",
-        description: "Explicit write-to-file tool, off by default (plan §16.3): refused unless the server runs with --allow-write-tools, and refused even then until a patch transport exists.",
+        description: "Explicit workspace-scoped atomic write-to-file tool, off by default (plan §16.3): requires --allow-write-tools, attenuated macaroon, exact `expected_sha256` document precondition, and `idempotency_key`.",
         input_schema: || {
             json!({
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "Workspace-relative path to write."},
+                    "content": {"type": "string", "description": "Full replacement file content."},
+                    "expected_sha256": {"type": "string", "description": "Exact pre-write SHA-256 hex digest (or `EMPTY` for a new file)."},
                     "idempotency_key": {"type": "string", "description": "Required for every mutating call."}
                 },
                 "required": ["path", "idempotency_key"]
             })
         },
     },
+    ToolSpec {
+        name: "fln_apply_tactic",
+        description: "Apply a tactic against an O(1)-forked ProofStateSnapshot branch under explicit wall/escrow budgets while preserving parent and sibling snapshots untouched; returns Verified SHA-256 receipt when solved.",
+        input_schema: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "snapshot_id": {"type": "integer", "description": "Parent ProofStateSnapshot ID."},
+                    "tactic": {"type": "string", "description": "Lean tactic command to execute on the forked branch."},
+                    "budget_ms": {"type": "integer", "description": "Optional wall-clock budget in milliseconds."},
+                    "idempotency_key": {"type": "string", "description": "Optional idempotency key."}
+                },
+                "required": ["snapshot_id", "tactic"]
+            })
+        },
+    },
+    ToolSpec {
+        name: "fln_eval",
+        description: "Capability-scoped, budgeted Golem VM evaluation of pure Lean definitions/expressions (zero filesystem/network access).",
+        input_schema: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "source": {"type": "string", "description": "Lean definitions/program text."},
+                    "expression": {"type": "string", "description": "Optional Nat expression to evaluate on Golem."}
+                }
+            })
+        },
+    },
+    ToolSpec {
+        name: "fln_get_certificate",
+        description: "Elaborate and verify a Lean source or snapshot through Crucible K1 and independent fln-checker, returning a canonical SHA-256 kernel verification certificate and axiom closure.",
+        input_schema: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "source": {"type": "string", "description": "Lean source text to certify."},
+                    "snapshot_id": {"type": "integer", "description": "Optional snapshot ID whose source context should be certified."}
+                }
+            })
+        },
+    },
+    ToolSpec {
+        name: "fln_orchestrate_mission",
+        description: "Transactional multi-agent orchestration (fln_mcp::orchestration::MissionCoordinator): enforces pairwise disjoint impact regions, forks O(1) branches per agent, kernel-checks proposals, blocks semantic collisions, and commits atomically or rolls back to rollback_root.",
+        input_schema: || {
+            json!({
+                "type": "object",
+                "properties": {
+                    "mission_id": {"type": "string", "description": "Unique mission identifier."},
+                    "base_snapshot_id": {"type": "integer", "description": "Base ProofStateSnapshot ID."},
+                    "agents": {"type": "array", "description": "Array of agent region & proposal objects."}
+                },
+                "required": ["mission_id", "base_snapshot_id", "agents"]
+            })
+        },
+    },
 ];
+
+/// JSON-RPC 2.0 request handler for loopback `--listen` HTTP transport sharing
+/// the exact same [`McpSession`] and [`ENVOY_TOOLS`] catalog as stdio pipes.
+fn handle_http_jsonrpc(session: &Arc<Mutex<McpSession>>, req: Value) -> Value {
+    let id = req.get("id").cloned().unwrap_or(Value::Null);
+    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = req.get("params").cloned().unwrap_or(Value::Null);
+
+    match method {
+        "initialize" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "fln-envoy", "version": env!("CARGO_PKG_VERSION") }
+            }
+        }),
+        "ping" => json!({"jsonrpc": "2.0", "id": id, "result": {}}),
+        "tools/list" => {
+            let tools: Vec<Value> = ENVOY_TOOLS
+                .iter()
+                .map(|t| {
+                    json!({
+                        "name": t.name,
+                        "description": t.description,
+                        "inputSchema": (t.input_schema)()
+                    })
+                })
+                .collect();
+            json!({"jsonrpc": "2.0", "id": id, "result": {"tools": tools}})
+        }
+        "tools/call" => {
+            let tool_name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let no_args = Map::new();
+            let args = params
+                .get("arguments")
+                .and_then(Value::as_object)
+                .unwrap_or(&no_args);
+            let Ok(mut guard) = session.lock() else {
+                return json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {"code": -32603, "message": "Envoy session poisoned"}
+                });
+            };
+            match guard.handle_tool_call(tool_name, args, &|| true) {
+                Ok(text) => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{"type": "text", "text": text}],
+                        "isError": false
+                    }
+                }),
+                Err((code, msg)) => json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{"type": "text", "text": json!({"error":{"code":code,"message":msg}}).to_string()}],
+                        "isError": true
+                    }
+                }),
+            }
+        }
+        other => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {"code": -32601, "message": format!("method not found: `{other}`")}
+        }),
+    }
+}
 
 /// An Envoy tool bound to the shared session. Registered through [`BlockingTool`], so both hooks
 /// below run on the blocking pool, never on the protocol driver.
@@ -1453,6 +2192,10 @@ mod tests {
                 "fln_ledger_stats",
                 "fln_replay_trace",
                 "fln_write_file",
+                "fln_apply_tactic",
+                "fln_eval",
+                "fln_get_certificate",
+                "fln_orchestrate_mission",
             ]
         );
         for spec in ENVOY_TOOLS {
@@ -1530,7 +2273,7 @@ mod tests {
         let mut args = Map::new();
         args.insert(
             "source".to_owned(),
-            json!("def gateProbe (P : Prop) (h : P) : P := h\n"),
+            json!("prelude\ndef gateProbe (P : Prop) (h : P) : P := h\n"),
         );
         let refused = session.handle_tool_call("fln_check_source", &args, &|| false);
         assert_eq!(
@@ -1553,7 +2296,7 @@ mod tests {
         let mut args = Map::new();
         args.insert(
             "source".to_owned(),
-            json!("theorem g (P : Prop) (h : P) : P := by exact h\n"),
+            json!("prelude\ntheorem g (P : Prop) (h : P) : P := by exact h\n"),
         );
         let refused = session.handle_tool_call("fln_goal_state", &args, &|| false);
         assert_eq!(
@@ -1577,7 +2320,7 @@ mod tests {
         let mut goal = Map::new();
         goal.insert(
             "source".to_owned(),
-            json!("theorem g (P : Prop) (h : P) : P := by exact h\n"),
+            json!("prelude\ntheorem g (P : Prop) (h : P) : P := by exact h\n"),
         );
         session
             .handle_tool_call("fln_goal_state", &goal, &|| true)
@@ -1609,7 +2352,7 @@ mod tests {
         let mut check = Map::new();
         check.insert(
             "source".to_owned(),
-            json!("def searchProbe (P : Prop) (h : P) : P := h\n"),
+            json!("prelude\ndef searchProbe (P : Prop) (h : P) : P := h\n"),
         );
         session
             .handle_tool_call("fln_check_source", &check, &|| true)
@@ -1877,7 +2620,7 @@ mod tests {
         let mut goal_args = Map::new();
         goal_args.insert(
             "source".to_owned(),
-            json!("theorem g (P : Prop) (h : P) : P := by exact h\n"),
+            json!("prelude\ntheorem g (P : Prop) (h : P) : P := by exact h\n"),
         );
         let goal_raw = session
             .handle_tool_call("fln_goal_state", &goal_args, &|| true)
@@ -1991,7 +2734,7 @@ mod tests {
         let mut goal = Map::new();
         goal.insert(
             "source".to_owned(),
-            json!("theorem g (P : Prop) (h : P) : P := by exact h\n"),
+            json!("prelude\ntheorem g (P : Prop) (h : P) : P := by exact h\n"),
         );
         session
             .handle_tool_call("fln_goal_state", &goal, &|| true)

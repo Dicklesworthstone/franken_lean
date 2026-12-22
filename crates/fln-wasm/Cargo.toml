@@ -8,6 +8,8 @@ publish = false
 [dependencies]
 fln-core = { path = "../fln-core" }
 fln-hash = { path = "../fln-hash" }
+fln-env = { path = "../fln-env" }
+fln-kernel = { path = "../fln-kernel" }
 fln-checker = { path = "../fln-checker" }
 
 [dev-dependencies]

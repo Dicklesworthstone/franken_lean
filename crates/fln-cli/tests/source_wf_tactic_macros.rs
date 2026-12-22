@@ -242,16 +242,22 @@ decreasing_by omega
 #eval downImplicit 4
 "#;
     std::fs::write(root.join(name), program).unwrap();
+    // `if_pos` is deprecated since v4.36.0; the hint strikes it out and underlines its successor.
+    let expected = concat!(
+        "ConditionalFacts.lean:32:8: warning: `if_pos` has been deprecated: ",
+        "Use `ite_eq_left` instead\n\n",
+        "Hint: Replace the deprecated name:\n",
+        "  i\u{335}f\u{335}_\u{335}p\u{335}o\u{335}s\u{335}",
+        "i\u{332}t\u{332}e\u{332}_\u{332}e\u{332}q\u{332}_\u{332}",
+        "l\u{332}e\u{332}f\u{332}t\u{332}\n",
+        "4\n4\n4\n4\n4\n4\n4\n",
+    );
     if let Some((code, stdout)) = pinned(&lib, &root, name) {
-        assert_eq!(
-            (code, stdout.as_str()),
-            (0, "4\n4\n4\n4\n4\n4\n4\n"),
-            "{stdout}"
-        );
+        assert_eq!((code, stdout.as_str()), (0, expected), "the pin moved");
     }
     let (code, stdout, stderr) = ours(&lib, &root, name);
     assert_eq!(code, 0, "{stdout}{stderr}");
-    assert_eq!(stdout, "4\n4\n4\n4\n4\n4\n4\n", "{stderr}");
+    assert_eq!(stdout, expected, "{stderr}");
 
     for (name, tactic, pinned_reason, reason) in [
         (
@@ -309,7 +315,13 @@ def bad (n : Nat) : Nat := bad (n + 1)
 decreasing_by decreasing_tactic
 "#,
         1,
-        r#"elaboration refused source: omega requires its native provider and checked Init.Omega declarations"#,
+        // The pin's words, which it follows with the goal `n : Nat\n⊢ n + 1 < n`.
+        concat!(
+            "elaboration refused source: failed to prove termination, possible solutions:\n",
+            "  - Use `have`-expressions to prove the remaining goals\n",
+            "  - Use `termination_by` to specify a different well-founded relation\n",
+            "  - Use `decreasing_by` to specify your own tactic for discharging this kind of goal",
+        ),
     ),
     (
         r#"NondecreasingMutualVarying.lean"#,
@@ -346,6 +358,9 @@ fn wf_tactic_macros_fail_where_the_pin_fails() {
         assert_eq!(code, *expected_exit, "{name}: {stdout}{stderr}");
         if *expected_exit == 1 {
             let reason = reason.strip_prefix("elaboration refused source: ").unwrap();
+            if let Some((_, pin_stdout)) = pinned(&lib, &root, name) {
+                assert!(pin_stdout.contains(reason), "{name}: {pin_stdout}");
+            }
             assert!(
                 stdout.trim_end().ends_with(&format!(": error: {reason}")),
                 "{name}: {stdout}{stderr}"

@@ -190,6 +190,11 @@ def B.double (b : B) : Nat := b.z
 #check fun (d : D) => B.double d.toB
 #check fun (d : D) => (D.toC d).w
 #check fun (b : B) => b.toA.x
+attribute [pp_nodot] B.double
+#check fun (d : D) => B.double d.toB
+@[pp_nodot] def B.read (b : B) : Nat := b.z
+#check fun (b : B) => b.read
+#check fun (b : B) => b.z
 "#;
 
 /// The pin's output for [`PARENT_PROJECTIONS`].
@@ -201,6 +206,9 @@ fun d => d.toA : D → A
 fun d => d.double : D → Nat
 fun d => d.toC.w : D → Nat
 fun b => b.x : B → Nat
+fun d => B.double d.toB : D → Nat
+fun b => B.read b : B → Nat
+fun b => b.z : B → Nat
 ";
 
 /// The coercion arrow `↑e` (`elabCoe`): `e` elaborates without an expected type and is made to

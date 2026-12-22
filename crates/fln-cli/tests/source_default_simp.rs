@@ -28,7 +28,7 @@ fn installed_simp_registry_checks_real_proofs_and_never_publishes_failed_batches
         if success {
             let json = String::from_utf8(output.stdout).unwrap();
             for required in [
-                "\"theorems\":9",
+                "\"theorems\":10",
                 "\"executed\":false",
                 "\"outcome\":\"complete\"",
             ] {
@@ -86,7 +86,7 @@ fn installed_simp_exclusions_are_per_call_and_failed_files_publish_nothing() {
             String::from_utf8_lossy(&recovered.stderr)
         );
         let json = String::from_utf8(recovered.stdout).unwrap();
-        for field in ["\"files\":2", "\"theorems\":4", "\"executed\":false"] {
+        for field in ["\"files\":2", "\"theorems\":5", "\"executed\":false"] {
             assert!(json.contains(field), "{json}");
         }
         assert!(recovered.stderr.is_empty());

@@ -118,6 +118,32 @@ fn pinned_lib() -> Option<PathBuf> {
     lib
 }
 
+/// The pinned `lean` beside `lib` run on `entry`, when it is installed there.
+fn pin_beside(lib: &Path, entry: &Path) -> Option<Run> {
+    let pinned = lib.parent()?.parent()?.join("bin/lean");
+    if !pinned.is_file() {
+        eprintln!("SKIP: no pinned lean beside the library; its output was not compared");
+        return None;
+    }
+    let output = Command::new(pinned)
+        .arg(entry)
+        .env("LEAN_PATH", lib)
+        .output()
+        .expect("run the pinned lean");
+    Some(Run {
+        code: output.status.code().expect("normal process exit"),
+        stdout: String::from_utf8(output.stdout).unwrap(),
+        stderr: String::from_utf8(output.stderr).unwrap(),
+    })
+}
+
+fn lines_with(text: &str, needle: &str) -> Vec<String> {
+    text.lines()
+        .filter(|line| line.contains(needle))
+        .map(str::to_owned)
+        .collect()
+}
+
 /// These fields contain only module names and digest hex, never escaped strings.
 fn string_member<'a>(text: &'a str, member: &str) -> &'a str {
     text.split_once(&format!("\"{member}\":\""))
@@ -276,7 +302,9 @@ fn actual_prelude_runs_with_recheck_reuse_isolation_order_and_atomic_failures() 
         first.contains("\"trust\":\"recheck\",\"admission\":\"council\""),
         "{first}"
     );
-    assert!(first.contains("\"declarations\":2314"), "{first}");
+    // Full private inventory in council-v4.36.0.tsv.
+    assert_eq!(fln::OLEAN_PIN_TAG, "v4.36.0");
+    assert!(first.contains("\"declarations\":2352}"), "{first}");
     assert!(first.contains("\"event\":\"check\""), "{first}");
     assert!(
         first.contains("\"command\":2,\"event\":\"evaluation\",\"kind\":\"nat\",\"value\":42"),
@@ -795,9 +823,8 @@ fn pinned_prelude_imports_can_publish_replayable_bytecode_and_a_verified_sidecar
 }
 
 /// `#synth C` prints the instance the pin's `synthInstance` finds, bare (`logInfo val`), named as
-/// the delaborator names it; an instance that cannot be found is refused, as the pin refuses
-/// it ("failed to synthesize", exit 1). The expected text is the pinned v4.32.0's stdout for
-/// the same file (2026-10-12).
+/// the delaborator names it. The v4.36.0 pin distinguishes a missing requested
+/// instance from a synthetic goal that fails while elaborating the argument.
 #[test]
 fn synth_prints_the_instance_it_finds() {
     let Some(lib) = pinned_lib() else { return };
@@ -825,10 +852,35 @@ fn synth_prints_the_instance_it_finds() {
     let refused = lean_door(&workspace, &missing, &lib);
     assert_eq!(refused.code, 1, "{refused:?}");
     assert!(refused.stderr.is_empty(), "{refused:?}");
+    let message = "failed to synthesize\n  Inhabited Empty\n\n\
+                   Hint: Additional diagnostic information may be available using the \
+                   `set_option diagnostics true` command.";
+    assert_eq!(
+        refused.stdout,
+        format!("{}:3:0: error: {message}\n", missing.display())
+    );
+    let guarded = workspace.write(
+        "Guarded.lean",
+        format!(
+            "prelude\nimport Init.Core\n/--\nerror: {message}\n-/\n#guard_msgs in\n\
+             #synth Inhabited Empty\n#synth Inhabited Nat\n"
+        ),
+    );
+    let ours = lean_door(&workspace, &guarded, &lib);
+    assert_eq!(ours.code, 0, "{ours:?}");
+    assert_eq!(ours.stdout, "instInhabitedNat\n");
+    assert!(ours.stderr.is_empty(), "{ours:?}");
+    let nested = workspace.write(
+        "Nested.lean",
+        "prelude\nimport Init.Core\nclass Goal (x : Empty) where\n#synth Goal 1\n",
+    );
+    let refused = lean_door(&workspace, &nested, &lib);
+    assert_eq!(refused.code, 1, "{refused:?}");
+    assert!(refused.stderr.is_empty(), "{refused:?}");
     assert!(
         refused.stdout.starts_with(&format!(
-            "{}:3:0: error(lean.synthInstanceFailed): failed to synthesize instance of type class\n  Inhabited Empty\n",
-            missing.display()
+            "{}:4:12: error(lean.synthInstanceFailed): failed to synthesize instance of type class\n  OfNat Empty 1\n",
+            nested.display()
         )),
         "{refused:?}"
     );
@@ -1077,16 +1129,28 @@ fn eval_refuses_an_expression_that_depends_on_sorry() {
             &format!("Refused{index}.lean"),
             format!("{header}{program}"),
         );
-        if let Some(theirs) = theirs(&entry) {
-            assert_eq!(theirs.status.code(), Some(1), "the pin moved: {program}");
-        }
         let ours = lean_door(&workspace, &entry, &lib);
-        assert_eq!(ours.code, 1, "{program}: {ours:?}");
-        assert!(
-            ours.stderr
-                .contains("Aborting evaluation since the expression depends on the 'sorry' axiom"),
+        assert_eq!(
+            (ours.code, ours.stderr.as_str()),
+            (1, ""),
             "{program}: {ours:?}"
         );
+        assert!(
+            ours.stdout.ends_with(
+                ": error: Aborting evaluation since the expression depends on the 'sorry' axiom, \
+                 which can lead to runtime instability and crashes.\n\nTo attempt to evaluate \
+                 anyway despite the risks, use the '#eval!' command.\n"
+            ),
+            "{program}: {ours:?}"
+        );
+        if let Some(theirs) = theirs(&entry) {
+            assert_eq!(theirs.status.code(), Some(1), "the pin moved: {program}");
+            assert_eq!(
+                String::from_utf8(theirs.stdout).unwrap(),
+                ours.stdout,
+                "{program}"
+            );
+        }
     }
     let entry = workspace.write(
         "Control.lean",
@@ -1209,13 +1273,33 @@ fn the_sorry_tactic_exists_where_init_tactics_is_imported() {
         format!("prelude\nimport Init.Prelude\n{body}"),
     );
     let refused = lean_door(&workspace, &unreached, &lib);
-    assert_eq!(refused.code, 1, "{refused:?}");
-    assert!(refused.stdout.is_empty(), "{refused:?}");
-    // Byte 53 is the first `sorry`, where the pin reports "unexpected token 'sorry'" (3:25).
-    assert!(
-        refused.stderr.contains("parse refused source") && refused.stderr.contains("byte 53"),
+    assert_eq!(
+        (refused.code, refused.stderr.as_str()),
+        (1, ""),
         "{refused:?}"
     );
+    // Each `by` keeps an empty proof and each `sorry` starts no command. The pin's two token
+    // lines are these; its unsolved goals read `{file}:3:22: error: unsolved goals\n⊢ Eq 2 2`
+    // and `{file}:4:22: error: unsolved goals\n⊢ Eq 2 3`, which this door words and places
+    // its own way.
+    let file = unreached.display();
+    let tokens = [
+        format!("{file}:3:25: error: unexpected token 'sorry'; expected command"),
+        format!("{file}:5:2: error: unexpected token 'sorry'; expected command"),
+    ];
+    assert_eq!(
+        refused.stdout,
+        format!(
+            "{file}:3:0: error: proof script left 1 unsolved goals\n{}\n\
+             {file}:4:0: error: proof script left 1 unsolved goals\n{}\n",
+            tokens[0], tokens[1]
+        ),
+        "{refused:?}"
+    );
+    if let Some(theirs) = pin_beside(&lib, &unreached) {
+        assert_eq!(theirs.code, 1, "{theirs:?}");
+        assert_eq!(lines_with(&theirs.stdout, "'sorry'"), tokens, "{theirs:?}");
+    }
 }
 
 /// `admit` is `macro "admit" : tactic => `(tactic| sorry)` (`Init/Tactics.lean:462`): it warns as
@@ -1259,8 +1343,31 @@ fn the_admit_tactic_is_the_sorry_tactic() {
         format!("prelude\nimport Init.Prelude\n{body}"),
     );
     let refused = lean_door(&workspace, &unreached, &lib);
-    assert_eq!(refused.code, 1, "{refused:?}");
-    assert!(refused.stdout.is_empty(), "{refused:?}");
+    assert_eq!(
+        (refused.code, refused.stderr.as_str()),
+        (1, ""),
+        "{refused:?}"
+    );
+    // The pin prints these two lines, and after each the goal its `by` leaves:
+    // `{file}:3:22: error: unsolved goals\n⊢ Eq 2 2`, `{file}:4:22: … ⊢ Eq 2 3`.
+    let file = unreached.display();
+    let unknown = [
+        format!("{file}:3:26: error: unknown tactic"),
+        format!("{file}:5:3: error: unknown tactic"),
+    ];
+    assert_eq!(
+        refused.stdout,
+        format!("{}\n{}\n", unknown[0], unknown[1]),
+        "{refused:?}"
+    );
+    if let Some(theirs) = pin_beside(&lib, &unreached) {
+        assert_eq!(theirs.code, 1, "{theirs:?}");
+        assert_eq!(
+            lines_with(&theirs.stdout, "unknown tactic"),
+            unknown,
+            "{theirs:?}"
+        );
+    }
 }
 
 /// `#guard_msgs` is syntax `Init/Notation.lean` declares. A `prelude` file whose imports reach
@@ -1734,18 +1841,32 @@ fn stdin_uses_the_pinned_virtual_module_identity() {
 
 #[test]
 fn dependency_message_guards_fail_ordinary_files_and_stdin() {
+    let Some(lib) = pinned_lib() else { return };
     let workspace = Workspace::new("ordinary-dependency-guard");
-    let empty = workspace.0.join("lib");
-    std::fs::create_dir_all(&empty).unwrap();
-    workspace.write(
+    // `Init/Notation.lean` declares `#guard_msgs`: without that import the pin reads neither
+    // file ("expected token").
+    let dependency = workspace.write(
         "Dependency.lean",
-        "prelude\ninductive N where\n  | z\n/-- info: unexpected -/\n#guard_msgs in\ndef value : N := N.z\n",
+        "prelude\nimport Init.Notation\ninductive N where\n  | z\n/-- info: unexpected -/\n#guard_msgs in\ndef value : N := N.z\n",
     );
+    if let Some(theirs) = pin_beside(&lib, &dependency) {
+        assert_eq!(
+            (theirs.code, theirs.stdout),
+            (
+                1,
+                format!(
+                    "{}:6:0: error: ❌️ Docstring on `#guard_msgs` does not match generated \
+                     message:\n\n- info: unexpected\n+\n",
+                    dependency.display()
+                )
+            )
+        );
+    }
     let source = b"prelude\nimport Dependency\n#check value\n";
     let entry = workspace.write("Main.lean", source);
     for ran in [
-        lean_door(&workspace, &entry, &empty),
-        lean_stdin(&workspace, source, &empty, &[]),
+        lean_door(&workspace, &entry, &lib),
+        lean_stdin(&workspace, source, &lib, &[]),
     ] {
         assert_eq!(ran.code, 1, "{ran:?}");
         assert!(ran.stdout.is_empty(), "{ran:?}");
@@ -1756,7 +1877,7 @@ fn dependency_message_guards_fail_ordinary_files_and_stdin() {
     let blocked = lean_stdin(
         &workspace,
         b"prelude\nimport Dependency\n#check missingAfterGuard\n",
-        &empty,
+        &lib,
         &[],
     );
     assert_eq!(blocked.code, 1, "{blocked:?}");
@@ -1764,11 +1885,14 @@ fn dependency_message_guards_fail_ordinary_files_and_stdin() {
     assert!(blocked.stderr.contains("guard-msgs"), "{blocked:?}");
     assert!(!blocked.stderr.contains("missingAfterGuard"), "{blocked:?}");
     // A matching silent guard completes, with only entry output published.
-    workspace.write(
+    let dependency = workspace.write(
         "Dependency.lean",
-        "prelude\ninductive N where\n  | z\n#guard_msgs in\ndef value : N := N.z\n",
+        "prelude\nimport Init.Notation\ninductive N where\n  | z\n#guard_msgs in\ndef value : N := N.z\n",
     );
-    let recovered = lean_stdin(&workspace, source, &empty, &[]);
+    if let Some(theirs) = pin_beside(&lib, &dependency) {
+        assert_eq!((theirs.code, theirs.stdout.as_str()), (0, ""), "{theirs:?}");
+    }
+    let recovered = lean_stdin(&workspace, source, &lib, &[]);
     assert_eq!(
         (
             recovered.code,

@@ -112,6 +112,46 @@ fn paired_ir_inputs_report_the_combined_budget_for_inspection_and_execution() {
 }
 
 #[test]
+fn installed_word_entries_preserve_the_high_bit_and_report_wrapping() {
+    let Some(policy) = partition() else {
+        return;
+    };
+    for (entry, max) in [
+        ("UInt64.ofNat", u64::MAX),
+        ("USize.ofNat", usize::MAX as u64),
+    ] {
+        for (input, expected) in [
+            ("18446744073709551615", max),
+            ("18446744073709551616", 0),
+            ("18446744073709551633", 17),
+        ] {
+            let output = command(entry, &["--nat", input], &policy);
+            assert!(output.status.success(), "{output:?}");
+            let report = String::from_utf8(output.stdout).unwrap();
+            assert!(
+                report.contains(&format!("\"value\":{expected},")),
+                "{report}"
+            );
+            assert!(
+                report.contains(&format!("\"valueBits\":\"0x{expected:016x}\"")),
+                "{report}"
+            );
+        }
+    }
+    // Same payload, ordinary boxed return type. No scalar projection is
+    // licensed by the runtime object shape alone.
+    let output = command(
+        "UInt64.ofNat._boxed",
+        &["--nat", "18446744073709551615"],
+        &policy,
+    );
+    assert!(output.status.success(), "{output:?}");
+    let report = String::from_utf8(output.stdout).unwrap();
+    assert!(report.contains("\"value\":null,"), "{report}");
+    assert!(!report.contains("valueBits"), "{report}");
+}
+
+#[test]
 fn installed_float_entries_report_exact_bits_for_both_precisions() {
     let Some(policy) = partition() else {
         return;

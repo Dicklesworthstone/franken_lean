@@ -5,6 +5,9 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[path = "support/tiny_init.rs"]
+mod tiny_init;
+
 fn quoted(text: &str) -> String {
     let mut out = String::from("\"");
     for c in text.chars() {
@@ -59,6 +62,7 @@ fn run(binary: &str, argument: &str, messages: &[String]) -> Vec<String> {
         fln_server::transport::write_message(&mut input, message.as_bytes()).unwrap();
     }
     let mut child = Command::new(binary)
+        .envs(tiny_init::environment())
         .arg(argument)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

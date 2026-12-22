@@ -3,6 +3,9 @@
 use std::io::{BufReader, Cursor, Write};
 use std::process::{Command, Stdio};
 
+#[path = "support/tiny_init.rs"]
+mod tiny_init;
+
 fn push_frame(stream: &mut Vec<u8>, body: &str) {
     fln_server::transport::write_message(stream, body.as_bytes()).unwrap();
 }
@@ -18,6 +21,7 @@ fn run_session(
     }
 
     let mut child = Command::new(binary)
+        .envs(tiny_init::environment())
         .args(arguments)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

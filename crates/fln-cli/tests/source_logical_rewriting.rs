@@ -34,7 +34,7 @@ fn logical_rewrites_check_real_files_and_never_publish_a_failed_batch() {
             if success {
                 let json = String::from_utf8(output.stdout).unwrap();
                 for field in [
-                    "\"theorems\":8",
+                    "\"theorems\":9",
                     "\"executed\":false",
                     "\"outcome\":\"complete\"",
                 ] {

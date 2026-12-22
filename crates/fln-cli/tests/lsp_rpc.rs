@@ -6,6 +6,9 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+#[path = "support/tiny_init.rs"]
+mod tiny_init;
 const URI: &str = "file:///FlnRpc.lean";
 const SOURCE: &str = "theorem pending (P : Prop) (β : P) : P := by\r\n  exact β";
 fn quote(s: &str) -> String {
@@ -119,6 +122,7 @@ struct Client {
 impl Client {
     fn start(binary: &str, args: &[&str], format: &str) -> Self {
         let mut child = Command::new(binary)
+            .envs(tiny_init::environment())
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

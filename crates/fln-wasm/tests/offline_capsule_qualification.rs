@@ -945,7 +945,8 @@ process.exitCode = wasi.start(inst);
 }
 
 fn run_wasm_browser_worker(wasm: &Path, args: &[&str], input: &[u8]) -> Output {
-    let host = concat!(env!("CARGO_MANIFEST_DIR"), "/browser/worker-parity.cjs");
+    let host = fln_core::checked_manifest_dir!().join("browser/worker-parity.cjs");
+    let host = host.to_str().expect("utf8 worker path");
     let wasm_str = wasm.to_str().expect("utf8 wasm path");
     let mut node_args = vec![host, wasm_str];
     node_args.extend_from_slice(args);
@@ -2187,19 +2188,33 @@ fn budget_exhaustion_inconclusive_never_satisfies_gate_and_zero_ambient_access()
 
     //    (b) Static source & dependency audit of `crates/fln-wasm`:
     //        zero `std::fs`, `std::net`, `std::process::Command`, zero `unsafe`,
-    //        and runtime dependencies strictly bounded to `fln-core`, `fln-hash`, `fln-checker`.
-    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    //        and runtime dependencies of exactly `fln-core`, `fln-hash`, `fln-checker` and the
+    //        second seat's `fln-env`, `fln-kernel`, which no other source file may name.
+    let crate_dir = fln_core::checked_manifest_dir!();
     let cargo_toml =
         std::fs::read_to_string(crate_dir.join("Cargo.toml")).expect("read fln-wasm Cargo.toml");
     let deps_section = cargo_toml
         .split("[dev-dependencies]")
         .next()
         .expect("deps section");
-    assert!(deps_section.contains("fln-core"));
-    assert!(deps_section.contains("fln-hash"));
-    assert!(deps_section.contains("fln-checker"));
-    assert!(
-        !deps_section.contains("fln = ") && !deps_section.contains("fln-env"),
+    let runtime_dependencies: std::collections::BTreeSet<&str> = deps_section
+        .split_once("[dependencies]")
+        .expect("dependencies table")
+        .1
+        .lines()
+        .filter_map(|line| line.split_once(" = "))
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(
+        runtime_dependencies,
+        [
+            "fln-checker",
+            "fln-core",
+            "fln-env",
+            "fln-hash",
+            "fln-kernel"
+        ]
+        .into(),
         "fln-wasm runtime dependencies must stay independent of full toolchain crates"
     );
 
@@ -2213,19 +2228,26 @@ fn budget_exhaustion_inconclusive_never_satisfies_gate_and_zero_ambient_access()
         "hyper::",
         "tokio::",
     ];
-    let src_files = [
-        "src/lib.rs",
-        "src/consumer.rs",
-        "src/browse.rs",
-        "src/package.rs",
-        "src/transparency.rs",
-        "src/declaration_plan.rs",
-        "src/import_repeats.rs",
-        "src/bin/fln-wasm-judge.rs",
-    ];
-    for rel in src_files {
+    let mut src_files: Vec<String> = std::fs::read_dir(crate_dir.join("src"))
+        .expect("read src")
+        .map(|entry| entry.expect("src entry").file_name())
+        .map(|name| format!("src/{}", name.to_str().expect("utf8 source name")))
+        .filter(|rel| rel.ends_with(".rs"))
+        .collect();
+    src_files.push("src/bin/fln-wasm-judge.rs".to_owned());
+    assert!(src_files.len() >= 10, "{src_files:?}");
+    for rel in &src_files {
         let content =
             std::fs::read_to_string(crate_dir.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"));
+        // The first seat judges without the producer's environment or kernel. Its unit tests
+        // may compare against them.
+        let product = content.split("#[cfg(test)]").next().expect("product code");
+        let second_seat = product.contains("fln_env::") || product.contains("fln_kernel::");
+        assert_eq!(
+            second_seat,
+            rel == "src/dual_seat.rs",
+            "{rel}: {second_seat}"
+        );
         for token in forbidden_tokens {
             assert!(
                 !content.contains(token),

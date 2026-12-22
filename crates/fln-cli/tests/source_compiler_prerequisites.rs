@@ -11,6 +11,9 @@ const PIN: &str = "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9";
 const POLY: &str = "universe u\ndef ident (A : Type u) (x : A) : A := x\n";
 const ENUM: &str = "inductive E where\n | a\n | b\n";
 const MARKERS: &str = "axiom lcAny : Type\naxiom lcErased : Type\n";
+/// The pin keeps a function with no used parameter callable through a dummy
+/// argument of this type (LCNF/ReduceArity.lean, `mkAuxDecl`).
+const VOID: &str = "axiom lcVoid : Type\n";
 
 struct Directory(PathBuf);
 
@@ -163,11 +166,35 @@ fn prelude_compiler_signatures_match_the_pinned_acceptance_controls() {
             "unused_type",
             format!("prelude\n{ENUM}def f (A : Type) : E := E.a\n"),
             1,
+            Some("lcVoid"),
+        ),
+        (
+            "unused_type_void",
+            format!("prelude\n{ENUM}{VOID}def f (A : Type) : E := E.a\n"),
+            1,
+            Some("lcErased"),
+        ),
+        (
+            "unused_type_marked",
+            format!("prelude\n{ENUM}{VOID}axiom lcErased : Type\ndef f (A : Type) : E := E.a\n"),
+            0,
+            None,
+        ),
+        (
+            "used_beside_type",
+            format!("prelude\n{ENUM}def f (A : Type) (e : E) : E := e\n"),
+            1,
             Some("lcErased"),
         ),
         (
             "abstract",
             format!("prelude\n{ENUM}axiom A : Type\ndef f (a : A) : E := E.a\n"),
+            1,
+            Some("lcVoid"),
+        ),
+        (
+            "abstract_void",
+            format!("prelude\n{ENUM}{VOID}axiom A : Type\ndef f (a : A) : E := E.a\n"),
             1,
             Some("lcAny"),
         ),
@@ -175,17 +202,35 @@ fn prelude_compiler_signatures_match_the_pinned_acceptance_controls() {
             "proof_parameter",
             format!("prelude\n{ENUM}axiom P : Prop\ndef f (p : P) : E := E.a\n"),
             1,
+            Some("lcVoid"),
+        ),
+        (
+            "proof_parameter_void",
+            format!("prelude\n{ENUM}{VOID}axiom P : Prop\ndef f (p : P) : E := E.a\n"),
+            1,
             Some("lcErased"),
         ),
         (
             "typeformer_parameter",
             format!("prelude\n{ENUM}def f (g : E → Type) : E := E.a\n"),
             1,
+            Some("lcVoid"),
+        ),
+        (
+            "typeformer_parameter_void",
+            format!("prelude\n{ENUM}{VOID}def f (g : E → Type) : E := E.a\n"),
+            1,
             Some("lcErased"),
         ),
         (
             "ignored_polymorphic",
             format!("prelude\n{ENUM}universe u\ndef f (A : Type u) (x : A) : E := E.a\n"),
+            1,
+            Some("lcVoid"),
+        ),
+        (
+            "ignored_polymorphic_void",
+            format!("prelude\n{ENUM}{VOID}universe u\ndef f (A : Type u) (x : A) : E := E.a\n"),
             1,
             Some("lcErased"),
         ),
@@ -216,6 +261,12 @@ fn prelude_compiler_signatures_match_the_pinned_acceptance_controls() {
         (
             "unsafe_callback_alias",
             format!("prelude\n{ENUM}unsafe def Callback : Type := E → E\nunsafe def ignore (f : Callback) : E := E.a\n"),
+            1,
+            Some("lcVoid"),
+        ),
+        (
+            "unsafe_callback_alias_void",
+            format!("prelude\n{ENUM}{VOID}unsafe def Callback : Type := E → E\nunsafe def ignore (f : Callback) : E := E.a\n"),
             0,
             None,
         ),
@@ -247,13 +298,31 @@ fn prelude_compiler_signatures_match_the_pinned_acceptance_controls() {
             "unsafe_typeformer_alias",
             format!("prelude\n{ENUM}unsafe def Predicate : Type 1 := E → Type\nunsafe def ignore (p : Predicate) : E := E.a\n"),
             1,
+            Some("lcVoid"),
+        ),
+        (
+            "unsafe_typeformer_alias_void",
+            format!("prelude\n{ENUM}{VOID}unsafe def Predicate : Type 1 := E → Type\nunsafe def ignore (p : Predicate) : E := E.a\n"),
+            1,
             Some("lcErased"),
         ),
         (
             "unsafe_typeformer_alias_erased",
             format!("prelude\n{ENUM}axiom lcErased : Type\nunsafe def Predicate : Type 1 := E → Type\nunsafe def ignore (p : Predicate) : E := E.a\n"),
+            1,
+            Some("lcVoid"),
+        ),
+        (
+            "unsafe_typeformer_alias_marked",
+            format!("prelude\n{ENUM}{VOID}axiom lcErased : Type\nunsafe def Predicate : Type 1 := E → Type\nunsafe def ignore (p : Predicate) : E := E.a\n"),
             0,
             None,
+        ),
+        (
+            "dead_local",
+            format!("prelude\n{ENUM}def f (e : E) : E := let _unused := e; E.a\n"),
+            1,
+            Some("lcVoid"),
         ),
         (
             "unsafe_abstract_alias",
@@ -354,6 +423,7 @@ fn macro_inline_recursors_and_erased_arguments_match_the_pin() {
     let base = "prelude\ninductive N where | zero | succ (n : N)\n";
     let recursor = "N.rec (motive := fun _ => N) N.zero (fun _ ih => ih) n";
     let fold = format!("@[macro_inline] def fold (n : N) : N := {recursor}\n");
+    let discard = "@[macro_inline] def discard (_ : N) : N := N.zero\n";
     let cases = [
         ("standalone", fold.clone(), None),
         (
@@ -363,12 +433,17 @@ fn macro_inline_recursors_and_erased_arguments_match_the_pin() {
         ),
         (
             "discarded_outer",
-            format!("{fold}@[macro_inline] def discard (_ : N) : N := N.zero\ndef use (n : N) : N := discard (fold n)\n"),
+            format!("{VOID}{fold}{discard}def use (n : N) : N := discard (fold n)\n"),
             None,
         ),
         (
             "discarded_inner",
-            format!("@[macro_inline] def discard (_ : N) : N := N.zero\n@[macro_inline] def fold (n : N) : N := discard ({recursor})\ndef use (n : N) : N := fold n\n"),
+            format!("{VOID}{discard}@[macro_inline] def fold (n : N) : N := discard ({recursor})\ndef use (n : N) : N := fold n\n"),
+            None,
+        ),
+        (
+            "discarded_beside_used",
+            format!("{fold}@[macro_inline] def second (_ x : N) : N := x\ndef use (n x : N) : N := second (fold n) x\n"),
             None,
         ),
         (
@@ -402,6 +477,31 @@ fn macro_inline_recursors_and_erased_arguments_match_the_pin() {
                 assert!(message.contains(expected), "{source}\n{message}");
                 assert!(message.contains("N.rec"), "{source}\n{message}");
             }
+        }
+    }
+    // Unfolding `discard` leaves `n` unused, so the reduced entry needs the
+    // dummy argument's type, and says nothing about the discarded recursor.
+    for (label, declaration) in [
+        (
+            "discarded_outer_unmarked",
+            format!("{fold}{discard}def use (n : N) : N := discard (fold n)\n"),
+        ),
+        (
+            "discarded_inner_unmarked",
+            format!(
+                "{discard}@[macro_inline] def fold (n : N) : N := discard ({recursor})\ndef use (n : N) : N := fold n\n"
+            ),
+        ),
+    ] {
+        let source = format!("{base}{declaration}");
+        let path = directory.source(label, &source);
+        for binary in std::iter::once(Path::new(env!("CARGO_BIN_EXE_lean"))).chain(reference()) {
+            let output = run(binary, &path);
+            assert_result(&output, 1, Some("lcVoid"), &source);
+            assert!(
+                !String::from_utf8_lossy(&output.stdout).contains("recursor"),
+                "{source}\n{output:?}"
+            );
         }
     }
 }

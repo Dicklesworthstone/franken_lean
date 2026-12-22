@@ -155,6 +155,14 @@ fn success(output: Output) -> String {
     stdout
 }
 fn fixture() -> Project {
+    fixture_with(&[])
+}
+/// Compiling `def use [d : Class] : Class := d` needs the compiler's marker for
+/// an abstract carrier, which Init.Prelude declares. Checking alone does not.
+fn compiled_fixture() -> Project {
+    fixture_with(&[axiom("lcAny", Expr::sort(Level::one()))])
+}
+fn fixture_with(extra: &[ConstantInfo]) -> Project {
     let p = Project::new();
     let family = Expr::forall_e(
         n("x"),
@@ -162,16 +170,18 @@ fn fixture() -> Project {
         Expr::sort(Level::one()),
         BinderInfo::Default,
     );
+    let mut constants = vec![
+        axiom("Class", Expr::sort(Level::one())),
+        axiom("a", c("Class")),
+        axiom("b", c("Class")),
+        axiom("Family", family),
+        axiom("valueA", Expr::app(c("Family"), c("a"))),
+        axiom("valueB", Expr::app(c("Family"), c("b"))),
+    ];
+    constants.extend_from_slice(extra);
     p.module(
         "Core",
-        &[
-            axiom("Class", Expr::sort(Level::one())),
-            axiom("a", c("Class")),
-            axiom("b", c("Class")),
-            axiom("Family", family),
-            axiom("valueA", Expr::app(c("Family"), c("a"))),
-            axiom("valueB", Expr::app(c("Family"), c("b"))),
-        ],
+        &constants,
         &[],
         vec![
             (CLASS, vec![class()]),
@@ -318,7 +328,7 @@ fn source_cycles_remain_refusals_after_external_root_planning() {
 
 #[test]
 fn lake_build_uses_checked_metadata_and_original_external_import_order() {
-    let p = fixture();
+    let p = compiled_fixture();
     p.write(
         "lakefile.toml",
         "name = \"metadata\"\n[[lean_lib]]\nname = \"Main\"\nroots = [\"Main\", \"Wrapper\"]\n",

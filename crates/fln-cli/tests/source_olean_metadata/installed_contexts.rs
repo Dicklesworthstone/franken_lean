@@ -71,7 +71,7 @@ fn installed_source_and_artifact_journals_preserve_interleaved_import_order() {
 
 #[test]
 fn installed_lake_builds_distinct_contexts_reimports_and_preserves_prior_outputs_on_failure() {
-    let project = fixture();
+    let project = compiled_fixture();
     project.module(
         "A",
         &[axiom("onlyA", c("Class"))],
@@ -139,7 +139,7 @@ fn installed_distinct_contexts_keep_shared_dependency_reuse_across_targets() {
         ["+Main:olean", "+Second:olean"],
         ["+Second:olean", "+Main:olean"],
     ] {
-        let project = fixture();
+        let project = compiled_fixture();
         separate_sources(&project);
         project.write("Second.lean", "prelude\nimport Left\nimport Right\nnoncomputable def secondLeft : Family a := left\nnoncomputable def secondRight : Family b := right\n");
         project.write("lakefile.toml", "name = \"contexts\"\n[[lean_lib]]\nname = \"Main\"\nroots = [\"Main\", \"Second\", \"Left\", \"Right\"]\n");

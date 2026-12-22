@@ -5,9 +5,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[test]
 fn installed_cli_checks_section_data_without_execution_or_source_mutation() {
-    for (name, count) in [
-        ("native_section_inductives.lean", 6),
-        ("native_section_records.lean", 13),
+    // Pin: 8 and 7 theorems. The other 5 and 6 are `inj`, `injEq`, `sizeOf_spec` and `brecOn.eq`,
+    // which it generates only where `Eq.propIntro`, `SizeOf` and `Prod` exist; the seed has none.
+    for (name, count, theorems) in [
+        ("native_section_inductives.lean", 6, 3),
+        ("native_section_records.lean", 13, 1),
     ] {
         let path = fln_core::checked_workspace_root!()
             .join("examples")
@@ -26,7 +28,7 @@ fn installed_cli_checks_section_data_without_execution_or_source_mutation() {
             if json {
                 for field in [
                     format!("\"commands\":{count}"),
-                    "\"theorems\":1".into(),
+                    format!("\"theorems\":{theorems}"),
                     "\"executed\":false".into(),
                     "\"authority\":true".into(),
                 ] {
@@ -34,7 +36,9 @@ fn installed_cli_checks_section_data_without_execution_or_source_mutation() {
                 }
             } else {
                 assert!(
-                    text.contains(&format!("Checked {count} source commands (1 theorems)")),
+                    text.contains(&format!(
+                        "Checked {count} source commands ({theorems} theorems)"
+                    )),
                     "{text}"
                 );
             }

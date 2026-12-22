@@ -8,17 +8,35 @@ use fln::imported_macros::registrations::{
 };
 use fln::imported_macros::{MacroContext, MacroState};
 use fln::source_check::modules::SourceModuleDeferredMacroInputs;
+use fln::source_check::modules::imported::{
+    SourceOleanImportLimits, discover_extension_candidates,
+};
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 const DEFAULT_IR_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PARTITION_BYTES: usize = 64 * 1024 * 1024;
 const MAX_REPORT_BYTES: usize = 16 * 1024 * 1024;
+
+/// One fully verified policy per editor worker. The file is read under the
+/// normal byte bound on every request, including hits and path changes.
+#[derive(Default)]
+pub(in crate::source_check) struct PartitionCache {
+    verified: Option<(Vec<u8>, Arc<VerifiedPartition>)>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Config {
     partition: PathBuf,
     max_bytes: usize,
     syntax_modules: Vec<Name>,
+}
+
+/// Whether checking over these import roots can involve imported user macros: an explicit
+/// policy, or a root outside the toolchain. When not, `resolve_artifact_macros` answers `None`
+/// from the roots alone.
+pub(in crate::source_check) fn may_apply(roots: &[Name]) -> Result<bool, Failure> {
+    Ok(Config::from_environment()?.is_some() || roots_may_provide_user_extensions(roots)?)
 }
 
 impl Config {
@@ -82,22 +100,31 @@ impl Config {
         Ok(None)
     }
 
-    fn verified_partition(&self) -> Result<VerifiedPartition, Failure> {
-        let bytes = read_bounded(
+    fn partition_bytes(&self) -> Result<Vec<u8>, Failure> {
+        read_bounded(
             &self.partition,
             MAX_PARTITION_BYTES,
             "pinned imported-macro census",
         )
-        .map_err(read_failure)?;
-        let text = std::str::from_utf8(&bytes)
-            .map_err(|error| policy_failure(format!("imported-macro census: {error}")))?;
-        VerifiedPartition::from_pinned_tsv(text).map_err(|error| {
-            if error.is_resource() {
-                Failure::resource(error.to_string())
-            } else {
-                policy_failure(error.to_string())
-            }
-        })
+        .map_err(read_failure)
+    }
+
+    fn verified_partition(
+        bytes: Vec<u8>,
+        cache: Option<&mut PartitionCache>,
+    ) -> Result<Arc<VerifiedPartition>, Failure> {
+        if let Some((prior, partition)) = cache.as_ref().and_then(|cache| cache.verified.as_ref())
+            && prior == &bytes
+        {
+            return Ok(Arc::clone(partition));
+        }
+        let partition = VerifiedPartition::from_pinned_tsv(partition_text(&bytes)?)
+            .map_err(partition_failure)?;
+        let partition = Arc::new(partition);
+        if let Some(cache) = cache {
+            cache.verified = Some((bytes, Arc::clone(&partition)));
+        }
+        Ok(partition)
     }
 
     fn environment(
@@ -258,7 +285,9 @@ fn syntax_module(value: &std::ffi::OsStr) -> Result<Name, &'static str> {
 /// Code and policy captured before admission; the receipt later supplies the
 /// authoritative module owners and complete macro registration journals.
 pub(in crate::source_check) struct Prepared {
-    partition: VerifiedPartition,
+    pub(super) sidecar_inputs: Option<fln::SourceMacroInputs>,
+    pub(super) partition_path: PathBuf,
+    partition: Arc<VerifiedPartition>,
     modules: Vec<fln::IrModule>,
     names: Vec<Name>,
     bytes: usize,
@@ -371,6 +400,62 @@ fn macro_artifact_present(path: &Path, kind: &str) -> Result<bool, Failure> {
     }
 }
 
+fn partition_text(bytes: &[u8]) -> Result<&str, Failure> {
+    std::str::from_utf8(bytes)
+        .map_err(|error| policy_failure(format!("imported-macro census: {error}")))
+}
+
+/// A positive lookup only. The generated TSV quotes each structural key a
+/// second time. Match the entire field, never a display name or a prefix.
+/// Misses (including ancestors and alternate escapes) require the full index.
+/// The caller still authenticates *all* bytes before acting on a match.
+fn contains_registration_keys<'a>(text: &str, names: impl Iterator<Item = &'a Name>) -> bool {
+    let mut pending = BTreeSet::new();
+    let mut remaining = text.len();
+    for name in names {
+        let Some(key) = crate::imported_ir::declaration_key(name) else {
+            return false;
+        };
+        let field = crate::json_string(&key);
+        // Repeated journal entries cannot justify an unbounded scratch index.
+        let Some(left) = remaining.checked_sub(field.len()) else {
+            return false;
+        };
+        remaining = left;
+        pending.insert(field);
+    }
+    for line in text.lines() {
+        if pending.is_empty() {
+            break;
+        }
+        if let Some(row) = line.strip_prefix("partition\t")
+            && let Some((field, _)) = row.split_once('\t')
+        {
+            pending.remove(field);
+        }
+    }
+    pending.is_empty()
+}
+
+fn verified_registrations<'a>(
+    text: &str,
+    names: impl Iterator<Item = &'a Name>,
+) -> Result<bool, Failure> {
+    if !contains_registration_keys(text, names) {
+        return Ok(false);
+    }
+    VerifiedPartition::verify_pinned_digest(text).map_err(partition_failure)?;
+    Ok(true)
+}
+
+fn partition_failure(error: fln::imported_ir::IrExecutionError) -> Failure {
+    if error.is_resource() {
+        Failure::resource(error.to_string())
+    } else {
+        policy_failure(error.to_string())
+    }
+}
+
 fn policy_failure(detail: impl Into<String>) -> Failure {
     let detail = detail.into();
     Failure::new("policy-refusal", &detail, false, 1)
@@ -422,11 +507,28 @@ pub(in crate::source_check) fn roots_may_provide_user_extensions(
     Ok(Config::discover()?.is_some())
 }
 
+fn discovery_limits(module_count: usize) -> SourceOleanImportLimits {
+    let mut limits = SourceOleanImportLimits::new(fln::OleanCheckLimits::new(
+        MAX_OLEAN_BYTES,
+        fln::Budget::for_stack_bytes(OLEAN_CHECK_KERNEL_STACK_BYTES),
+    ));
+    // Capture one bounded batch at a time. The consumer still charges bytes
+    // and decodes registrations in dependency order, including the first error.
+    if module_count > 1 {
+        limits.read_jobs = fln::OleanFrontierJobs {
+            threads: crate::default_import_jobs(),
+            worker_stack_bytes: OLEAN_CHECK_KERNEL_STACK_BYTES,
+        };
+    }
+    limits
+}
+
 impl Loaded {
     /// Every source door calls this before it parses a body.
     pub(in crate::source_check) fn resolve_macros(
         &self,
         config: Option<&Config>,
+        bind_sidecar: bool,
     ) -> Result<Option<Prepared>, Failure> {
         // The pin reads every import before any command and stops when one fails
         // (`Lean/Language/Lean.lean:505-506`), so an unreadable `.olean` is the error
@@ -435,12 +537,12 @@ impl Loaded {
         // on that. Reading admits nothing, and admission reuses the memoized closure.
         self.oleans()?;
         if let Some(config) = config {
-            return self.prepare_macros(config).map(Some);
+            return self.prepare_macros(config, bind_sidecar).map(Some);
         }
         if !matches!(&self.inputs, Inputs::Modules { .. }) {
             return Ok(None);
         }
-        self.resolve_artifact_macros(None)
+        self.resolve_artifact_macros(None, bind_sidecar, None, None, None)
     }
 
     /// Select user-owned extension journals from the captured closure. Merely
@@ -449,9 +551,15 @@ impl Loaded {
     pub(in crate::source_check) fn resolve_artifact_macros(
         &self,
         config: Option<&Config>,
+        bind_sidecar: bool,
+        cache: Option<&mut PartitionCache>,
+        builtin_only: Option<&mut bool>,
+        library: Option<&mut CompleteLibrary>,
     ) -> Result<Option<Prepared>, Failure> {
         if let Some(config) = config {
-            return self.prepare_artifact_macros(config).map(Some);
+            return self
+                .prepare_artifact_macros(config, bind_sidecar, cache)
+                .map(Some);
         }
         if !self.has_external_imports() || !roots_may_provide_user_extensions(&self.olean_roots)? {
             return Ok(None);
@@ -465,7 +573,16 @@ impl Loaded {
         if oleans.is_empty() {
             return Ok(None);
         }
-        let partition = config.verified_partition()?;
+        let bytes = config.partition_bytes()?;
+        // Lake already matched the ordered roots and every object part.
+        // Only the absence of user registrations is reusable. Re-read and
+        // verify the installed census even on that path. Explicit policies
+        // and worlds with user macros always recapture executable inputs.
+        if builtin_only.as_deref() == Some(&true) {
+            VerifiedPartition::verify_pinned_digest(partition_text(&bytes)?)
+                .map_err(partition_failure)?;
+            return Ok(None);
+        }
         let inputs: Vec<_> = oleans
             .iter()
             .map(|import| {
@@ -478,57 +595,97 @@ impl Loaded {
                 }
             })
             .collect();
-        config.syntax_modules =
-            fln::source_check::modules::imported::discover_imported_user_extensions(
-                &inputs,
-                &self.olean_roots,
-                &partition,
-                fln::source_check::modules::imported::SourceOleanImportLimits::new(
-                    fln::OleanCheckLimits::new(
-                        MAX_OLEAN_BYTES,
-                        fln::Budget::for_stack_bytes(OLEAN_CHECK_KERNEL_STACK_BYTES),
-                    ),
-                ),
-            )
-            .map_err(metadata::failure)?;
-        if config.syntax_modules.is_empty() {
+        let limits = discovery_limits(inputs.len());
+        let saved = library.and_then(|library| {
+            // Lake's admission allows more roots than automatic discovery.
+            // Enforce both before reusing the admission's validated journals.
+            if self.olean_roots.len() > limits.max_roots {
+                return None;
+            }
+            let resolved = reuse::Resolved::new_with_base_image(library.posture, true);
+            let (receipt, report, candidates) =
+                fln::source_check::modules::reuse::try_discover_complete_image(
+                    &inputs,
+                    &self.olean_roots,
+                    &fln::KVMap::new(),
+                    SourceOleanImportLimits {
+                        max_roots: MAX_IMPORTS,
+                        ..limits
+                    },
+                    resolved.request(),
+                )?;
+            library.image = Some(Box::new((receipt, report)));
+            Some(candidates)
+        });
+        let candidates = saved.map_or_else(
+            || discover_extension_candidates(&inputs, &self.olean_roots, limits),
+            Ok,
+        );
+        // One-shot discovery needs no execution capability if every
+        // registration belongs to the census. Editor workers keep their
+        // verified index. Policy errors still precede journal errors.
+        if cache.is_none()
+            && let Ok(rows) = &candidates
+            && verified_registrations(partition_text(&bytes)?, rows.declarations())?
+        {
+            if let Some(builtin_only) = builtin_only {
+                *builtin_only = true;
+            }
             return Ok(None);
         }
-        self.capture_macro_ir(&config, partition).map(Some)
+        let partition = Config::verified_partition(bytes, cache)?;
+        config.syntax_modules = candidates
+            .map_err(metadata::failure)?
+            .user_modules(&partition);
+        if config.syntax_modules.is_empty() {
+            if let Some(builtin_only) = builtin_only {
+                *builtin_only = true;
+            }
+            return Ok(None);
+        }
+        self.capture_macro_ir(&config, partition, bind_sidecar)
+            .map(Some)
     }
 
     pub(in crate::source_check) fn prepare_macros(
         &self,
         config: &Config,
+        bind_sidecar: bool,
     ) -> Result<Prepared, Failure> {
         if !matches!(&self.inputs, Inputs::Modules { .. }) || self.oleans()?.is_empty() {
             return Err(Failure::input(
                 "--imported-macros requires one source entry with an external .olean import",
             ));
         }
-        self.prepare_artifact_macros(config)
+        self.prepare_artifact_macros(config, bind_sidecar, None)
     }
 
     /// Build front doors already hold a separately validated source graph. They
     /// need the same policy and exact companion paths without manufacturing a
     /// second source entry just to load its external executable inputs.
-    pub(in crate::source_check) fn prepare_artifact_macros(
+    fn prepare_artifact_macros(
         &self,
         config: &Config,
+        bind_sidecar: bool,
+        cache: Option<&mut PartitionCache>,
     ) -> Result<Prepared, Failure> {
         if self.oleans()?.is_empty() {
             return Err(Failure::input(
                 "imported macros require an external .olean import",
             ));
         }
-        self.capture_macro_ir(config, config.verified_partition()?)
+        let partition = Config::verified_partition(config.partition_bytes()?, cache)?;
+        self.capture_macro_ir(config, partition, bind_sidecar)
     }
 
     fn capture_macro_ir(
         &self,
         config: &Config,
-        partition: VerifiedPartition,
+        partition: Arc<VerifiedPartition>,
+        bind_sidecar: bool,
     ) -> Result<Prepared, Failure> {
+        let mut sidecar_inputs =
+            bind_sidecar.then(|| fln::SourceMacroInputs::new(&config.syntax_modules));
         let mut modules = Vec::new();
         let mut names = Vec::new();
         let mut total = 0usize;
@@ -568,10 +725,15 @@ impl Loaded {
                             if error.is_resource() { 3 } else { 1 },
                         )
                     })?;
+            if let Some(inputs) = &mut sidecar_inputs {
+                inputs.capture_ir(&artifact.name, &bytes, sig.as_deref());
+            }
             modules.push(module);
             names.push(artifact.name.clone());
         }
         Ok(Prepared {
+            sidecar_inputs,
+            partition_path: config.partition.clone(),
             partition,
             modules,
             names,
@@ -615,23 +777,13 @@ impl Prepared {
     fn users(&self, receipt: &SourceOleanImport) -> Result<BTreeSet<Name>, Failure> {
         let mut users = BTreeSet::new();
         for (name, code) in self.names.iter().zip(&self.modules) {
-            let checked = receipt
-                .checked
-                .modules
-                .iter()
-                .find(|checked| &checked.name == name)
-                .ok_or_else(|| {
-                    Failure::input(format!(
-                        "imported-macro IR has no checked owner module {}",
-                        name.to_display_string()
-                    ))
-                })?;
-            let owners = checked
-                .decoded
-                .constants
-                .iter()
-                .map(fln::ConstantInfo::name)
-                .collect::<BTreeSet<_>>();
+            let Some(owner_refs) = receipt.owned_constant_names(name) else {
+                return Err(Failure::input(format!(
+                    "imported-macro IR has no checked owner module {}",
+                    name.to_display_string()
+                )));
+            };
+            let owners: BTreeSet<&Name> = owner_refs;
             for declaration in &code.decls {
                 if let fln::IrDecl::Function { name, .. } = declaration
                     && !census_ancestor(&self.partition, name)
@@ -680,7 +832,7 @@ impl Prepared {
         self,
         loaded: &Loaded,
         base: Option<&mut OleanBase>,
-        limits: fln::SourceCheckLimits,
+        limits: SourceModuleCheckLimits,
     ) -> Result<Outcome<(SourceFileCheck, Report)>, Failure> {
         let Inputs::Modules { names, sources } = &loaded.inputs else {
             return Err(Failure::input(
@@ -703,7 +855,7 @@ impl Prepared {
                 &inputs,
                 &names[0],
                 &fln::KVMap::new(),
-                SourceModuleCheckLimits::new(limits),
+                limits,
                 macro_inputs,
                 None,
             );
@@ -740,6 +892,163 @@ pub(in crate::source_check) fn result<T, E>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovery_scales_only_the_readers_and_keeps_the_closure_budget() {
+        let single = discovery_limits(1);
+        assert_eq!(single.read_jobs, fln::OleanFrontierJobs::SERIAL);
+        let many = discovery_limits(MAX_OLEAN_MODULES);
+        assert_eq!(many.read_jobs.threads, crate::default_import_jobs());
+        assert_eq!(
+            many.read_jobs.worker_stack_bytes,
+            OLEAN_CHECK_KERNEL_STACK_BYTES
+        );
+        assert_eq!(many.jobs, fln::OleanFrontierJobs::SERIAL);
+        assert_eq!(many.max_capture_bytes, single.max_capture_bytes);
+        assert_eq!(many.max_capture_bytes, MAX_OLEAN_BYTES);
+    }
+
+    #[test]
+    fn registration_lookup_requires_exact_structural_fields() {
+        let text = concat!(
+            "partition\t\"a/s\\\"A.B\\\"/n1\"\tlibrary-code\tfixture\n",
+            "partition\t\"a/s\\\"λ\\\"\"\ttoolchain-api\tfixture\n",
+            "metadata\t\"a/s\\\"Other\\\"\"\ttoolchain-api\tfixture\n",
+        );
+        let number = Name::num(Name::from_components(["A.B"]), 1);
+        let unicode = Name::from_components(["λ"]);
+        assert!(contains_registration_keys(
+            text,
+            [&unicode, &number, &number].into_iter()
+        ));
+        for miss in [
+            Name::from_components(["Other"]),
+            Name::from_components(["A.B", "1"]),
+            Name::num(Name::from_components(["A", "B"]), 1),
+            Name::num(Name::from_components(["A.B"]), 10),
+            Name::num_overflowing(Name::from_components(["A.B"]), 1),
+            Name::str(number.clone(), "child"),
+            Name::from_components(["A.B"]),
+            Name::anonymous(),
+        ] {
+            assert!(!contains_registration_keys(
+                text,
+                [&number, &miss].into_iter()
+            ));
+        }
+    }
+
+    fn pinned_policy() -> Option<(PathBuf, String)> {
+        let configured = std::env::var_os("FLN_REFERENCE_PARTITION")
+            .or_else(|| std::env::var_os("FLN_BUILTIN_PARTITION"));
+        let path = configured.as_ref().map(PathBuf::from).unwrap_or_else(|| {
+            fln_core::checked_workspace_root!().join("contracts/builtin_partition.tsv")
+        });
+        if !path.is_file() {
+            assert!(
+                configured.is_none() && std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
+                "missing pinned partition at {}",
+                path.display()
+            );
+            eprintln!(
+                "SKIP: materialize the pinned partition at {}",
+                path.display()
+            );
+            return None;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        Some((path, text))
+    }
+
+    #[test]
+    fn matching_registration_still_requires_the_complete_pinned_policy() {
+        let Some((_, mut text)) = pinned_policy() else {
+            return;
+        };
+        let registered = Name::from_components([
+            "Lean",
+            "Parser",
+            "Tactic",
+            "_aux_Init_Tactics___macroRules_Lean_Parser_Tactic_rwSeq_1",
+        ]);
+        let policy = VerifiedPartition::from_pinned_tsv(&text).unwrap();
+        assert!(policy.classify(&registered).is_some());
+        assert!(verified_registrations(&text, std::iter::once(&registered)).unwrap());
+        let user = Name::str(registered.clone(), "extra");
+        assert!(policy.classify(&user).is_none());
+        assert!(census_ancestor(&policy, &user));
+        assert!(!verified_registrations(&text, [&registered, &user].into_iter()).unwrap());
+        text.push_str("# modified after the matching row\n");
+        assert!(verified_registrations(&text, std::iter::once(&registered)).is_err());
+        assert!(verified_registrations(&text, std::iter::empty()).is_err());
+    }
+
+    #[test]
+    fn lake_macro_build_polls_after_entry_and_can_retry() {
+        use crate::source_check::{ImportedMacroBuildContext, ModuleBuildContext, ModuleBuildKind};
+        use std::cell::Cell;
+
+        struct StopAfterEntry(Cell<usize>);
+        impl fln::CancellationProbe for StopAfterEntry {
+            fn is_cancelled(&self) -> bool {
+                let count = self.0.get();
+                self.0.set(count + 1);
+                count > 0
+            }
+        }
+        let Some((partition_path, text)) = pinned_policy() else {
+            return;
+        };
+        let receipt = SourceOleanImport::empty(&fln::KVMap::new());
+        let prepared = Prepared {
+            sidecar_inputs: None,
+            partition_path,
+            partition: Arc::new(VerifiedPartition::from_pinned_tsv(&text).unwrap()),
+            names: Vec::new(),
+            modules: Vec::new(),
+            bytes: 0,
+            syntax_modules: Vec::new(),
+        };
+        let (input, ir_bytes) = prepared.into_inputs(&receipt, None).unwrap();
+        let base = MacroBuildBase {
+            receipt,
+            input,
+            ir_bytes,
+        };
+        let admission = fln::EngineAdmissionLimits::new(fln::Budget::for_stack_bytes(
+            OLEAN_CHECK_KERNEL_STACK_BYTES,
+        ));
+        let limits = SourceModuleCheckLimits::new(fln::SourceCheckLimits::new(admission));
+        let mut context = ModuleBuildContext {
+            kind: ModuleBuildKind::ImportedMacros(Box::new(ImportedMacroBuildContext {
+                base,
+                limits,
+            })),
+        };
+        let entry = Name::from_components(["Sample"]);
+        let modules = [fln::SourceModuleInput {
+            name: &entry,
+            source: b"prelude\ndef identity (x : Type) : Type := x\n",
+        }];
+        let mut build = |cancel: Option<&dyn fln::CancellationProbe>| {
+            context
+                .compile_with_cancel(&modules, &entry, Default::default(), None, cancel)
+                .unwrap()
+        };
+        let stop = StopAfterEntry(Cell::new(0));
+        let result = build(Some(&stop));
+        assert!(stop.0.get() > 1);
+        assert!(matches!(
+            result,
+            Outcome::Inconclusive(reason)
+                if matches!(reason.cause, fln_core::outcome::InconclusiveCause::Cancelled { .. })
+        ));
+        let Ok((built, Some(_))) = build(None).into_complete() else {
+            panic!("retry must complete with macro provenance");
+        };
+        assert_eq!(built.artifacts.len(), 1);
+        assert_eq!(built.artifacts[0].name, entry);
+    }
 
     #[test]
     fn syntax_selection_preserves_structural_names_and_option_boundary() {

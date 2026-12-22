@@ -131,8 +131,10 @@ struct Session {
 }
 impl Session {
     fn start(project: &Project) -> Self {
-        let mut child = project
-            .server()
+        Self::start_server(&mut project.server())
+    }
+    fn start_server(command: &mut Command) -> Self {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -262,6 +264,91 @@ fn position(text: &str, needle: &str) -> (usize, usize) {
         .find(|(_, row)| row.contains(needle))
         .unwrap();
     (line, row.find(needle).unwrap() + 2)
+}
+
+/// Only the imported macro can make (11 : Bool) a Nat. Alter just its IR
+/// between edits, keeping every object part and the editor source identical.
+#[test]
+fn a_retained_import_reloads_macro_code_and_checks_the_expansion() {
+    let (Some(reference), Some(library), Some(partition)) = (
+        std::env::var_os("FLN_REFERENCE_LEAN"),
+        std::env::var_os("FLN_REFERENCE_LIB"),
+        std::env::var_os("FLN_REFERENCE_PARTITION"),
+    ) else {
+        assert!(std::env::var_os("FLN_REQUIRE_REFERENCE").is_none());
+        eprintln!("SKIP imported editor macro test without the pin and its partition");
+        return;
+    };
+    let version = Command::new(&reference).arg("--githash").output().unwrap();
+    assert!(version.status.success());
+    assert_eq!(
+        String::from_utf8(version.stdout).unwrap().trim(),
+        fln::OLEAN_PIN_COMMIT
+    );
+    let project = Project::new();
+    let provider = project.0.join("provider");
+    project.write(
+        "provider/AdmittedSourceMacro.lean",
+        include_str!("../../fln-olean/fixtures/ir/AdmittedSourceMacro.lean"),
+    );
+    let compiled = Command::new(reference)
+        .current_dir(&provider)
+        .env("LEAN_PATH", &library)
+        .args([
+            "-o",
+            "AdmittedSourceMacro.olean",
+            "AdmittedSourceMacro.lean",
+        ])
+        .output()
+        .unwrap();
+    assert!(compiled.status.success(), "{compiled:?}");
+    let policy = project.0.join("partition.tsv");
+    let mut census = std::fs::read(partition).unwrap();
+    std::fs::write(&policy, &census).unwrap();
+    let mut command = project.server();
+    command
+        .env(
+            "LEAN_PATH",
+            std::env::join_paths([provider.clone(), PathBuf::from(library)]).unwrap(),
+        )
+        .env("FLN_MACRO_PARTITION", &policy)
+        .env_remove("FLN_SYNTAX_MODULES");
+    let mut session = Session::start_server(&mut command);
+    let uri = project.uri();
+    let source = concat!(
+        "prelude\nimport AdmittedSourceMacro\n",
+        "def expanded : Nat := (11 : Bool)\n",
+        "theorem expanded_eq : Eq expanded 11 := Eq.refl expanded\n",
+    );
+    let first = session.check(&open(&uri, source));
+    assert_eq!(world(first.clean()).0, "obtained");
+    assert!(first.clean().contains("\"theorems\":1"));
+    let ir = provider.join("AdmittedSourceMacro.ir");
+    let bytes = std::fs::read(&ir).unwrap();
+    std::fs::write(&ir, b"invalid").unwrap();
+    let damaged = session.check(&change(&uri, 2, source));
+    assert!(damaged.source_check.is_none());
+    assert!(damaged.diagnostics.contains("AdmittedSourceMacro.ir"));
+    std::fs::write(&ir, bytes).unwrap();
+    census[0] ^= 1;
+    std::fs::write(&policy, &census).unwrap();
+    let refused = session.check(&change(&uri, 3, source));
+    assert!(refused.source_check.is_none());
+    assert!(
+        refused
+            .diagnostics
+            .contains("exact pinned census partition")
+    );
+    census[0] ^= 1;
+    std::fs::write(&policy, &census).unwrap();
+    let wrong = source.replace("Eq expanded 11", "Eq expanded 12");
+    let rejected = session.check(&change(&uri, 4, &wrong));
+    assert!(rejected.source_check.is_none());
+    assert!(rejected.diagnostics.contains("\"severity\":1"));
+    let restored = session.check(&change(&uri, 5, source));
+    assert_eq!(world(restored.clean()).0, "retained");
+    assert!(restored.clean().contains("\"reusedModules\":0"));
+    session.finish();
 }
 
 /// One editor session over a file importing an `.olean` and a local source: checked

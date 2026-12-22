@@ -8,7 +8,6 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use fln::{
     AxiomVal, BinderInfo, ConstantInfo, ConstantVal, DefinitionSafety, DefinitionVal, Expr, Level,
@@ -16,17 +15,10 @@ use fln::{
     OleanModuleImport, OleanModuleWriteInput, OleanWriteBudget, OleanWriteHeader,
     ReducibilityHints, TheoremVal, encode_olean_module,
 };
+use fln_core::scratch::ScratchRoot;
 
-static COUNTER: AtomicU64 = AtomicU64::new(0);
-
-fn scratch_dir(label: &str) -> PathBuf {
-    let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "fln-policy-cli-{label}-{}-{id}",
-        std::process::id()
-    ));
-    std::fs::create_dir_all(&dir).expect("create scratch dir");
-    dir
+fn scratch_dir(label: &str) -> ScratchRoot {
+    ScratchRoot::suite(label).expect("create scratch dir")
 }
 
 fn n(parts: &[&str]) -> Name {

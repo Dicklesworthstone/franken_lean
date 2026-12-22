@@ -47,7 +47,7 @@
 //! every file whose closure contains `Init` is recorded as that measured timeout rather than
 //! each spending `FILE_TIMEOUT` to find it again.
 //!
-//! Run it (pin required, about the pin's own elaboration time over 3,379 files):
+//! Run it (pin required, about the pin's own elaboration time over 3,819 files):
 //! `FLN_REQUIRE_REFERENCE=1 cargo test -p fln-cli --release --test upstream_suite_scoreboard \
 //!  -- --ignored --nocapture upstream_suite_scoreboard_measures`
 //! Advance the ratchet after a clean run with `FLN_UPSTREAM_LEDGER_WRITE=1`; re-record the
@@ -69,7 +69,7 @@ use std::time::{Duration, Instant};
 const SUITE: &str = "vendor/lean4-src/tests";
 /// The measured population at the pin, per directory. A scan that finds fewer is broken; it
 /// is never a smaller suite. A vendor bump that adds files raises these with the oracle.
-const DIRECTORIES: [(&str, usize); 3] = [("elab", 2995), ("elab_fail", 315), ("compile", 69)];
+const DIRECTORIES: [(&str, usize); 3] = [("elab", 3399), ("elab_fail", 316), ("compile", 104)];
 const ORACLE: &str = "crates/fln-cli/tests/fixtures/upstream_suite/oracle.tsv";
 const LEDGER: &str = "crates/fln-cli/tests/fixtures/upstream_suite/ledger.tsv";
 const HEADER_SCRIPT: &str = "scripts/extract/upstream_suite_headers.lean";
@@ -889,45 +889,50 @@ fn closure_timeout(init: &Run) -> Run {
     }
 }
 
+/// The ledger as its writer starts from it when the suite has moved with the pin: the rows
+/// whose files are still in the suite, which keep the ratchet, and beside them the same rows
+/// with an `unmeasured` one for every new file, which only the run that follows can replace.
+fn carried_ledger(files: &[String], ledger: Vec<LedgerRow>) -> (Vec<LedgerRow>, Vec<LedgerRow>) {
+    let kept: Vec<LedgerRow> = ledger
+        .into_iter()
+        .filter(|row| files.contains(&row.file))
+        .collect();
+    let recorded: BTreeSet<&str> = kept.iter().map(|row| row.file.as_str()).collect();
+    let unmeasured = files
+        .iter()
+        .filter(|file| !recorded.contains(file.as_str()))
+        .map(|file| LedgerRow {
+            file: file.clone(),
+            exit: None,
+            output: "n/a".to_owned(),
+            class: "unmeasured".to_owned(),
+        });
+    let named = kept.iter().cloned().chain(unmeasured).collect();
+    (kept, named)
+}
+
 /// The checked-in tables, refused as a broken scan unless they name exactly the population.
-/// `bootstrap` (the ledger writer) may start from no ledger at all: the first ledger is
-/// written from a run, never by hand.
+/// `bootstrap` (the ledger writer) may start from no ledger at all, or from one recorded over
+/// an earlier suite: every row is then written from the run, never by hand.
 fn load(root: &Path, bootstrap: bool) -> (Vec<String>, Vec<OracleRow>, Vec<LedgerRow>) {
     let (files, mut problems) = scan(&root.join(SUITE));
     let oracle = std::fs::read_to_string(root.join(ORACLE))
         .map_err(|error| vec![format!("cannot read {ORACLE}: {error}")])
         .and_then(|text| parse_oracle(&text));
     let ledger = match std::fs::read_to_string(root.join(LEDGER)) {
-        Err(error) if bootstrap && error.kind() == std::io::ErrorKind::NotFound => {
-            if let Ok(oracle) = &oracle {
-                problems.extend(scan_problems(
-                    &files,
-                    oracle,
-                    &oracle
-                        .iter()
-                        .map(|row| LedgerRow {
-                            file: row.file.clone(),
-                            exit: None,
-                            output: "n/a".to_owned(),
-                            class: "unmeasured".to_owned(),
-                        })
-                        .collect::<Vec<_>>(),
-                ));
-            }
-            assert!(
-                problems.is_empty(),
-                "broken upstream-suite scan:\n{}",
-                problems.join("\n")
-            );
-            return (files, oracle.unwrap_or_default(), Vec::new());
-        }
+        Err(error) if bootstrap && error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         read => read
             .map_err(|error| vec![format!("cannot read {LEDGER}: {error}")])
             .and_then(|text| parse_ledger(&text)),
     };
     let (oracle, ledger) = match (oracle, ledger) {
         (Ok(oracle), Ok(ledger)) => {
-            problems.extend(scan_problems(&files, &oracle, &ledger));
+            let (ledger, named) = if bootstrap {
+                carried_ledger(&files, ledger)
+            } else {
+                (ledger.clone(), ledger)
+            };
+            problems.extend(scan_problems(&files, &oracle, &named));
             (oracle, ledger)
         }
         (oracle, ledger) => {
@@ -959,7 +964,7 @@ fn require_pin(root: &Path, lane: &str) -> Option<PathBuf> {
     }
 }
 
-#[ignore = "cost: the pinned lean and FrankenLean's lean over 3,379 upstream test files; an on-demand pin-gated lane (bead fln-upstream-suite-scoreboard-n04o), run by contract-drift with FLN_REQUIRE_REFERENCE=1"]
+#[ignore = "cost: the pinned lean and FrankenLean's lean over 3,819 upstream test files; an on-demand pin-gated lane (bead fln-upstream-suite-scoreboard-n04o), run by contract-drift with FLN_REQUIRE_REFERENCE=1"]
 #[test]
 fn upstream_suite_scoreboard_measures_the_drop_in_against_the_pin() {
     let root = fln_core::checked_workspace_root!();
@@ -1021,9 +1026,26 @@ fn upstream_suite_scoreboard_measures_the_drop_in_against_the_pin() {
     );
 }
 
+/// What two pin runs of one file establish: its exit code, its stdout, and whether that stdout
+/// is `volatile`. Two loaded runs that disagree on the exit code raced the host
+/// (`elab/channel_close_wakes_producers` gives a task 100 ms to finish). `alone` is then the
+/// same pair with nothing else of this run beside it: it must agree, and its stdout is volatile.
+fn pin_measurement<'a>(
+    first: &'a Run,
+    second: &'a Run,
+    alone: Option<&'a [Run; 2]>,
+) -> Option<(Option<i32>, &'a str, bool)> {
+    if first.exit == second.exit {
+        return Some((first.exit, &first.stdout, first.stdout != second.stdout));
+    }
+    let [one, two] = alone?;
+    (one.exit == two.exit).then_some((one.exit, one.stdout.as_str(), true))
+}
+
 /// The oracle's only writer. It runs the pinned binary twice per file, each pass from its own
 /// copy of the suite, so a stdout that depends on the working directory or differs between
-/// runs is `volatile`, by measurement; and the pinned header parser once.
+/// runs is `volatile`, by measurement; twice more, alone, where the two exit codes differ; and
+/// the pinned header parser once.
 #[ignore = "writes fixtures/upstream_suite/oracle.tsv from the pinned lean; run only for a pin or vendor change, with FLN_UPSTREAM_ORACLE_WRITE=1"]
 #[test]
 fn regenerate_the_upstream_oracle_from_the_pin() {
@@ -1039,6 +1061,17 @@ fn regenerate_the_upstream_oracle_from_the_pin() {
     let first = run_all(&reference, &copy, &files, WORKERS);
     let other_copy = copy_suite(&root.join(SUITE));
     let second = run_all(&reference, &other_copy, &files, WORKERS);
+    let mut settled = BTreeMap::new();
+    for file in &files {
+        if first[file].exit != second[file].exit {
+            let alone = [&copy, &other_copy].map(|copy| {
+                run_all(&reference, copy, std::slice::from_ref(file), 1)
+                    .remove(file)
+                    .expect("one run per file")
+            });
+            settled.insert(file.as_str(), alone);
+        }
+    }
     // The second copy is this run's own scratch tree, created above.
     let _ = std::fs::remove_dir_all(&other_copy);
     let mut headers = BTreeMap::new();
@@ -1074,19 +1107,22 @@ fn regenerate_the_upstream_oracle_from_the_pin() {
     let rows: Vec<OracleRow> = files
         .iter()
         .map(|file| {
-            let (one, two) = (&first[file], &second[file]);
-            assert_eq!(
-                one.exit, two.exit,
-                "{file}: the pin's exit code differs between two runs; such a file cannot be scored"
-            );
+            let (exit, stdout, volatile) =
+                pin_measurement(&first[file], &second[file], settled.get(file.as_str()))
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{file}: the pin's exit code differs between two runs; such a file \
+                             cannot be scored"
+                        )
+                    });
             let (kind, imports) = headers
                 .get(file)
                 .unwrap_or_else(|| panic!("{file}: no header row"));
             OracleRow {
                 file: file.clone(),
-                exit: one.exit,
-                digest: digest(&one.stdout),
-                volatile: one.stdout != two.stdout,
+                exit,
+                digest: digest(stdout),
+                volatile,
                 kind: kind.clone(),
                 imports: imports
                     .split(',')
@@ -1108,7 +1144,7 @@ fn the_checked_in_tables_name_exactly_the_upstream_suite() {
     let (files, oracle, ledger) = load(&root, false);
     assert_eq!(
         (files.len(), oracle.len(), ledger.len()),
-        (3379, 3379, 3379)
+        (3819, 3819, 3819)
     );
 }
 
@@ -1265,6 +1301,30 @@ fn a_drifted_pin_exit_is_retried_once_and_only_a_reproduced_one_is_forgiven() {
     assert!(report.problems[0].starts_with("elab/moved.lean: the pinned Reference no longer"));
 }
 
+#[test]
+fn an_oracle_row_needs_two_pin_runs_that_agree_on_the_exit_code() {
+    let passed = ran(Some(0), "", "");
+    let raced = ran(Some(1), "late", "");
+    let other = ran(Some(0), "other", "");
+    assert_eq!(
+        pin_measurement(&passed, &passed, None),
+        Some((Some(0), "", false))
+    );
+    assert_eq!(
+        pin_measurement(&passed, &other, None),
+        Some((Some(0), "", true))
+    );
+    // A disagreement is settled only by a pair run alone that agrees, and stays volatile.
+    assert_eq!(pin_measurement(&raced, &passed, None), None);
+    let agreed = [passed.clone(), passed.clone()];
+    assert_eq!(
+        pin_measurement(&raced, &passed, Some(&agreed)),
+        Some((Some(0), "", true))
+    );
+    let split = [passed.clone(), raced.clone()];
+    assert_eq!(pin_measurement(&raced, &passed, Some(&split)), None);
+}
+
 /// A declared host race whose retry still drifts is reported unscored, not as a problem, and its
 /// ledger row is carried over unchanged; the same drift on any other file still fails.
 #[test]
@@ -1301,6 +1361,48 @@ fn a_host_race_that_the_retry_loses_is_unscored_and_keeps_its_ledger_row() {
             .lines
             .iter()
             .any(|line| line.starts_with(racing) && line.contains("unscored"))
+    );
+}
+
+#[test]
+fn a_moved_suite_keeps_the_ratchet_of_its_surviving_files() {
+    let files = vec!["elab/kept.lean".to_owned(), "elab/new.lean".to_owned()];
+    let ledger = vec![
+        ledger_row("elab/gone.lean", Some(0), "identical"),
+        ledger_row("elab/kept.lean", Some(0), "identical"),
+    ];
+    let oracle = [
+        oracle_row("elab/kept.lean", 0, "k"),
+        oracle_row("elab/new.lean", 0, "n"),
+    ];
+    let (kept, named) = carried_ledger(&files, ledger);
+    assert_eq!(kept, [ledger_row("elab/kept.lean", Some(0), "identical")]);
+    assert_eq!(
+        named
+            .iter()
+            .map(|row| (row.file.as_str(), row.class.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("elab/kept.lean", kept[0].class.as_str()),
+            ("elab/new.lean", "unmeasured"),
+        ]
+    );
+    // The surviving row still holds the run to what it recorded; the new file has no record.
+    let pin = BTreeMap::from([
+        ("elab/kept.lean".to_owned(), ran(Some(0), "k", "")),
+        ("elab/new.lean".to_owned(), ran(Some(0), "n", "")),
+    ]);
+    let refused = ran(Some(1), "", "lean: elaboration: refused");
+    let subject = BTreeMap::from([
+        ("elab/kept.lean".to_owned(), refused.clone()),
+        ("elab/new.lean".to_owned(), refused),
+    ]);
+    let report = score(&oracle, &kept, &pin, &subject, &[]);
+    assert_eq!(report.problems.len(), 1, "{:?}", report.problems);
+    assert!(
+        report.problems[0].starts_with("elab/kept.lean: regressed: "),
+        "{:?}",
+        report.problems
     );
 }
 

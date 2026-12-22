@@ -8,6 +8,7 @@
 //! binary when it is present. A `match` this engine still compiles to recursors is refused
 //! typed where the pin prints its matcher, never printed otherwise.
 #![forbid(unsafe_code)]
+use fln_core::scratch::ScratchRoot;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -733,17 +734,8 @@ fn pinned_lib() -> Option<PathBuf> {
     lib
 }
 
-fn workspace() -> PathBuf {
-    let path = std::env::temp_dir().join(format!(
-        "fln-matchers-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos(),
-    ));
-    std::fs::create_dir(&path).unwrap();
-    path
+fn workspace() -> ScratchRoot {
+    ScratchRoot::suite("matchers").unwrap()
 }
 
 struct Run {

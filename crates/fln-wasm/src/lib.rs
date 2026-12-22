@@ -26,9 +26,16 @@
 pub mod browse;
 pub mod consumer;
 mod declaration_plan;
+mod declaration_root;
+pub mod dual_seat;
 mod import_repeats;
 pub mod package;
 pub mod transparency;
+
+pub use dual_seat::{
+    verify_flnpack_capsule_dual_seat, verify_flnpack_capsule_dual_seat_json,
+    verify_olean_parts_dual_seat, verify_olean_parts_dual_seat_json,
+};
 
 pub use browse::{
     BrowseError, BrowseQuery, CapsuleBinding, CapsuleBrowser, CapsuleInspectionReport,
@@ -149,7 +156,10 @@ pub enum CapsuleError {
 impl fmt::Display for CapsuleError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::BadMagic => write!(f, "not a valid .flnpack/.flnproof capsule"),
+            Self::BadMagic => write!(
+                f,
+                "not a valid .flnpack/.flnproof capsule, or its contents were altered"
+            ),
             Self::IntegrityMismatch { .. } => write!(f, "capsule integrity check failed"),
             Self::UnsupportedVersion(v) => write!(f, "unsupported capsule version {v}"),
             Self::PayloadTooLarge { observed, limit } => {
@@ -618,7 +628,10 @@ pub(crate) fn object_starts_with(
     false
 }
 
-fn decode_module_parts(parts: &[&[u8]], max_objects: u64) -> Result<OleanReading, Verdict> {
+pub(crate) fn decode_module_parts(
+    parts: &[&[u8]],
+    max_objects: u64,
+) -> Result<OleanReading, Verdict> {
     if !matches!(parts.len(), 1 | 3) {
         return Err(Verdict::Malformed(CapsuleError::Truncated));
     }

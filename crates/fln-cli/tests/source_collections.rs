@@ -43,7 +43,9 @@ fn installed_checker_accepts_collection_computation_and_generic_induction() {
         "\"outcome\":\"complete\"",
         "\"authority\":true",
         "\"commands\":9",
-        "\"theorems\":8",
+        // Pin: 8. The seed also generates `List.append.eq_1` and `List.map.eq_1`, which the
+        // pin imports from `Init.Data.List.Basic`.
+        "\"theorems\":10",
         "\"executed\":false",
     ] {
         assert!(text.contains(field), "{text}");

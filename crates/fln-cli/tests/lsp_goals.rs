@@ -3,6 +3,9 @@
 use std::io::{Cursor, Write};
 use std::process::{Command, Stdio};
 
+#[path = "support/tiny_init.rs"]
+mod tiny_init;
+
 fn quote(text: &str) -> String {
     let mut out = String::from("\"");
     for c in text.chars() {
@@ -43,13 +46,13 @@ fn query(id: &str, method: &str, uri: &str, line: usize, column: usize) -> Strin
 }
 fn fln_lsp() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_fln"));
-    command.arg("serve-lsp");
+    command.arg("serve-lsp").envs(tiny_init::environment());
     command
 }
 
 fn both_servers() -> [Command; 2] {
     let mut lean = Command::new(env!("CARGO_BIN_EXE_lean"));
-    lean.arg("--server");
+    lean.arg("--server").envs(tiny_init::environment());
     [fln_lsp(), lean]
 }
 

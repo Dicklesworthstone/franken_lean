@@ -6,7 +6,11 @@ license = "LicenseRef-MIT-OpenAI-Anthropic-Rider"
 publish = false
 
 [dependencies]
+fln-core = { path = "../fln-core" }
 fln-hash = { path = "../fln-hash" }
+franken-decision = { path = "../../../franken_lean-suite/asupersync/franken_decision" }
+franken-evidence = { path = "../../../franken_lean-suite/asupersync/franken_evidence" }
+franken-kernel = { path = "../../../franken_lean-suite/asupersync/franken_kernel" }
 
 # Integration tests link against this crate plus its dev-dependencies only, and
 # `Digest`/`hash` appear in fln-bench's public signatures without being

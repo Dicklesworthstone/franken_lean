@@ -537,12 +537,38 @@ fn imported_scoped_syntax_activates_on_open_and_never_falsely_rejects() {
             "lr35_row4_check_entails",
             "import Std.Do.SPred.Notation\nopen Std.Do\nvariable (P Q : SPred [])\n#check P ⊢ₛ Q\n",
         ),
+        // `⌜…⌝` and `⊢ₛ` as their unexpanders print them: the tautology form, both
+        // precedences, a bare `fun` operand, and the applications they decline.
+        (
+            "lr35_spred_printing",
+            "import Std.Do.SPred.Notation\n\
+             open Std.Do\n\
+             variable (P Q : SPred []) (R : SPred [Nat]) (p : Prop)\n\
+             #check ⊢ₛ P\n\
+             #check (P ⊢ₛ Q) → p\n\
+             #check p → (P ⊢ₛ Q)\n\
+             #check ¬ (P ⊢ₛ Q)\n\
+             #check p ∧ (⊢ₛ Q)\n\
+             #check ⌜p ∧ 1 = 1⌝ ⊢ₛ P\n\
+             #check (⌜p⌝ : SPred [Nat]) 3\n\
+             #check (R ⊢ₛ fun _ => ⌜p⌝) ∧ p\n\
+             #check (fun x => ⌜x = 3⌝ : SPred [Nat])\n\
+             #check @SPred.pure\n\
+             #check SPred.entails P\n\
+             set_option pp.notation false in\n\
+             #check P ⊢ₛ Q\n",
+        ),
     ] {
         let (pin, ours) = run_both(name, source);
         assert_eq!(pin.status.code(), Some(0), "{name} pin: {pin:?}");
         assert_eq!(ours.status.code(), Some(0), "{name} ours: {ours:?}");
         assert!(ours.stderr.is_empty(), "{name} stderr: {ours:?}");
         assert!(!ours.stdout.is_empty(), "{name} stdout: {ours:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&ours.stdout),
+            String::from_utf8_lossy(&pin.stdout),
+            "{name}"
+        );
     }
 
     // An imported macro without a native expansion is still a capability nonanswer.

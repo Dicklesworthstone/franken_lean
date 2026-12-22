@@ -286,6 +286,16 @@ pub(crate) fn check_file(
     path: &Path,
     options: CheckedModuleOptions<'_>,
 ) -> Result<CheckedModuleView, CheckedModuleError> {
+    check_file_with_trace(path, options, None)
+}
+
+/// Check a `.lean` file on disk while optionally attaching an observer-only
+/// Palimpsest [`fln_core::trace_port::TraceSinkHandle`] (plan §15).
+pub(crate) fn check_file_with_trace(
+    path: &Path,
+    options: CheckedModuleOptions<'_>,
+    trace_sink: Option<fln_core::trace_port::TraceSinkHandle>,
+) -> Result<CheckedModuleView, CheckedModuleError> {
     let origin = path.display().to_string();
     if options
         .cancellation
@@ -321,7 +331,7 @@ pub(crate) fn check_file(
     }
     let loaded = load_file_closure(path, bytes, options.max_bytes)
         .map_err(|failure| CheckedModuleError::from_failure(&origin, failure))?;
-    check_loaded_closure(loaded, options)
+    check_loaded_closure(loaded, options, trace_sink)
 }
 
 /// Check inline Lean source text (used by Envoy MCP `fln_check_source` and unit
@@ -335,6 +345,17 @@ pub(crate) fn check_inline(
     source: &str,
     module_name: Name,
     options: CheckedModuleOptions<'_>,
+) -> Result<CheckedModuleView, CheckedModuleError> {
+    check_inline_with_trace(source, module_name, options, None)
+}
+
+/// Check inline Lean source text while optionally attaching an observer-only
+/// Palimpsest [`fln_core::trace_port::TraceSinkHandle`] (plan §15).
+pub(crate) fn check_inline_with_trace(
+    source: &str,
+    module_name: Name,
+    options: CheckedModuleOptions<'_>,
+    trace_sink: Option<fln_core::trace_port::TraceSinkHandle>,
 ) -> Result<CheckedModuleView, CheckedModuleError> {
     let origin = module_name.to_display_string();
     if options
@@ -363,7 +384,8 @@ pub(crate) fn check_inline(
     })?;
     validate_source_header(&module_name, &header)
         .map_err(|error| CheckedModuleError::from_module_error(&origin, error))?;
-    if header.module_system && !header.prelude {
+    let declared_imports = header.imports.clone();
+    if !header.prelude {
         header.imports.insert(0, Name::from_components(["Init"]));
     }
     if header.imports.len() > MAX_IMPORTS {
@@ -375,7 +397,6 @@ pub(crate) fn check_inline(
             3,
         ));
     }
-    let declared_imports = header.imports.clone();
     let mut source_imports = BTreeMap::new();
     source_imports.insert(module_name.clone(), header.imports);
     let olean_roots = ordered_roots(&source_imports, std::slice::from_ref(&module_name));
@@ -394,7 +415,7 @@ pub(crate) fn check_inline(
         declared_imports,
         olean_roots,
     };
-    check_loaded_closure(loaded, options)
+    check_loaded_closure(loaded, options, trace_sink)
 }
 
 fn load_file_closure(
@@ -470,11 +491,12 @@ fn load_file_closure(
             let (class, authority, exit) = error.disposition();
             Failure::new(class, &error.to_string(), authority, exit)
         })?;
-        if header.module_system && !header.prelude {
-            header.imports.insert(0, Name::from_components(["Init"]));
-        }
         if cursor == 0 {
             entry_declared_imports = header.imports.clone();
+        }
+        // Every module without `prelude` imports `Init`, exactly as the `lean` door reads it.
+        if !header.prelude {
+            header.imports.insert(0, Name::from_components(["Init"]));
         }
         import_rows = import_rows
             .checked_add(header.imports.len())
@@ -547,6 +569,7 @@ fn load_file_closure(
 fn check_loaded_closure(
     loaded: LoadedModuleClosure,
     options: CheckedModuleOptions<'_>,
+    trace_sink: Option<fln_core::trace_port::TraceSinkHandle>,
 ) -> Result<CheckedModuleView, CheckedModuleError> {
     let origin = loaded.origin_label.clone();
     if options
@@ -572,7 +595,7 @@ fn check_loaded_closure(
         .collect();
 
     // Refuse syntax/header failures before spending work admitting `.olean` imports.
-    fln::source_check::modules::execution::preflight_source_program(&inputs, module_limits)
+    fln::source_check::modules::execution::preflight_lean_source_program(&inputs, module_limits)
         .map_err(|error| CheckedModuleError::from_module_error(&origin, error))?;
 
     if options
@@ -587,13 +610,14 @@ fn check_loaded_closure(
         &loaded.source_root,
         options.jobs,
         options.posture,
+        imports::Consumer::of_sources(&loaded.sources),
         options.cancellation,
     )
     .map_err(|failure| CheckedModuleError::from_failure(&origin, failure))?;
 
     let (mut session, posture_report, external_closure_digest) = match admitted_base {
         Some(base) => (
-            SourceModuleSession::from_imports(
+            SourceModuleSession::from_lean_imports(
                 base.receipt,
                 KVMap::new(),
                 module_limits,
@@ -619,6 +643,10 @@ fn check_loaded_closure(
             [0u8; 32],
         ),
     };
+
+    if trace_sink.is_some() {
+        session.set_trace_sink(trace_sink);
+    }
 
     let session_check = match session
         .check_with_cancel(&inputs, &loaded.entry_name, options.cancellation)
@@ -1193,9 +1221,9 @@ mod tests {
             Some("Private helper doc.")
         );
 
-        // No silent `Init` seeding: referencing `Nat` without `import Init` fails cleanly.
+        // `prelude` means no `Init`: nothing supplies `Nat`.
         let no_seed = check_inline(
-            "def needsInit : Nat := 0\n",
+            "prelude\ndef needsInit : Nat := 0\n",
             Name::from_components(["NoSeed"]),
             default_opts(None),
         )

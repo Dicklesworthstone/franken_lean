@@ -4,21 +4,14 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicU64, Ordering};
 
-static NEXT: AtomicU64 = AtomicU64::new(0);
+use fln_core::scratch::ScratchRoot;
 
-struct Directory(PathBuf);
+struct Directory(ScratchRoot);
 
 impl Directory {
     fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "fln-lean-output-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed),
-        ));
-        std::fs::create_dir_all(&path).unwrap();
-        Self(path)
+        Self(ScratchRoot::suite("lean-output").unwrap())
     }
 
     fn write(&self, file: &str, source: &str) -> PathBuf {
@@ -366,7 +359,7 @@ fn lean_pairs_checked_metadata_with_arbitrarily_named_module_output() {
         assert!(!std::fs::read(path).unwrap().is_empty());
     }
     assert!(!artifact.with_extension("ilean").exists());
-    for root in [&directory.0, &editor] {
+    for root in [directory.0.path(), &editor] {
         assert!(!root.join(".fln-olean-build.lock").exists());
     }
 }

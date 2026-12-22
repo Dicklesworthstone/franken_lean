@@ -12,6 +12,23 @@ fn main() -> std::process::ExitCode {
     let arguments = std::env::args_os().skip(1).collect::<Vec<_>>();
     let output = match arguments.as_slice() {
         [argument] if argument.to_str() == Some("serve-lsp") => support::serve_lsp(),
+        [first, flag, path]
+            if first.to_str() == Some("serve-lsp") && flag.to_str() == Some("--record-session") =>
+        {
+            fln_cli::serve_lsp_with_record(Some(std::path::PathBuf::from(path)))
+        }
+        [first, flag]
+            if first.to_str() == Some("serve-lsp")
+                && flag.to_str().is_some_and(|s| {
+                    s.starts_with("--record-session=") && s.len() > "--record-session=".len()
+                }) =>
+        {
+            let path = flag
+                .to_str()
+                .and_then(|s| s.strip_prefix("--record-session="))
+                .expect("checked prefix");
+            fln_cli::serve_lsp_with_record(Some(std::path::PathBuf::from(path)))
+        }
         [first, ..] if first.to_str() == Some("serve-lsp") => fln_cli::MultiplexerOutput {
             stdout: String::new(),
             stderr: "fln: serve-lsp does not accept arguments\n".to_owned(),

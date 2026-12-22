@@ -8,6 +8,16 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[path = "support/tiny_init.rs"]
+mod tiny_init;
+
+/// `fln`, finding a small `Init`: the files here have no `prelude`.
+fn fln() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_fln"));
+    command.envs(tiny_init::environment());
+    command
+}
+
 struct ScratchDir(PathBuf);
 
 impl ScratchDir {
@@ -56,7 +66,7 @@ fn docs_keep_named_declarations_distinct_and_link_back_to_the_owning_module() {
     }
     let site = dir.join("site");
     let build = || {
-        let result = Command::new(env!("CARGO_BIN_EXE_fln"))
+        let result = fln()
             .current_dir(dir)
             .args([
                 "docs",
@@ -143,7 +153,7 @@ fn fln_docs_renders_receipt_bound_html_pdf_incremental_and_refuses_ill_typed_sou
     .expect("write valid lean");
 
     // 1. Render both native HTML and native PDF 1.4 from kernel-checked Lean source.
-    let first = Command::new(env!("CARGO_BIN_EXE_fln"))
+    let first = fln()
         .args(["docs", "--format", "both", "--out"])
         .arg(&out_dir)
         .args(["--title", "Demo Folio", "--json"])
@@ -199,7 +209,7 @@ fn fln_docs_renders_receipt_bound_html_pdf_incremental_and_refuses_ill_typed_sou
     assert!(found_pdf, "expected native PDF 1.4 artifact");
 
     // 2. Incremental rerun over unchanged source MUST skip all 3 pages (0 re-rendered).
-    let second = Command::new(env!("CARGO_BIN_EXE_fln"))
+    let second = fln()
         .args(["docs", "--format", "both", "--out"])
         .arg(&out_dir)
         .args(["--title", "Demo Folio", "--incremental", "--json"])
@@ -218,7 +228,7 @@ fn fln_docs_renders_receipt_bound_html_pdf_incremental_and_refuses_ill_typed_sou
         "def unsound (P : Prop) (Q : Prop) (h : P) : Q := h\n",
     )
     .expect("write bad lean");
-    let rejected = Command::new(env!("CARGO_BIN_EXE_fln"))
+    let rejected = fln()
         .args(["docs", "--out"])
         .arg(&bad_out)
         .arg("--json")
@@ -247,12 +257,7 @@ fn goals_coordinates_do_not_silently_select_a_different_cursor() {
         &["--line", "0"],
         &["--line", "1", "--col", "0"],
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_fln"))
-            .arg("goals")
-            .args(args)
-            .arg(&path)
-            .output()
-            .unwrap();
+        let output = fln().arg("goals").args(args).arg(&path).output().unwrap();
         assert_eq!(output.status.code(), Some(2), "{args:?} {output:?}");
         assert!(output.stdout.is_empty());
     }
@@ -301,7 +306,7 @@ fn goals_preserve_native_local_names_and_the_checked_prefix() {
 }
 
 fn goals_output(path: &Path, mode: &str, line: &str, col: &str) -> String {
-    let output = Command::new(env!("CARGO_BIN_EXE_fln"))
+    let output = fln()
         .args(["goals", mode, "--line", line, "--col", col])
         .arg(path)
         .output()
@@ -342,7 +347,7 @@ fn fln_goals_tui_no_color_assistive_robot_ndjson_and_mid_utf8_offset() {
     fs::write(&src_path, src).expect("write goal demo");
 
     // 1. `--tui --no-color --cols 60 --rows 20` renders bounded ANSI-free InfoView frame.
-    let no_color = Command::new(env!("CARGO_BIN_EXE_fln"))
+    let no_color = fln()
         .args([
             "goals",
             "--tui",
@@ -373,7 +378,7 @@ fn fln_goals_tui_no_color_assistive_robot_ndjson_and_mid_utf8_offset() {
     );
 
     // 2. `--tui --assistive` uses ASCII turnstile `|-` when goals are present and zero ANSI.
-    let assistive = Command::new(env!("CARGO_BIN_EXE_fln"))
+    let assistive = fln()
         .args(["goals", "--tui", "--assistive", "--line", "2"])
         .arg(&src_path)
         .output()
@@ -386,7 +391,7 @@ fn fln_goals_tui_no_color_assistive_robot_ndjson_and_mid_utf8_offset() {
     );
 
     // 3. `--robot-ndjson` emits single-line ANSI-free `fln.goals.tui/1` NDJSON record.
-    let ndjson = Command::new(env!("CARGO_BIN_EXE_fln"))
+    let ndjson = fln()
         .args(["goals", "--robot-ndjson", "--line", "2"])
         .arg(&src_path)
         .output()
@@ -410,7 +415,7 @@ fn fln_goals_tui_no_color_assistive_robot_ndjson_and_mid_utf8_offset() {
 
     // 4. Mid-UTF-8 byte offset inside `∀` (bytes 34..37) must clamp cleanly without panic!
     let forall_byte = src.find('∀').expect("find forall");
-    let mid_utf8 = Command::new(env!("CARGO_BIN_EXE_fln"))
+    let mid_utf8 = fln()
         .args(["goals", "--tui", "--no-color", "--offset"])
         .arg((forall_byte + 1).to_string())
         .arg(&src_path)
@@ -419,7 +424,7 @@ fn fln_goals_tui_no_color_assistive_robot_ndjson_and_mid_utf8_offset() {
     assert_eq!(mid_utf8.status.code(), Some(0), "{mid_utf8:?}");
 
     // 5. Mutual-exclusion usage error: `--json` + `--tui` must exit 2.
-    let conflict = Command::new(env!("CARGO_BIN_EXE_fln"))
+    let conflict = fln()
         .args(["goals", "--json", "--tui"])
         .arg(&src_path)
         .output()

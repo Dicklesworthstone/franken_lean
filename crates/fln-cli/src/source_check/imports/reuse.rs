@@ -3,11 +3,15 @@
 //! `fln::source_check::modules::reuse`; this file only decides where records are
 //! kept and who is checking, so moving the store elsewhere changes no trust semantics.
 use super::*;
-use fln::source_check::modules::persisted::{PersistedModules, SourceModuleKey, SourceModuleStore};
+use fln::source_check::modules::persisted::{
+    ModuleDecision, ModuleProvenance, ModuleRecordWrite, PersistedModules, SourceModuleKey,
+    SourceModuleStore,
+};
 use fln::source_check::modules::reuse::{
     CheckerIdentity, ImportClosureKey, ImportPosture, ImportPostureReport, ImportPostureRequest,
     ImportReuseStore, RecordLookup, RecordWrite, ReuseVerified,
 };
+use fln_hash::domain::{Digest, Domain, DomainHasher};
 use std::sync::OnceLock;
 
 /// The largest record read back. `Init`'s is well under a megabyte.
@@ -17,7 +21,53 @@ const MAX_EXECUTABLE_BYTES: usize = 1 << 30;
 
 /// Records as files named by their key, in one directory: `FLN_IMPORT_REUSE_DIR`,
 /// else `$XDG_CACHE_HOME/fln/import-reuse`, else `$HOME/.cache/fln/import-reuse`.
-pub(in crate::source_check) struct RecordDirectory(PathBuf);
+pub(in crate::source_check) struct RecordDirectory {
+    dir: PathBuf,
+    base_image_enabled: bool,
+}
+
+/// Scoped CLI import overrides (`--no-base-image`, `lean --import-posture`).
+/// Thread-local so parallel in-process CLI tests never interfere with one another,
+/// and explicitly propagated across `fln-source-check` / `fln-imported-source-run`
+/// worker thread boundaries.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct CliImportOverrides {
+    pub(crate) no_base_image: bool,
+    pub(crate) posture_override: Option<ImportPosture>,
+}
+
+thread_local! {
+    static CLI_IMPORT_OVERRIDES: std::cell::Cell<CliImportOverrides> =
+        const { std::cell::Cell::new(CliImportOverrides { no_base_image: false, posture_override: None }) };
+}
+
+pub(crate) fn current_cli_import_overrides() -> CliImportOverrides {
+    CLI_IMPORT_OVERRIDES.with(std::cell::Cell::get)
+}
+
+pub(crate) fn with_cli_import_overrides<T>(
+    overrides: CliImportOverrides,
+    f: impl FnOnce() -> T,
+) -> T {
+    struct ResetGuard(CliImportOverrides);
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            CLI_IMPORT_OVERRIDES.with(|cell| cell.set(self.0));
+        }
+    }
+    let previous = CLI_IMPORT_OVERRIDES.with(|cell| cell.replace(overrides));
+    let _guard = ResetGuard(previous);
+    f()
+}
+
+fn env_disables_base_image() -> bool {
+    std::env::var_os("FLN_NO_BASE_IMAGE").is_some_and(|v| {
+        matches!(
+            v.to_string_lossy().trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
 
 impl RecordDirectory {
     pub(in crate::source_check) fn from_environment() -> Result<Self, String> {
@@ -41,11 +91,20 @@ impl RecordDirectory {
                 directory.display()
             ));
         }
-        Ok(Self(directory))
+        Ok(Self {
+            dir: directory,
+            base_image_enabled: !env_disables_base_image()
+                && !current_cli_import_overrides().no_base_image,
+        })
+    }
+
+    pub(in crate::source_check) fn with_base_image(mut self, allow: bool) -> Self {
+        self.base_image_enabled = self.base_image_enabled && allow;
+        self
     }
 
     fn path(&self, key: ImportClosureKey) -> PathBuf {
-        self.0.join(format!("{}.record", key.to_hex()))
+        self.dir.join(format!("{}.record", key.to_hex()))
     }
 }
 
@@ -63,11 +122,15 @@ impl ImportReuseStore for RecordDirectory {
     }
 
     fn save(&self, key: ImportClosureKey, bytes: &[u8]) -> Result<(), String> {
-        std::fs::create_dir_all(&self.0)
-            .map_err(|error| format!("{}: {error}", self.0.display()))?;
+        std::fs::create_dir_all(&self.dir)
+            .map_err(|error| format!("{}: {error}", self.dir.display()))?;
         let path = self.path(key);
         fln::publish_file_atomic(bytes, &path)
             .map_err(|error| format!("{}: {error}", path.display()))
+    }
+
+    fn base_image_directory(&self) -> Option<&std::path::Path> {
+        self.base_image_enabled.then_some(self.dir.as_path())
     }
 }
 
@@ -87,7 +150,7 @@ impl SourceModuleStore for RecordDirectory {
     }
 
     fn save(&self, key: SourceModuleKey, bytes: &[u8]) -> Result<(), String> {
-        let directory = self.0.join("source-modules");
+        let directory = self.dir.join("source-modules");
         std::fs::create_dir_all(&directory)
             .map_err(|error| format!("{}: {error}", directory.display()))?;
         let path = self.module_path(key);
@@ -98,7 +161,7 @@ impl SourceModuleStore for RecordDirectory {
 
 impl RecordDirectory {
     fn module_path(&self, key: SourceModuleKey) -> PathBuf {
-        self.0
+        self.dir
             .join("source-modules")
             .join(format!("{}.record", key.to_hex()))
     }
@@ -107,15 +170,82 @@ impl RecordDirectory {
 /// Where a build's source module records come from, resolved against this host:
 /// nowhere under `recheck`, the import record directory's `source-modules/` under
 /// `reuse-verified`, or nowhere with a reason when that cannot be established.
-pub(crate) struct ModuleRecords(Resolved);
+pub(crate) struct ModuleRecords {
+    posture: ImportPosture,
+    resolved: OnceLock<Resolved>,
+    headers_captured: bool,
+}
 
 impl ModuleRecords {
-    pub(in crate::source_check) fn new(posture: ImportPosture) -> Self {
-        ModuleRecords(Resolved::with(posture, executable_identity))
+    pub(crate) fn new(posture: ImportPosture, parallel: bool, headers_captured: bool) -> Self {
+        let records = Self {
+            posture,
+            resolved: OnceLock::new(),
+            headers_captured,
+        };
+        if !parallel || posture == ImportPosture::Recheck || EXECUTABLE_IDENTITY.get().is_some() {
+            records.resolve();
+        }
+        records
+    }
+
+    // Command and automatic macro builds can skip native library preflight.
+    // All consumers use the same resolution even on those paths.
+    fn resolve(&self) -> &Resolved {
+        self.resolve_with_jobs(1)
+    }
+
+    fn resolve_with_jobs(&self, jobs: usize) -> &Resolved {
+        self.resolved
+            .get_or_init(|| Resolved::with(self.posture, || executable_identity(jobs)))
+    }
+
+    /// The executable digest is independent of parsing. Keep the parser on
+    /// its original stack and join before preflight returns, even on error.
+    pub(in crate::source_check) fn with_preflight<T>(
+        &self,
+        jobs: std::num::NonZeroUsize,
+        mut header_warmup: Option<HeaderWarmup>,
+        parse: impl FnOnce(usize) -> T,
+    ) -> T {
+        if jobs.get() == 1 || self.resolved.get().is_some() {
+            drop(header_warmup);
+            self.resolve();
+            return parse(jobs.get());
+        }
+        let digest_jobs = if jobs.get() >= 4
+            && let Some(warmup) = &mut header_warmup
+        {
+            // Reuse the census worker's slot. Leave one for the builtin
+            // grammar and one for the caller until both warmups have joined.
+            warmup._extensions.drain();
+            2
+        } else {
+            1
+        };
+        std::thread::scope(|scope| {
+            if std::thread::Builder::new()
+                .spawn_scoped(scope, || self.resolve_with_jobs(digest_jobs))
+                .is_err()
+            {
+                self.resolve();
+            }
+            // The digest can start while the embedded grammar is still
+            // loading. Return those jobs before any further parser work.
+            drop(header_warmup);
+            // Mixed queries can capture headers before the artifact plan
+            // exists. Only then is the table still eligible for a helper.
+            let table =
+                (self.headers_captured && jobs.get() >= 3).then(HeaderWarmup::builtin_table);
+            // Count the caller as a parser. Reserve the digest slots and
+            // only reserve a table slot for the mixed query above. Keep
+            // the partition independent of when either helper finishes.
+            parse(jobs.get() - digest_jobs - usize::from(table.is_some()))
+        })
     }
 
     pub(crate) fn persisted(&self) -> Option<PersistedModules<'_>> {
-        match &self.0 {
+        match self.resolve() {
             Resolved::Reuse(checker, directory) => Some(PersistedModules {
                 checker: *checker,
                 store: directory,
@@ -124,9 +254,44 @@ impl ModuleRecords {
         }
     }
 
+    /// Only a successful source re-admission may consume an editor record.
+    /// The module key already binds the full executable (including the editor
+    /// limits), options, base and dependency roots. Also bind the actual result,
+    /// import world and all local source positions, even in dependencies.
+    pub(in crate::source_check) fn ilean_record(
+        &self,
+        row: &ModuleProvenance,
+        world: Digest,
+        sources: Digest,
+    ) -> Option<IleanRecord> {
+        let Resolved::Reuse(_, directory) = self.resolve() else {
+            return None;
+        };
+        let read = match row.decision {
+            ModuleDecision::Cached => true,
+            ModuleDecision::Elaborated if row.record_write == ModuleRecordWrite::Stored => false,
+            _ => return None,
+        };
+        let mut hash = DomainHasher::new(Domain::CacheKey);
+        hash.update(b"fln.lake-ilean-record/1\0");
+        hash.update(&row.key?.digest().0);
+        hash.update(&row.result_root.0.0);
+        hash.update(&world.0);
+        hash.update(&sources.0);
+        let key = hash.finalize();
+        Some(IleanRecord {
+            path: directory
+                .dir
+                .join("source-ilean")
+                .join(format!("{key}.record")),
+            key,
+            read,
+        })
+    }
+
     /// The report's `"module_records"` value.
     pub(crate) fn state(&self) -> &'static str {
-        match &self.0 {
+        match self.resolve() {
             Resolved::Recheck => "off",
             Resolved::Reuse(..) => "on",
             Resolved::Unavailable(_) => "unavailable",
@@ -135,12 +300,104 @@ impl ModuleRecords {
 
     /// Why records are unavailable, when they are.
     pub(crate) fn unavailable(&self) -> Option<&str> {
-        match &self.0 {
+        match self.resolve() {
             Resolved::Unavailable(reason) => Some(reason),
             Resolved::Recheck | Resolved::Reuse(..) => None,
         }
     }
 }
+
+/// The per-user source store binds a past observation to the source. The
+/// checksum detects damage and misplaced records. It cannot authenticate a
+/// writer with access to that store. No editor byte ever enters admission.
+pub(in crate::source_check) struct IleanRecord {
+    path: PathBuf,
+    key: Digest,
+    read: bool,
+}
+
+impl IleanRecord {
+    // Bound transient JSON expansion independently of the artifact allowance.
+    // Larger observations still use the normal source and encoder limits.
+    const MAX_BYTES: usize = 4 * 1024 * 1024;
+
+    fn seal(&self, payload: &[u8]) -> Digest {
+        let mut hash = DomainHasher::new(Domain::ArtifactProduct);
+        hash.update(b"fln.lake-ilean-seal/1\0");
+        hash.update(&self.key.0);
+        hash.update(payload);
+        hash.finalize()
+    }
+
+    pub(in crate::source_check) fn load(
+        &self,
+        entry: &Name,
+        max_bytes: usize,
+        pending: &mut PendingWorker,
+    ) -> Option<Vec<u8>> {
+        if !self.read {
+            return None;
+        }
+        pending.drain();
+        if !std::fs::symlink_metadata(self.path.parent()?)
+            .ok()?
+            .is_dir()
+            || !std::fs::symlink_metadata(&self.path).ok()?.is_file()
+        {
+            return None;
+        }
+        let budget = fln::IleanBudget {
+            max_bytes: max_bytes.min(Self::MAX_BYTES),
+            max_values: 512 * 1024,
+            ..Default::default()
+        };
+        let bytes = read_bounded(&self.path, budget.max_bytes + 32, "editor record").ok()?;
+        let (payload, seal) = bytes.split_last_chunk::<32>()?;
+        if self.seal(payload).0 != *seal {
+            return None;
+        }
+        let metadata = fln::decode_ilean(payload, budget).ok()?;
+        let name =
+            fln_core::name::identifier::to_identifier_string(entry, budget.max_bytes).ok()?;
+        if metadata.module != name {
+            return None;
+        }
+        let canonical = fln::encode_ilean(&metadata, budget).ok()?;
+        (canonical == payload).then_some(canonical)
+    }
+
+    pub(in crate::source_check) fn save(
+        self,
+        bytes: &[u8],
+        overlap: bool,
+    ) -> Option<std::thread::JoinHandle<()>> {
+        let directory = self.path.parent()?;
+        if bytes.len() > Self::MAX_BYTES
+            || std::fs::create_dir_all(directory).is_err()
+            || !std::fs::symlink_metadata(directory).is_ok_and(|dir| dir.is_dir())
+            || std::fs::symlink_metadata(&self.path).is_ok_and(|file| !file.is_file())
+        {
+            return None;
+        }
+        let mut record = Vec::with_capacity(bytes.len() + 32);
+        record.extend_from_slice(bytes);
+        record.extend_from_slice(&self.seal(bytes).0);
+        // Keep the same sealed bytes available for a synchronous fallback
+        // without copying another payload if spawning the worker fails.
+        let record = std::sync::Arc::new(record);
+        let publish = move || {
+            // A failed optional write leaves the checked product available to Lake.
+            let _ = fln::publish_file_atomic(&record, &self.path);
+        };
+        if overlap && let Ok(worker) = std::thread::Builder::new().spawn(publish.clone()) {
+            return Some(worker);
+        }
+        publish();
+        None
+    }
+}
+
+static EXECUTABLE_IDENTITY: OnceLock<Result<CheckerIdentity, String>> = OnceLock::new();
 
 /// The digest of this process's own executable bytes, read once. `/proc/self/exe`
 /// names the running image even if its path was replaced since it started.
@@ -148,9 +405,8 @@ impl ModuleRecords {
 /// Source module records keep this identity, not the admission authority import
 /// records use: re-admission re-proves a recorded module's declarations but not that
 /// its source elaborates to them, so any rebuild, the elaborator's included, must miss.
-fn executable_identity() -> Result<CheckerIdentity, String> {
-    static IDENTITY: OnceLock<Result<CheckerIdentity, String>> = OnceLock::new();
-    IDENTITY
+fn executable_identity(jobs: usize) -> Result<CheckerIdentity, String> {
+    EXECUTABLE_IDENTITY
         .get_or_init(|| {
             let running = PathBuf::from("/proc/self/exe");
             let path = if running.exists() {
@@ -158,12 +414,14 @@ fn executable_identity() -> Result<CheckerIdentity, String> {
             } else {
                 std::env::current_exe().map_err(|error| format!("current executable: {error}"))?
             };
-            let bytes =
-                std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-            if bytes.len() > MAX_EXECUTABLE_BYTES {
+            let describe = |error| format!("{}: {error}", path.display());
+            let file = std::fs::File::open(&path).map_err(describe)?;
+            let len =
+                usize::try_from(file.metadata().map_err(describe)?.len()).unwrap_or(usize::MAX);
+            if len > MAX_EXECUTABLE_BYTES {
                 return Err("the executable is too large to identify".to_owned());
             }
-            Ok(CheckerIdentity::of_executable(&bytes))
+            CheckerIdentity::read_executable_with_jobs(file, len, jobs).map_err(describe)
         })
         .clone()
 }
@@ -180,8 +438,21 @@ impl Resolved {
     /// (`fln_admission::AUTHORITY`, digested at build time over the council's crate
     /// closure and toolchain): every step of an import admission and of its re-proof runs
     /// inside that closure, so a rebuild that changes none of it keeps its records.
-    pub(in crate::source_check) fn new(posture: ImportPosture) -> Self {
-        Self::with(posture, || Ok(CheckerIdentity::admission_authority()))
+    pub(in crate::source_check) fn new_with_base_image(
+        posture: ImportPosture,
+        allow_base_image: bool,
+    ) -> Self {
+        let overrides = current_cli_import_overrides();
+        let effective_posture = overrides.posture_override.unwrap_or(posture);
+        let effective_base_image = allow_base_image && !overrides.no_base_image;
+        match Self::with(effective_posture, || {
+            Ok(CheckerIdentity::admission_authority())
+        }) {
+            Resolved::Reuse(id, dir) => {
+                Resolved::Reuse(id, dir.with_base_image(effective_base_image))
+            }
+            other => other,
+        }
     }
 
     fn with(

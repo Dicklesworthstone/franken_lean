@@ -75,10 +75,20 @@ fn installed_command_reports_a_real_cycle_failure_and_accepts_its_repair() {
         !error.contains("ResourceLimit") && !error.contains("HeartbeatLimit"),
         "{error}"
     );
-    let repaired = format!(
-        "{source}instance base : Choose Nat := Choose.mk 7\ndef result : Choose Bool := inferInstance\ntheorem repaired : result.tag = 8 := by rfl\n"
-    );
-    let path = file("semi-cycle-repair", &repaired);
+    // The pin resolves `Choose Bool` as `step Bool (step Nat base)`, so the tag is 9, not 8.
+    let repaired = |tag: usize| {
+        format!(
+            "{source}instance base : Choose Nat := Choose.mk 7\ndef result : Choose Bool := inferInstance\ntheorem repaired : result.tag = {tag} := by rfl\n"
+        )
+    };
+    let output = Command::new(env!("CARGO_BIN_EXE_fln"))
+        .args(["check-source", "--json"])
+        .arg(file("semi-cycle-other-answer", &repaired(8)))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let path = file("semi-cycle-repair", &repaired(9));
     let output = Command::new(env!("CARGO_BIN_EXE_fln"))
         .args(["check-source", "--json"])
         .arg(path)

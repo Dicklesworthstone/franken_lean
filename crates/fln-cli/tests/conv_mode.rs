@@ -2067,12 +2067,24 @@ fn conversion_tactic_bridges_preserve_frontiers_and_continuations() {
     let root = workspace("tactic-bridges");
     for (name, body) in TACTIC_BRIDGE_ACCEPTED {
         std::fs::write(root.join(name), format!("{GOAL_CONTROL_HEADER}{body}")).unwrap();
+        // The bridge that used `h` is rolled back with its branch, so only the linter speaks.
+        let expected = if *name == "BridgeRollback.lean" {
+            "BridgeRollback.lean:5:23: warning: Variable name `h` is not explicitly referenced.\n\
+             \n\
+             Hint: The binding can be removed (if unused) or named `_` (if used implicitly). \
+             Alternatively, prefix the name with `_` to silence this warning:\n\
+             \x20 [apply] _h\n\
+             \n\
+             Note: This linter can be disabled with `set_option linter.unusedVariables false`\n"
+        } else {
+            ""
+        };
         if let Some((code, stdout)) = pinned(&lib, &root, name) {
-            assert_eq!((code, stdout.as_str()), (0, ""), "{name}: {stdout}");
+            assert_eq!((code, stdout.as_str()), (0, expected), "{name}");
         }
         let (code, stdout, stderr) = ours(&lib, &root, name);
         assert_eq!(code, 0, "{name}: {stdout}{stderr}");
-        assert_eq!(stdout, "", "{name}: {stderr}");
+        assert_eq!(stdout, expected, "{name}: {stderr}");
         assert!(stderr.is_empty(), "{name}: {stderr}");
     }
 }
@@ -2250,8 +2262,10 @@ const TACTIC_BRIDGE_ACCEPTED: &[(&str, &str)] = &[
 "#,
     ),
     (
+        // `·` is `Init.NotationExtra`'s, which the header does not import.
         "OuterProofBoundary.lean",
-        r#"example (a b : Nat) (h : a = b) (P : Prop) (hp : P) : (a + a = b + b) ∧ P := by
+        r#"import Init.NotationExtra
+example (a b : Nat) (h : a = b) (P : Prop) (hp : P) : (a + a = b + b) ∧ P := by
   constructor
   · conv =>
       lhs

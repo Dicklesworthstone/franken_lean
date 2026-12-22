@@ -37,9 +37,16 @@ const ACCEPTED: &[(&str, &str)] = &[
         "zeta_unused_is_independent",
         "example (f : Nat → Nat) (x y : Nat) (h : f x = y) : (have unused := x; f x) = y := by\n  fail_if_success simp -zeta -zetaUnused only\n  simp -zeta only\n  guard_target =ₛ f x = y\n  exact h\n",
     ),
+    // The rule is prepared under the call's own configuration (`mkSimpTheoremFromExpr` with
+    // `ctx.indexConfig`): with beta its statement is an equation, without it a redex.
     (
-        "disabled_beta_does_not_restrict_rule_elaboration",
-        "example (f : Nat → Nat) (x y : Nat) (h : f x = y) : f x = y := by\n  simp -beta only [(show (fun p : Prop => p) (f x = y) from h)]\n",
+        "beta_controls_rule_preparation",
+        "example (f : Nat → Nat) (x y : Nat) (h : f x = y) : f x = y := by\n  fail_if_success simp -beta only [(show (fun p : Prop => p) (f x = y) from h)]\n  simp only [(show (fun p : Prop => p) (f x = y) from h)]\n",
+    ),
+    // A header parameter's domain is head-beta-reduced when the header is closed.
+    (
+        "a_header_hypothesis_has_no_redex_to_keep",
+        "example (f : Nat → Nat) (x y : Nat) (h : (fun p : Prop => p) (f x = y)) : f x = y := by\n  simp -beta only [h]\n",
     ),
     (
         "selected_delta_instantiates_its_parameters_without_beta",
@@ -59,7 +66,13 @@ const ACCEPTED: &[(&str, &str)] = &[
     ),
     (
         "simpa_respects_beta_during_target_and_evidence_simplification",
-        "example (f : Nat → Nat) (x y : Nat) (h : f x = y) : f ((fun z => z) x) = y := by\n  fail_if_success simpa -beta only using h\n  simpa only using h\n",
+        "example (f : Nat → Nat) (x y z : Nat) (hz : f x = z) (h : z = y) : f ((fun n => n) x) = y := by\n  fail_if_success simpa -beta only [hz] using h\n  simpa only [hz] using h\nexample (f : Nat → Nat) (x y z : Nat) (hz : f x = z) (h : f ((fun n => n) x) = y) : z = y := by\n  fail_if_success simpa -beta only [hz] using h\n  simpa only [hz] using h\n",
+    ),
+    // The two results are compared after `simp`, at reducible transparency and with the
+    // ordinary reductions (vendored `Lean/Elab/Tactic/Simpa.lean:119-121`, `:142`).
+    (
+        "simpa_compares_outside_the_simp_configuration",
+        "example (f : Nat → Nat) (x y : Nat) (h : f x = y) : f ((fun z => z) x) = y := by\n  simpa -beta only using h\nexample (f : Nat → Nat) (x y : Nat) (h : f (have z := x; z) = y) : f x = y := by\n  simpa -zeta only using h\nexample (f : Nat → Nat) (x y : Nat) (h : f x = y) : f ((fun z => z) x) = y := by\n  simpa -beta only\n",
     ),
     (
         "simp_all_respects_beta",
@@ -68,6 +81,15 @@ const ACCEPTED: &[(&str, &str)] = &[
     (
         "conv_respects_beta_without_requiring_progress",
         "example (f : Nat → Nat) (x y : Nat) (h : f x = y) : f ((fun z => z) x) = y := by\n  conv => lhs; simp -beta only\n  guard_target =ₛ f ((fun z => z) x) = y\n  conv => lhs; simp only\n  exact h\n",
+    ),
+    (
+        "contextual_field",
+        "example (x : Nat) : x = x := by simp (config := { contextual := true })\n",
+    ),
+    (
+        "contextual_rewrites_with_the_premise",
+        "example (f : Nat → Nat) (x y : Nat) : x = y → f x = f y := by\n  \
+         simp (config := { contextual := true })\n",
     ),
     // `tests/elab/simpDecide.lean`.
     (
@@ -136,6 +158,15 @@ const REJECTED: &[(&str, &str)] = &[
         "example (h : False) : False := by\n  simp (config := { failIfUnchanged := true }) only\n  \
          exact h\n",
     ),
+    // "`simp` made no progress": the selected rule rewrites that redex only.
+    (
+        "disabled_beta_keeps_a_rule_that_is_a_redex",
+        "example (f : Nat → Nat) (x y : Nat) (h : f x = y) : f x = y := by\n  simp -beta only [(show (fun p : Prop => p) (f x = y) from h)]\n",
+    ),
+    (
+        "contextual_is_off_by_default",
+        "example (f : Nat → Nat) (x y : Nat) : x = y → f x = f y := by simp\n",
+    ),
     // Decided `False`, the goal is left `False`.
     (
         "decided_false_goal",
@@ -156,7 +187,7 @@ const REJECTED: &[(&str, &str)] = &[
 const REFUSED: &[(&str, &str)] = &[
     (
         "unhonoured_field",
-        "example (x : Nat) : x = x := by simp (config := { contextual := true })\n",
+        "example (x : Nat) : x = x := by simp (config := { memoize := false })\n",
     ),
     (
         "unhonoured_negative_item",

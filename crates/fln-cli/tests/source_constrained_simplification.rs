@@ -67,7 +67,9 @@ fn installed_simplification_of_fixed_parameter_recursion_preserves_admission() {
             let json = String::from_utf8(output.stdout).unwrap();
             for field in [
                 "\"commands\":3",
-                "\"theorems\":1",
+                // Pin: 8. The other 5 are `inj`, `injEq`, `sizeOf_spec` and `brecOn.eq`, which it
+                // generates only where `Eq.propIntro`, `SizeOf` and `Prod` exist; the seed has none.
+                "\"theorems\":3",
                 "\"executed\":false",
                 "\"outcome\":\"complete\"",
             ] {

@@ -392,7 +392,16 @@ fn kernel_decide_matches_the_pin() {
     assert!(!stdout.contains("is false") && !stderr.contains("is false"));
     if let Some((code, stdout)) = pinned {
         assert_eq!(code, Some(1), "{stdout}");
-        assert!(stdout.contains("did not reduce to `isTrue` or `isFalse`"));
+        assert_eq!(
+            stdout,
+            "kernel_stuck.lean:4:27: error: Tactic `decide` failed to reduce\n\
+             \x20 @decide (hidden = 3) (instDecidableEqNat hidden 3)\n\
+             to `true` or `false`.\n\
+             \n\
+             Reduction got stuck at\n\
+             \x20 hidden.beq 3\n",
+            "the pin moved"
+        );
     }
 }
 

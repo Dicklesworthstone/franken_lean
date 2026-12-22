@@ -794,6 +794,30 @@ fn run(lib: &Path, root: &Path, header: &str, name: &str, program: &str) -> (Run
 }
 
 #[test]
+fn declaration_conflicts_point_at_the_name_and_keep_the_previous_definition() {
+    let Some(lib) = pinned_lib() else {
+        return;
+    };
+    let root = workspace();
+    let program = "namespace M\r\n\
+                   def count : Nat → Nat\r\n  | 0 => 0\r\n  | n+1 => count n + 1\r\n\
+                   theorem /- α -/ count.eq_def : True := True.intro\r\n\
+                   def count._f : Nat := 1\r\n\
+                   def count.match_1 : Nat := 2\r\n\
+                   #check count\r\nend M\r\n";
+    let (ours, pinned) = run(&lib, &root, MATCHED_HEADER, "conflicts", program);
+    let expected = "conflicts.lean:7:16: error: `M.count.eq_def` is a reserved name\n\
+                    conflicts.lean:8:4: error: `M.count._f` has already been declared\n\
+                    conflicts.lean:9:4: error: `M.count.match_1` has already been declared\n\
+                    M.count : Nat → Nat\n";
+    for result in std::iter::once(ours).chain(pinned) {
+        assert_eq!(result.code, 1, "{}", result.stderr);
+        assert_eq!(result.stdout, expected);
+        assert!(result.stderr.is_empty(), "{}", result.stderr);
+    }
+}
+
+#[test]
 fn equation_theorems_are_the_pins_and_rewrite_as_the_pin_does() {
     let Some(lib) = pinned_lib() else {
         return;

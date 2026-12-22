@@ -5,6 +5,7 @@
 //! Every program runs through BOTH our drop-in `lean` and the pinned `lean` v4.32.0
 //! in the same test, comparing exit codes and stdout byte-for-byte.
 #![forbid(unsafe_code)]
+use fln_core::scratch::ScratchRoot;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -37,17 +38,8 @@ fn pinned_toolchain() -> Option<PathBuf> {
     lib
 }
 
-fn workspace() -> PathBuf {
-    let path = std::env::temp_dir().join(format!(
-        "fln-unused-simp-args-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos(),
-    ));
-    std::fs::create_dir(&path).unwrap();
-    path
+fn workspace() -> ScratchRoot {
+    ScratchRoot::suite("unused-simp-args").unwrap()
 }
 
 fn outputs_under(

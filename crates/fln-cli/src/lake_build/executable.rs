@@ -64,7 +64,7 @@ fn program(
     // findModule? / findTargetModule? distinction. A loose file or another
     // executable cannot silently become an ambient library.
     let mut paths = BTreeMap::<PathBuf, Name>::new();
-    let mut inputs = SourceInputs::new(max_bytes);
+    let mut inputs = SourceInputs::new(SourceBudget::with_bytes(max_bytes));
     let mut modules = load_sources_with(std::slice::from_ref(&entry), &mut inputs, |module| {
         let selected = if module == &entry {
             Some(SourceLocation {
@@ -189,9 +189,30 @@ pub(crate) fn run(
                         Ok(arguments) => arguments,
                         Err(error) => return Ok(error.output()),
                     };
-                    let (package, executable) =
-                        sources.driver(kind, driver, !arguments.is_empty())?;
-                    (package, executable, arguments)
+                    let (package, target) = sources.driver(kind, driver, !arguments.is_empty())?;
+                    if target.kind == TargetKind::Library {
+                        if package.identity.contains([':', '/']) || target.name.contains([':', '/'])
+                        {
+                            return Err(Failure::unsupported(
+                                "library test driver name contains a build selector separator",
+                            ));
+                        }
+                        let selector = format!("@{}/{}", package.identity, target.name);
+                        return Ok(super::run(
+                            BuildRequest {
+                                budget: SourceBudget::default(),
+                                directory: root.root.clone(),
+                                targets: vec![selector],
+                                command: BuildCommand::LibraryTest,
+                                captured: Some(sources),
+                                session: None,
+                            },
+                            json,
+                            jobs,
+                            posture,
+                        ));
+                    }
+                    (package, target, arguments)
                 }
             };
             let [root_name] = executable.roots.as_slice() else {
@@ -315,4 +336,188 @@ pub(crate) fn run_source(
         )),
     };
     result.unwrap_or_else(|error| error.render_as(json, "fln.lake-lean/1", "lake lean"))
+}
+
+/// Native codegen backend selected via `lake build --backend iron|c`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum NativeBuildBackend {
+    Iron,
+    C,
+}
+
+/// Build a declared `lean_exe` target into a real zero-CC standalone native
+/// executable (`--backend iron`) or Reference-idiomatic `#include <lean/lean.h>`
+/// C99 source (`--backend c`) via `fln-unsafe-jit` (bead
+/// `fln-rc1218-bridge-program-gtxv.33`).
+pub(crate) fn build_native(
+    directory: PathBuf,
+    target: Option<String>,
+    backend: NativeBuildBackend,
+    json: bool,
+    jobs: std::num::NonZeroUsize,
+    posture: ImportPosture,
+) -> MultiplexerOutput {
+    let schema = "fln.lake-build-native/1";
+    let worker = std::thread::Builder::new()
+        .name("fln-lake-native-build".to_owned())
+        .stack_size(OLEAN_CHECK_KERNEL_STACK_BYTES)
+        .spawn(move || {
+            let root = directory
+                .canonicalize()
+                .map_err(|error| Failure::io(&directory, error))?;
+            let evaluation = Some((jobs, posture));
+            let loaded = load_configuration(&root, ConfigurationSelection::Default, evaluation)?;
+            let sources = local_dependencies::load(&root, loaded, evaluation)?;
+            let (package, executable) = if let Some(selected) = target.as_deref() {
+                sources.executable(selected)?
+            } else {
+                let root_pkg = sources.package("")?;
+                let first_exe = root_pkg
+                    .config
+                    .default_targets
+                    .iter()
+                    .find_map(|name| sources.executable(name).ok())
+                    .or_else(|| {
+                        root_pkg
+                            .config
+                            .targets
+                            .iter()
+                            .find(|t| t.kind == TargetKind::Executable)
+                            .map(|t| (root_pkg, t))
+                    });
+                first_exe.ok_or_else(|| {
+                    Failure::input(
+                        "no `lean_exe` target declared in package for `lake build --backend`",
+                    )
+                })?
+            };
+            let [root_name] = executable.roots.as_slice() else {
+                return Err(Failure::input(
+                    "an executable must have exactly one root module",
+                ));
+            };
+            let entry = name(root_name)?;
+            let src_subdir = executable.src_dir.as_deref().unwrap_or(Path::new("."));
+            relative_directory(src_subdir)?;
+            let location = SourceLocation {
+                package: package.root.clone(),
+                path: package
+                    .root
+                    .join(&package.config.src_dir)
+                    .join(src_subdir)
+                    .join(source_import_relative_path(&entry)?),
+            };
+            let pkg_program = program(
+                entry,
+                location,
+                package.root.clone(),
+                &sources,
+                SOURCE_RUN_DEFAULT_MAX_BYTES,
+            )?;
+            let vm_limits = fln::VmExecutionLimits {
+                max_steps: 500_000_000,
+                ..Default::default()
+            };
+            let flbc_bytes = match source_check::compile_package_flbc(
+                pkg_program,
+                SOURCE_RUN_DEFAULT_MAX_BYTES,
+                jobs,
+                posture,
+                vm_limits,
+            ) {
+                Ok(bytes) => bytes,
+                Err(output) => return Ok(output),
+            };
+            let validated = fln::bridge_wiring::decode_flbc_bytes(&flbc_bytes)
+                .map_err(|err| Failure::new("flbc", format!("invalid FLBC: {err}")))?;
+            let build_root = package.root.join(&package.config.build_dir);
+            let exe_name = executable.name.clone();
+            match backend {
+                NativeBuildBackend::Iron => {
+                    let elf = fln_unsafe_jit::emit_static_executable(
+                        &validated,
+                        fln_unsafe_jit::IronTarget::X86_64Linux,
+                        fln_unsafe_jit::IronBudget::default(),
+                    )
+                    .map_err(|err| {
+                        Failure::new("codegen", format!("Iron static codegen failed: {err}"))
+                    })?;
+                    let bin_dir = build_root.join("bin");
+                    std::fs::create_dir_all(&bin_dir)
+                        .map_err(|err| Failure::io(&bin_dir, err))?;
+                    let out_path = bin_dir.join(&exe_name);
+                    std::fs::write(&out_path, &elf)
+                        .map_err(|err| Failure::io(&out_path, err))?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        std::fs::set_permissions(
+                            &out_path,
+                            std::fs::Permissions::from_mode(0o755),
+                        )
+                        .map_err(|err| Failure::io(&out_path, err))?;
+                    }
+                    let stdout = if json {
+                        format!(
+                            "{{\"schema\":{:?},\"status\":\"success\",\"backend\":\"iron\",\"zero_cc\":true,\"target\":{},\"executable\":{},\"bytes\":{},\"flbc_bytes\":{}}}\n",
+                            schema,
+                            json_string(&exe_name),
+                            json_string(&out_path.display().to_string()),
+                            elf.len(),
+                            flbc_bytes.len(),
+                        )
+                    } else {
+                        format!(
+                            "Built zero-cc native Iron executable {} ({} bytes from {} bytes FLBC).\n",
+                            out_path.display(),
+                            elf.len(),
+                            flbc_bytes.len(),
+                        )
+                    };
+                    Ok(MultiplexerOutput::success(stdout))
+                }
+                NativeBuildBackend::C => {
+                    let c_src = fln_unsafe_jit::emit_c_parity_source(&validated).map_err(|err| {
+                        Failure::new("codegen", format!("C parity codegen failed: {err}"))
+                    })?;
+                    let ir_dir = build_root.join("ir");
+                    std::fs::create_dir_all(&ir_dir)
+                        .map_err(|err| Failure::io(&ir_dir, err))?;
+                    let out_path = ir_dir.join(format!("{exe_name}.c"));
+                    std::fs::write(&out_path, &c_src)
+                        .map_err(|err| Failure::io(&out_path, err))?;
+                    let stdout = if json {
+                        format!(
+                            "{{\"schema\":{:?},\"status\":\"success\",\"backend\":\"c\",\"zero_cc\":false,\"target\":{},\"c_source\":{},\"bytes\":{},\"flbc_bytes\":{}}}\n",
+                            schema,
+                            json_string(&exe_name),
+                            json_string(&out_path.display().to_string()),
+                            c_src.len(),
+                            flbc_bytes.len(),
+                        )
+                    } else {
+                        format!(
+                            "Emitted C99 lean.h source {} ({} bytes from {} bytes FLBC).\n",
+                            out_path.display(),
+                            c_src.len(),
+                            flbc_bytes.len(),
+                        )
+                    };
+                    Ok(MultiplexerOutput::success(stdout))
+                }
+            }
+        });
+    let result = match worker {
+        Ok(worker) => worker.join().unwrap_or_else(|_| {
+            Err(Failure::new(
+                "internal-fault",
+                "native build worker panicked",
+            ))
+        }),
+        Err(error) => Err(Failure::new(
+            "resource",
+            format!("could not start native build worker: {error}"),
+        )),
+    };
+    result.unwrap_or_else(|error| error.render_as(json, schema, "lake build"))
 }

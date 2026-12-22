@@ -91,6 +91,20 @@ fn ours(lib: &Path, root: &Path, name: &str) -> (i32, String, String) {
 /// `(file, program, the pin's stdout)`: programs the pin accepts.
 const ACCEPTED: &[(&str, &str, &str)] = &[
     (
+        "TraceMatcher.lean",
+        r#"prelude
+import Init.SimpLemmas
+theorem withMatcher : True ∧ (match True with | _ => True) := by
+  constructor; exact trivial
+  trace_state
+  exact trivial
+noncomputable def withDataMatcher : (match True with | _ => Nat) := by
+  trace_state
+  exact 0
+"#,
+        "case right\n⊢ match True with\n  | x => True\n⊢ match True with\n  | x => Nat\n",
+    ),
+    (
         "CasesWildcard.lean",
         r#"prelude
 import Init.Core

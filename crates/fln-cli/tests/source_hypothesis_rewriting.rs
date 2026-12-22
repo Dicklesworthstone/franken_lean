@@ -45,7 +45,9 @@ fn installed_binary_checks_the_hypothesis_rewriting_example_without_artifacts() 
         "\"outcome\":\"complete\"",
         "\"authority\":true",
         "\"commands\":11",
-        "\"theorems\":9",
+        // Pin: 11. We bind the rewritten hypothesis of `rewrite … at` with a `let`, so
+        // `hypCast._proof_1` is missing (bead `fln-1uysz`).
+        "\"theorems\":10",
         "\"executed\":false",
     ] {
         assert!(json.contains(expected), "{json}");

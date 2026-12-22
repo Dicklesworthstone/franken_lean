@@ -63,8 +63,202 @@ const MODULE_TOP: &str = "module\nprelude\npublic import Lib.Base\npublic theore
 const FAMILY_PARTS: [&str; 3] = ["olean", "olean.server", "olean.private"];
 
 #[test]
+fn ordinary_external_import_still_authenticates_the_installed_census() {
+    let producer = Package::new(CONFIG);
+    producer.write("Lib/Base.lean", BASE);
+    success(&producer.build(&["+Lib.Base:olean"]));
+    let client = Package::new("name = \"consumer\"\n[[lean_lib]]\nname = \"Client\"\n");
+    client.write("Client.lean", TOP);
+    // A well-formed empty table is still the wrong epoch. No extension
+    // declarations in the imported module require an index.
+    client.write(
+        "sysroot/share/franken_lean/builtin_partition.tsv",
+        "constant_count\t0\n",
+    );
+    let build = |root| {
+        Command::new(env!("CARGO_BIN_EXE_lake"))
+            .arg("--dir")
+            .arg(&client.0)
+            .args(["--json", "build", "+Client:olean"])
+            .env("LEAN_PATH", producer.0.join(".lake/build/lib/lean"))
+            .env("LEAN_SYSROOT", client.0.join(root))
+            .env("FLN_IMPORT_REUSE_DIR", client.0.join(".records"))
+            .env_remove("FLN_MACRO_PARTITION")
+            .env_remove("FLN_SYNTAX_MODULES")
+            .output()
+            .unwrap()
+    };
+    let message = failure(&build("sysroot"));
+    assert!(message.contains("policy-refusal"), "{message}");
+    assert!(message.contains("exact pinned census"), "{message}");
+    assert!(!client.artifact("Client").exists());
+    success(&build("without-policy"));
+}
+
+#[test]
 fn ilean_facets_publish_resolved_references_and_repair_changed_metadata() {
     check_ilean_build_repair_and_query(BASE, TOP, None);
+}
+
+#[test]
+fn ilean_records_follow_checked_sources_and_recover_without_affecting_admission() {
+    let package = library();
+    let targets = ["+Lib.Top:ilean"];
+    let top = package.artifact("Lib.Top").with_extension("ilean");
+    let base = package.artifact("Lib.Base").with_extension("ilean");
+    let records = || {
+        std::fs::read_dir(package.0.join(".records/source-ilean"))
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                let bytes = std::fs::read(&path).unwrap();
+                (path, bytes)
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let cold = success(&package.build(&targets));
+    assert!(cold.contains("\"module_elaborations\":2"), "{cold}");
+    let original = std::fs::read(&top).unwrap();
+    let previous_base = std::fs::read(&base).unwrap();
+    let stored = records();
+    assert_eq!(stored.len(), 2);
+    let (path, record) = stored
+        .iter()
+        .find(|(_, bytes)| bytes.starts_with(&original))
+        .unwrap();
+    // Leave an observable marker to distinguish a hit from recompute + save.
+    let epoch = std::time::SystemTime::UNIX_EPOCH;
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(epoch)
+        .unwrap();
+    std::fs::write(&top, b"stale output").unwrap();
+    let warm = success(&package.build(&targets));
+    assert!(warm.contains("\"modules_cached\":2"), "{warm}");
+    assert!(warm.contains("\"module_elaborations\":0"), "{warm}");
+    assert_eq!(std::fs::metadata(path).unwrap().modified().unwrap(), epoch);
+    assert_eq!(std::fs::read(&top).unwrap(), original);
+
+    // Keep the payload valid and canonical but move a declaration. Rechecking
+    // must ignore the damaged record and leave the store untouched.
+    let mut stale = fln::decode_ilean(&original, Default::default()).unwrap();
+    stale.decls.get_mut("Lib.again").unwrap().range_start_line += 1;
+    let mut damaged = fln::encode_ilean(&stale, Default::default()).unwrap();
+    damaged.extend_from_slice(&record[original.len()..]);
+    std::fs::write(path, &damaged).unwrap();
+    let forced = success(&package.build(&["--import-posture=recheck", targets[0]]));
+    assert!(forced.contains("\"module_records\":\"off\""), "{forced}");
+    assert!(forced.contains("\"module_elaborations\":2"), "{forced}");
+    assert_eq!(std::fs::read(path).unwrap(), damaged);
+    assert_eq!(std::fs::read(&top).unwrap(), original);
+
+    let repaired = success(&package.build(&targets));
+    assert!(repaired.contains("\"modules_cached\":2"), "{repaired}");
+    assert_eq!(records(), stored);
+    assert_eq!(std::fs::read(&top).unwrap(), original);
+
+    // A dependency comment preserves its logical root, so Top is re-admitted.
+    // Both editor keys must move, even though only Base's positions changed.
+    package.write("Lib/Base.lean", format!("-- comment\n{BASE}"));
+    let edited = success(&package.build(&targets));
+    assert!(edited.contains("\"modules_cached\":1"), "{edited}");
+    assert!(edited.contains("\"module_elaborations\":1"), "{edited}");
+    assert_eq!(records().len(), 4);
+    assert_eq!(std::fs::read(&top).unwrap(), original);
+    assert_ne!(std::fs::read(&base).unwrap(), previous_base);
+}
+
+#[test]
+fn ilean_records_survive_worker_changes_but_track_budgets_and_dependency_bytes() {
+    let package = library();
+    let target = "+Lib.Top:ilean";
+    let products = || {
+        ["Lib.Base", "Lib.Top"]
+            .map(|name| std::fs::read(package.artifact(name).with_extension("ilean")).unwrap())
+    };
+    let records = || {
+        std::fs::read_dir(package.0.join(".records/source-ilean"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let cold = success(&package.build(&["--jobs=1", target]));
+    assert!(cold.contains("\"module_elaborations\":2"), "{cold}");
+    let original = products();
+    let stored = records();
+    assert_eq!(stored.len(), 2);
+    // Catch both a second key and a recomputation that rewrites the same key.
+    let epoch = std::time::SystemTime::UNIX_EPOCH;
+    for path in &stored {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(epoch)
+            .unwrap();
+    }
+    let warm = success(&package.build(&["--jobs=4", target]));
+    assert!(warm.contains("\"modules_cached\":2"), "{warm}");
+    assert!(warm.contains("\"module_elaborations\":0"), "{warm}");
+    assert_eq!(products(), original);
+    assert_eq!(records(), stored);
+    for path in &stored {
+        assert_eq!(std::fs::metadata(path).unwrap().modified().unwrap(), epoch);
+    }
+
+    // Each limit still partitions the editor store independently, even when
+    // the same checked source records fit within both limits.
+    for (limit, count) in [("--max-bytes=4096", 4), ("--max-modules=2", 6)] {
+        let report = success(&package.build(&["--jobs=4", limit, target]));
+        assert!(report.contains("\"modules_cached\":2"), "{report}");
+        assert_eq!(products(), original);
+        assert_eq!(records().len(), count, "{limit}");
+    }
+    package.write("Lib/Base.lean", format!("-- moved\n{BASE}"));
+    let edited = success(&package.build(&["--jobs=4", target]));
+    assert!(edited.contains("\"modules_cached\":1"), "{edited}");
+    assert_eq!(records().len(), 8);
+    let [base, top] = products();
+    assert_ne!(base, original[0]);
+    assert_eq!(top, original[1]);
+}
+
+#[test]
+fn failed_ilean_batch_keeps_the_completed_dependency_record() {
+    let package = library();
+    package.write(
+        "Lib/Top.lean",
+        TOP.replace(": P := h", ": P := by focus exact h"),
+    );
+    let error = unsupported_failure(&package.build(&["--jobs=2", "+Lib.Top:ilean"]));
+    assert!(error.contains(".ilean"), "{error}");
+    let base = package.artifact("Lib.Base");
+    assert!(!base.exists());
+    assert!(!base.with_extension("ilean").exists());
+
+    // The successful prefix is reusable even though Lake published no family.
+    let records: Vec<_> = std::fs::read_dir(package.0.join(".records/source-ilean"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(records.len(), 1, "{records:?}");
+    let path = &records[0];
+    assert_eq!(path.extension().unwrap(), "record");
+    let sealed = std::fs::read(path).unwrap();
+    let epoch = std::time::SystemTime::UNIX_EPOCH;
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(epoch)
+        .unwrap();
+    let warm = success(&package.build(&["--jobs=2", "+Lib.Base:ilean"]));
+    assert!(warm.contains("\"modules_cached\":1"), "{warm}");
+    let product = std::fs::read(base.with_extension("ilean")).unwrap();
+    assert_eq!(sealed.split_last_chunk::<32>().unwrap().0, product);
+    assert_eq!(std::fs::metadata(path).unwrap().modified().unwrap(), epoch);
 }
 
 #[test]
@@ -1152,6 +1346,33 @@ fn source_file_ir_facets_use_the_same_tripartite_checked_artifact_pipeline() {
 }
 
 #[test]
+fn overlapping_ir_targets_preserve_the_single_root_family_across_edits() {
+    let package = module_library();
+    let products = || {
+        let mut files = Vec::new();
+        for name in ["Lib.Base", "Lib.Top"] {
+            for suffix in ["olean", "olean.server", "olean.private", "ir", "ir.sig"] {
+                files.push(std::fs::read(package.artifact(name).with_extension(suffix)).unwrap());
+            }
+        }
+        files
+    };
+    success(&package.build(&["+Lib.Top:ir"]));
+    let before = products();
+    let warm = success(&package.build(&["+Lib.Base:ir", "+Lib.Top:ir"]));
+    assert!(warm.contains("\"module_checks_reused\":1"), "{warm}");
+    assert!(warm.contains("\"modules_cached\":2"), "{warm}");
+    assert_eq!(products(), before);
+    package.write("Lib/Base.lean", MODULE_BASE.replace("identity", "renamed"));
+    let changed = success(&package.build(&["+Lib.Top:ir", "+Lib.Base:ir"]));
+    assert!(changed.contains("\"module_elaborations\":2"), "{changed}");
+    let after = products();
+    assert_ne!(after[3], before[3]);
+    success(&package.build(&["+Lib.Top:ir"]));
+    assert_eq!(products(), after);
+}
+
+#[test]
 fn switching_facets_rebuilds_installed_companions_across_source_edits() {
     let package = module_library();
     let base = package.artifact("Lib.Base");
@@ -1937,6 +2158,163 @@ fn singleton_enum_ir_facet_uses_the_tagged_source_carrier() {
     assert_eq!(*result, fln_olean::ir::IrType::Tagged);
 }
 
+fn large_module_library_source() -> String {
+    use std::fmt::Write;
+    let mut source = MODULE_BASE.to_owned();
+    for index in 0..72 {
+        writeln!(
+            source,
+            "@[expose] public def forward{index} (x : Token) : Token := x"
+        )
+        .unwrap();
+    }
+    source
+}
+
+#[test]
+fn cold_library_ir_and_editor_products_match_serial_recheck_and_warm_reuse() {
+    let package = Package::new(CONFIG);
+    package.write("Lib/Base.lean", large_module_library_source());
+    package.write("Lib.lean", MODULE_TOP);
+    let products = || {
+        let mut files = Vec::new();
+        for name in ["Lib.Base", "Lib"] {
+            files.extend(family_bytes(&package, name));
+            for suffix in ["ir", "ir.sig", "ilean", "trace"] {
+                files.push(std::fs::read(package.artifact(name).with_extension(suffix)).unwrap());
+            }
+        }
+        files.push(std::fs::read(package.0.join(".lake/build/ir/Lib/Base.c")).unwrap());
+        files
+    };
+    let cold = success(&package.build(&["--jobs=2"]));
+    assert!(cold.contains("\"module_elaborations\":2"), "{cold}");
+    let expected = products();
+    let bytes = std::fs::read(package.artifact("Lib.Base").with_extension("ilean")).unwrap();
+    let editor = fln::decode_ilean(&bytes, Default::default()).unwrap();
+    assert!(editor.decls.contains_key("forward71"));
+    let warm = success(&package.build(&["--jobs=2"]));
+    assert!(warm.contains("\"modules_cached\":2"), "{warm}");
+    assert_eq!(products(), expected);
+    let serial = success(&package.build(&["--jobs=1", "--import-posture", "recheck"]));
+    assert!(serial.contains("\"module_elaborations\":2"), "{serial}");
+    assert_eq!(products(), expected);
+    let parallel = success(&package.build(&["--jobs=8", "--import-posture", "recheck"]));
+    assert!(parallel.contains("\"module_elaborations\":2"), "{parallel}");
+    assert_eq!(products(), expected);
+    let cached = success(&package.build(&["--jobs=32"]));
+    assert!(cached.contains("\"modules_cached\":2"), "{cached}");
+    assert_eq!(products(), expected);
+}
+
+#[test]
+fn library_ir_compiler_refusal_precedes_later_replacement_scheduling_failure() {
+    let package = Package::new(CONFIG);
+    // Rechecking Base populates the editor before Lib. This keeps Lib on
+    // the parallel definition path even on its first build.
+    package.write(
+        "Lib/Base.lean",
+        "module\nprelude\npublic theorem prerequisite (P : Prop) (h : P) : P := h\n",
+    );
+    let mut source =
+        large_module_library_source().replacen("prelude\n", "prelude\npublic import Lib.Base\n", 1);
+    source.push_str(concat!(
+        "private unsafe def runtime (x y : Token) : Token := y\n",
+        "@[implemented_by runtime] private unsafe def middle (x y : Token) : Token := x\n",
+    ));
+    // The compiler visits the environment in trie order. After forward47
+    // and forward69, ignoredFn and badOverride share a two-job batch.
+    let early = "public def ignoredFn (_f : Token -> Token) (x : Token) : Token := x\n";
+    let later = "@[implemented_by middle] public def badOverride (x y : Token) : Token := x\n";
+    let refuse = |jobs| {
+        let error = unsupported_failure(&package.build(&[jobs, "--import-posture", "recheck"]));
+        assert!(!package.artifact("Lib").exists());
+        assert!(!package.artifact("Lib").with_extension("ir").exists());
+        error
+    };
+    package.write("Lib.lean", format!("{source}{later}"));
+    let setup = refuse("--jobs=8");
+    assert!(
+        setup.contains("private intermediate executable replacement is not exported"),
+        "{setup}"
+    );
+    package.write("Lib.lean", format!("{source}{early}"));
+    let compiler = refuse("--jobs=1");
+    assert!(compiler.contains("compiling `ignoredFn`"), "{compiler}");
+    package.write("Lib.lean", format!("{source}{early}{later}"));
+    let serial = refuse("--jobs=1");
+    assert!(
+        serial.contains("unused higher-order source parameter"),
+        "{serial}"
+    );
+    assert_eq!(serial, compiler);
+    for jobs in ["--jobs=3", "--jobs=8", "--jobs=32"] {
+        assert_eq!(refuse(jobs), serial, "{jobs}");
+    }
+}
+
+#[test]
+fn cold_library_source_failure_precedes_a_dependency_editor_failure() {
+    let package = Package::new(CONFIG);
+    let mut source = large_module_library_source();
+    source.push_str("public theorem extra (P : Prop) (h : P) : P := by focus exact h\n");
+    package.write("Lib/Base.lean", source);
+    // Base must be checked before Alpha despite their order in the input map.
+    package.write(
+        "Lib/Alpha.lean",
+        "module\nprelude\npublic theorem bad (P Q : Prop) (h : P) : Q := h\n",
+    );
+    package.write(
+        "Lib.lean",
+        "module\nprelude\npublic import Lib.Base\npublic import Lib.Alpha\n",
+    );
+    let serial = failure(&package.build(&["--jobs=1"]));
+    assert!(serial.contains("Lib.Alpha"), "{serial}");
+    assert_eq!(failure(&package.build(&["--jobs=2"])), serial);
+    assert!(!package.0.join(".records/source-modules").exists());
+    assert!(!package.0.join(".records/source-ilean").exists());
+    assert!(!package.artifact("Lib.Base").exists());
+    package.write(
+        "Lib/Alpha.lean",
+        "module\nprelude\npublic theorem ok (P : Prop) (h : P) : P := h\n",
+    );
+    let error = unsupported_failure(&package.build(&["--jobs=8"]));
+    assert!(error.contains(".ilean"), "{error}");
+    assert!(!package.0.join(".records/source-ilean").exists());
+    assert!(!package.artifact("Lib.Base").exists());
+    package.write("Lib/Base.lean", large_module_library_source());
+    success(&package.build(&["--jobs=8"]));
+    let bytes = std::fs::read(package.artifact("Lib.Base").with_extension("ilean")).unwrap();
+    let metadata = fln::decode_ilean(&bytes, Default::default()).unwrap();
+    assert!(metadata.decls.contains_key("forward71"));
+    assert!(!metadata.decls.contains_key("extra"));
+}
+
+#[test]
+fn cold_library_ir_errors_precede_editor_errors_without_saving_editor_records() {
+    let package = Package::new(CONFIG);
+    let source = large_module_library_source();
+    let bad_ir = source.replace(" | right\n", " | right (previous : Prop -> Token)\n");
+    let bad_editor = "public theorem extra (P : Prop) (h : P) : P := by focus exact h\n";
+    let refuse = |text: &str| {
+        package.write("Lib.lean", text);
+        let error = unsupported_failure(&package.build(&["--jobs=2"]));
+        assert!(!package.artifact("Lib").exists());
+        assert!(!package.artifact("Lib").with_extension("ilean").exists());
+        assert!(!package.0.join(".records/source-ilean").exists());
+        error
+    };
+    let both = refuse(&format!("{bad_ir}{bad_editor}"));
+    assert!(both.contains("source export carrier"), "{both}");
+    let editor = refuse(&format!("{source}{bad_editor}"));
+    assert!(editor.contains(".ilean"), "{editor}");
+    let ir = refuse(&bad_ir);
+    assert!(ir.contains("source export carrier"), "{ir}");
+    // The final input really can produce editor metadata on its own.
+    success(&package.build(&["--jobs=2", "+Lib:ilean"]));
+    assert!(package.artifact("Lib").with_extension("ilean").is_file());
+}
+
 #[test]
 fn unsupported_ir_facet_preserves_the_previous_admission_artifacts() {
     let package = module_library();
@@ -2234,23 +2612,51 @@ fn native_ir_facets_build_dependencies_and_execute_in_the_pinned_reference() {
     else {
         panic!("compiled source function")
     };
+    // Compile the very same sources in an isolated output tree. The caller
+    // owns a borrowed Nat throughout the call, including the mutant below.
+    let oracle = package.0.join("oracle");
+    std::fs::create_dir_all(oracle.join("Lib")).unwrap();
+    for module in ["Base", "Top"] {
+        let output = Command::new(&reference)
+            .current_dir(&package.0)
+            .arg("-o")
+            .arg(oracle.join(format!("Lib/{module}.olean")))
+            .arg(format!("Lib/{module}.lean"))
+            .env("LEAN_PATH", std::env::join_paths([&oracle, &lib]).unwrap())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+    // The pin shares objects between its .ir and .ir.sig regions.
+    let signature = std::fs::read(oracle.join("Lib/Top.ir.sig")).unwrap();
+    let bytes = std::fs::read(oracle.join("Lib/Top.ir")).unwrap();
+    let pin = fln_olean::region::OleanView::parse_with_dependencies(&bytes, &[&signature]).unwrap();
+    let blocks = pin
+        .extension_payloads(fln_olean::region::WalkBudget::default(), 16 << 20)
+        .unwrap();
+    let pinned_ir = fln_olean::ir::decode_ir(&blocks, Default::default()).unwrap();
+    let Some(IrDecl::Function {
+        params: pinned_params,
+        ..
+    }) = pinned_ir
+        .decls
+        .iter()
+        .find(|declaration| declaration.name().to_display_string() == "Lib.increment")
+    else {
+        panic!("pinned source function")
+    };
+    assert_eq!(pinned_params.len(), 1);
+    assert!(pinned_params[0].borrow);
     assert_eq!(params.len(), 1);
-    assert!(!params[0].borrow);
+    assert_eq!(params[0].ty, pinned_params[0].ty);
+    assert_eq!(params[0].borrow, pinned_params[0].borrow);
     let returned = params[0].x + 1;
     *body = IrBody {
-        stmts: vec![
-            IrStmt::Dec {
-                x: params[0].x,
-                n: 1,
-                checked: true,
-                persistent: false,
-            },
-            IrStmt::VDecl {
-                x: returned,
-                ty: result.clone(),
-                expr: IrExpr::Lit(IrLit::Num(IrNat::Small(99))),
-            },
-        ],
+        stmts: vec![IrStmt::VDecl {
+            x: returned,
+            ty: result.clone(),
+            expr: IrExpr::Lit(IrLit::Num(IrNat::Small(99))),
+        }],
         terminal: Box::new(IrTerminal::Ret(IrArg::Var(returned))),
     };
     let extra_names = view
@@ -2642,6 +3048,1114 @@ fn pinned_family_reference() -> Option<PathBuf> {
 }
 
 #[test]
+fn cached_constructor_reusing_an_argument_survives_separate_world_replay() {
+    let Some(reference) = pinned_family_reference() else {
+        return;
+    };
+    let library = reference.parent().unwrap().join("../lib/lean");
+    let package = Package::new(CONFIG);
+    package.write(
+        "Lib.lean",
+        r#"module
+prelude
+public import Init.Prelude
+public section
+inductive Label where
+  | start
+  | field (pre : Label) (key : String)
+  | index (pre : Label) (n : Nat)
+with
+  @[computed_field, inline] size : Label → Nat
+    | .start => 1
+    | .field pre _ => Nat.add 1 pre.size
+    | .index _ n => n
+"#,
+    );
+    let build = || success(&package.build_with_lean_path(&["+Lib:olean"], &library));
+    let images = || {
+        ["olean", "olean.server", "olean.private"].map(|extension| {
+            std::fs::read(package.artifact("Lib").with_extension(extension)).unwrap()
+        })
+    };
+    let cold = build();
+    assert!(cold.contains("\"module_elaborations\":1"), "{cold}");
+    let original = images();
+    let warm = build();
+    assert!(warm.contains("\"modules_cached\":1"), "{warm}");
+    assert!(warm.contains("\"module_elaborations\":0"), "{warm}");
+    assert_eq!(images(), original);
+
+    // An ordinary import also sees the checked, private getter bodies. A
+    // malformed smart unfolding companion can leave these applications stuck
+    // even though the direct recursor reduces and both Lake builds succeeded.
+    let search = std::env::join_paths([package.0.join(".lake/build/lib/lean"), library]).unwrap();
+    let check = |file: &str| {
+        Command::new(&reference)
+            .current_dir(&package.0)
+            .env("LEAN_PATH", &search)
+            .arg(file)
+            .output()
+            .unwrap()
+    };
+    package.write(
+        "Consumer.lean",
+        r#"prelude
+import Lib
+theorem base : Eq (Label.size Label.start) 1 := Eq.refl _
+theorem step : Eq (Label.size (Label.field Label.start "λ")) 2 := Eq.refl _
+theorem wide : Eq (Label.size (Label.index Label.start 18446744073709551616)) 18446744073709551616 := Eq.refl _
+"#,
+    );
+    success(&check("Consumer.lean"));
+    package.write(
+        "Wrong.lean",
+        "prelude\nimport Lib\ntheorem wrong : Eq (Label.size (Label.index Label.start 73)) 74 := Eq.refl 73\n",
+    );
+    let wrong = check("Wrong.lean");
+    assert_eq!(wrong.status.code(), Some(1), "{wrong:?}");
+    assert!(
+        String::from_utf8_lossy(&wrong.stdout).contains("Type mismatch"),
+        "{wrong:?}"
+    );
+
+    // The compiler's local constructor stores n in two slots. The inline
+    // projection selects only n, so the pin drops s from the reduced entry.
+    package.write(
+        "Lib/Pick.lean",
+        r#"module
+prelude
+public import Lib
+public def wide (s : String) (n : Nat) : Nat :=
+  Label.size (Label.index (Label.field Label.start s) n)
+"#,
+    );
+    let library = reference.parent().unwrap().join("../lib/lean");
+    success(&package.build_with_lean_path(&["+Lib.Pick:ir"], &library));
+    let ir = package.artifact("Lib.Pick").with_extension("ir");
+    let module = fln::decode_ir_artifact(&std::fs::read(&ir).unwrap(), 64 << 20).unwrap();
+    use fln_olean::ir::{IrArg, IrStmt, IrTerminal};
+    for (entry, arity) in [("wide", 2), ("wide._redArg", 1)] {
+        assert!(
+            module.decls.iter().any(|row| matches!(row,
+                fln::IrDecl::Function { name, params, body, .. } if name.to_display_string() == entry
+                    && params.len() == arity && params.iter().all(|p| p.borrow)
+                    && matches!(body.stmts.as_slice(), [IrStmt::Inc { x, checked: true, n: 1, .. }] if *x == params[arity-1].x)
+                    && matches!(body.terminal.as_ref(), IrTerminal::Ret(IrArg::Var(x)) if *x == params[arity-1].x)
+            )),
+            "{entry}"
+        );
+        if let Some(partition) = emitted_ir_partition() {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_fln"));
+            command
+                .args(["ir", "run", "--json", "--entry", entry, "--partition"])
+                .arg(partition);
+            if arity == 2 {
+                command.args(["--string", "λ"]);
+            }
+            command.args(["--nat", "18446744073709551616"]).arg(&ir);
+            for row in &module.decls {
+                command
+                    .arg("--user-key")
+                    .arg(emitted_ir_name_key(row.name()));
+            }
+            let report = success(&command.output().unwrap());
+            assert!(
+                report.contains("\"value\":18446744073709551616,"),
+                "{report}"
+            );
+        }
+    }
+
+    // The parameter copy must not license eliminating a call that has
+    // not itself been proved to be a tree of the validated constructors.
+    package.write(
+        "Lib/Indirect.lean",
+        r#"module
+prelude
+public import Lib
+public section
+def makePath (s : String) : Label := Label.field Label.start s
+def indirect (s : String) (n : Nat) := Label.size (Label.index (makePath s) n)
+"#,
+    );
+    let report =
+        unsupported_failure(&package.build_with_lean_path(&["+Lib.Indirect:ir"], &library));
+    assert!(report.contains("specializable source call"), "{report}");
+    assert!(
+        !package
+            .artifact("Lib.Indirect")
+            .with_extension("ir")
+            .exists()
+    );
+}
+
+// The imported Prelude comes from Lake, including its private recursion
+// workers. The oracle uses its ordinary Init for the #eval printers.
+fn exercise_source_prelude(client: &Package, library: &Path, reference: Option<&Path>) {
+    let program = r#"def named (s : String) (n : Nat) : Lean.Name :=
+  Lean.Name.num (Lean.Name.str Lean.Name.anonymous s) n
+def namedHash (s : String) (n : Nat) : Nat :=
+  BitVec.toNat (UInt64.toBitVec (Lean.Name.hash (named s n)))
+def lastNumber (x : Lean.Name) : Nat := match x with
+  | .anonymous => 1
+  | .str _ _ => 2
+  | .num _ n => n
+def cmp (a b : Nat) : Nat := match Nat.decLt a b with
+  | .isTrue _ => 42
+  | .isFalse _ => 8
+def eqChoice (a b : Nat) : Nat := match Nat.decEq a b with
+  | .isTrue _ => 31
+  | .isFalse _ => 21
+def leChoice (a b : Nat) : Nat := match Nat.decLe a b with
+  | .isTrue _ => 77
+  | .isFalse _ => 33
+#eval lastNumber (named "λ" 73)
+#eval lastNumber (named "λ🙂" 18446744073709551616)
+#eval namedHash "λ🙂" 73
+#eval namedHash "λ🙂" 18446744073709551615
+#eval namedHash "λ🙂" 18446744073709551616
+#eval namedHash "λ🙂" 17
+#eval cmp 7 7
+#eval cmp 7 8
+#eval eqChoice 7 7
+#eval eqChoice 7 8
+#eval leChoice 7 7
+#eval leChoice 8 7
+#eval Nat.sub (Nat.mul 7 9) (Nat.pow 2 3)
+#eval Nat.ble 42 42
+#eval Nat.beq 0 1
+
+#eval Nat.div 340282366920938463463374607431768211507 97
+#eval Nat.mod 340282366920938463463374607431768211507 97
+#eval Nat.div 123 0
+#eval Nat.mod 123 0
+def chooseText (a b : String) : Nat := match String.decEq a b with
+  | .isTrue _ => 42
+  | .isFalse _ => 8
+def pickLetter (a b : Char) : Nat := match instDecidableEqChar a b with
+  | .isTrue _ => 42
+  | .isFalse _ => 8
+def sizeChars (a b : Nat) : Nat :=
+  String.utf8ByteSize (String.ofList (List.cons (Char.ofNat a) (List.cons (Char.ofNat b) List.nil)))
+#eval String.utf8ByteSize "λ🙂"
+#eval String.utf8ByteSize ""
+#eval chooseText "λ🙂" "λ🙂"
+#eval chooseText "a" "b"
+#eval Char.utf8Size (Char.ofNat 128578)
+#eval UInt32.toNat (Char.val (Char.ofNat 955))
+#eval UInt32.toNat (Char.val (Char.ofNat 55296))
+#eval UInt32.toNat (Char.val (Char.ofNat 128578))
+#eval pickLetter (Char.ofNat 955) (Char.ofNat 955)
+#eval pickLetter (Char.ofNat 955) (Char.ofNat 956)
+#eval String.utf8ByteSize (String.ofList (List.cons (Char.ofNat 955) List.nil))
+#eval sizeChars 955 128578
+"#;
+    let expected = [
+        "73",
+        "18446744073709551616",
+        "6348203099626296291",
+        "5476939109064811536",
+        "1241495806796008814",
+        "1241495806796008814",
+        "8",
+        "42",
+        "31",
+        "21",
+        "77",
+        "33",
+        "55",
+        "true",
+        "false",
+        "3508065638360190344983243375585239293",
+        "86",
+        "0",
+        "123",
+        "6",
+        "0",
+        "42",
+        "8",
+        "4",
+        "955",
+        "0",
+        "128578",
+        "42",
+        "8",
+        "2",
+        "6",
+    ];
+    client.write(
+        "Exercise.lean",
+        format!("module\nprelude\npublic import Init.Prelude\npublic section\n{program}"),
+    );
+    let report = success(
+        &Command::new(env!("CARGO_BIN_EXE_fln"))
+            .current_dir(&client.0)
+            .env("LEAN_PATH", library)
+            .env("FLN_IMPORT_REUSE_DIR", client.0.join(".records"))
+            .args(["run", "--json", "Exercise.lean"])
+            .output()
+            .unwrap(),
+    );
+    assert!(report.contains("\"authority\":true"), "{report}");
+    // Keep numbers above u64::MAX exact.
+    let values = report
+        .split("\"value\":")
+        .skip(1)
+        .map(|field| field.split_once(',').unwrap().0)
+        .collect::<Vec<_>>();
+    assert_eq!(values, expected, "{report}");
+    if let Some(reference) = reference {
+        client.write("Oracle.lean", program);
+        let oracle = success(
+            &Command::new(reference)
+                .current_dir(&client.0)
+                .env_remove("LEAN_PATH")
+                .args(["-j1", "Oracle.lean"])
+                .output()
+                .unwrap(),
+        );
+        assert_eq!(oracle.lines().collect::<Vec<_>>(), values);
+    }
+}
+
+#[test]
+fn source_prelude_compiles_literals_and_unboxes_renamed_dictionaries() {
+    let package = Package::new("name = \"bootstrap\"\n[[lean_lib]]\nname = \"Init\"\n");
+    package.write(
+        "Init/Prelude.lean",
+        include_str!("../../../vendor/lean4-src/src/Init/Prelude.lean"),
+    );
+    success(&package.build(&["+Init.Prelude:olean"]));
+    let library = package.0.join(".lake/build/lib/lean");
+    let prelude = package.artifact("Init.Prelude");
+    assert!(!prelude.with_extension("ir").exists());
+    let logical = std::fs::read(&prelude).unwrap();
+    let view = fln_olean::region::OleanView::parse(&logical).unwrap();
+    let blocks = view
+        .extension_payloads(Default::default(), 64 << 20)
+        .unwrap();
+    let headers = fln_olean::ir::decode_ir(&blocks, Default::default()).unwrap();
+    let tag_lookup = |module: &fln_olean::ir::IrModule| {
+        module
+            .decls
+            .iter()
+            .filter(|d| {
+                matches!(
+                    d.name().to_display_string().as_str(),
+                    "getObjTagNat" | "getObjTagNat._boxed"
+                )
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let tags = tag_lookup(&headers);
+    assert_eq!(tags.len(), 2);
+    let warm = package.build(&["+Init.Prelude:olean"]);
+    success(&warm);
+    assert!(String::from_utf8_lossy(&warm.stdout).contains("\"modules_cached\":1"));
+    assert_eq!(std::fs::read(&prelude).unwrap(), logical);
+    // Export actual quotations through both their helper and raw conversion
+    // contracts. Only the freshly built Prelude is on the library path.
+    let notation = Package::new(
+        "name = \"notation\"\n[[lean_lib]]\nname = \"Selected\"\nroots = [\"Init.Coe\", \"Init.Notation\"]\n",
+    );
+    notation.write(
+        "Init/Coe.lean",
+        include_str!("../../../vendor/lean4-src/src/Init/Coe.lean"),
+    );
+    notation.write(
+        "Init/Notation.lean",
+        include_str!("../../../vendor/lean4-src/src/Init/Notation.lean"),
+    );
+    success(&notation.build_with_lean_path(&["+Init.Notation:ir"], &library));
+    let artifact = notation.artifact("Init.Notation");
+    let emitted = fln::imported_ir::decode_ir_artifact_with_sig(
+        &std::fs::read(artifact.with_extension("ir")).unwrap(),
+        Some(&std::fs::read(artifact.with_extension("ir.sig")).unwrap()),
+        64 << 20,
+    )
+    .unwrap();
+    assert!(!emitted.decls.is_empty());
+    let client = Package::new(CONFIG);
+    let literal = "module\nprelude\npublic import Init.Prelude\npublic def answer : Nat := 42\n";
+    client.write("Literal.lean", literal);
+    let native = Package::new("name = \"literal\"\n[[lean_lib]]\nname = \"Literal\"\n");
+    native.write("Literal.lean", literal);
+    success(&native.build_with_lean_path(&["+Literal:ir"], &library));
+    let bytes = std::fs::read(native.artifact("Literal").with_extension("ir")).unwrap();
+    let view = fln_olean::region::OleanView::parse(&bytes).unwrap();
+    let blocks = view
+        .extension_payloads(Default::default(), 4 << 20)
+        .unwrap();
+    let direct = fln_olean::ir::decode_ir(&blocks, Default::default()).unwrap();
+    assert_eq!(direct.decls.len(), 1);
+    assert_eq!(direct.decls[0].name().to_display_string(), "answer");
+
+    // The structural Nat.add in a source-built Prelude has a checked
+    // obligation and a direct Nat.rec worker. A literal alone never exercises
+    // the recognition of that implementation or its executable closure.
+    let arithmetic = Package::new("name = \"arith\"\n[[lean_lib]]\nname = \"Arith\"\n");
+    arithmetic.write(
+        "Arith.lean",
+        "module\nprelude\npublic import Init.Prelude\npublic def plus (x y : Nat) := Nat.add x y\n",
+    );
+    success(&arithmetic.build_with_lean_path(&["+Arith:ir"], &library));
+    let path = arithmetic.artifact("Arith").with_extension("ir");
+    let cold = std::fs::read(&path).unwrap();
+    let module = fln::decode_ir_artifact(&cold, 64 << 20).unwrap();
+    assert!(module.decls.iter().any(|declaration| matches!(declaration,
+        fln::IrDecl::Function { name, params, .. } if name.to_display_string() == "plus"
+            && params.len() == 2 && params.iter().all(|p| p.borrow))));
+    let replay = success(&arithmetic.build_with_lean_path(&["+Arith:ir"], &library));
+    assert!(replay.contains("\"module_elaborations\":0"), "{replay}");
+    assert_eq!(std::fs::read(&path).unwrap(), cold);
+    if let Some(partition) = emitted_ir_partition() {
+        let mut run = Command::new(env!("CARGO_BIN_EXE_fln"));
+        run.args(["ir", "run", "--json", "--entry", "plus", "--partition"])
+            .arg(partition)
+            .args(["--nat", "19", "--nat", "23"])
+            .arg(&path);
+        for entry in &module.decls {
+            run.arg("--user-key").arg(emitted_ir_name_key(entry.name()));
+        }
+        let report = success(&run.output().unwrap());
+        assert!(report.contains("\"value\":42,"), "{report}");
+    }
+    let compile = |reference: &Path, module: &str, root: &Path| {
+        let output = Command::new(reference)
+            .current_dir(&client.0)
+            .env("LEAN_PATH", root)
+            .args([
+                "-j1",
+                "-o",
+                &format!("{module}.olean"),
+                &format!("{module}.lean"),
+            ])
+            .output()
+            .unwrap();
+        success(&output);
+        let bytes = std::fs::read(client.0.join(format!("{module}.ir"))).unwrap();
+        let sig = std::fs::read(client.0.join(format!("{module}.ir.sig"))).unwrap();
+        let view = fln_olean::region::OleanView::parse_with_dependencies(&bytes, &[&sig]).unwrap();
+        let blocks = view
+            .extension_payloads(Default::default(), 4 << 20)
+            .unwrap();
+        fln_olean::ir::decode_ir(&blocks, Default::default()).unwrap()
+    };
+    let reference = pinned_family_reference();
+    exercise_source_prelude(&client, &library, reference.as_deref());
+    if let Some(reference) = &reference {
+        let pin = reference.parent().unwrap().join("../lib/lean");
+        // A closed numeral can compute without the imported matcher row.
+        // A variable exercises smart unfolding of the exported Nat.add.
+        client.write(
+            "Variable.lean",
+            "prelude\nimport Init.Prelude\ntheorem add_zero (n : Nat) : Eq (Nat.add n 0) n := Eq.refl n\n",
+        );
+        for root in [&pin, &library] {
+            success(
+                &Command::new(reference)
+                    .current_dir(&client.0)
+                    .env("LEAN_PATH", root)
+                    .args(["-j1", "Variable.lean"])
+                    .output()
+                    .unwrap(),
+            );
+        }
+        let expected = compile(reference, "Literal", &pin);
+        assert_eq!(expected.decls.len(), 1);
+        assert_eq!(expected.decls[0].name().to_display_string(), "answer");
+        assert_eq!(direct.decls, expected.decls);
+        let actual = compile(reference, "Literal", &library);
+        assert_eq!(actual.decls, expected.decls);
+        // The reference compiler synthesizes a call to the tag extern when
+        // deriving a new constructor index, even in a file with no literals.
+        let pinned = std::fs::read(pin.join("Init/Prelude.olean")).unwrap();
+        let view = fln_olean::region::OleanView::parse(&pinned).unwrap();
+        let blocks = view
+            .extension_payloads(Default::default(), 64 << 20)
+            .unwrap();
+        let oracle = fln_olean::ir::decode_ir(&blocks, Default::default()).unwrap();
+        assert_eq!(tags, tag_lookup(&oracle));
+        let replacements = |module: &fln_olean::ir::IrModule| {
+            let mut entries = module
+                .decls
+                .iter()
+                .filter(|d| {
+                    let name = d.name().to_display_string();
+                    name.starts_with("Lean.Name.") && name.contains("._override")
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            entries.sort_by(|a, b| a.name().quick_cmp(b.name()));
+            entries
+        };
+        let expected = replacements(&oracle);
+        assert_eq!(expected.len(), 7);
+        assert_eq!(replacements(&headers), expected);
+        client.write(
+            "NameClient.lean",
+            r#"module
+prelude
+public import Init.Prelude
+public section
+def named (s : String) (n : Nat) : Lean.Name :=
+  Lean.Name.num (Lean.Name.str Lean.Name.anonymous s) n
+def namedHash (s : String) (n : Nat) : UInt64 := Lean.Name.hash (named s n)
+def lastNumber (x : Lean.Name) : Nat := match x with
+  | .anonymous => 1
+  | .str _ _ => 2
+  | .num _ n => n
+def answer : Nat := lastNumber (named "λ" 73)
+"#,
+        );
+        let expected = compile(reference, "NameClient", &pin);
+        let ir = client.0.join("NameClient.ir");
+        let expected_bytes = std::fs::read(&ir).unwrap();
+        let actual = compile(reference, "NameClient", &library);
+        assert!(!expected.decls.is_empty());
+        assert_eq!(actual.decls, expected.decls);
+        assert_eq!(std::fs::read(&ir).unwrap(), expected_bytes);
+        if let Some(partition) = emitted_ir_partition() {
+            let hash =
+                fln_core::name::Name::num(fln_core::name::Name::from_components(["λ"]), 73).hash();
+            let output = Command::new(env!("CARGO_BIN_EXE_fln"))
+                .args(["ir", "run", "--json", "--entry", "namedHash", "--partition"])
+                .arg(partition)
+                .args(["--user", "namedHash", "--user", "named"])
+                .args(["--string", "λ", "--nat", "73"])
+                .arg(&ir)
+                .output()
+                .unwrap();
+            let report = success(&output);
+            assert!(report.contains(&format!("\"value\":{hash},")), "{report}");
+            assert!(
+                report.contains("mirror:Lean.Name.str._override"),
+                "{report}"
+            );
+            assert!(
+                report.contains("mirror:Lean.Name.num._override"),
+                "{report}"
+            );
+        }
+        client.write(
+            "Inspect.lean",
+            "module\nprelude\npublic import Init.Prelude\npublic section\n\
+             inductive Switch where | left | right (value : Nat)\n\
+             def pick (tag : Switch) : Nat := match tag with\n\
+             | .left => 0\n| .right n => n\n",
+        );
+        let expected = compile(reference, "Inspect", &pin);
+        let actual = compile(reference, "Inspect", &library);
+        assert_eq!(actual.decls, expected.decls);
+    }
+    let producer = Package::new(CONFIG);
+    let source = "module\nprelude\npublic import Init.Prelude\npublic section\n\
+                  @[expose] def repack (x : Nat) : OfNat Nat x := @OfNat.mk Nat x x\n";
+    producer.write("Lib.lean", source);
+    success(&producer.build_with_lean_path(&["+Lib:ir"], &library));
+    let product = producer.artifact("Lib");
+    let bytes = std::fs::read(product.with_extension("ir")).unwrap();
+    let view = fln_olean::region::OleanView::parse(&bytes).unwrap();
+    let blocks = view
+        .extension_payloads(Default::default(), 4 << 20)
+        .unwrap();
+    let ir = fln_olean::ir::decode_ir(&blocks, Default::default()).unwrap();
+    let loader = |decl: &fln_olean::ir::IrDecl| decl.name().to_display_string();
+    assert_eq!(
+        ir.decls.iter().map(loader).collect::<Vec<_>>(),
+        ["repack", "repack._boxed"]
+    );
+    if let Some(reference) = &reference {
+        client.write("Lib.lean", source);
+        let pin = reference.parent().unwrap().join("../lib/lean");
+        assert_eq!(ir.decls, compile(reference, "Lib", &pin).decls);
+    }
+
+    // Each decoy has the same type as repack. Only the first body and
+    // calling policy justify publishing the identity and its adapter.
+    let controls = format!(
+        "{source}\
+         def regular (x : Nat) : OfNat Nat x := @OfNat.mk Nat x x\n\
+         @[expose] def changed (x : Nat) : OfNat Nat x := @OfNat.mk Nat x (Nat.succ x)\n\
+         @[expose] noncomputable def logical (x : Nat) : OfNat Nat x := @OfNat.mk Nat x x\n\
+         @[expose, implemented_by changed]\n\
+         def replaced (x : Nat) : OfNat Nat x := @OfNat.mk Nat x x\n\
+         @[expose, noinline] def hidden (x : Nat) : OfNat Nat x := @OfNat.mk Nat x x\n\
+         private def internalOnly (x : Nat) : OfNat Nat x := @OfNat.mk Nat x x\n\
+         @[expose] def occupied (x : Nat) : OfNat Nat x := @OfNat.mk Nat x x\n\
+         def occupied._boxed (x : Nat) : Nat := Nat.succ x\n"
+    );
+    // Use a fresh build. Lake must rebuild installed IR companions on
+    // edits, which would also require compiling every decoy as executable.
+    let logical = Package::new(CONFIG);
+    logical.write("Lib.lean", controls);
+    success(&logical.build_with_lean_path(&["+Lib:olean"], &library));
+    let artifact = logical.artifact("Lib");
+    assert!(!artifact.with_extension("ir").exists());
+    let bytes = std::fs::read(artifact).unwrap();
+    let view = fln_olean::region::OleanView::parse(&bytes).unwrap();
+    let blocks = view
+        .extension_payloads(Default::default(), 4 << 20)
+        .unwrap();
+    let exported = fln_olean::ir::decode_ir(&blocks, Default::default()).unwrap();
+    assert_eq!(
+        exported.decls.iter().map(loader).collect::<Vec<_>>(),
+        ir.decls.iter().map(loader).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn polymorphic_extern_interfaces_preserve_borrowing_and_compilation_time_tags() {
+    use fln_olean::ir::{IrDecl, IrType};
+
+    let Some(reference) = pinned_family_reference() else {
+        return;
+    };
+    let pin = reference.parent().unwrap().join("../lib/lean");
+    let library = Package::new(CONFIG);
+    let source = concat!(
+        "module\nprelude\npublic import Init.Prelude\npublic section\n",
+        "@[extern \"tag_observation\", tagged_return]\n",
+        "unsafe opaque observeTag {α : Sort u} (x : @& α) : Nat\n",
+        "@[extern \"late_observation\"]\n",
+        "unsafe opaque inspectValue {α : Type} (x : α) : Nat\n",
+        "attribute [tagged_return] inspectValue\n",
+    );
+    library.write("Lib.lean", source);
+    let read = |path: &Path| {
+        let bytes = std::fs::read(path).unwrap();
+        let view = fln_olean::region::OleanView::parse(&bytes).unwrap();
+        let blocks = view
+            .extension_payloads(Default::default(), 4 << 20)
+            .unwrap();
+        fln_olean::ir::decode_ir(&blocks, Default::default()).unwrap()
+    };
+    let output = Command::new(reference)
+        .current_dir(&library.0)
+        .env("LEAN_PATH", &pin)
+        .args(["-j1", "-o", "Lib.olean", "Lib.lean"])
+        .output()
+        .unwrap();
+    success(&output);
+    let expected = read(&library.0.join("Lib.olean"));
+    assert_eq!(expected.decls.len(), 4);
+    for facet in ["+Lib:olean", "+Lib:ir"] {
+        success(&library.build_with_lean_path(&[facet], &pin));
+        let headers = read(&library.artifact("Lib"));
+        assert_eq!(headers.decls, expected.decls);
+        for (name, borrowed, result) in [
+            ("observeTag", true, IrType::Tagged),
+            ("inspectValue", false, IrType::TObject),
+        ] {
+            let Some(IrDecl::Extern {
+                params, result: ty, ..
+            }) = headers
+                .decls
+                .iter()
+                .find(|d| d.name().to_display_string() == name)
+            else {
+                panic!("missing extern {name}");
+            };
+            assert_eq!(params.len(), 2);
+            assert_eq!(params[0].ty, IrType::Erased);
+            assert_eq!(params[1].ty, IrType::TObject);
+            assert_eq!(params[1].borrow, borrowed);
+            assert_eq!(*ty, result);
+        }
+    }
+}
+
+#[test]
+fn applied_sum_exports_use_the_imported_layout_and_keep_last_good_products() {
+    use fln::imported_ir::{VerifiedPartition, compile, decode_ir_artifact_with_sig};
+
+    // Only the logical data declarations are imported. All executable code
+    // under test comes from a separate, freshly compiled consumer.
+    let schema = Package::new(
+        "name = \"data\"\n[[lean_lib]]\nname = \"Init\"\n[[lean_lib]]\nname = \"Schema\"\n",
+    );
+    schema.write(
+        "Init/Prelude.lean",
+        include_str!("../../../vendor/lean4-src/src/Init/Prelude.lean"),
+    );
+    schema.write(
+        "Schema.lean",
+        r#"module
+prelude
+public import Init.Prelude
+public section
+inductive Envelope (α β : Type) where
+  | empty
+  | pair (left : α) (right : β)
+inductive Flip (α : Type) where
+  | filled (value : α)
+  | empty
+inductive Marked (α : Type) where
+  | empty
+  | filled (value : α) (tag : Bool)
+inductive Stamped (α : Type) where
+  | empty
+  | filled (value : α) (h : True)
+"#,
+    );
+    success(&schema.build(&["+Schema:olean"]));
+    let library = schema.0.join(".lake/build/lib/lean");
+    let client = Package::new("name = \"client\"\n[[lean_lib]]\nname = \"Variants\"\n");
+    client.write(
+        "Variants.lean",
+        r#"module
+prelude
+public import Schema
+public section
+def absent : Option Nat := @Option.none Nat
+def present : Option Nat := @Option.some Nat 42
+def gift (n : Nat) : Option Nat := @Option.some Nat n
+def carry (x : Option Nat) : Option Nat := x
+def text : Option String := @Option.some String "hello"
+def flag : Option Bool := @Option.some Bool Bool.true
+def many : List Nat := @List.cons Nat 11 (@List.cons Nat 22 (@List.nil Nat))
+def readBack (x : Option Nat) : Nat := match x with
+  | .none => 19
+  | .some n => n
+def result : Nat := readBack present
+def fallback : Nat := readBack absent
+def envelope : Envelope Bool Nat := @Envelope.pair Bool Nat Bool.true 23
+inductive Parcel (α β : Type) where
+  | empty
+  | pair (left : α) (right : β)
+def parcel : Parcel String Nat := @Parcel.pair String Nat "package" 37
+def ship (s : String) (n : Nat) : Parcel String Nat := @Parcel.pair String Nat s n
+def pack (b : Bool) (_ : String) (n : Nat) : Envelope Bool Nat := @Envelope.pair Bool Nat b n
+def skip (_ : Option Nat) : Nat := 7
+"#,
+    );
+    success(&client.build_with_lean_path(&["+Variants:ir"], &library));
+    let artifact = client.artifact("Variants");
+    let ir = std::fs::read(artifact.with_extension("ir")).unwrap();
+    let sig = std::fs::read(artifact.with_extension("ir.sig")).unwrap();
+    let before = family_bytes(&client, "Variants");
+    let build = || client.build_with_lean_path(&["+Variants:ir", "+Variants:ilean"], &library);
+    let report = success(&build());
+    assert!(report.contains("\"metadata_modules\":1"), "{report}");
+    assert_eq!(family_bytes(&client, "Variants"), before);
+    assert_eq!(std::fs::read(artifact.with_extension("ir")).unwrap(), ir);
+    assert_eq!(
+        std::fs::read(artifact.with_extension("ir.sig")).unwrap(),
+        sig
+    );
+    let editor = std::fs::read(artifact.with_extension("ilean")).unwrap();
+    let metadata = fln::decode_ilean(&editor, fln::IleanBudget::default()).unwrap();
+    for (constructor, line) in [("Option.none", 12), ("Option.some", 13)] {
+        let key = fln::IleanRefIdent::Const {
+            module: "Init.Prelude".into(),
+            name: constructor.into(),
+        };
+        let uses = &metadata.references[&key].usages;
+        assert!(uses.iter().any(|site| {
+            site.parent_decl.as_deref() == Some("readBack")
+                && site.start_line == line
+                && site.start_character == 4
+                && site.end_character == 9
+        }));
+    }
+    let pair = &metadata.references[&fln::IleanRefIdent::Const {
+        module: "Variants".into(),
+        name: "Parcel.pair".into(),
+    }];
+    assert_eq!(
+        pair.definition.as_ref().unwrap().parent_decl.as_deref(),
+        Some("Parcel")
+    );
+    assert_eq!(pair.usages.len(), 2);
+    let module = decode_ir_artifact_with_sig(&ir, Some(&sig), 4 << 20).unwrap();
+    let mut helpers: Vec<_> = module
+        .decls
+        .iter()
+        .map(|d| d.name().to_display_string())
+        .filter(|name| name.starts_with("Parcel."))
+        .collect();
+    helpers.sort();
+    assert_eq!(
+        helpers,
+        [
+            "Parcel.ctorElim",
+            "Parcel.ctorElim._boxed",
+            "Parcel.ctorElim._redArg",
+            "Parcel.ctorIdx._impl",
+            "Parcel.ctorIdx._impl._boxed",
+            "Parcel.ctorIdx._impl._redArg",
+            "Parcel.ctorIdx._impl._redArg._boxed",
+            "Parcel.empty.elim",
+            "Parcel.empty.elim._redArg",
+            "Parcel.pair.elim",
+            "Parcel.pair.elim._redArg",
+        ]
+    );
+    if let Some(path) = emitted_ir_partition() {
+        let policy =
+            VerifiedPartition::from_pinned_tsv(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let users = module.decls.iter().map(|d| d.name().clone()).collect();
+        let run = |entry: &str| {
+            let compiled = compile(
+                std::slice::from_ref(&module),
+                &fln::Name::from_components([entry]),
+                &[],
+                &policy,
+                &users,
+                Default::default(),
+            )
+            .unwrap();
+            let run = compiled.execute(fln::VmExecutionLimits::user_program(), None);
+            let fln::Outcome::Complete(fln::VmExit::Returned(done)) = run.outcome else {
+                panic!("Golem did not return from {entry}");
+            };
+            done.value
+        };
+        assert_eq!(run("absent").unbox(), 0);
+        let present = run("present");
+        assert_eq!(present.obj_tag(), 1);
+        assert_eq!(present.try_ctor_child(0).unwrap().unbox(), 42);
+        assert_eq!(run("flag").try_ctor_child(0).unwrap().unbox(), 1);
+        assert_eq!(run("envelope").try_ctor_child(1).unwrap().unbox(), 23);
+        assert_eq!(run("parcel").try_ctor_child(1).unwrap().unbox(), 37);
+        assert_eq!(run("result").unbox(), 42);
+        assert_eq!(run("fallback").unbox(), 19);
+    }
+    if let Some(reference) = pinned_family_reference() {
+        client.write(
+            "Check.lean",
+            r#"import Lean
+import Variants
+open Lean
+private unsafe def fetch (A : Type) (env : Environment) (n : Name) : IO A :=
+  match env.evalConst A {} n (checkMeta := false) with
+  | .error message => throw (IO.userError message)
+  | .ok value => pure value
+unsafe def main : IO Unit := do
+  enableInitializersExecution
+  let env ← importModules #[{ module := `Variants, isMeta := true }] {} (loadExts := true)
+  let absent ← fetch (Option Nat) env `absent
+  let present ← fetch (Option Nat) env `present
+  let gift ← fetch (Nat → Option Nat) env `gift
+  let carry ← fetch (Option Nat → Option Nat) env `carry
+  let text ← fetch (Option String) env `text
+  let flag ← fetch (Option Bool) env `flag
+  let many ← fetch (List Nat) env `many
+  let big := 2 ^ 100 + 37
+  IO.println (absent == none)
+  let some 42 := present | throw (IO.userError "wrong imported Option payload")
+  IO.println (carry present == gift 42)
+  IO.println (carry (gift big) == some big)
+  IO.println (carry none == none)
+  IO.println (text == some "hello")
+  IO.println (flag == some true)
+  IO.println (many == [11,22])
+  let readBack ← fetch (Option Nat → Nat) env `readBack
+  let result ← fetch Nat env `result
+  let fallback ← fetch Nat env `fallback
+  IO.println (readBack (some big) == big)
+  IO.println (readBack none == 19)
+  IO.println (result == 42)
+  IO.println (fallback == 19)
+  let parcel ← fetch (Parcel String Nat) env `parcel
+  let ship ← fetch (String → Nat → Parcel String Nat) env `ship
+  let pack ← fetch (Bool → String → Nat → Envelope Bool Nat) env `pack
+  let reduced ← fetch (Bool → Nat → Envelope Bool Nat) env `pack._redArg
+  IO.println (match pack true "ignored" big with | .pair b n => b && n == big | .empty => false)
+  IO.println (match reduced false big with | .pair b n => !b && n == big | .empty => false)
+  let skip ← fetch (Option Nat → Nat) env `skip
+  IO.println (match parcel with | .pair left right => left == "package" && right == 37 | .empty => false)
+  IO.println (skip (some big) == 7)
+  let tag ← fetch (Parcel String Nat → Nat) env `Parcel.ctorIdx._impl._redArg
+  let boxed ← fetch (Unit → Unit → Parcel String Nat → Nat) env `Parcel.ctorIdx._impl._boxed
+  let redBox ← fetch (Parcel String Nat → Nat) env `Parcel.ctorIdx._impl._redArg._boxed
+  for f in [tag, boxed () (), redBox] do
+    IO.println (f .empty == 0)
+    IO.println (f parcel == 1)
+  IO.println (Parcel.ctorIdx parcel == 1)
+  let empty ← fetch (Parcel String Nat → Nat → Nat) env `Parcel.empty.elim._redArg
+  let pair ← fetch (Parcel String Nat → (String → Nat → Nat) → Nat) env `Parcel.pair.elim._redArg
+  let choose ← fetch (Parcel String Nat → (String → Nat → Nat) → Nat) env `Parcel.ctorElim._redArg
+  let boxedElim ← fetch (Unit → Unit → Unit → Nat → Parcel String Nat → Unit → (String → Nat → Nat) → Nat) env `Parcel.ctorElim._boxed
+  let payload := Parcel.pair ("hello" ++ toString big) big
+  let project := fun (s : String) (n : Nat) => if s == "hello" ++ toString big then n + 1 else 0
+  IO.println (empty .empty big == big)
+  IO.println (pair payload project == big + 1)
+  IO.println (pair (ship ("hello" ++ toString big) big) project == big + 1)
+  IO.println (choose payload project == big + 1)
+  IO.println (boxedElim () () () 1 payload () project == big + 1)
+  IO.println (pair parcel (fun s n => if s == "package" then n else 0) == 37)
+"#,
+        );
+        let pin = reference.parent().unwrap().join("../lib/lean");
+        // Keep the pin's own library complete when loading Lean itself.
+        for part in FAMILY_PARTS {
+            let bytes = std::fs::read(schema.artifact("Schema").with_extension(part)).unwrap();
+            client.write(&format!("data/Schema.{part}"), bytes);
+        }
+        let paths =
+            std::env::join_paths([artifact.parent().unwrap(), &client.0.join("data"), &pin])
+                .unwrap();
+        let output = Command::new(reference)
+            .current_dir(&client.0)
+            .env("LEAN_PATH", paths)
+            .args(["-j1", "--run", "Check.lean"])
+            .output()
+            .unwrap();
+        assert_eq!(success(&output), "true\n".repeat(28));
+    }
+
+    let family = family_bytes(&client, "Variants");
+    let snapshot = client.0.join(".lake/build/fln-build.snapshot");
+    let last_good = std::fs::read(&snapshot).unwrap();
+    for value in [
+        "Option (Option Nat) := @Option.none (Option Nat)",
+        "Flip Nat := @Flip.empty Nat",
+        "Marked Bool := @Marked.filled Bool Bool.true Bool.true",
+        "Stamped Nat := @Stamped.empty Nat",
+    ] {
+        client.write(
+            "Variants.lean",
+            format!("module\nprelude\npublic import Schema\npublic def bad : {value}\n"),
+        );
+        let report = unsupported_failure(&build());
+        assert!(report.contains("compiling `bad`"), "{report}");
+        assert!(report.contains("source export carrier"), "{report}");
+        assert_eq!(family_bytes(&client, "Variants"), family);
+        assert_eq!(
+            std::fs::read(artifact.with_extension("ilean")).unwrap(),
+            editor
+        );
+        assert_eq!(std::fs::read(artifact.with_extension("ir")).unwrap(), ir);
+        assert_eq!(
+            std::fs::read(artifact.with_extension("ir.sig")).unwrap(),
+            sig
+        );
+        assert_eq!(std::fs::read(&snapshot).unwrap(), last_good);
+    }
+}
+
+#[test]
+fn concrete_dictionary_closures_round_trip_syntax_and_keep_owned_list_elements() {
+    let Some(reference) = pinned_family_reference() else {
+        return;
+    };
+    let lib = std::env::var_os("FLN_REFERENCE_LIB")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| reference.parent().unwrap().join("../lib/lean"));
+    let package = Package::new("name = \"checked\"\n[[lean_lib]]\nname = \"Example\"\n");
+    // Use fresh declaration names. The reference binary has built-in
+    // implementations of the actual Init.Notation coercions.
+    let source = r#"module
+prelude
+public import Init.Coe
+public section
+namespace Example
+open Lean
+def singleton : Coe SyntaxNodeKind SyntaxNodeKinds where
+  coe k := List.cons k List.nil
+def project {ks : SyntaxNodeKinds} : CoeOut (TSyntax ks) Syntax where
+  coe stx := stx.raw
+def inject : Coe Syntax (TSyntax (List.cons `rawStx List.nil)) where
+  coe stx := ⟨stx⟩
+def asSome {α : Type u} : Coe α (Option α) where
+  coe := Option.some
+class LiftNat (R : Type u) where
+  apply : Nat → R
+def identityNat : LiftNat Nat where
+  apply n := n
+@[expose, reducible] def castNat {R : Type u} [LiftNat R] : Nat → R :=
+  LiftNat.apply
+def wrapNat {R : Type u} [LiftNat R] : CoeTail Nat R where
+  coe := castNat
+def alsoWrapNat {R : Type u} [LiftNat R] : CoeHTCT Nat R where
+  coe := castNat
+end Example
+"#;
+    package.write("Example.lean", source);
+    package.write("oracle/Example.lean", source);
+    package.write(
+        "Check.lean",
+        r#"import Lean
+open Lean
+private unsafe def fetch (A : Type) (env : Environment) (n : Name) : IO A :=
+  match env.evalConst A {} n (checkMeta := false) with
+  | .error message => throw (IO.userError message)
+  | .ok value => pure value
+unsafe def main : IO Unit := do
+  enableInitializersExecution
+  let env ← importModules #[{ module := `Example, isMeta := true }] {} (loadExts := true)
+  let single ← fetch (Name → List Name) env `Example.singleton
+  let inject ← fetch (Syntax → Syntax) env `Example.inject
+  let project ← fetch (List Name → Syntax → Syntax) env `Example.project
+  let someName ← fetch (Unit → Name → Option Name) env `Example.asSome._redArg
+  let identity ← fetch (Nat → Nat) env `Example.identityNat
+  let cast ← fetch ((Nat → Nat) → Nat → Nat) env `Example.castNat._redArg
+  let wrap ← fetch ((Nat → Nat) → Nat → Nat) env `Example.wrapNat._redArg
+  let alsoWrap ← fetch ((Nat → Nat) → Nat → Nat) env `Example.alsoWrapNat._redArg
+  let big := 2 ^ 100 + 37
+  IO.println (identity big == big)
+  IO.println (cast (fun n => n + 1) big == big + 1)
+  IO.println (wrap (fun n => n * 2) 21 == 42)
+  IO.println (alsoWrap (fun n => n + 2) 40 == 42)
+  for key in [Name.anonymous, `First.second, Name.num `Third 37] do
+    IO.println (someName () key == some key)
+    IO.println (single key == [key])
+    let value := Syntax.node .none key #[Syntax.missing]
+    IO.println (project [key] (inject value) == value)
+  IO.println ((project [] (inject .missing)).isMissing)
+"#,
+    );
+    let oracle = package.0.join("oracle");
+    let output = Command::new(&reference)
+        .current_dir(&oracle)
+        .env("LEAN_PATH", &lib)
+        .args(["-j1", "-o", "Example.olean", "Example.lean"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let run = |path: &Path| {
+        Command::new(&reference)
+            .current_dir(&package.0)
+            .env("LEAN_PATH", std::env::join_paths([path, &lib]).unwrap())
+            .args(["-j1", "--run", "Check.lean"])
+            .output()
+            .unwrap()
+    };
+    let expected = success(&run(&oracle));
+    assert_eq!(expected, "true\n".repeat(14));
+    let targets = ["+Example:ir"];
+    let built = package.build_with_lean_path(&targets, &lib);
+    assert!(built.status.success(), "{built:?}");
+    let artifact = package.artifact("Example");
+    assert_eq!(success(&run(artifact.parent().unwrap())), expected);
+    for part in FAMILY_PARTS {
+        let bytes = std::fs::read(artifact.with_extension(part)).unwrap();
+        package.write(&format!("omitted/Example.{part}"), bytes);
+    }
+    let missing = run(&package.0.join("omitted"));
+    assert!(!missing.status.success(), "{missing:?}");
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("Example.singleton"),
+        "{missing:?}"
+    );
+}
+
+#[test]
+fn coercions_build_from_source_and_execute_in_a_fresh_interpreter() {
+    let Some(reference) = pinned_family_reference() else {
+        return;
+    };
+    let lib = std::env::var_os("FLN_REFERENCE_LIB")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| reference.parent().unwrap().join("../lib/lean"));
+    let package = Package::new(
+        "name = \"checked\"\n[[lean_lib]]\nname = \"Library\"\nroots = [\"Init.Coe\", \"Coercions\"]\n",
+    );
+    for part in FAMILY_PARTS {
+        let part = format!("Init/Prelude.{part}");
+        package.write(
+            &format!("inputs/{part}"),
+            std::fs::read(lib.join(part)).unwrap(),
+        );
+    }
+    let inputs = package.0.join("inputs");
+    let source = include_str!("../../../vendor/lean4-src/src/Init/Coe.lean");
+    package.write("Init/Coe.lean", source);
+    let build = |target| success(&package.build_with_lean_path(&[target], &inputs));
+    let cold = build("+Init.Coe:ir");
+    assert!(cold.contains("\"module_elaborations\":1"), "{cold}");
+    let warm = build("+Init.Coe:ir");
+    assert!(warm.contains("\"modules_cached\":1"), "{warm}");
+
+    // The pin has native symbols for Init.Coe. A fresh namespace forces
+    // evalConst to use this module. Make the global Bool coercion explicit,
+    // since the local Probe.Coe class cannot install one in the root class.
+    let (header, rest) = source.split_once("public section\n").unwrap();
+    let (before, after) = rest.split_once("  coe b := b\n").unwrap();
+    let fresh = format!(
+        "{header}public section\nnamespace Probe\n{before}  coe b := Eq b true\n{after}\nend Probe\n"
+    );
+    package.write("Coercions.lean", &fresh);
+    build("+Coercions:ir");
+    package.write("pin/Coercions.lean", &fresh);
+    let oracle = package.0.join("pin");
+    let output = Command::new(&reference)
+        .current_dir(&oracle)
+        .env("LEAN_PATH", &lib)
+        .args(["-j1", "-o", "Coercions.olean", "Coercions.lean"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    package.write("Consumer.lean", r#"import Lean
+private unsafe def fetch (A : Type) (env : Lean.Environment) (n : Lean.Name) : IO A :=
+  match env.evalConst A {} n (checkMeta := false) with
+  | .error message => throw (IO.userError message)
+  | .ok value => pure value
+private opaque Dictionary : Type
+unsafe def main : IO Unit := do
+  Lean.enableInitializersExecution
+  let env ← Lean.importModules #[{ module := `Coercions, isMeta := true }] {} (loadExts := true)
+  let combine ← fetch ((Nat → Nat) → (Nat → Nat) → Nat → Nat) env `Probe.instCoeTCOfCoe._redArg
+  let opposite ← fetch ((Nat → Nat) → (Nat → Nat) → Nat → Nat) env `Probe.instCoeOTCOfCoeOut._redArg
+  let relay ← fetch ((Nat → Nat) → Nat → Nat) env `Probe.instCoeOutOfCoeFun._redArg
+  let ident ← fetch (Unit → Nat → Nat) env `Probe.instCoeHTCT._redArg
+  let sub ← fetch (Unit → Nat → Nat) env `Probe.subtypeCoe._redArg
+  let pack ← fetch (Nat → Nat) env `Probe.instCoeT._redArg
+  let extract ← fetch (Nat → Nat) env `Probe.instCoeTOfCoeDep._redArg
+  let invoke ← fetch (Nat → (Nat → Nat) → Nat) env `Probe.instCoeTOfCoeHTCT._redArg
+  let dec ← fetch (Bool → Bool) env `Probe.decPropToBool._redArg
+  let twice := fun x : Nat => 2 * x
+  let succ := fun x : Nat => x + 1
+  IO.println (reprStr (combine twice succ 20, opposite twice succ 20,
+    relay succ 7, ident () 9, extract (pack 11), invoke 6 twice, sub () 23, dec true, dec false))
+  let cmap ← fetch ((Nat → Nat) → Dictionary → Option Nat → Option Nat) env `Probe.Lean.Internal.coeM._redArg
+  let liftMap ← fetch (Dictionary → (Nat → Nat) → Dictionary → Option Nat → List Nat) env `Probe.Lean.Internal.liftCoeM._redArg
+  let flatten : ∀ {α : Type}, Option α → List α := fun {_} v => v.toList ++ v.toList
+  let opt : Dictionary := unsafeCast (inferInstance : Monad.{0,0} Option)
+  let list : Dictionary := unsafeCast ({pure := fun x => [x], bind := fun xs f => xs.flatMap f} : Monad.{0,0} List)
+  let dup : Dictionary := unsafeCast (@flatten)
+  IO.println (reprStr (cmap twice opt (some 21), cmap twice opt none,
+    liftMap dup succ list (some 41), liftMap dup succ list none))
+"#);
+    let consume = |root: &Path| {
+        Command::new(&reference)
+            .current_dir(&package.0)
+            .env("LEAN_PATH", std::env::join_paths([root, &lib]).unwrap())
+            .args(["-j1", "--run", "Consumer.lean"])
+            .output()
+            .unwrap()
+    };
+    let expected = success(&consume(&oracle));
+    assert_eq!(
+        expected,
+        "(42, 41, 8, 9, 11, 12, 23, true, false)\n(some 42, none, [42, 42], [])\n"
+    );
+    // Keep the local Init/ directory off the oracle's search path. Its
+    // interpreter needs the complete installed Init to import Lean.
+    let native = package.artifact("Coercions");
+    for part in FAMILY_PARTS {
+        let bytes = std::fs::read(native.with_extension(part)).unwrap();
+        package.write(&format!("omitted/Coercions.{part}"), &bytes);
+        package.write(&format!("native/Coercions.{part}"), &bytes);
+    }
+    for part in ["ir", "ir.sig"] {
+        package.write(
+            &format!("native/Coercions.{part}"),
+            std::fs::read(native.with_extension(part)).unwrap(),
+        );
+    }
+    assert_eq!(success(&consume(&package.0.join("native"))), expected);
+    let missing = consume(&package.0.join("omitted"));
+    assert!(!missing.status.success(), "{missing:?}");
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("Probe.instCoeTCOfCoe._redArg"),
+        "{missing:?}"
+    );
+}
+
+#[test]
 fn module_family_failures_preserve_all_previous_parts_and_ir() {
     let package = library();
     success(&package.build(&["+Lib.Top:olean"]));
@@ -2959,14 +4473,1095 @@ fn library_globs_distinguish_exact_descendant_and_root_selection() {
 }
 
 #[test]
+fn library_defaults_publish_all_companions_and_repair_damaged_outputs() {
+    let package = library();
+    // A directory with modules does not supply the missing root file.
+    for args in [&[][..], &["Library"][..]] {
+        let missing = failure(&package.build(args));
+        assert!(missing.contains("Lib.lean"), "{missing}");
+        assert!(!package.0.join(".lake").exists());
+    }
+    package.write("Lib.lean", TOP);
+    let cold = success(&package.build(&[]));
+    assert!(cold.contains("\"facet\":\"leanArts\""), "{cold}");
+    assert!(cold.contains("\"modules_built\":2"), "{cold}");
+    assert!(!package.artifact("Lib.Top").exists());
+    let build = package.0.join(".lake/build");
+    let read = |path: &str| std::fs::read(build.join(path)).unwrap();
+    let mut expected = Vec::new();
+    for stem in ["Lib", "Lib/Base"] {
+        let trace = String::from_utf8(read(&format!("lib/lean/{stem}.trace"))).unwrap();
+        for (directory, extension) in [("lib/lean", "olean"), ("lib/lean", "ilean"), ("ir", "c")] {
+            let path = format!("{directory}/{stem}.{extension}");
+            let bytes = read(&path);
+            assert!(!bytes.is_empty());
+            let hash = fln_core::lean_hash::mix_hash(
+                fln::Name::anonymous().hash(),
+                fln_core::lean_hash::murmur_hash_64a(&bytes, 11),
+            );
+            assert_eq!(
+                read(&format!("{path}.hash")),
+                format!("{hash:016x}").as_bytes()
+            );
+            assert!(
+                trace.contains(&format!("\"{hash:016x}.{extension}\"")),
+                "{trace}"
+            );
+            expected.push((path.clone(), bytes));
+            expected.push((format!("{path}.hash"), read(&format!("{path}.hash"))));
+        }
+        for path in [
+            format!("ir/{stem}.setup.json"),
+            format!("lib/lean/{stem}.trace"),
+        ] {
+            expected.push((path.clone(), read(&path)));
+        }
+    }
+    let c = String::from_utf8(read("ir/Lib.c")).unwrap();
+    // The same BASE file and module name built by Lake v4.36.0.
+    assert_eq!(read("lib/lean/Lib/Base.ilean.hash"), b"765f79f1f5feb9d6");
+    assert!(c.contains("initialize_checked_Lib(uint8_t builtin)"), "{c}");
+    assert!(c.contains("initialize_checked_Lib_Base(builtin)"), "{c}");
+    let setup = String::from_utf8(read("ir/Lib.setup.json")).unwrap();
+    assert!(
+        setup.contains(package.artifact("Lib.Base").to_str().unwrap()),
+        "{setup}"
+    );
+    let then = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+    for (path, _) in &expected {
+        std::fs::File::options()
+            .write(true)
+            .open(build.join(path))
+            .unwrap()
+            .set_modified(then)
+            .unwrap();
+    }
+    let warm = success(&package.build(&["Library:leanArts", "Library"]));
+    assert!(warm.contains("\"modules_cached\":2"), "{warm}");
+    for (path, _) in &expected {
+        assert_eq!(
+            std::fs::metadata(build.join(path))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            then,
+            "{path}"
+        );
+    }
+    let verify = || {
+        for (path, bytes) in &expected {
+            assert_eq!(&read(path), bytes, "{path}");
+        }
+    };
+    verify();
+    package.write(".lake/build/ir/Lib/Base.c", "forged");
+    package.write(".lake/build/lib/lean/Lib.trace", "forged");
+    let explain = Command::new(env!("CARGO_BIN_EXE_fln"))
+        .args(["build", "explain", "--json", "--dir"])
+        .arg(&package.0)
+        .arg("--faithful-invalidation")
+        .output()
+        .unwrap();
+    let report = success(&explain);
+    assert!(
+        report.contains("ir/Lib/Base.c") && report.contains("Lib.trace"),
+        "{report}"
+    );
+    success(&package.build(&["+Lib:olean"]));
+    verify();
+    package.write(
+        "Lib/Base.lean",
+        "prelude\ntheorem broken : False := by rfl\n",
+    );
+    failure(&package.build(&[]));
+    verify();
+    package.write(
+        "Lib/Base.lean",
+        format!("{BASE}theorem more (P : Prop) (h : P) : P := h\n"),
+    );
+    let previous = read("lib/lean/Lib.trace");
+    success(&package.build(&["Library"]));
+    assert!(inspect(&package.artifact("Lib.Base")).contains("more"));
+    assert_ne!(read("lib/lean/Lib.trace"), previous);
+    assert!(!package.artifact("Lib.Top").exists());
+}
+
+#[test]
+fn library_private_lookup_in_lean_follows_the_checked_import_all_closure() {
+    let producer = Package::new(CONFIG);
+    producer.write("Lib/Base.lean", MODULE_BASE);
+    producer.write("Lib/Mid.lean", MODULE_TOP);
+    producer.write(
+        "Lib.lean",
+        "module\nprelude\nimport Lib.Mid\nimport all Lib.Base\n",
+    );
+    success(&producer.build(&[]));
+    // Keep sources out of the consumer's search path. Reuse the import
+    // records across grants and refusals to catch stale visibility.
+    let client = Package::new(CONFIG);
+    let run = |source: &str| {
+        client.write("Consumer.lean", source);
+        Command::new(env!("CARGO_BIN_EXE_lean"))
+            .current_dir(&client.0)
+            .env("LEAN_PATH", producer.0.join(".lake/build/lib/lean"))
+            .env("FLN_IMPORT_REUSE_DIR", client.0.join(".records"))
+            .arg("Consumer.lean")
+            .output()
+            .unwrap()
+    };
+    for imports in [
+        "import all Lib.Base",
+        "import Lib.Base\nimport all Lib.Base",
+        "import all Lib",
+    ] {
+        let source = format!(
+            "module\nprelude\n{imports}\ndef localFn (x : Token) : Token := hidden x\n#check hidden\n"
+        );
+        let output = success(&run(&source));
+        assert!(
+            output.contains("hidden") && output.contains("Token"),
+            "{output}"
+        );
+    }
+    for header in [
+        "module\nprelude\nimport Lib.Base",
+        "module\nprelude\nimport all Lib.Mid",
+        "prelude\nimport Lib.Base",
+    ] {
+        let output = run(&format!(
+            "{header}\ndef bad (x : Token) : Token := hidden x\n"
+        ));
+        assert_eq!(output.status.code(), Some(1), "{header}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("Unknown identifier `hidden`"),
+            "{header}: {output:?}"
+        );
+    }
+    for (private, declaration, owner) in [
+        (
+            "import all Lib.Base",
+            "@[expose] public def bad (x : Token) : Token := hidden x",
+            "`Lib.Base`",
+        ),
+        (
+            "import all Lib.Base",
+            "public def bad (x : hidden Token.left) : Token := Token.left",
+            "`Lib.Base`",
+        ),
+        (
+            "private def hidden (x : Token) : Token := x",
+            "@[expose] public def bad (x : Token) : Token := hidden x",
+            "the current module",
+        ),
+    ] {
+        let output = run(&format!(
+            "module\nprelude\npublic import Lib.Base\n{private}\n{declaration}\n"
+        ));
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let note = format!("A private declaration `hidden` (from {owner}) exists");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains(&note),
+            "{output:?}"
+        );
+    }
+}
+
+#[test]
+fn library_module_projection_exports_match_the_pin_and_repair_the_entire_family() {
+    let package = Package::new(CONFIG);
+    let source = format!(
+        "{MODULE_BASE}\
+        @[expose] public def first (x _y : Token) : Token := x\n\
+        @[expose] public def last (_x y : Token) : Token := y\n"
+    );
+    package.write("Lib/Base.lean", source);
+    package.write("Lib.lean", MODULE_TOP);
+    let cold = success(&package.build(&[]));
+    assert!(cold.contains("\"executable_modules\":2"), "{cold}");
+    let build = package.0.join(".lake/build");
+    let setup = std::fs::read_to_string(build.join("ir/Lib.setup.json")).unwrap();
+    assert!(setup.contains("\"isModule\":true"), "{setup}");
+    assert!(setup.contains("Lib/Base.olean.server"), "{setup}");
+    assert!(setup.contains("Lib/Base.ir.sig"), "{setup}");
+    assert!(!setup.contains(".private"), "{setup}");
+    let c = std::fs::read_to_string(build.join("ir/Lib/Base.c")).unwrap();
+    for name in [
+        "___private_Lib_Base_0__hidden",
+        "_identity",
+        "_first",
+        "_last",
+        "_last___redArg",
+    ] {
+        let export = format!("lp_checked{name}");
+        assert!(c.contains(&format!("uint8_t {export}(")), "{c}");
+        assert!(
+            c.contains(&format!("lean_object *{export}___boxed(")),
+            "{c}"
+        );
+    }
+    let object = package.artifact("Lib.Base");
+    let decode = |root: &Path| {
+        let mut decls = fln::imported_ir::decode_ir_artifact_with_sig(
+            &std::fs::read(root.with_extension("ir")).unwrap(),
+            Some(&std::fs::read(root.with_extension("ir.sig")).unwrap()),
+            16 << 20,
+        )
+        .unwrap()
+        .decls;
+        decls.sort_by(|a, b| a.name().quick_cmp(b.name()));
+        decls
+    };
+    let produced = decode(&object);
+    assert_eq!(produced.len(), 12);
+    if let Some(reference) = pinned_family_reference() {
+        let oracle = Command::new(reference)
+            .current_dir(&package.0)
+            .args(["-o", "Oracle.olean", "Lib/Base.lean"])
+            .output()
+            .unwrap();
+        assert!(oracle.status.success(), "{oracle:?}");
+        assert_eq!(produced, decode(&package.0.join("Oracle.olean")));
+    }
+    let mut saved = Vec::new();
+    for name in ["Lib", "Lib.Base"] {
+        let object = package.artifact(name);
+        let trace = std::fs::read_to_string(object.with_extension("trace")).unwrap();
+        assert!(trace.contains("\"m\":true"), "{trace}");
+        for part in [
+            "olean",
+            "olean.server",
+            "olean.private",
+            "ir",
+            "ir.sig",
+            "ilean",
+        ] {
+            let file = object.with_extension(part);
+            let bytes = std::fs::read(&file).unwrap();
+            let hash = fln_core::lean_hash::mix_hash(
+                fln::Name::anonymous().hash(),
+                fln_core::lean_hash::murmur_hash_64a(&bytes, 11),
+            );
+            let sidecar = object.with_extension(format!("{part}.hash"));
+            let digest = format!("{hash:016x}").into_bytes();
+            assert_eq!(std::fs::read(&sidecar).unwrap(), digest);
+            assert!(
+                trace.contains(&format!("\"{hash:016x}.{part}\"")),
+                "{trace}"
+            );
+            saved.extend([(file, bytes), (sidecar, digest)]);
+        }
+    }
+    for ext in [
+        "ir.hash",
+        "ir.sig.hash",
+        "olean.private.hash",
+        "olean.server.hash",
+    ] {
+        std::fs::write(object.with_extension(ext), b"stale").unwrap();
+    }
+    let explain = Command::new(env!("CARGO_BIN_EXE_fln"))
+        .args(["build", "explain", "--json", "--dir"])
+        .arg(&package.0)
+        .arg("--faithful-invalidation")
+        .output()
+        .unwrap();
+    let report = success(&explain);
+    for ext in [
+        "ir.hash",
+        "ir.sig.hash",
+        "olean.private.hash",
+        "olean.server.hash",
+    ] {
+        assert!(report.contains(&format!("Base.{ext}")), "{report}");
+    }
+    let warm = success(&package.build(&["+Lib:olean"]));
+    assert!(warm.contains("\"modules_cached\":2"), "{warm}");
+    for (path, bytes) in saved {
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "{}", path.display());
+    }
+}
+
+#[test]
+fn library_source_and_module_queries_return_the_published_c_path_or_unit() {
+    let package = library();
+    let file = "Lib/Top.lean";
+    let build = success(&package.build(&["+Lib.Top:c"]));
+    assert!(build.contains("\"facet\":\"c\""), "{build}");
+    let c = package.0.join(".lake/build/ir/Lib/Top.c");
+    let bytes = std::fs::read(&c).unwrap();
+    assert!(!bytes.is_empty());
+    package.write(".lake/build/ir/Lib/Top.c", b"damaged");
+    let output = success(&file_target_command(
+        &package,
+        &package.0,
+        "query",
+        &[file, "Lib/Top.lean:c", "+Lib.Top:leanArts", "+Lib.Top:c"],
+    ));
+    let path = c
+        .canonicalize()
+        .unwrap()
+        .display()
+        .to_string()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    assert_eq!(output, format!("null\n\"{path}\"\nnull\n\"{path}\"\n"));
+    assert_eq!(std::fs::read(&c).unwrap(), bytes);
+    let report = Command::new(env!("CARGO_BIN_EXE_fln"))
+        .args(["build", "explain", "--json", "--dir"])
+        .arg(&package.0)
+        .arg("+Lib.Top:c")
+        .output()
+        .unwrap();
+    assert!(success(&report).contains("\"reference_decision\":\"up-to-date\""));
+}
+
+#[test]
+fn library_module_imports_route_by_phase_and_visibility() {
+    let package = Package::new(CONFIG);
+    package.write("Lib/Base.lean", MODULE_BASE);
+    package.write("Lib/Mid.lean", "module\nprelude\nimport Lib.Base\n");
+    package.write("Lib.lean", "module\nprelude\nimport Lib.Mid\n");
+    success(&package.build(&[]));
+    let ir = package.0.join(".lake/build/ir");
+    let setup = || std::fs::read_to_string(ir.join("Lib.setup.json")).unwrap();
+    assert!(!setup().contains("Lib/Base."), "{}", setup());
+    package.write(
+        "Lib.lean",
+        "module\nprelude\nmeta import Lib.Mid\nimport all Lib.Base\n",
+    );
+    success(&package.build(&[]));
+    assert!(setup().contains("Lib/Base.olean.private"), "{}", setup());
+    assert!(!setup().contains("Lib/Mid.olean.private"), "{}", setup());
+    let c = std::fs::read_to_string(ir.join("Lib.c")).unwrap();
+    let calls: Vec<_> = c
+        .lines()
+        .filter_map(|line| line.split_once("result = ").map(|(_, call)| call))
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            "runtime_initialize_checked_Lib_Base(builtin);",
+            "runtime_initialize_checked_Lib_Mid(builtin);",
+            "initialize_checked_Lib_Mid(builtin);",
+            "initialize_checked_Lib_Base(builtin);",
+            "runtime_initialize_checked_Lib(builtin);",
+            "meta_initialize_checked_Lib(builtin);",
+        ]
+    );
+    let (runtime, rest) = c
+        .split_once("LEAN_EXPORT lean_object *meta_initialize_checked_Lib(")
+        .unwrap();
+    let (meta, _) = rest
+        .split_once("LEAN_EXPORT lean_object *initialize_checked_Lib(")
+        .unwrap();
+    assert!(runtime.contains(calls[0]) && !runtime.contains(calls[1]));
+    assert!(meta.contains(calls[1]) && !meta.contains(calls[0]));
+}
+
+#[test]
+fn library_setup_lists_transitive_imports_but_c_initializes_direct_edges_only() {
+    let package = Package::new(CONFIG);
+    package.write("Lib.lean", TOP);
+    package.write("Lib/Base.lean", "prelude\nimport Lib.Leaf\n");
+    package.write("Lib/Leaf.lean", BASE);
+    success(&package.build(&[]));
+    let ir = package.0.join(".lake/build/ir");
+    let setup = std::fs::read_to_string(ir.join("Lib.setup.json")).unwrap();
+    for name in ["Lib.Base", "Lib.Leaf"] {
+        assert!(
+            setup.contains(&format!(
+                "\"{name}\":[[\"{}\"]]",
+                package.artifact(name).display()
+            )),
+            "{setup}"
+        );
+    }
+    let c = std::fs::read_to_string(ir.join("Lib.c")).unwrap();
+    assert!(c.contains("initialize_checked_Lib_Base(builtin)"), "{c}");
+    assert!(!c.contains("initialize_checked_Lib_Leaf"), "{c}");
+}
+
+#[test]
+fn library_literals_use_checked_producers_and_reject_unimplemented_functions() {
+    let Some(reference) = pinned_family_reference() else {
+        return;
+    };
+    let path = std::env::var_os("FLN_REFERENCE_LIB")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| reference.parent().unwrap().join("../lib/lean"));
+    let package = Package::new(CONFIG);
+    package.write(
+        "Lib.lean",
+        "-- Library entry point\nprelude\nimport Lib.Base\n",
+    );
+    package.write(
+        "Lib/Base.lean",
+        "prelude\nimport Init.Prelude\ndef greeting := \"héllo🌾\"\ndef amount : Nat := 42\n",
+    );
+    let build = || package.build_with_lean_path(&[], &path);
+    success(&build());
+    let output = package.0.join(".lake/build/ir/Lib/Base.c");
+    let c = std::fs::read_to_string(&output).unwrap();
+    assert!(
+        c.contains(
+            r#"lean_mk_string_unchecked("\150\303\251\154\154\157\360\237\214\276", 10, 6)"#
+        ),
+        "{c}"
+    );
+    assert!(
+        c.contains("lp_checked_amount = lean_uint64_to_nat(UINT64_C(42))"),
+        "{c}"
+    );
+    let meta = fln::decode_ilean(
+        &std::fs::read(package.artifact("Lib").with_extension("ilean")).unwrap(),
+        fln::IleanBudget::default(),
+    )
+    .unwrap();
+    assert_eq!(meta.direct_imports.len(), 1);
+    assert_eq!(meta.direct_imports[0].module, "Lib.Base");
+    assert!(meta.decls.is_empty() && meta.references.is_empty());
+    package.write(
+        "Lib/Base.lean",
+        "prelude\nimport Init.Prelude\ndef echo (n : Nat) : Nat := Nat.add n n\n",
+    );
+    success(&build());
+    let c = std::fs::read_to_string(&output).unwrap();
+    assert!(c.contains("lean_nat_add(x1, x1)"), "{c}");
+    package.write(
+        "Lib/Base.lean",
+        "prelude\nimport Init.Prelude\ndef echo (n : Nat) : Nat := Nat.add (Nat.add n n) n\n",
+    );
+    success(&build());
+    let c = std::fs::read_to_string(&output).unwrap();
+    assert!(
+        c.contains("lean_nat_add(x2, x1);\n  lean_dec(x2);\n  return x3;"),
+        "{c}"
+    );
+    let object = std::fs::read(package.artifact("Lib.Base")).unwrap();
+    // A unary call still has no C lowering. Neither product may be
+    // overwritten by the failed generation.
+    package.write(
+        "Lib/Base.lean",
+        "prelude\nimport Init.Prelude\ndef echo (n : Nat) : Nat := Nat.add (Nat.pred n) n\n",
+    );
+    let error = unsupported_failure(&build());
+    assert!(
+        error.contains("native C lowering") && error.contains("echo"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read_to_string(output).unwrap(), c);
+    assert_eq!(std::fs::read(package.artifact("Lib.Base")).unwrap(), object);
+}
+
+fn declarations(file: PathBuf) -> Vec<fln::IrDecl> {
+    let bytes = std::fs::read(file).unwrap();
+    let mut decls = fln::decode_ir_artifact(&bytes, bytes.len()).unwrap().decls;
+    decls.sort_by(|a, b| a.name().quick_cmp(b.name()));
+    decls
+}
+
+#[test]
+fn library_user_inductive_projections_match_pinned_ir() {
+    let package = Package::new(CONFIG);
+    let source = "prelude\ninductive Token where\n  | atom\n  | more (tail : Token)\n\
+         def keep (x _y : Token) : Token := x\n\
+         def last (_x y : Token) : Token := y\n";
+    package.write("Lib.lean", source);
+    success(&package.build(&[]));
+    let output = package.0.join(".lake/build/ir/Lib.c");
+    let c = std::fs::read_to_string(&output).unwrap();
+    let object = std::fs::read(package.artifact("Lib")).unwrap();
+    for (function, selected, unused) in [("keep", 1, 2), ("last", 2, 1)] {
+        for (suffix, cleanup) in [
+            ("", format!("(void)x{unused};")),
+            ("___boxed", "lean_dec(x2);\n  lean_dec(x1);".to_owned()),
+        ] {
+            let expected = format!(
+                "lp_checked_{function}{suffix}(lean_object *x1, lean_object *x2) {{\n  \
+                 lean_inc(x{selected});\n  {cleanup}\n  return x{selected};"
+            );
+            assert!(c.contains(&expected), "{c}");
+        }
+    }
+
+    if let Some(reference) = pinned_family_reference() {
+        let oracle = Command::new(reference)
+            .current_dir(&package.0)
+            .args(["-o", "Oracle.olean", "Lib.lean"])
+            .output()
+            .unwrap();
+        assert!(oracle.status.success(), "{oracle:?}");
+        let expected = declarations(package.0.join("Oracle.olean"));
+        assert_eq!(expected.len(), 8);
+        assert_eq!(declarations(package.artifact("Lib")), expected);
+    }
+
+    // Constructing a new value must never take the direct return path.
+    let source = format!("{source}def wrap (x : Token) : Token := Token.more x\n");
+    package.write("Lib.lean", &source);
+    success(&package.build(&[]));
+    let c = std::fs::read_to_string(&output).unwrap();
+    assert!(
+        c.contains(
+            "lp_checked_wrap(lean_object *x1) {\n  \
+        lean_object *x2 = lean_alloc_ctor(1, 1, 0);\n  lean_ctor_set(x2, 0, x1);\n  return x2;"
+        ),
+        "{c}"
+    );
+    let updated = std::fs::read(package.artifact("Lib")).unwrap();
+    assert_ne!(updated, object);
+    if let Some(reference) = pinned_family_reference() {
+        let oracle = Command::new(reference)
+            .current_dir(&package.0)
+            .args(["-o", "WithWrap.olean", "Lib.lean"])
+            .output()
+            .unwrap();
+        assert!(oracle.status.success(), "{oracle:?}");
+        let expected = declarations(package.0.join("WithWrap.olean"));
+        assert_eq!(expected.len(), 9);
+        assert_eq!(declarations(package.artifact("Lib")), expected);
+    }
+
+    let source = format!("{source}def pooled : Token := Token.more Token.atom\n");
+    package.write("Lib.lean", &source);
+    success(&package.build(&[]));
+    let c = std::fs::read_to_string(&output).unwrap();
+    let pooled = std::fs::read(package.artifact("Lib")).unwrap();
+    assert_ne!(pooled, updated);
+    assert!(c.contains("static lean_ctor_object fln_storage_0 ="), "{c}");
+    assert!(
+        c.contains("lp_checked_pooled = &fln_storage_0.m_header;"),
+        "{c}"
+    );
+    if let Some(reference) = pinned_family_reference() {
+        let oracle = Command::new(reference)
+            .current_dir(&package.0)
+            .args(["-o", "WithPool.olean", "Lib.lean"])
+            .output()
+            .unwrap();
+        assert!(oracle.status.success(), "{oracle:?}");
+        let expected = declarations(package.0.join("WithPool.olean"));
+        assert_eq!(expected.len(), 11);
+        assert_eq!(declarations(package.artifact("Lib")), expected);
+    }
+
+    // A reduced-arity constructor still needs an adapter. A failed edit
+    // must leave the entire successful constant graph available.
+    package.write(
+        "Lib.lean",
+        format!("{source}def reduced (x _y : Token) : Token := Token.more x\n"),
+    );
+    let error = unsupported_failure(&package.build(&[]));
+    assert!(
+        error.contains("native C lowering") && error.contains("reduced"),
+        "{error}"
+    );
+    assert_eq!(std::fs::read_to_string(output).unwrap(), c);
+    assert_eq!(std::fs::read(package.artifact("Lib")).unwrap(), pooled);
+}
+
+#[test]
+fn library_closed_constructors_share_across_exports_and_rebuilds() {
+    let package = Package::new(CONFIG);
+    let source = r#"prelude
+inductive Token where
+  | atom
+  | more (tail : Token)
+  | pair (a b : Token)
+def pooled : Token := Token.more Token.atom
+def deep : Token := Token.more (Token.more Token.atom)
+def twin : Token := Token.pair (Token.more Token.atom) (Token.more Token.atom)
+def mix (x : Token) : Token := Token.pair (Token.more Token.atom) x
+def variant : Token := Token.pair Token.atom (Token.more Token.atom)
+"#;
+    package.write("Lib.lean", source);
+    success(&package.build(&[]));
+    let output = package.0.join(".lake/build/ir/Lib.c");
+    let c = std::fs::read_to_string(&output).unwrap();
+    assert_eq!(c.matches("static lean_ctor_object ").count(), 4, "{c}");
+    assert_eq!(c.matches("lean_alloc_ctor(").count(), 1, "{c}");
+    assert!(
+        c.contains("lp_checked_pooled = &fln_storage_0.m_header;"),
+        "{c}"
+    );
+    assert!(c.contains("lean_object *x2 = fln_closed_0;"), "{c}");
+    let actual = declarations(package.artifact("Lib"));
+    assert_eq!(actual.len(), 9);
+    if let Some(reference) = pinned_family_reference() {
+        let oracle = Command::new(reference)
+            .current_dir(&package.0)
+            .args(["-o", "Pool.olean", "Lib.lean"])
+            .output()
+            .unwrap();
+        assert!(oracle.status.success(), "{oracle:?}");
+        assert_eq!(actual, declarations(package.0.join("Pool.olean")));
+    }
+    let object = std::fs::read(package.artifact("Lib")).unwrap();
+    success(&package.build(&[]));
+    assert_eq!(std::fs::read_to_string(&output).unwrap(), c);
+    assert_eq!(std::fs::read(package.artifact("Lib")).unwrap(), object);
+
+    // A direct alias and a reference from a worker both load the constant.
+    package.write(
+        "Lib.lean",
+        format!("{source}def alias : Token := pooled\ndef reuse (x : Token) : Token := Token.pair x pooled\n"),
+    );
+    success(&package.build(&[]));
+    let c = std::fs::read_to_string(&output).unwrap();
+    assert_eq!(c.matches("static lean_ctor_object ").count(), 4, "{c}");
+    assert!(
+        c.contains("lp_checked_alias = &fln_storage_0.m_header;"),
+        "{c}"
+    );
+    assert!(c.contains("lp_checked_reuse(lean_object *x1)"), "{c}");
+    if let Some(reference) = pinned_family_reference() {
+        let oracle = Command::new(reference)
+            .current_dir(&package.0)
+            .args(["-o", "Reused.olean", "Lib.lean"])
+            .output()
+            .unwrap();
+        assert!(oracle.status.success(), "{oracle:?}");
+        let expected = declarations(package.0.join("Reused.olean"));
+        assert_eq!(expected.len(), 11);
+        assert_eq!(declarations(package.artifact("Lib")), expected);
+    }
+
+    // The pin preserves a named dependency in a lifted helper even
+    // when the C backend can reuse an existing identical allocation.
+    package.write(
+        "Lib.lean",
+        format!("{source}def other : Token := Token.more pooled\n"),
+    );
+    success(&package.build(&[]));
+    let c = std::fs::read_to_string(output).unwrap();
+    assert_eq!(c.matches("static lean_ctor_object ").count(), 4, "{c}");
+    let actual = declarations(package.artifact("Lib"));
+    assert_eq!(actual.len(), 11);
+    if let Some(reference) = pinned_family_reference() {
+        let oracle = Command::new(reference)
+            .current_dir(&package.0)
+            .args(["-o", "Named.olean", "Lib.lean"])
+            .output()
+            .unwrap();
+        assert!(oracle.status.success(), "{oracle:?}");
+        assert_eq!(actual, declarations(package.0.join("Named.olean")));
+    }
+}
+
+#[test]
+fn library_user_inductive_constructors_match_pinned_ir() {
+    let package = Package::new(CONFIG);
+    package.write(
+        "Lib.lean",
+        r#"prelude
+inductive Token where
+  | atom
+  | more (tail : Token)
+  | pair (a b : Token)
+def wrap (x : Token) : Token := Token.more x
+def combine (x y : Token) : Token := Token.pair x y
+def flip (x y : Token) : Token := Token.pair y x
+def dup (x : Token) : Token := Token.pair x x
+def twice (x : Token) : Token := Token.more (Token.more x)
+def leaf : Token := Token.atom
+def pick (x : Token) : Token := Token.pair Token.atom x
+def nest (x : Token) : Token := Token.pair (Token.more x) x
+def nest2 (x : Token) : Token := Token.pair x (Token.more x)
+def twin (x : Token) : Token := Token.pair (Token.more x) (Token.more x)
+def three (x : Token) : Token := Token.pair (Token.pair x x) x
+"#,
+    );
+    success(&package.build(&[]));
+    let c = std::fs::read_to_string(package.0.join(".lake/build/ir/Lib.c")).unwrap();
+    for part in [
+        "lp_checked_leaf = lean_box(0);",
+        "lean_ctor_set(x3, 0, x2);\n  lean_ctor_set(x3, 1, x1);",
+        "lp_checked_dup(lean_object *x1) {\n  lean_inc(x1);",
+        "lp_checked_three(lean_object *x1) {\n  lean_inc_n(x1, 2);",
+        "lean_inc_ref(x2);\n  lean_object *x3 = lean_alloc_ctor(2, 2, 0);",
+        "lean_ctor_set(x3, 0, x2);\n  lean_ctor_set(x3, 1, x2);",
+    ] {
+        assert!(c.contains(part), "{c}");
+    }
+    let actual = declarations(package.artifact("Lib"));
+    assert_eq!(actual.len(), 11);
+    if let Some(reference) = pinned_family_reference() {
+        let oracle = Command::new(reference)
+            .current_dir(&package.0)
+            .args(["-o", "Oracle.olean", "Lib.lean"])
+            .output()
+            .unwrap();
+        assert!(oracle.status.success(), "{oracle:?}");
+        assert_eq!(actual, declarations(package.0.join("Oracle.olean")));
+    }
+}
+
+#[test]
+fn library_record_constructors_keep_heap_and_tagged_parameter_order() {
+    let Some(reference) = pinned_family_reference() else {
+        return;
+    };
+    let path = std::env::var_os("FLN_REFERENCE_LIB")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| reference.parent().unwrap().join("../lib/lean"));
+    let package = Package::new(CONFIG);
+    package.write(
+        "Lib.lean",
+        "prelude\nimport Init.Prelude\nstructure Row where\n  n : Nat\n  s : String\n\
+         def row (n : Nat) (s : String) : Row := Row.mk n s\n\
+         def reversed (s : String) (n : Nat) : Row := Row.mk n s\n",
+    );
+    success(&package.build_with_lean_path(&[], &path));
+    let oracle = Command::new(reference)
+        .current_dir(&package.0)
+        .env("LEAN_PATH", &path)
+        .args(["-o", "Oracle.olean", "-i", "Oracle.ilean", "Lib.lean"])
+        .output()
+        .unwrap();
+    assert!(oracle.status.success(), "{oracle:?}");
+    let expected = declarations(package.0.join("Oracle.olean"));
+    assert_eq!(expected.len(), 2);
+    assert_eq!(declarations(package.artifact("Lib")), expected);
+    let editor =
+        |path| fln::decode_ilean(&std::fs::read(path).unwrap(), Default::default()).unwrap();
+    assert_eq!(
+        editor(package.artifact("Lib").with_extension("ilean")),
+        editor(package.0.join("Oracle.ilean")),
+    );
+    let c = std::fs::read_to_string(package.0.join(".lake/build/ir/Lib.c")).unwrap();
+    for (function, n, s) in [("row", 1, 2), ("reversed", 2, 1)] {
+        let body = format!(
+            "lp_checked_{function}(lean_object *x1, lean_object *x2) {{\n  \
+             lean_object *x3 = lean_alloc_ctor(0, 2, 0);\n  \
+             lean_ctor_set(x3, 0, x{n});\n  lean_ctor_set(x3, 1, x{s});\n  return x3;"
+        );
+        assert!(c.contains(&body), "{c}");
+    }
+}
+
+#[test]
+fn library_object_projections_match_pinned_ir_and_emit_borrowed_and_owned_c() {
+    let Some(reference) = pinned_family_reference() else {
+        return;
+    };
+    let path = std::env::var_os("FLN_REFERENCE_LIB")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| reference.parent().unwrap().join("../lib/lean"));
+    let package = Package::new(CONFIG);
+    package.write(
+        "Lib.lean",
+        "prelude\nimport Init.Prelude\n\
+         def echo (n : Nat) : Nat := n\n\
+         def echoText (s : String) : String := s\n\
+         def keep (x _y : Nat) : Nat := x\n\
+         def lastNat (_s : String) (n : Nat) : Nat := n\n\
+         def middle (_x y _z : Nat) : Nat := y\n\
+         def lastText (_n : Nat) (s : String) : String := s\n",
+    );
+    success(&package.build_with_lean_path(&[], &path));
+    let oracle = Command::new(reference)
+        .current_dir(&package.0)
+        .env("LEAN_PATH", &path)
+        .args(["-o", "Oracle.olean", "Lib.lean"])
+        .output()
+        .unwrap();
+    assert!(oracle.status.success(), "{oracle:?}");
+    let expected = declarations(package.0.join("Oracle.olean"));
+    assert_eq!(expected.len(), 20);
+    assert_eq!(declarations(package.artifact("Lib")), expected);
+    let c = std::fs::read_to_string(package.0.join(".lake/build/ir/Lib.c")).unwrap();
+    for decl in &expected {
+        let function = decl.name().to_display_string().replace("._", "___");
+        assert!(
+            c.contains(&format!("lean_object *lp_checked_{function}(")),
+            "{c}"
+        );
+    }
+    assert!(c.contains("lean_inc(x1);\n  return x1;"), "{c}");
+    assert!(
+        c.contains("lean_inc_ref(x2);\n  lean_dec_ref(x2);\n  lean_dec(x1);\n  return x2;"),
+        "{c}"
+    );
+    assert!(
+        c.contains("lean_inc(x2);\n  lean_dec(x3);\n  lean_dec(x2);\n  lean_dec(x1);"),
+        "{c}"
+    );
+
+    let source = std::fs::read_to_string(package.0.join("Lib.lean")).unwrap();
+    package.write(
+        "Lib.lean",
+        format!("{source}def twice (n : Nat) : Nat := Nat.add n n\n"),
+    );
+    success(&package.build_with_lean_path(&[], &path));
+    let c = std::fs::read_to_string(package.0.join(".lake/build/ir/Lib.c")).unwrap();
+    assert!(c.contains("lp_checked_twice(") && c.contains("lean_nat_add(x1, x1)"));
+    let expected = declarations(package.artifact("Lib"));
+    assert_eq!(expected.len(), 22);
+    package.write(
+        "Lib.lean",
+        format!("{source}def twice (n : Nat) : Nat := Nat.add (Nat.add n n) n\n"),
+    );
+    success(&package.build_with_lean_path(&[], &path));
+    let c = std::fs::read_to_string(package.0.join(".lake/build/ir/Lib.c")).unwrap();
+    assert!(
+        c.contains("lean_nat_add(x2, x1);\n  lean_dec(x2);\n  lean_dec(x1);\n  return x3;"),
+        "{c}"
+    );
+    let expected = declarations(package.artifact("Lib"));
+    assert_eq!(expected.len(), 22);
+    package.write(
+        "Lib.lean",
+        format!("{source}def twice (n : Nat) : Nat := Nat.add (Nat.pred n) n\n"),
+    );
+    let error = unsupported_failure(&package.build_with_lean_path(&[], &path));
+    assert!(
+        error.contains("native C lowering unavailable for twice") && error.contains("in Lib"),
+        "{error}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(package.0.join(".lake/build/ir/Lib.c")).unwrap(),
+        c
+    );
+    assert_eq!(declarations(package.artifact("Lib")), expected);
+}
+
+#[test]
+fn library_nat_calls_match_the_pin_and_keep_the_boxed_release_order() {
+    let Some(reference) = pinned_family_reference() else {
+        return;
+    };
+    let path = std::env::var_os("FLN_REFERENCE_LIB")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| reference.parent().unwrap().join("../lib/lean"));
+    let package = Package::new(CONFIG);
+    package.write(
+        "Lib.lean",
+        "prelude\nimport Init.Prelude\n\
+         def twice (n : Nat) : Nat := Nat.add n n\n\
+         def plus (x y : Nat) : Nat := Nat.add x y\n\
+         def diff (x y : Nat) : Nat := Nat.sub y x\n\
+         def square (n : Nat) : Nat := Nat.mul n n\n\
+         def times (x y : Nat) : Nat := Nat.mul x y\n\
+         def addOne (x : Nat) : Nat := Nat.add x 1\n",
+    );
+    success(&package.build_with_lean_path(&[], &path));
+    let oracle = Command::new(reference)
+        .current_dir(&package.0)
+        .env("LEAN_PATH", &path)
+        .args(["-o", "Oracle.olean", "Lib.lean"])
+        .output()
+        .unwrap();
+    assert!(oracle.status.success(), "{oracle:?}");
+    let expected = declarations(package.0.join("Oracle.olean"));
+    assert_eq!(expected.len(), 12);
+    assert_eq!(declarations(package.artifact("Lib")), expected);
+    let c = std::fs::read_to_string(package.0.join(".lake/build/ir/Lib.c")).unwrap();
+    for body in [
+        "lean_nat_add(x1, x1);\n  return x2;",
+        "lean_nat_mul(x1, x1);\n  lean_dec(x1);\n  return x2;",
+        "lean_nat_sub(x2, x1);\n  lean_dec(x2);\n  lean_dec(x1);\n  return x3;",
+    ] {
+        assert!(c.contains(body), "{body} missing from {c}");
+    }
+    assert_eq!(
+        c.matches("lean_uint64_to_nat(UINT64_C(1));\n  lean_object *x3 = lean_nat_add(x1, x2);")
+            .count(),
+        2,
+        "both direct and boxed entries need distinct literal and result slots: {c}"
+    );
+    let include = path.join("../../include");
+    if include.join("lean/lean.h").is_file() {
+        let check = Command::new("cc")
+            .args(["-fsyntax-only", "-I"])
+            .arg(include)
+            .arg(package.0.join(".lake/build/ir/Lib.c"))
+            .output();
+        match check {
+            Ok(output) => assert!(output.status.success(), "{output:?}"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("SKIP C syntax check: no system C compiler");
+            }
+            Err(error) => panic!("cannot check generated C: {error}"),
+        }
+    }
+}
+
+#[test]
+fn library_nested_nat_calls_share_values_and_match_pinned_ownership() {
+    let Some(reference) = pinned_family_reference() else {
+        return;
+    };
+    let path = std::env::var_os("FLN_REFERENCE_LIB")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| reference.parent().unwrap().join("../lib/lean"));
+    let package = Package::new(CONFIG);
+    package.write(
+        "Lib.lean",
+        r#"prelude
+import Init.Prelude
+def triple (n : Nat) : Nat := Nat.add (Nat.add n n) n
+def pairSum (x y : Nat) : Nat := Nat.add (Nat.add x x) (Nat.add y y)
+def poly (x y z : Nat) : Nat := Nat.add (Nat.mul x y) z
+def twiceSum (x y : Nat) : Nat := let z := Nat.add x y; Nat.add z z
+def share (x y : Nat) : Nat := let z := Nat.add x y; Nat.add (Nat.add z z) z
+def reuse (x y : Nat) : Nat := Nat.add (Nat.add x y) (Nat.add x y)
+def scattered (x y : Nat) : Nat := Nat.add (Nat.add x 1) (Nat.add y 1)
+def increment (x : Nat) : Nat := Nat.add (Nat.add x 3) 7
+def mixed (x y : Nat) : Nat := Nat.add (Nat.mul y x) (Nat.sub x y)
+"#,
+    );
+    success(&package.build_with_lean_path(&[], &path));
+    let oracle = Command::new(reference)
+        .current_dir(&package.0)
+        .env("LEAN_PATH", &path)
+        .args(["-o", "Oracle.olean", "-i", "Oracle.ilean", "Lib.lean"])
+        .output()
+        .unwrap();
+    assert!(oracle.status.success(), "{oracle:?}");
+    let expected = declarations(package.0.join("Oracle.olean"));
+    assert_eq!(expected.len(), 18);
+    assert_eq!(declarations(package.artifact("Lib")), expected);
+    let metadata = |file| {
+        fln::decode_ilean(&std::fs::read(file).unwrap(), fln::IleanBudget::default()).unwrap()
+    };
+    assert_eq!(
+        metadata(package.artifact("Lib").with_extension("ilean")),
+        metadata(package.0.join("Oracle.ilean"))
+    );
+    let c = std::fs::read_to_string(package.0.join(".lake/build/ir/Lib.c")).unwrap();
+    let function = |name: &str| {
+        c.split_once(&format!("*lp_checked_{name}("))
+            .unwrap()
+            .1
+            .split_once("\n}")
+            .unwrap()
+            .0
+    };
+    for name in ["twiceSum", "reuse"] {
+        let worker = function(name);
+        assert_eq!(worker.matches("lean_nat_add(x1, x2)").count(), 1);
+        assert_eq!(worker.matches("lean_dec(x3)").count(), 1);
+        assert!(
+            worker.contains("lean_nat_add(x3, x3);\n  lean_dec(x3);\n  return x4;"),
+            "{worker}"
+        );
+    }
+    let mixed = function("mixed___boxed");
+    assert!(mixed.contains("lean_nat_add(x3, x4);\n  lean_dec(x4);\n  lean_dec(x3);\n  lean_dec(x2);\n  lean_dec(x1);\n  return x5;"), "{mixed}");
+    let shared = function("share");
+    assert!(
+        shared.contains("lean_nat_add(x4, x3);\n  lean_dec(x3);\n  lean_dec(x4);\n  return x5;"),
+        "{shared}"
+    );
+    let scattered = function("scattered");
+    assert_eq!(scattered.matches("lean_uint64_to_nat").count(), 1);
+    assert!(!scattered.contains("lean_dec(x3)"));
+
+    // Real imported homogeneous instances use a forwarding lambda and
+    // recursive companions absent from the minimal source seed.
+    package.write(
+        "Lib.lean",
+        r#"prelude
+import Init.Notation
+def triple (n : Nat) : Nat := n + n + n
+def pairSum (x y : Nat) : Nat := (x + x) + (y + y)
+def poly (x y z : Nat) : Nat := x * y + z
+def twiceSum (x y : Nat) : Nat := let z := x + y; z + z
+def share (x y : Nat) : Nat := let z := x + y; z + z + z
+def reuse (x y : Nat) : Nat := (x + y) + (x + y)
+def scattered (x y : Nat) : Nat := (x + 1) + (y + 1)
+def increment (x : Nat) : Nat := x + 3 + 7
+def mixed (x y : Nat) : Nat := y * x + (x - y)
+"#,
+    );
+    success(&package.build_with_lean_path(&[], &path));
+    assert_eq!(declarations(package.artifact("Lib")), expected);
+    let notation = std::fs::read_to_string(package.0.join(".lake/build/ir/Lib.c")).unwrap();
+    assert!(notation.contains("initialize_Init_Notation("));
+    for name in [
+        "triple",
+        "pairSum",
+        "poly",
+        "twiceSum",
+        "share",
+        "reuse",
+        "scattered",
+        "increment",
+        "mixed",
+    ] {
+        for symbol in [name.to_owned(), format!("{name}___boxed")] {
+            let body = function(&symbol);
+            assert!(
+                notation.contains(&format!("*lp_checked_{symbol}({body}\n}}")),
+                "{symbol}"
+            );
+        }
+    }
+}
+
+#[test]
+fn library_builds_select_multiple_roots_globs_and_refuse_incomplete_families() {
+    let package = Package::new(
+        r#"name = "my_lib"
+defaultTargets = ["First", "Second"]
+[[lean_lib]]
+name = "First"
+roots = ["Root", "Other"]
+[[lean_lib]]
+name = "Second"
+globs = ["Tree.+"]
+[[lean_lib]]
+name = "Excluded"
+"#,
+    );
+    for stem in ["Root", "Other", "Tree/One", "Tree/Sub/Two"] {
+        package.write(&format!("{stem}.lean"), "prelude\n");
+    }
+    package.write("Excluded.lean", "invalid input");
+    success(&package.build(&["First"]));
+    assert!(package.artifact("Root").exists());
+    assert!(package.artifact("Other").exists());
+    assert!(!package.artifact("Tree.One").exists());
+    success(&package.build(&[]));
+    assert!(package.artifact("Tree.One").exists());
+    assert!(package.artifact("Tree.Sub.Two").exists());
+    assert!(!package.artifact("Excluded").exists());
+    let root = package.artifact("Root");
+    let old = std::fs::read(&root).unwrap();
+    package.write(
+        "Root.lean",
+        "prelude\ntheorem ok (P : Prop) (h : P) : P := h\n",
+    );
+    // A module-system file is now a valid library input. Use a checked
+    // higher-order payload whose native export carrier is still unsupported.
+    package.write(
+        "Tree/One.lean",
+        MODULE_BASE.replace(" | right\n", " | right (previous : Prop -> Token)\n"),
+    );
+    let error = unsupported_failure(&package.build(&[]));
+    assert!(error.contains("source export carrier"), "{error}");
+    assert_eq!(std::fs::read(&root).unwrap(), old);
+    assert!(
+        !package
+            .artifact("Tree.One")
+            .with_extension("olean.private")
+            .exists()
+    );
+    package.write("Tree/One.lean", MODULE_BASE);
+    success(&package.build(&[]));
+    assert_ne!(std::fs::read(&root).unwrap(), old);
+    assert!(
+        package
+            .artifact("Tree.One")
+            .with_extension("ir.hash")
+            .is_file()
+    );
+}
+
+#[test]
 fn refuses_incomplete_facets_unhandled_settings_and_missing_implicit_init() {
     let package = library();
-    for args in [
-        vec![],
-        vec!["Library"],
-        vec!["+Lib.Top:c"],
-        vec!["+Lib.Top:olean", "--no-build"],
-    ] {
+    for args in [vec!["+Lib.Top:o"], vec!["+Lib.Top:olean", "--no-build"]] {
         let error = unsupported_failure(&package.build(&args));
         assert!(error.contains("unavailable"), "{error}");
         assert!(!package.0.join(".lake").exists());
@@ -3021,6 +5616,137 @@ fn cycles_leaked_sibling_declarations_and_resource_overflow_never_publish() {
     assert!(error.contains("\"class\":\"resource\""), "{error}");
     assert!(error.contains("\"authority\":false"), "{error}");
     assert!(!package.0.join(".lake").exists());
+}
+
+#[test]
+fn lake_source_budgets_are_checked_before_loading_the_package() {
+    let package = Package::new(CONFIG);
+    for flags in [
+        &["--max-bytes"][..],
+        &["--max-modules="],
+        &["--max-modules", "-1"],
+        &["--max-bytes=0"],
+        &["--max-modules=4097"],
+        &["--max-bytes", "67108865"],
+        &["--max-modules=9999999999999999999999999"],
+        &["--max-bytes", "1", "--max-bytes=2"],
+        &["--max-modules=1", "--max-modules", "2"],
+    ] {
+        let detail = failure(&package.build(flags));
+        assert!(detail.contains("--max-"), "{flags:?} {detail}");
+    }
+    let other = Command::new(env!("CARGO_BIN_EXE_lake"))
+        .current_dir(&package.0)
+        .args(["--max-modules", "2", "env"])
+        .output()
+        .unwrap();
+    assert!(failure(&other).contains("require lake build or lake query"));
+    assert!(!package.0.join(".lake").exists());
+}
+
+#[test]
+fn lake_source_budgets_cover_discovery_checking_warm_reuse_and_explanation() {
+    let package = Package::new(CONFIG);
+    let mut root = String::from("prelude\nimport Lib.Base\n");
+    let base = format!("{BASE}-- {}\n", "x".repeat(1024 * 1024));
+    package.write("Lib/Base.lean", &base);
+    let leaf = "prelude\n";
+    for index in 0..255 {
+        package.write(&format!("Lib/M{index}.lean"), leaf);
+        root.push_str(&format!("import Lib.M{index}\n"));
+    }
+    root.push_str("noncomputable def again (A : Type) (a : A) : A := Lib.identity A a\n");
+    package.write("Lib.lean", &root);
+    let bytes = base.len() + root.len() + 255 * leaf.len();
+    let exact = format!("--max-bytes={bytes}");
+    let short = format!("--max-bytes={}", bytes - 1);
+    let stopped = |output: Output, cause: &str| {
+        assert_eq!(output.status.code(), Some(3), "{output:?}");
+        assert!(output.stdout.is_empty());
+        let detail = String::from_utf8(output.stderr).unwrap();
+        for field in [
+            "\"status\":\"inconclusive\"",
+            "\"class\":\"resource\"",
+            "\"authority\":false",
+            cause,
+        ] {
+            assert!(detail.contains(field), "{detail}");
+        }
+    };
+    let explain = |flags: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_fln"))
+            .current_dir(&package.0)
+            .args(["build", "explain", "--json"])
+            .args(flags)
+            .env("LEAN_PATH", package.0.join("no-imports"))
+            .output()
+            .unwrap()
+    };
+    stopped(package.build(&["+Lib:olean"]), "1048576-byte");
+    stopped(package.build(&[&exact, "+Lib:olean"]), "exceeds 256");
+    let check = |flags: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_fln"))
+            .current_dir(&package.0)
+            .args(["check-source", "--json", &exact])
+            .args(flags)
+            .arg("Lib.lean")
+            .env("LEAN_PATH", package.0.join("no-imports"))
+            .output()
+            .unwrap()
+    };
+    let limited = check(&[]);
+    assert_eq!(limited.status.code(), Some(3), "{limited:?}");
+    let detail = String::from_utf8(limited.stderr).unwrap();
+    assert!(detail.contains("\"outcome\":\"resource\""));
+    assert!(detail.contains("\"authority\":false"));
+    assert!(detail.contains("exceeds 256"));
+    let checked = success(&check(&["--max-modules", "257"]));
+    assert!(checked.contains("\"files\":257"), "{checked}");
+    assert!(checked.contains(&format!("\"sourceBytes\":{bytes},")));
+    assert!(!package.0.join(".lake").exists());
+
+    let cold = success(&package.build(&[&exact, "--max-modules", "257", "+Lib:olean"]));
+    assert!(cold.contains("\"modules_built\":257"), "{cold}");
+    assert!(cold.contains("\"module_elaborations\":257"), "{cold}");
+    assert!(inspect(&package.artifact("Lib")).contains("again"));
+    let warm = success(&package.build(&[
+        "--watch=stdin",
+        "--max-modules=257",
+        "--max-bytes",
+        &bytes.to_string(),
+        "+Lib:olean",
+    ]));
+    assert!(warm.contains("\"modules_cached\":257"), "{warm}");
+    assert!(warm.contains("\"module_elaborations\":0"), "{warm}");
+    let report = success(&explain(&[&exact, "--max-modules=257"]));
+    assert!(report.contains("\"reference_decision\":\"up-to-date\""));
+
+    // The header query and artifact request must share the same source reads.
+    let mixed = Command::new(env!("CARGO_BIN_EXE_lake"))
+        .current_dir(&package.0)
+        .args(["--max-modules", "257", "--json", "query", &exact])
+        .args(["+Lib:transImports", "+Lib:olean"])
+        .env("LEAN_PATH", package.0.join("no-imports"))
+        .env("FLN_IMPORT_REUSE_DIR", package.0.join(".records"))
+        .output()
+        .unwrap();
+    let results = success(&mixed);
+    assert_eq!(results.lines().count(), 2);
+    assert!(results.contains("\"Lib.M254\""));
+    assert!(results.contains("Lib.olean"));
+
+    let snapshot = package.0.join(".lake/build/fln-build.snapshot");
+    let previous = std::fs::read(&snapshot).unwrap();
+    let object = std::fs::read(package.artifact("Lib")).unwrap();
+    stopped(explain(&[&exact]), "exceeds 256");
+    stopped(explain(&[&short, "--max-modules=257"]), "byte input limit");
+    stopped(
+        package.build(&[&short, "--max-modules=257", "+Lib:olean"]),
+        "byte input limit",
+    );
+    stopped(package.build(&[&exact, "+Lib:olean"]), "exceeds 256");
+    assert_eq!(std::fs::read(snapshot).unwrap(), previous);
+    assert_eq!(std::fs::read(package.artifact("Lib")).unwrap(), object);
 }
 
 #[test]

@@ -16,7 +16,7 @@
 //!    (FL-INV-07).
 //! 3. Verifies archive integrity, dependency closure, module-companion
 //!    consistency, and (by default for `.flnpack`) independently recomputes the
-//!    exact `Domain::DeclContent` / `Domain::LogicalRoot` roots directly from
+//!    exact `Domain::DeclContent` / `Domain::LogicalRootPmapMerkle` roots directly from
 //!    `fln-checker`'s own `.olean` reading — never trusting a producer label.
 //! 4. Independently typechecks every declaration through `fln-checker`,
 //!    enforces an explicit permitted-axiom allowlist and safety policy
@@ -62,10 +62,11 @@ use fln_hash::cartridge::{
     CartridgeRefusalV1, CartridgeTransportStateV1, ObjectPortabilityV1, ObjectRequirementV1,
 };
 use fln_hash::domain::{Digest, Domain, DomainHasher, hash as hash_domain};
-use fln_hash::root::{LogicalRoot, LogicalRootBuilder};
+use fln_hash::root::{LogicalRoot, pmap_merkle_logical_root};
 
 use crate::browse::DeclarationKind;
 use crate::declaration_plan::{PlanError, UnitKind, plan_declarations};
+use crate::declaration_root::declaration_root;
 use crate::{
     PIN_COMMIT, PIN_TAG, PINNED_EPOCH, SCHEMA_OLEAN_CAPSULE, agrees_with_private, ct_eq_32,
     hex_bytes, import_repeats, object_starts_with, push_json_str, wire_name_to_core,
@@ -1328,7 +1329,7 @@ fn wire_expr_merkle_root(expr: &WireExpr) -> Digest {
 }
 
 /// Compute the exact `Domain::DeclContent` digest for a checker-decoded
-/// declaration, matching `fln_env::Environment::decl_content_digest` bit-for-bit.
+/// declaration, matching `Environment::decl_content_digest` in `fln-env` bit-for-bit.
 pub fn decl_content_digest_from_checker(entry: &ConstantEntry) -> Digest {
     let decl = entry.declaration();
     let kind_name = DeclarationKind::from_checker(decl.kind()).as_str();
@@ -1476,12 +1477,7 @@ pub fn statement_identity_digest(entry: &ConstantEntry) -> Digest {
 }
 
 fn recompute_logical_root(decls: &BTreeMap<Name, Digest>, options: &KVMap) -> LogicalRoot {
-    let mut builder = LogicalRootBuilder::new();
-    for (name, digest) in decls {
-        builder.add_decl(name, *digest);
-    }
-    builder.set_options(options);
-    builder.finalize()
+    pmap_merkle_logical_root(decls.len(), declaration_root(decls), 0, [], Some(options))
 }
 
 fn artifact_input_digest(format: &str, parts: &[&[u8]]) -> Digest {

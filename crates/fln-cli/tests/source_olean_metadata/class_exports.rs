@@ -14,16 +14,17 @@ fn build(project: &Project, targets: &[&str]) -> Output {
         .unwrap()
 }
 
+const MAPPER: &str = "class Mapper (A : Type) where\n  apply : A -> A\n";
+const MARKERS: &str =
+    "unsafe axiom lcErased : Type\nunsafe axiom lcAny : Type\nunsafe axiom lcVoid : Type\n";
+
 fn package() -> Project {
     let project = Project::new();
     project.write(
         "lakefile.toml",
         "name = \"classes\"\n[[lean_lib]]\nname = \"Lib\"\n",
     );
-    project.write(
-        "Lib.lean",
-        "prelude\nclass Mapper (A : Type) where\n  apply : A -> A\n",
-    );
+    project.write("Lib.lean", format!("prelude\n{MAPPER}"));
     project
 }
 
@@ -58,6 +59,9 @@ def use (A : Type) (x : A) : A := Mapper.apply x
 #[test]
 fn class_dependency_is_reused_without_duplicating_its_metadata_in_child_artifacts() {
     let project = package();
+    // The children's polymorphic definitions are compiled, which needs the
+    // compiler's marker types.
+    project.write("Lib.lean", format!("prelude\n{MARKERS}{MAPPER}"));
     for side in ["Left", "Right"] {
         project.write(&format!("Lib/{side}.lean"), format!("prelude\nimport Lib\ndef {side} (A : Type) [Mapper A] (x : A) : A := Mapper.apply x\n"));
     }
@@ -89,11 +93,18 @@ fn an_unsupported_registration_cannot_replace_a_previously_published_class_libra
     success(build(&project, &["+Lib:olean"]));
     let artifact = project.0.join(".lake/build/lib/lean/Lib.olean");
     let original = std::fs::read(&artifact).unwrap();
-    // Scoped instances are exported now (fd22c5dc). A simp erasure still has no
-    // `.olean` writer, so the export refuses after elaboration succeeds.
-    project.write("Lib.lean", "prelude\nclass Mapper (A : Type) where\n  apply : A -> A\n@[simp] def ident (T : Type) (x : T) : T := x\nattribute [-simp] ident\n");
+    // A simp erasure is exported now, as at the pin. An instance over an `opaque` type, which
+    // the pin exports, has no index in the `.olean` writer yet, so the export refuses after
+    // elaboration succeeds.
+    project.write("Lib.lean", format!("prelude\n{MAPPER}axiom Item : Type\nopaque Hidden : Type := Item\naxiom hidden : Mapper Hidden\nattribute [instance] hidden\n"));
     let failed = build(&project, &["+Lib:olean"]);
     assert!(!failed.status.success(), "{failed:?}");
     assert!(failed.stdout.is_empty(), "{failed:?}");
+    let refusal = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        refusal
+            .contains("instance registration ownership, scope, or exact indexing is unsupported"),
+        "the export itself refuses: {refusal}"
+    );
     assert_eq!(std::fs::read(artifact).unwrap(), original);
 }

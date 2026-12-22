@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 use fln::source_check::modules::reuse::{CheckerIdentity, ImportReuseRecord};
+use fln_olean::base_image::{BaseImageView, MappedBaseImage};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -104,14 +105,34 @@ fn appended_copy(scratch: &Scratch, binary: &Path, relative: &str) -> PathBuf {
     copy
 }
 
+/// The store after one admission of `Init.Prelude`: the closure record, the sealed base image
+/// built from it (same key), and the module record.
 fn prelude_records(scratch: &Scratch, closure_key: &str) -> Vec<String> {
+    let store = scratch.0.join("records");
     let records = scratch.files("records");
     let closure = format!("{closure_key}.record");
-    assert_eq!(records.len(), 2, "one closure record and one module record");
-    assert!(records.contains(&closure));
-    let module = records.iter().find(|name| **name != closure).unwrap();
-    let bytes = std::fs::read(scratch.0.join("records").join(module)).unwrap();
+    let image = format!("{closure_key}.baseimg");
+    let modules: Vec<&String> = records
+        .iter()
+        .filter(|name| **name != closure && **name != image)
+        .collect();
+    let [module] = modules[..] else {
+        panic!("one module record beside {closure} and {image}: {records:?}");
+    };
+    let mut expected = vec![closure.clone(), image.clone(), module.clone()];
+    expected.sort();
+    assert_eq!(records, expected);
+    assert!(module.ends_with(".record"), "{records:?}");
+    let bytes = std::fs::read(store.join(module)).unwrap();
     assert!(bytes.starts_with(b"fln.import-module-reuse-record/1\n"));
+    // The image opens only if its own seal verifies, and it is bound to this closure record.
+    let record = ImportReuseRecord::parse(&std::fs::read(store.join(&closure)).unwrap())
+        .expect("the stored closure record");
+    let sealed = MappedBaseImage::open(&store.join(&image), None).expect("a sealed base image");
+    let seal = sealed.seal();
+    assert_eq!(seal.inputs_digest, record.key.0);
+    assert_eq!(seal.authority_digest, record.checker.0);
+    assert_eq!(seal.logical_root, record.result_root.0);
     records
 }
 

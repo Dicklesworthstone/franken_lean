@@ -23,6 +23,9 @@ fastmcp-core = { path = "../../../franken_lean-suite/fastmcp_rust/crates/fastmcp
 fastmcp-protocol = { path = "../../../franken_lean-suite/fastmcp_rust/crates/fastmcp-protocol" }
 fastmcp-server = { path = "../../../franken_lean-suite/fastmcp_rust/crates/fastmcp-server", default-features = false, features = ["legacy-2024-11-05"] }
 fastmcp-transport = { path = "../../../franken_lean-suite/fastmcp_rust/crates/fastmcp-transport", default-features = false }
+franken-decision = { path = "../../../franken_lean-suite/asupersync/franken_decision" }
+franken-evidence = { path = "../../../franken_lean-suite/asupersync/franken_evidence" }
+franken-kernel = { path = "../../../franken_lean-suite/asupersync/franken_kernel" }
 fln = { path = "../fln" }
 fln-bignum = { path = "../fln-bignum" }
 fln-core = { path = "../fln-core" }
@@ -32,13 +35,14 @@ fln-hound = { path = "../fln-hound" }
 fln-lake = { path = "../fln-lake" }
 fln-ledger = { path = "../fln-ledger" }
 fln-mcp = { path = "../fln-mcp" }
+fln-olean = { path = "../fln-olean" }
 fln-parse = { path = "../fln-parse" }
 fln-server = { path = "../fln-server" }
 fln-syntax = { path = "../fln-syntax" }
 fln-trace = { path = "../fln-trace" }
 fln-tui = { path = "../fln-tui" }
+fln-unsafe-jit = { path = "../fln-unsafe-jit" }
 
 [dev-dependencies]
 fln-elab = { path = "../fln-elab" }
-fln-olean = { path = "../fln-olean" }
 fln-rt = { path = "../fln-rt" }

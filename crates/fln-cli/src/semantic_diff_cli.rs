@@ -2,6 +2,8 @@
 //! module pipeline (`source_check::checked_module`) and `fln_trace` multi-level
 //! semantic diff & conflict-aware 3-way semantic merge (plan §15.3b).
 
+use crate::galaxy_brain_cli;
+use crate::receipt_coverage::bind_name;
 use crate::source_check::checked_module::{
     self, CheckedModuleDeclaration, CheckedModuleError, CheckedModuleOptions, CheckedModuleView,
     posture_label,
@@ -14,13 +16,17 @@ use crate::{
 use fln::source_check::modules::reuse::ImportPosture;
 use fln::{ConstantInfo, DefinitionSafety, Environment, QuotKind, ReducibilityHints};
 use fln_core::expr::{Expr, ExprNode};
+use fln_core::galaxy_brain::{GalaxyBrainCollector, GalaxyBrainConfig};
 use fln_core::name::Name;
 use fln_hash::canon::{CanonHasher, Canonical};
-use fln_hash::domain::Domain;
+use fln_hash::domain::{Digest, Domain, DomainHasher};
+use fln_ledger::coherence::{
+    ExtensionPlane, LocalSection, SheafCoherenceVerdict, check_sheaf_coherence,
+};
 use fln_server::json_string;
 use fln_trace::{
-    DeclSemanticSnapshot, DiffLevel, SemanticConflictKind, SemanticMergeOutcome, semantic_diff,
-    semantic_merge,
+    CausalEditSpec, DeclSemanticSnapshot, DiffLevel, InterventionMeasurement, SemanticConflictKind,
+    SemanticMergeOutcome, compute_interventional_blame, semantic_diff, semantic_merge,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -29,21 +35,25 @@ use std::path::{Path, PathBuf};
 
 const SEMANTIC_DIFF_SCHEMA: &str = "fln.semantic-diff/1";
 const SEMANTIC_MERGE_SCHEMA: &str = "fln.semantic-merge/1";
+const SEMANTIC_BLAME_SCHEMA: &str = "fln.semantic-blame/1";
 const MAX_EXPR_WALK_NODES: usize = 250_000;
 
 pub(crate) const SEMANTIC_DIFF_USAGE: &str = concat!(
     "Usage:\n",
     "  fln diff [--json] [--max-bytes BYTES] LEFT.olean RIGHT.olean\n",
-    "  fln diff --source [--import-posture recheck|reuse-verified] [--jobs N] [--json] [--max-bytes BYTES] LEFT.lean RIGHT.lean\n",
+    "  fln diff --source [--level source|syntax|interface|proof|reduction|extension|executable|evidence] [--import-posture recheck|reuse-verified] [--jobs N] [--json] [--max-bytes BYTES] LEFT.lean RIGHT.lean\n",
+    "  fln diff --level source|syntax|interface|proof|reduction|extension|executable|evidence [--jobs N] [--json] LEFT.lean RIGHT.lean\n",
     "  fln diff --merge [--import-posture recheck|reuse-verified] [--jobs N] [--json] [--max-bytes BYTES] BASE.lean LEFT.lean RIGHT.lean\n",
+    "  fln diff --blame [--galaxy-brain] [--jobs N] [--json] [--max-bytes BYTES] BASE.lean AFTER.lean\n",
     "\n",
-    "`--source` checks two Lean source modules (including headers and explicit imports, without\n",
-    "executing `#eval`) and computes a multi-level semantic diff (interface, proof, reduction,\n",
-    "executable, evidence) via Palimpsest (`fln-trace`, plan §15.3b), identifying proof-only edits\n",
-    "and import changes.\n",
+    "`--source` / `--level` checks two Lean source modules (including headers and explicit imports,\n",
+    "without executing `#eval`) and computes a multi-level semantic diff via Palimpsest (`fln-trace`,\n",
+    "plan §15.3b), identifying proof-only edits, extension writes, and import changes.\n",
     "`--merge` performs a conflict-aware 3-way semantic merge over BASE, LEFT, RIGHT,\n",
-    "blocking silent merges on declaration divergence, import divergence, or cross-declaration\n",
-    "read-after-write hazards.\n",
+    "blocking silent merges on declaration divergence, colliding instances/@[simp] extensions,\n",
+    "import divergence, or cross-declaration read-after-write hazards.\n",
+    "`--blame` runs Pearl do-calculus counterfactual interventions `do(edit_i = 0)` over multi-edit\n",
+    "commits to isolate minimal failure and heartbeat-spike culprits (emitting CausalEffect cards).\n",
 );
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,10 +62,12 @@ pub(crate) enum SemanticDiffCommand {
     SourceDiff {
         left: PathBuf,
         right: PathBuf,
+        level_filter: Option<DiffLevel>,
         import_posture: ImportPosture,
         jobs: NonZeroUsize,
         max_bytes: usize,
         json: bool,
+        galaxy_brain: GalaxyBrainConfig,
     },
     SourceMerge {
         base: PathBuf,
@@ -65,6 +77,16 @@ pub(crate) enum SemanticDiffCommand {
         jobs: NonZeroUsize,
         max_bytes: usize,
         json: bool,
+        galaxy_brain: GalaxyBrainConfig,
+    },
+    InterventionalBlame {
+        base: PathBuf,
+        after: PathBuf,
+        import_posture: ImportPosture,
+        jobs: NonZeroUsize,
+        max_bytes: usize,
+        json: bool,
+        galaxy_brain: GalaxyBrainConfig,
     },
 }
 
@@ -88,26 +110,54 @@ fn take_opt(
     }
 }
 
-/// Returns `true` when the `fln diff` arguments request `--source` or `--merge`.
+/// Returns `true` when the `fln diff` arguments request `--source`, `--level`,
+/// `--blame`, or `--merge`.
 pub(crate) fn requests_semantic_mode(arguments: &[OsString]) -> bool {
     for arg in arguments {
         if arg == "--" {
             break;
         }
-        if arg == "--source" || arg == "--merge" {
+        let Some(text) = arg.to_str() else {
+            continue;
+        };
+        if text == "--source"
+            || text == "--merge"
+            || text == "--blame"
+            || text == "--level"
+            || text.starts_with("--level=")
+        {
             return true;
         }
     }
     false
 }
 
+fn parse_diff_level(raw: &str) -> Result<DiffLevel, UsageError> {
+    match raw.to_ascii_lowercase().as_str() {
+        "source" => Ok(DiffLevel::Source),
+        "syntax" => Ok(DiffLevel::Syntax),
+        "interface" => Ok(DiffLevel::Interface),
+        "proof" => Ok(DiffLevel::Proof),
+        "reduction" => Ok(DiffLevel::Reduction),
+        "extension" => Ok(DiffLevel::Extension),
+        "executable" => Ok(DiffLevel::Executable),
+        "evidence" => Ok(DiffLevel::Evidence),
+        _ => Err(UsageError(format!(
+            "unknown --level `{raw}`; expected source, syntax, interface, proof, reduction, extension, executable, or evidence"
+        ))),
+    }
+}
+
 pub(crate) fn parse(arguments: Vec<OsString>) -> Result<SemanticDiffCommand, UsageError> {
+    let (arguments, galaxy_brain) = galaxy_brain_cli::take_galaxy_brain_option(arguments)?;
     let (arguments, jobs_opt) = take_jobs_option(arguments)?;
     let (arguments, import_posture) = take_import_posture_option(arguments)?;
     let jobs = jobs_opt.unwrap_or_else(default_import_jobs);
     let mut iter = arguments.into_iter();
     let mut source_mode = false;
     let mut merge_mode = false;
+    let mut blame_mode = false;
+    let mut level_filter: Option<DiffLevel> = None;
     let mut max_bytes = SOURCE_RUN_DEFAULT_MAX_BYTES;
     let mut json = false;
     let mut paths: Vec<PathBuf> = Vec::new();
@@ -133,7 +183,19 @@ pub(crate) fn parse(arguments: Vec<OsString>) -> Result<SemanticDiffCommand, Usa
             merge_mode = true;
             continue;
         }
+        if options && arg == "--blame" {
+            blame_mode = true;
+            continue;
+        }
         if options {
+            if let Some(v) = take_opt("--level", &arg, &mut iter)? {
+                let text = v
+                    .to_str()
+                    .ok_or_else(|| UsageError("--level must be valid UTF-8".to_owned()))?;
+                level_filter = Some(parse_diff_level(text)?);
+                source_mode = true;
+                continue;
+            }
             if let Some(v) = take_opt("--max-bytes", &arg, &mut iter)? {
                 let text = v
                     .to_str()
@@ -156,13 +218,32 @@ pub(crate) fn parse(arguments: Vec<OsString>) -> Result<SemanticDiffCommand, Usa
         paths.push(PathBuf::from(arg));
     }
 
-    if source_mode && merge_mode {
+    let mode_count = usize::from(source_mode) + usize::from(merge_mode) + usize::from(blame_mode);
+    if mode_count > 1 {
         return Err(UsageError(
-            "fln diff: --source and --merge are mutually exclusive".to_owned(),
+            "fln diff: --source/--level, --merge, and --blame are mutually exclusive".to_owned(),
         ));
     }
 
-    if merge_mode {
+    if blame_mode {
+        if paths.len() != 2 {
+            return Err(UsageError(
+                "fln diff --blame requires exactly two paths: BASE.lean AFTER.lean".to_owned(),
+            ));
+        }
+        let mut it = paths.into_iter();
+        let base = it.next().expect("2 paths");
+        let after = it.next().expect("2 paths");
+        Ok(SemanticDiffCommand::InterventionalBlame {
+            base,
+            after,
+            import_posture,
+            jobs,
+            max_bytes,
+            json,
+            galaxy_brain,
+        })
+    } else if merge_mode {
         if paths.len() != 3 {
             return Err(UsageError(
                 "fln diff --merge requires exactly three paths: BASE LEFT RIGHT".to_owned(),
@@ -180,6 +261,7 @@ pub(crate) fn parse(arguments: Vec<OsString>) -> Result<SemanticDiffCommand, Usa
             jobs,
             max_bytes,
             json,
+            galaxy_brain,
         })
     } else {
         if paths.len() != 2 {
@@ -193,10 +275,12 @@ pub(crate) fn parse(arguments: Vec<OsString>) -> Result<SemanticDiffCommand, Usa
         Ok(SemanticDiffCommand::SourceDiff {
             left,
             right,
+            level_filter,
             import_posture,
             jobs,
             max_bytes,
             json,
+            galaxy_brain,
         })
     }
 }
@@ -266,6 +350,9 @@ pub(crate) fn run(cmd: SemanticDiffCommand) -> MultiplexerOutput {
         SemanticDiffCommand::SourceMerge { json, .. } => {
             (SEMANTIC_MERGE_SCHEMA, "diff --merge", *json)
         }
+        SemanticDiffCommand::InterventionalBlame { json, .. } => {
+            (SEMANTIC_BLAME_SCHEMA, "diff --blame", *json)
+        }
     };
     let worker = std::thread::Builder::new()
         .name("fln-semantic-diff".to_owned())
@@ -330,6 +417,7 @@ fn check_file_to_snapshots(
         let (snap, imported_refs) = build_decl_snapshot(
             &key,
             decl,
+            &view.source,
             &view.environment,
             &own_admitted,
             &own_display_by_admitted,
@@ -456,9 +544,51 @@ fn imported_non_proof_digest(info: &ConstantInfo) -> Option<[u8; 32]> {
 
 type BuiltDeclSnapshot = (DeclSemanticSnapshot, Vec<(Name, [u8; 32])>);
 
+fn return_type_head(mut expr: &Expr) -> Option<Name> {
+    for _ in 0..256 {
+        match expr.node() {
+            ExprNode::ForallE { body, .. } | ExprNode::LetE { body, .. } => expr = body,
+            ExprNode::MData { expr: inner, .. } => expr = inner,
+            ExprNode::App { f, .. } => expr = f,
+            ExprNode::Const { name, .. } => return Some(name.clone()),
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn simp_lhs_head(mut expr: &Expr) -> Option<Name> {
+    for _ in 0..256 {
+        match expr.node() {
+            ExprNode::ForallE { body, .. } | ExprNode::LetE { body, .. } => expr = body,
+            ExprNode::MData { expr: inner, .. } => expr = inner,
+            _ => break,
+        }
+    }
+    // Check `Eq _ lhs _` or `Iff lhs _` to key `@[simp]` extension collisions on LHS head.
+    let mut head = expr;
+    let mut args = Vec::new();
+    while let ExprNode::App { f, a } = head.node() {
+        args.push(a);
+        head = f;
+    }
+    args.reverse();
+    if let ExprNode::Const { name, .. } = head.node() {
+        let s = name.to_display_string();
+        if s == "Eq" && args.len() >= 2 {
+            return return_type_head(args[1]);
+        }
+        if s == "Iff" && !args.is_empty() {
+            return return_type_head(args[0]);
+        }
+    }
+    return_type_head(expr)
+}
+
 fn build_decl_snapshot(
     snapshot_name: &Name,
     decl: &CheckedModuleDeclaration,
+    module_source: &str,
     environment: &Environment,
     own_admitted: &BTreeSet<&Name>,
     own_display_by_admitted: &BTreeMap<&Name, &Name>,
@@ -621,18 +751,120 @@ fn build_decl_snapshot(
         }
     }
 
+    let mut source_hasher = CanonHasher::new(Domain::DeclContent);
+    source_hasher.str("fln.semantic-diff.source/1");
+    if let Some(origin) = &decl.origin
+        && let Some(slice) = module_source.get(origin.range.clone())
+    {
+        source_hasher.str(slice);
+    } else {
+        source_hasher.bytes(&Environment::decl_content_digest(info).0);
+    }
+
     let mut snap = DeclSemanticSnapshot::new(snapshot_name.clone())
+        .with_level(DiffLevel::Source, source_hasher.finish().0)
         .with_level(DiffLevel::Interface, interface_digest)
         .with_level(DiffLevel::Proof, proof.finish().0)
         .with_level(DiffLevel::Reduction, reduction.finish().0)
         .with_level(DiffLevel::Executable, executable.finish().0)
         .with_level(DiffLevel::Evidence, evidence.finish().0);
     snap.reads_decls = reads_decls;
+
+    // Populate extension writes so `fln diff --level extension` and `fln diff --merge`
+    // catch textually-clean colliding typeclass instances and `@[simp]` rules!
+    if decl.is_instance {
+        let key = return_type_head(&base.type_)
+            .map(|h| Name::from_components(["instance", &h.to_display_string()]))
+            .unwrap_or_else(|| {
+                Name::from_components(["instance", &snapshot_name.to_display_string()])
+            });
+        snap.writes_extensions.insert(key);
+    }
+    if decl.is_simp {
+        let key = simp_lhs_head(&base.type_)
+            .map(|h| Name::from_components(["simp", &h.to_display_string()]))
+            .unwrap_or_else(|| Name::from_components(["simp", &snapshot_name.to_display_string()]));
+        snap.writes_extensions.insert(key);
+    }
     Ok((snap, imported_refs))
 }
 
 fn imports_changed_between(a: &CheckedModuleView, b: &CheckedModuleView) -> bool {
     a.declared_imports != b.declared_imports || a.imported_logical_root != b.imported_logical_root
+}
+
+fn digest_snapshot_entry(snap: &DeclSemanticSnapshot) -> Digest {
+    let mut h = DomainHasher::new(Domain::DeclContent);
+    h.update(b"fln.merge.sheaf-section/2\0");
+    bind_name(&mut h, &snap.name);
+    for level in [
+        DiffLevel::Interface,
+        DiffLevel::Proof,
+        DiffLevel::Reduction,
+        DiffLevel::Executable,
+        DiffLevel::Evidence,
+    ] {
+        if let Some(d) = snap.level_digests.get(&level) {
+            h.update(d);
+        }
+    }
+    h.finalize()
+}
+
+fn build_branch_sheaf_sections(
+    patch_id: &str,
+    base: &CheckedFileSnapshots,
+    branch: &CheckedFileSnapshots,
+) -> Vec<LocalSection> {
+    let producer = branch.view.identity.module_name.to_display_string();
+    let mut env_section = LocalSection::new(patch_id, ExtensionPlane::Env, producer.clone());
+    let mut simp_section = LocalSection::new(patch_id, ExtensionPlane::Simp, producer.clone());
+    let mut inst_section = LocalSection::new(patch_id, ExtensionPlane::Inst, producer.clone());
+    let mut notation_section =
+        LocalSection::new(patch_id, ExtensionPlane::Notation, producer.clone());
+
+    for (name, snap) in &branch.snapshots {
+        if base.snapshots.get(name) == Some(snap) {
+            continue;
+        }
+        let d = digest_snapshot_entry(snap);
+        env_section.entries.insert(name.to_display_string(), d);
+        for ext in &snap.writes_extensions {
+            let ext_key = ext.to_display_string();
+            let mut eh = DomainHasher::new(Domain::ExtensionDelta);
+            eh.update(b"fln.merge.ext-section/2\0");
+            bind_name(&mut eh, name);
+            eh.update(&d.0);
+            let ext_digest = eh.finalize();
+            if ext_key.starts_with("simp.") {
+                simp_section.entries.insert(ext_key, ext_digest);
+            } else if ext_key.starts_with("instance.") {
+                inst_section.entries.insert(ext_key, ext_digest);
+            } else {
+                notation_section.entries.insert(ext_key, ext_digest);
+            }
+        }
+        for gram in &snap.writes_grammar {
+            let gram_key = gram.to_display_string();
+            let mut gh = DomainHasher::new(Domain::ExtensionDelta);
+            gh.update(b"fln.merge.gram-section/2\0");
+            bind_name(&mut gh, name);
+            gh.update(&d.0);
+            notation_section.entries.insert(gram_key, gh.finalize());
+        }
+    }
+
+    vec![env_section, simp_section, inst_section, notation_section]
+}
+
+fn check_merge_sheaf_coherence(
+    base: &CheckedFileSnapshots,
+    left: &CheckedFileSnapshots,
+    right: &CheckedFileSnapshots,
+) -> SheafCoherenceVerdict {
+    let mut sections = build_branch_sheaf_sections("left", base, left);
+    sections.extend(build_branch_sheaf_sections("right", base, right));
+    check_sheaf_coherence(&sections)
 }
 
 fn run_inner(cmd: SemanticDiffCommand) -> MultiplexerOutput {
@@ -641,10 +873,12 @@ fn run_inner(cmd: SemanticDiffCommand) -> MultiplexerOutput {
         SemanticDiffCommand::SourceDiff {
             left,
             right,
+            level_filter,
             import_posture,
             jobs,
             max_bytes,
             json,
+            galaxy_brain,
         } => {
             let check_opts = CheckedModuleOptions {
                 max_bytes,
@@ -661,7 +895,12 @@ fn run_inner(cmd: SemanticDiffCommand) -> MultiplexerOutput {
                 Err(err) => return checked_error_output(SEMANTIC_DIFF_SCHEMA, "diff", &err, json),
             };
 
-            let report = semantic_diff(&before.snapshots, &after.snapshots);
+            let mut report = semantic_diff(&before.snapshots, &after.snapshots);
+            if let Some(level) = level_filter {
+                report
+                    .modified
+                    .retain(|m| m.changed_levels.contains(&level));
+            }
             let before_imports: BTreeSet<&Name> = before.view.declared_imports.iter().collect();
             let after_imports: BTreeSet<&Name> = after.view.declared_imports.iter().collect();
             let added_imports: Vec<String> = after
@@ -686,6 +925,9 @@ fn run_inner(cmd: SemanticDiffCommand) -> MultiplexerOutput {
             let unchanged = decls_unchanged && !imports_changed;
             let all_changes_proof_only = report.all_changes_proof_only && !imports_changed;
             let logical_roots_comparable = before.view.can_compare_logical_root_with(&after.view);
+            let level_filter_json = level_filter
+                .map(|l| json_string(&l.to_string()))
+                .unwrap_or_else(|| "null".to_owned());
 
             if json {
                 let added: Vec<String> = report
@@ -720,7 +962,7 @@ fn run_inner(cmd: SemanticDiffCommand) -> MultiplexerOutput {
                 let removed_imp_json: Vec<String> =
                     removed_imports.iter().map(|s| json_string(s)).collect();
                 let out = format!(
-                    "{{\"schema\":{},\"outcome\":\"diffed\",\"left\":{},\"right\":{},\"leftModule\":{},\"rightModule\":{},\"leftSeed\":{},\"rightSeed\":{},\"importPosture\":{},\"logicalRootsComparable\":{logical_roots_comparable},\"leftLogicalRoot\":{},\"rightLogicalRoot\":{},\"leftImportedLogicalRoot\":{},\"rightImportedLogicalRoot\":{},\"importsChanged\":{imports_changed},\"importedRootChanged\":{imported_root_changed},\"addedImports\":[{}],\"removedImports\":[{}],\"unchanged\":{unchanged},\"allChangesProofOnly\":{all_changes_proof_only},\"added\":[{}],\"removed\":[{}],\"modified\":[{}]}}\n",
+                    "{{\"schema\":{},\"outcome\":\"diffed\",\"levelFilter\":{level_filter_json},\"unchangedAtLevel\":{unchanged},\"left\":{},\"right\":{},\"leftModule\":{},\"rightModule\":{},\"leftSeed\":{},\"rightSeed\":{},\"importPosture\":{},\"logicalRootsComparable\":{logical_roots_comparable},\"leftLogicalRoot\":{},\"rightLogicalRoot\":{},\"leftImportedLogicalRoot\":{},\"rightImportedLogicalRoot\":{},\"importsChanged\":{imports_changed},\"importedRootChanged\":{imported_root_changed},\"addedImports\":[{}],\"removedImports\":[{}],\"unchanged\":{unchanged},\"allChangesProofOnly\":{all_changes_proof_only},\"added\":[{}],\"removed\":[{}],\"modified\":[{}]}}\n",
                     json_string(SEMANTIC_DIFF_SCHEMA),
                     json_string(&left.display().to_string()),
                     json_string(&right.display().to_string()),
@@ -739,6 +981,14 @@ fn run_inner(cmd: SemanticDiffCommand) -> MultiplexerOutput {
                     removed.join(","),
                     modified.join(","),
                 );
+                let gb_report = galaxy_brain_cli::build_diff_report(
+                    galaxy_brain,
+                    false,
+                    after.snapshots.len().max(before.snapshots.len()),
+                    report.added.len() + report.removed.len() + report.modified.len(),
+                    if unchanged { "unchanged" } else { "diffed" },
+                );
+                let out = galaxy_brain_cli::attach_json_report(&out, &gb_report);
                 MultiplexerOutput::success(out)
             } else {
                 let mut out = format!(
@@ -781,6 +1031,14 @@ fn run_inner(cmd: SemanticDiffCommand) -> MultiplexerOutput {
                         lvls.join(", "),
                     ));
                 }
+                let gb_report = galaxy_brain_cli::build_diff_report(
+                    galaxy_brain,
+                    false,
+                    after.snapshots.len().max(before.snapshots.len()),
+                    report.added.len() + report.removed.len() + report.modified.len(),
+                    if unchanged { "unchanged" } else { "diffed" },
+                );
+                let out = galaxy_brain_cli::append_human_report(&out, &gb_report);
                 MultiplexerOutput::success(out)
             }
         }
@@ -792,6 +1050,7 @@ fn run_inner(cmd: SemanticDiffCommand) -> MultiplexerOutput {
             jobs,
             max_bytes,
             json,
+            galaxy_brain,
         } => {
             let check_opts = CheckedModuleOptions {
                 max_bytes,
@@ -871,10 +1130,11 @@ fn run_inner(cmd: SemanticDiffCommand) -> MultiplexerOutput {
                 check_import_hazards(&r, &l, &mut extra_hazards);
             }
 
+            let sheaf = check_merge_sheaf_coherence(&b, &l, &r);
             let merge_outcome = semantic_merge(&b.snapshots, &l.snapshots, &r.snapshots);
             let mut conflicts = match merge_outcome {
                 SemanticMergeOutcome::Merged { merged }
-                    if !imports_diverge && extra_hazards.is_empty() =>
+                    if !imports_diverge && extra_hazards.is_empty() && sheaf.h1_vanishes =>
                 {
                     if json {
                         let decls: Vec<String> = merged
@@ -882,7 +1142,7 @@ fn run_inner(cmd: SemanticDiffCommand) -> MultiplexerOutput {
                             .map(|n| json_string(&n.to_display_string()))
                             .collect();
                         let out = format!(
-                            "{{\"schema\":{},\"outcome\":\"merged\",\"importPosture\":{},\"base\":{},\"left\":{},\"right\":{},\"baseModule\":{},\"leftModule\":{},\"rightModule\":{},\"declarations\":[{}]}}\n",
+                            "{{\"schema\":{},\"outcome\":\"merged\",\"importPosture\":{},\"base\":{},\"left\":{},\"right\":{},\"baseModule\":{},\"leftModule\":{},\"rightModule\":{},\"cechH1\":{{\"h1Vanishes\":true,\"overlapsChecked\":{},\"obstructions\":0,\"witnessDigest\":{}}},\"declarations\":[{}]}}\n",
                             json_string(SEMANTIC_MERGE_SCHEMA),
                             json_string(posture_label(import_posture)),
                             json_string(&base.display().to_string()),
@@ -891,17 +1151,36 @@ fn run_inner(cmd: SemanticDiffCommand) -> MultiplexerOutput {
                             json_string(&b.view.identity.module_name.to_display_string()),
                             json_string(&l.view.identity.module_name.to_display_string()),
                             json_string(&r.view.identity.module_name.to_display_string()),
+                            sheaf.overlaps_checked,
+                            json_string(&sheaf.witness_digest.to_hex()),
                             decls.join(","),
                         );
+                        let gb_report = galaxy_brain_cli::build_merge_report_with_sheaf(
+                            galaxy_brain,
+                            merged.len(),
+                            0,
+                            "merged",
+                            &sheaf,
+                        );
+                        let out = galaxy_brain_cli::attach_json_report(&out, &gb_report);
                         return MultiplexerOutput::success(out);
                     } else {
                         let mut out = format!(
-                            "fln diff --merge: merged cleanly ({} declarations; re-check required before admission)\n",
-                            merged.len()
+                            "fln diff --merge: merged cleanly ({} declarations; H1=0 across {} overlap(s); re-check required before admission)\n",
+                            merged.len(),
+                            sheaf.overlaps_checked,
                         );
                         for name in merged.keys() {
                             out.push_str(&format!("  * {}\n", name.to_display_string()));
                         }
+                        let gb_report = galaxy_brain_cli::build_merge_report_with_sheaf(
+                            galaxy_brain,
+                            merged.len(),
+                            0,
+                            "merged",
+                            &sheaf,
+                        );
+                        let out = galaxy_brain_cli::append_human_report(&out, &gb_report);
                         return MultiplexerOutput::success(out);
                     }
                 }
@@ -952,24 +1231,57 @@ fn run_inner(cmd: SemanticDiffCommand) -> MultiplexerOutput {
                 if imports_diverge {
                     items.push("{\"kind\":\"import-divergence\"}".to_owned());
                 }
+                let cech_items: Vec<String> = sheaf
+                    .obstructions
+                    .iter()
+                    .map(|ob| {
+                        format!(
+                            "{{\"plane\":{},\"overlapKey\":{},\"patchA\":{},\"patchB\":{},\"digestA\":{},\"digestB\":{}}}",
+                            json_string(ob.plane.as_str()),
+                            json_string(&ob.overlap_key),
+                            json_string(&ob.patch_a),
+                            json_string(&ob.patch_b),
+                            json_string(&ob.digest_a.to_hex()),
+                            json_string(&ob.digest_b.to_hex()),
+                        )
+                    })
+                    .collect();
                 let out = format!(
-                    "{{\"schema\":{},\"outcome\":\"blocked\",\"importPosture\":{},\"base\":{},\"left\":{},\"right\":{},\"conflicts\":[{}]}}\n",
+                    "{{\"schema\":{},\"outcome\":\"blocked\",\"importPosture\":{},\"base\":{},\"left\":{},\"right\":{},\"cechH1\":{{\"h1Vanishes\":{},\"overlapsChecked\":{},\"obstructions\":[{}],\"witnessDigest\":{}}},\"conflicts\":[{}]}}\n",
                     json_string(SEMANTIC_MERGE_SCHEMA),
                     json_string(posture_label(import_posture)),
                     json_string(&base.display().to_string()),
                     json_string(&left.display().to_string()),
                     json_string(&right.display().to_string()),
+                    sheaf.h1_vanishes,
+                    sheaf.overlaps_checked,
+                    cech_items.join(","),
+                    json_string(&sheaf.witness_digest.to_hex()),
                     items.join(","),
                 );
+                let gb_report = galaxy_brain_cli::build_merge_report_with_sheaf(
+                    galaxy_brain,
+                    b.snapshots
+                        .len()
+                        .max(l.snapshots.len())
+                        .max(r.snapshots.len()),
+                    items.len().max(sheaf.obstructions.len()),
+                    "blocked",
+                    &sheaf,
+                );
+                let out = galaxy_brain_cli::attach_json_report(&out, &gb_report);
                 MultiplexerOutput {
                     stdout: out,
                     stderr: String::new(),
                     exit_code: 1,
                 }
             } else {
-                let total_conflicts = conflicts.len() + usize::from(imports_diverge);
+                let total_conflicts = conflicts.len()
+                    + usize::from(imports_diverge)
+                    + usize::from(!sheaf.h1_vanishes && conflicts.is_empty() && !imports_diverge);
                 let mut out = format!(
-                    "fln diff --merge: blocked ({total_conflicts} semantic conflict(s))\n",
+                    "fln diff --merge: blocked ({total_conflicts} semantic conflict(s); cech_h1_obstructions={})\n",
+                    sheaf.obstructions.len(),
                 );
                 if imports_diverge {
                     out.push_str(
@@ -1017,8 +1329,404 @@ fn run_inner(cmd: SemanticDiffCommand) -> MultiplexerOutput {
                         }
                     }
                 }
+                for ob in &sheaf.obstructions {
+                    out.push_str(&format!(
+                        "  ! cech-h1-obstruction({}): {} ({} vs {})\n",
+                        ob.plane.as_str(),
+                        ob.overlap_key,
+                        ob.patch_a,
+                        ob.patch_b,
+                    ));
+                }
+                let gb_report = galaxy_brain_cli::build_merge_report_with_sheaf(
+                    galaxy_brain,
+                    b.snapshots
+                        .len()
+                        .max(l.snapshots.len())
+                        .max(r.snapshots.len()),
+                    total_conflicts,
+                    "blocked",
+                    &sheaf,
+                );
+                let out = galaxy_brain_cli::append_human_report(&out, &gb_report);
                 MultiplexerOutput::failure(out, 1)
             }
         }
+        SemanticDiffCommand::InterventionalBlame {
+            base,
+            after,
+            import_posture,
+            jobs,
+            max_bytes,
+            json,
+            galaxy_brain,
+        } => run_interventional_blame(
+            &base,
+            &after,
+            CheckedModuleOptions {
+                max_bytes,
+                jobs,
+                posture: import_posture,
+                cancellation: None,
+            },
+            json,
+            galaxy_brain,
+        ),
     }
+}
+
+/// Partition a Lean source file into `(header, top-level declaration blocks)`
+/// so Pearl `do`-calculus blame can revert individual edits `do(edit_i = 0)`
+/// independently while keeping the shared module header intact.
+fn split_header_and_blocks(src: &str) -> (String, Vec<String>) {
+    let mut header_lines = Vec::new();
+    let mut blocks: Vec<String> = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
+    let mut in_header = true;
+
+    let is_header_line = |trimmed: &str| {
+        trimmed.is_empty()
+            || trimmed.starts_with("--")
+            || trimmed == "prelude"
+            || trimmed == "module"
+            || trimmed.starts_with("import ")
+            || trimmed.starts_with("public import ")
+            || trimmed.starts_with("open ")
+            || trimmed.starts_with("set_option ")
+    };
+
+    let is_decl_start = |line: &str| {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            return false;
+        }
+        let t = line.trim_start();
+        [
+            "def ",
+            "theorem ",
+            "lemma ",
+            "abbrev ",
+            "opaque ",
+            "axiom ",
+            "inductive ",
+            "structure ",
+            "class ",
+            "instance ",
+            "private ",
+            "protected ",
+            "noncomputable ",
+            "@[",
+        ]
+        .iter()
+        .any(|kw| t.starts_with(kw))
+    };
+
+    for line in src.lines() {
+        let trimmed = line.trim();
+        if in_header && is_header_line(trimmed) && !is_decl_start(line) {
+            header_lines.push(line);
+            continue;
+        }
+        in_header = false;
+        if is_decl_start(line) && !current.is_empty() {
+            let block = current.join("\n").trim().to_owned();
+            if !block.is_empty() {
+                blocks.push(block);
+            }
+            current.clear();
+        }
+        current.push(line);
+    }
+    if !current.is_empty() {
+        let block = current.join("\n").trim().to_owned();
+        if !block.is_empty() {
+            blocks.push(block);
+        }
+    }
+    (header_lines.join("\n"), blocks)
+}
+
+fn block_decl_name(block: &str) -> Option<String> {
+    for line in block.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with("--") || t.starts_with("@[") {
+            continue;
+        }
+        let mut tokens = t.split_whitespace();
+        while let Some(tok) = tokens.next() {
+            if matches!(
+                tok,
+                "def"
+                    | "theorem"
+                    | "lemma"
+                    | "abbrev"
+                    | "opaque"
+                    | "axiom"
+                    | "inductive"
+                    | "structure"
+                    | "class"
+                    | "instance"
+            ) {
+                return tokens
+                    .next()
+                    .map(|n| n.trim_end_matches([':', '(', '{', '[']).to_owned());
+            }
+        }
+        break;
+    }
+    None
+}
+
+fn count_trace_heartbeats(records: &[fln_core::trace_port::TraceRecord]) -> u64 {
+    records
+        .iter()
+        .map(|r| match r.kind {
+            fln_core::trace_port::TraceEventKind::TacticStep => 200,
+            fln_core::trace_port::TraceEventKind::KernelVerdict => 50,
+            _ => 0,
+        })
+        .sum()
+}
+
+fn measure_blocks_snapshot(
+    header: &str,
+    blocks: &[String],
+    options: CheckedModuleOptions<'_>,
+) -> InterventionMeasurement {
+    let mut prefix = String::new();
+    if !header.is_empty() {
+        prefix.push_str(header);
+        prefix.push('\n');
+    }
+    let mut full_src = prefix.clone();
+    for b in blocks {
+        full_src.push_str(b);
+        full_src.push_str("\n\n");
+    }
+
+    let sink = std::sync::Arc::new(fln_core::trace_port::BoundedRingTraceSink::with_defaults());
+    let handle = fln_core::trace_port::TraceSinkHandle::new(sink.clone());
+    let whole_res = checked_module::check_inline_with_trace(
+        &full_src,
+        Name::from_components(["FlnBlameEval"]),
+        options,
+        Some(handle),
+    );
+    let whole_hb = count_trace_heartbeats(&sink.snapshot()).max(1);
+
+    if whole_res.is_ok() {
+        return InterventionMeasurement {
+            failure_count: 0,
+            failed_decls: Vec::new(),
+            total_heartbeats: whole_hb,
+        };
+    }
+
+    // Incrementally evaluate blocks to count every downstream failing declaration
+    // while computing exact non-double-counted marginal per-block heartbeats!
+    let mut valid_prefix = prefix;
+    let mut prev_prefix_hb: u64 = 0;
+    let mut marginal_total_hb: u64 = 0;
+    let mut failed_decls = Vec::new();
+    for (idx, block) in blocks.iter().enumerate() {
+        let mut candidate = valid_prefix.clone();
+        candidate.push_str(block);
+        candidate.push('\n');
+        let sub_sink =
+            std::sync::Arc::new(fln_core::trace_port::BoundedRingTraceSink::with_defaults());
+        let sub_handle = fln_core::trace_port::TraceSinkHandle::new(sub_sink.clone());
+        let ok = checked_module::check_inline_with_trace(
+            &candidate,
+            Name::from_components(["FlnBlameStep"]),
+            options,
+            Some(sub_handle),
+        )
+        .is_ok();
+        let cur_hb = count_trace_heartbeats(&sub_sink.snapshot());
+        let delta_hb = cur_hb.saturating_sub(prev_prefix_hb);
+        marginal_total_hb = marginal_total_hb.saturating_add(delta_hb);
+        if ok {
+            valid_prefix = candidate;
+            prev_prefix_hb = cur_hb;
+        } else {
+            let name = block_decl_name(block).unwrap_or_else(|| format!("block_{}", idx + 1));
+            failed_decls.push(Name::from_components([name.as_str()]));
+        }
+    }
+
+    InterventionMeasurement {
+        failure_count: failed_decls.len().max(1),
+        failed_decls,
+        total_heartbeats: marginal_total_hb.max(1),
+    }
+}
+
+fn run_interventional_blame(
+    base_path: &Path,
+    after_path: &Path,
+    options: CheckedModuleOptions<'_>,
+    json: bool,
+    galaxy_brain: GalaxyBrainConfig,
+) -> MultiplexerOutput {
+    let base_src = match std::fs::read_to_string(base_path) {
+        Ok(s) => s,
+        Err(e) => {
+            return error_output(
+                SEMANTIC_BLAME_SCHEMA,
+                "diff --blame",
+                "io",
+                &format!("{}: {e}", base_path.display()),
+                2,
+                json,
+            );
+        }
+    };
+    let after_src = match std::fs::read_to_string(after_path) {
+        Ok(s) => s,
+        Err(e) => {
+            return error_output(
+                SEMANTIC_BLAME_SCHEMA,
+                "diff --blame",
+                "io",
+                &format!("{}: {e}", after_path.display()),
+                2,
+                json,
+            );
+        }
+    };
+
+    let (base_hdr, base_blocks) = split_header_and_blocks(&base_src);
+    let (after_hdr, after_blocks) = split_header_and_blocks(&after_src);
+    let hdr = if !after_hdr.is_empty() {
+        after_hdr
+    } else {
+        base_hdr
+    };
+
+    let max_len = base_blocks.len().max(after_blocks.len());
+    let mut changed_positions: Vec<(usize, CausalEditSpec)> = Vec::new();
+    for pos in 0..max_len {
+        let b = base_blocks.get(pos);
+        let a = after_blocks.get(pos);
+        if b != a {
+            let edit_index = changed_positions.len() + 1;
+            let name_opt = a.or(b).and_then(|blk| block_decl_name(blk));
+            let label = name_opt
+                .clone()
+                .unwrap_or_else(|| format!("edit_{edit_index}"));
+            changed_positions.push((
+                pos,
+                CausalEditSpec {
+                    edit_index,
+                    label,
+                    decl_name: name_opt.map(|n| Name::from_components([n.as_str()])),
+                },
+            ));
+        }
+    }
+
+    let baseline = measure_blocks_snapshot(&hdr, &base_blocks, options);
+    let full_after = measure_blocks_snapshot(&hdr, &after_blocks, options);
+
+    let edit_specs: Vec<CausalEditSpec> = changed_positions
+        .iter()
+        .map(|(_, spec)| spec.clone())
+        .collect();
+    let pos_by_edit_index: BTreeMap<usize, usize> = changed_positions
+        .iter()
+        .map(|(pos, spec)| (spec.edit_index, *pos))
+        .collect();
+
+    let report = compute_interventional_blame(&edit_specs, baseline, full_after, 1.8, |edit| {
+        let Some(&pos) = pos_by_edit_index.get(&edit.edit_index) else {
+            return measure_blocks_snapshot(&hdr, &after_blocks, options);
+        };
+        let mut cf_blocks = after_blocks.clone();
+        match (base_blocks.get(pos), cf_blocks.get_mut(pos)) {
+            (Some(orig), Some(slot)) => *slot = orig.clone(),
+            (None, Some(_)) => {
+                cf_blocks.remove(pos);
+            }
+            (Some(orig), None) => cf_blocks.push(orig.clone()),
+            (None, None) => {}
+        }
+        measure_blocks_snapshot(&hdr, &cf_blocks, options)
+    });
+
+    let mut gb_collector = GalaxyBrainCollector::new(galaxy_brain);
+    let _ = gb_collector.push_lazy(|| Ok(report.to_galaxy_brain_card()));
+    let gb_report = gb_collector.finish();
+
+    if json {
+        let culprits_json: Vec<String> = report
+            .culprit_edits
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let fail_culprits_json: Vec<String> = report
+            .failure_culprits
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let hb_culprits_json: Vec<String> = report
+            .heartbeat_culprits
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let effects_json: Vec<String> = report
+            .effects
+            .iter()
+            .map(|e| {
+                format!(
+                    "{{\"editIndex\":{},\"label\":{},\"failureIte\":{},\"heartbeatRatio\":{:.4},\"isFailureCulprit\":{},\"isHeartbeatCulprit\":{}}}",
+                    e.edit_index,
+                    json_string(&e.label),
+                    e.failure_ite,
+                    e.heartbeat_ratio,
+                    e.is_failure_culprit,
+                    e.is_heartbeat_culprit,
+                )
+            })
+            .collect();
+        let base_out = format!(
+            "{{\"schema\":{},\"outcome\":\"blamed\",\"base\":{},\"after\":{},\"editsCount\":{},\"interventionalReplays\":{},\"baselineFailures\":{},\"afterFailures\":{},\"baselineHeartbeats\":{},\"afterHeartbeats\":{},\"culpritEdits\":[{}],\"failureCulprits\":[{}],\"heartbeatCulprits\":[{}],\"effects\":[{}]}}\n",
+            json_string(SEMANTIC_BLAME_SCHEMA),
+            json_string(&base_path.display().to_string()),
+            json_string(&after_path.display().to_string()),
+            report.effects.len(),
+            report.interventional_replays,
+            report.baseline.failure_count,
+            report.full_after.failure_count,
+            report.baseline.total_heartbeats,
+            report.full_after.total_heartbeats,
+            culprits_json.join(","),
+            fail_culprits_json.join(","),
+            hb_culprits_json.join(","),
+            effects_json.join(","),
+        );
+        let out = galaxy_brain_cli::attach_json_report(&base_out, &gb_report);
+        return MultiplexerOutput::success(out);
+    }
+
+    let mut out = format!(
+        "fln diff --blame (Pearl do-calculus): {} -> {}\n  edits tested: {} (replays={})\n  failures: {} -> {}\n  culprit edits: {:?} (failure={:?}, heartbeat={:?})\n",
+        base_path.display(),
+        after_path.display(),
+        report.effects.len(),
+        report.interventional_replays,
+        report.baseline.failure_count,
+        report.full_after.failure_count,
+        report.culprit_edits,
+        report.failure_culprits,
+        report.heartbeat_culprits,
+    );
+    for e in &report.effects {
+        if e.is_failure_culprit || e.is_heartbeat_culprit {
+            out.push_str(&format!(
+                "  * edit #{} ({}): failure_ITE={}, heartbeat_ratio={:.2}x\n",
+                e.edit_index, e.label, e.failure_ite, e.heartbeat_ratio
+            ));
+        }
+    }
+    let out = galaxy_brain_cli::append_human_report(&out, &gb_report);
+    MultiplexerOutput::success(out)
 }

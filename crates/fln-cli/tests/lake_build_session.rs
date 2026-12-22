@@ -1,8 +1,9 @@
 //! Real installed multi-target builds reuse checks, never trusted disk artifacts.
 #![forbid(unsafe_code)]
 use std::{
+    io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Child, ChildStdout, Command, Output, Stdio},
     sync::atomic::{AtomicUsize, Ordering},
 };
 
@@ -33,16 +34,21 @@ impl Package {
     /// Each package keeps its own record store, so no test reads another's records
     /// (bead `franken_lean-z8j.1.1`).
     fn build_with(&self, options: &[&str], targets: &[&str], imports: Option<&Path>) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_lake"))
+        self.command(imports)
+            .args(options)
+            .args(targets)
+            .output()
+            .unwrap()
+    }
+    fn command(&self, imports: Option<&Path>) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_lake"));
+        command
             .arg("--dir")
             .arg(&self.0)
             .args(["--json", "build"])
-            .args(options)
-            .args(targets)
             .env("LEAN_PATH", imports.unwrap_or(&self.0.join("no-imports")))
-            .env("FLN_IMPORT_REUSE_DIR", self.0.join(".records"))
-            .output()
-            .unwrap()
+            .env("FLN_IMPORT_REUSE_DIR", self.0.join(".records"));
+        command
     }
     fn artifact(&self, name: &str) -> Vec<u8> {
         std::fs::read(
@@ -92,6 +98,380 @@ fn library() -> Package {
         );
     }
     package
+}
+
+struct Watch {
+    child: Child,
+    reports: BufReader<ChildStdout>,
+}
+
+impl Watch {
+    fn start(package: &Package, args: &[&str], imports: Option<&Path>) -> Self {
+        Self::spawn(package.command(imports), args)
+    }
+
+    fn spawn(mut command: Command, args: &[&str]) -> Self {
+        let mut child = command
+            .arg("--watch=stdin")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let reports = BufReader::new(child.stdout.take().unwrap());
+        Self { child, reports }
+    }
+
+    fn report(&mut self, trigger: &[u8], fields: &[&str]) -> String {
+        self.child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(trigger)
+            .unwrap();
+        let mut report = String::new();
+        self.reports.read_line(&mut report).unwrap();
+        assert!(
+            report.starts_with("{\"schema\":\"fln.lake-build/2\","),
+            "{report}"
+        );
+        for field in fields {
+            assert!(report.contains(field), "missing {field} in {report}");
+        }
+        report
+    }
+
+    fn finish(mut self, expected: i32) {
+        drop(self.child.stdin.take());
+        assert_eq!(self.child.wait().unwrap().code(), Some(expected));
+        assert!(self.reports.fill_buf().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn resident_build_tracks_source_and_dependency_edits_and_repairs_products() {
+    let package = library();
+    let mut watch = Watch::start(&package, &["+Lib.Left:olean"], None);
+    watch.report(b"", &["\"module_elaborations\":2"]);
+    let before = package.artifact("Lib.Left");
+    package.write(".lake/build/lib/lean/Lib/Left.olean", b"corrupt");
+    watch.report(
+        b"\r\n",
+        &[
+            "\"module_elaborations\":0",
+            "\"module_checks_reused\":2",
+            "\"modules_cached\":0",
+            "\"reused_build_context\":true",
+        ],
+    );
+    assert_eq!(package.artifact("Lib.Left"), before);
+    let changed =
+        "prelude\nimport Lib.Base\ntheorem Lib.new (P : Prop) (h : P) : P := Lib.identity P h\n";
+    package.write("Lib/Left.lean", changed);
+    watch.report(
+        b"\n",
+        &["\"module_elaborations\":1", "\"module_checks_reused\":1"],
+    );
+    let good = package.artifact("Lib.Left");
+    assert_ne!(before, good);
+    let base = package.artifact("Lib.Base");
+    package.write("Lib/Base.lean", BASE.replace("identity", "different"));
+    watch.report(b"\n", &["\"status\":\"error\"", "Lib.identity"]);
+    assert_eq!(package.artifact("Lib.Left"), good);
+    assert_eq!(package.artifact("Lib.Base"), base);
+    package.write("Lib/Base.lean", BASE);
+    let recovered = watch.report(b"\n", &["\"status\":\"success\""]);
+    assert!(!recovered.contains("reused_build_context"));
+    assert_eq!(package.artifact("Lib.Left"), good);
+    watch.finish(0);
+}
+
+#[test]
+fn resident_default_library_reloads_configuration_and_editor_positions() {
+    let package = Package::new("Proofs");
+    let config =
+        "name = \"example\"\ndefaultTargets = [\"Proofs\"]\n[[lean_lib]]\nname = \"Proofs\"\n";
+    let source = "prelude\nimport Proofs.Base\ntheorem again (P : Prop) (h : P) : P := keep P h\n";
+    package.write("lakefile.toml", config);
+    package.write(
+        "Proofs/Base.lean",
+        "prelude\ntheorem keep (P : Prop) (h : P) : P := h\n",
+    );
+    package.write("Proofs.lean", source);
+    let mut watch = Watch::start(&package, &[], None);
+    watch.report(b"", &["\"facet\":\"leanArts\"", "\"metadata_modules\":2"]);
+    let bytes = |path: &str| std::fs::read(package.0.join(path)).unwrap();
+    let original = bytes(".lake/build/lib/lean/Proofs.ilean");
+    let object = package.artifact("Proofs");
+    package.write(
+        "lakefile.toml",
+        format!("buildDir = \"alternate\"\n{config}"),
+    );
+    watch.report(
+        b"\n",
+        &["\"module_checks_reused\":2", "alternate/ir/Proofs.c"],
+    );
+    assert_eq!(object, bytes("alternate/lib/lean/Proofs.olean"));
+    assert_eq!(original, bytes("alternate/lib/lean/Proofs.ilean"));
+    package.write("Proofs.lean", format!("-- position change\n{source}"));
+    watch.report(
+        b"\n",
+        &["\"module_elaborations\":1", "\"module_checks_reused\":1"],
+    );
+    let edited = bytes("alternate/lib/lean/Proofs.ilean");
+    assert_ne!(edited, original);
+    assert_eq!(original, bytes(".lake/build/lib/lean/Proofs.ilean"));
+    watch.finish(0);
+    let cold = package.build_with(&["--import-posture=recheck"], &[], None);
+    success(cold, 2, 2, 0, 0);
+    assert_eq!(edited, bytes("alternate/lib/lean/Proofs.ilean"));
+}
+
+#[test]
+fn resident_input_is_bounded_and_never_interpreted_as_another_command() {
+    let package = library();
+    let mut child = package
+        .command(None)
+        .args(["--watch=stdin", "+Lib.Base:olean"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"clean\n\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(stdout.lines().count(), 1);
+    assert!(stdout.contains("\"status\":\"success\""));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("expects a blank line"));
+    assert!(!package.artifact("Lib.Base").is_empty());
+    failure(package.build(&["--watch=stdin", "--watch=stdin", "+Lib.Base:olean"], None));
+}
+
+#[test]
+fn resident_build_revalidates_the_census_even_when_every_import_is_unchanged() {
+    let census = match std::env::var_os("FLN_BUILTIN_PARTITION") {
+        Some(path) => PathBuf::from(path),
+        None => {
+            let path = fln_core::checked_workspace_root!().join("contracts/builtin_partition.tsv");
+            if !path.is_file() {
+                eprintln!("SKIP: installed policy test requires {}", path.display());
+                return;
+            }
+            path
+        }
+    };
+    let producer = Package::new("Ext");
+    producer.write("Ext.lean", BASE);
+    success(producer.build(&["+Ext:olean"], None), 1, 1, 0, 0);
+    let package = Package::new("Use");
+    package.write("Use.lean", "prelude\nimport Ext\n");
+    let policy = "sysroot/share/franken_lean/builtin_partition.tsv";
+    let original = std::fs::read(census).unwrap();
+    package.write(policy, &original);
+    let mut command = package.command(Some(&producer.output_dir()));
+    command.env("LEAN_SYSROOT", package.0.join("sysroot"));
+    let mut watch = Watch::spawn(command, &["+Use:olean"]);
+    watch.report(b"", &["\"status\":\"success\""]);
+    watch.report(b"\n", &["\"reused_build_context\":true"]);
+    let before = package.artifact("Use");
+    package.write(policy, "damaged census\n");
+    watch.report(b"\n", &["policy-refusal", "exact pinned census"]);
+    assert_eq!(package.artifact("Use"), before);
+    package.write(policy, original);
+    watch.report(b"\n", &["\"status\":\"success\""]);
+    watch.finish(0);
+}
+
+#[test]
+fn resident_build_rechecks_changed_external_bytes_under_the_same_module_name() {
+    let producer = Package::new("Ext");
+    producer.write("Ext.lean", BASE);
+    success(producer.build(&["+Ext:olean"], None), 1, 1, 0, 0);
+    let search = producer.output_dir();
+    let package = Package::new("Use");
+    package.write(
+        "Use.lean",
+        "prelude\nimport Ext\ntheorem useIt (P : Prop) (h : P) : P := Lib.identity P h\n",
+    );
+    let mut watch = Watch::start(&package, &["+Use:olean"], Some(&search));
+    watch.report(b"", &["\"module_elaborations\":1"]);
+    watch.report(
+        b"\n",
+        &[
+            "\"reused_build_context\":true",
+            "\"module_checks_reused\":1",
+        ],
+    );
+    let good = package.artifact("Use");
+    let object = search.join("Ext.olean");
+    let previous = object.metadata().unwrap();
+    producer.write("Ext.lean", BASE.replace("identity", "switched"));
+    success(producer.build(&["+Ext:olean"], None), 1, 1, 0, 0);
+    let file = std::fs::File::options().write(true).open(object).unwrap();
+    file.set_modified(previous.modified().unwrap()).unwrap();
+    assert_eq!(file.metadata().unwrap().len(), previous.len());
+    watch.report(b"\n", &["\"status\":\"error\"", "Lib.identity"]);
+    assert_eq!(package.artifact("Use"), good);
+    watch.finish(1);
+}
+
+#[test]
+fn resident_build_honors_recheck_and_runs_commands_again() {
+    let package = library();
+    let mut watch = Watch::start(
+        &package,
+        &["--import-posture=recheck", "+Lib.Left:olean"],
+        None,
+    );
+    for trigger in [b"".as_slice(), b"\n"] {
+        let report = watch.report(
+            trigger,
+            &["\"module_elaborations\":2", "\"module_checks_reused\":0"],
+        );
+        assert!(!report.contains("reused_build_context"));
+    }
+    watch.finish(0);
+    let mut watch = Watch::start(&package, &["+Lib.Base:olean"], None);
+    watch.report(b"", &["\"status\":\"success\""]);
+    for term in ["Prop", "Type"] {
+        package.write("Lib/Base.lean", format!("{BASE}#check {term}\n"));
+        let report = watch.report(
+            b"\n",
+            &[
+                &format!("\"commandOutput\":\"{term} : "),
+                "\"modules_cached\":0",
+            ],
+        );
+        assert!(!report.contains("reused_build_context"));
+    }
+    watch.finish(0);
+}
+
+#[test]
+fn command_modules_report_in_order_and_never_replay_declaration_records() {
+    let package = library();
+    let path = "Lib/Base.lean";
+    let targets = ["+Lib.Left:olean", "+Lib.Right:olean"];
+    let source = format!("{BASE}#check Prop\n#check Type\n");
+    package.write(path, &source);
+    let mut artifacts = Vec::new();
+    for jobs in ["1", "8"] {
+        let output = package.build_with(&["--jobs", jobs], &targets, None);
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        let report = String::from_utf8(output.stdout).unwrap();
+        assert!(report.contains("\"modules_cached\":0"), "{report}");
+        assert!(report.contains("\"module_elaborations\":3,"), "{report}");
+        assert!(
+            report.contains("\"module_records\":\"disabled-source-commands\""),
+            "{report}"
+        );
+        assert_eq!(report.matches("\"commandOutput\":").count(), 1, "{report}");
+        assert!(
+            report.contains("\"commandOutput\":\"Prop : Type\\nType : Type 1\\n\""),
+            "{report}"
+        );
+        let current = ["Lib.Base", "Lib.Left", "Lib.Right"].map(|name| package.artifact(name));
+        if artifacts.is_empty() {
+            artifacts.extend(current);
+        } else {
+            assert_eq!(artifacts, current);
+        }
+    }
+    // Command output belongs to build diagnostics, never the query path list.
+    let query = Command::new(env!("CARGO_BIN_EXE_lake"))
+        .current_dir(&package.0)
+        .args(["query", "+Lib.Left:olean"])
+        .env("LEAN_PATH", package.0.join("no-imports"))
+        .env("FLN_IMPORT_REUSE_DIR", package.0.join(".records"))
+        .output()
+        .unwrap();
+    assert!(query.status.success(), "{query:?}");
+    let paths = String::from_utf8(query.stdout).unwrap();
+    assert_eq!(paths.lines().count(), 1);
+    assert!(paths.trim_end().ends_with("Lib/Left.olean"), "{paths}");
+
+    // A failed check in a dependency must withhold even an earlier changed target.
+    package.write("Lib/Other.lean", "prelude\ndef other (x : Prop) := x\n");
+    package.write(path, format!("{source}#check unknownInDependency\n"));
+    let refused = package.build(&["+Lib.Other:olean", "+Lib.Left:olean"], None);
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    let diagnostic = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        diagnostic.contains("Lib.Base") && diagnostic.contains("unknownInDependency"),
+        "{diagnostic}"
+    );
+    assert!(refused.stdout.is_empty());
+    assert!(!package.output_dir().join("Lib/Other.olean").exists());
+    assert_eq!(package.artifact("Lib.Base"), artifacts[0]);
+    assert_eq!(package.artifact("Lib.Left"), artifacts[1]);
+}
+
+#[test]
+fn passing_guards_hide_messages_and_a_changed_guard_blocks_publication() {
+    let package = library();
+    let path = "Lib/Base.lean";
+    let targets = ["+Lib.Base:olean"];
+    // The guard syntax is declared in Init.Notation. A bare prelude world
+    // must never acquire this command just because Lake routes queries.
+    let guard = "/-- info: Prop : Type -/\n#guard_msgs in #check Prop\n";
+    package.write(path, format!("{BASE}{guard}"));
+    failure(package.build(&targets, None));
+    assert!(!package.output_dir().join("Lib/Base.olean").exists());
+    let library = std::env::var_os("FLN_REFERENCE_LIB")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|home| {
+                PathBuf::from(home).join(format!(
+                    ".elan/toolchains/leanprover--lean4---{}/lib/lean",
+                    fln::OLEAN_PIN_TAG
+                ))
+            })
+        });
+    let Some(library) = library.filter(|path| path.join("Init/Notation.olean").is_file()) else {
+        assert!(
+            std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
+            "missing pinned Init.Notation"
+        );
+        eprintln!("SKIP: pinned Init.Notation unavailable for guard execution");
+        return;
+    };
+    let source = format!("prelude\nimport Init.Notation\ndef wrapped (p : Prop) := p\n{guard}");
+    package.write(path, &source);
+    let guarded = package.build(&targets, Some(&library));
+    assert!(guarded.status.success(), "{guarded:?}");
+    let report = String::from_utf8(guarded.stdout).unwrap();
+    assert!(!report.contains("commandOutput"), "{report}");
+    assert!(report.contains("disabled-source-commands"), "{report}");
+    let artifact = package.artifact("Lib.Base");
+    package.write(
+        path,
+        source.replace("info: Prop : Type", "info: Prop : Nat"),
+    );
+    let refused = package.build(&targets, Some(&library));
+    // The ordinary Lean renderer does not claim authoritative mismatch
+    // diagnostics for #check text. Preserve that typed capability stop.
+    assert_eq!(refused.status.code(), Some(5), "{refused:?}");
+    let detail = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        detail.contains("differs from the docstring") && detail.contains("info: Prop : Type"),
+        "{detail}"
+    );
+    failure(refused);
+    assert_eq!(package.artifact("Lib.Base"), artifact);
+}
+
+#[test]
+fn query_spelling_in_trivia_keeps_verified_module_reuse() {
+    let package = library();
+    package.write(
+        "Lib/Base.lean",
+        format!("-- #eval bogus\n{BASE}/- #check bogus -/\n"),
+    );
+    success(package.build(&["+Lib.Base:olean"], None), 1, 1, 0, 0);
+    success(package.build(&["+Lib.Base:olean"], None), 1, 0, 0, 1);
 }
 
 #[test]

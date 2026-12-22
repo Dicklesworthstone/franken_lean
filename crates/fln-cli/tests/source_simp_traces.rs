@@ -6,6 +6,7 @@
 //! in the same test, comparing exit codes and stdout byte-for-byte. Unmodeled simp calls
 //! with tracing enabled are checked for honest fail-closed capability refusal (exit 5).
 #![forbid(unsafe_code)]
+use fln_core::scratch::ScratchRoot;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -39,17 +40,8 @@ fn pinned_toolchain() -> Option<PathBuf> {
     lib
 }
 
-fn workspace() -> PathBuf {
-    let path = std::env::temp_dir().join(format!(
-        "fln-simp-traces-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos(),
-    ));
-    std::fs::create_dir(&path).unwrap();
-    path
+fn workspace() -> ScratchRoot {
+    ScratchRoot::suite("simp-traces").unwrap()
 }
 
 fn run_both(lib: &Path, root: &Path, name: &str, header: &str, program: &str) -> (String, String) {

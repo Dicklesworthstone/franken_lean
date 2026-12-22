@@ -19,6 +19,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+#[path = "support/tiny_init.rs"]
+mod tiny_init;
+
 struct ScratchDir(PathBuf);
 
 impl ScratchDir {
@@ -509,6 +512,7 @@ impl McpChild {
         let mut child = Command::new(env!("CARGO_BIN_EXE_fln"))
             .arg("serve-mcp")
             .args(extra)
+            .envs(tiny_init::environment())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -642,7 +646,7 @@ fn tool_names(response: &Value) -> Vec<String> {
         .collect()
 }
 
-const ENVOY_TOOLS: [&str; 7] = [
+const ENVOY_TOOLS: [&str; 11] = [
     "fln_check_source",
     "fln_goal_state",
     "fln_fork_snapshot",
@@ -650,6 +654,10 @@ const ENVOY_TOOLS: [&str; 7] = [
     "fln_ledger_stats",
     "fln_replay_trace",
     "fln_write_file",
+    "fln_apply_tactic",
+    "fln_eval",
+    "fln_get_certificate",
+    "fln_orchestrate_mission",
 ];
 
 /// MCP 2024-11-05, the revision current clients open with: the full lifecycle, every Envoy tool,
@@ -1165,8 +1173,8 @@ fn fln_serve_mcp_refuses_stdin_that_is_not_a_pipe() {
 /// session per variant across both 2024-11-05 and the negotiated modern revision:
 /// 1. Unmodified `docs/NATIVE_LAKE.md` `Proofs/Base.lean` (with `prelude`) returns `verified`,
 ///    `accepted=true`, `declarationsIndexed=2`, non-zero `provenance.envRoot == resultLogicalRoot`.
-/// 2. Fresh header-free control dynamically matches the resulting logical root while distinguishing
-///    `prelude: false` vs `prelude: true`.
+/// 2. Fresh header-free control imports `Init`: it is verified too, with `prelude: false` and a
+///    logical root of its own.
 /// 3. Invalid, budget/capability-limited (`--max-bytes`), and cancelled checks leave the last
 ///    verified index, snapshot, and session root untouched.
 #[test]
@@ -1330,12 +1338,12 @@ fn fln_serve_mcp_module_source_controls_both_protocol_revisions() {
     assert_eq!(hf_robot["data"]["accepted"], true, "{hf_robot}");
     assert_eq!(hf_robot["data"]["declarationsIndexed"], 2, "{hf_robot}");
     assert_eq!(hf_robot["data"]["prelude"], false, "{hf_robot}");
-    assert_eq!(
+    assert_ne!(
         hf_robot["data"]["resultLogicalRoot"], verified_root,
-        "dynamic root parity between prelude and header-free controls under equal empty seed"
+        "a file without `prelude` imports `Init`, so its root covers that closure too"
     );
     assert_eq!(
-        hf_robot["provenance"]["envRoot"], verified_root,
+        hf_robot["provenance"]["envRoot"], hf_robot["data"]["resultLogicalRoot"],
         "{hf_robot}"
     );
     let (code, stderr, unclaimed) = legacy_hf.finish();

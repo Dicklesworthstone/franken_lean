@@ -41,10 +41,26 @@ fn installed_checker_checks_quotient_proofs_and_computes_expected_types() {
         "\"schema\":\"fln.source-check/1\"",
         "\"authority\":true",
         "\"commands\":7",
-        "\"theorems\":4",
+        // Four written theorems and `arrowFromQuot._proof_1`, as at the pin.
+        "\"theorems\":5",
         "\"executed\":false",
     ] {
         assert!(json.contains(required), "{json}");
+    }
+    // The generated proof is found only by elaborating `arrowFromQuot`, so the parallel
+    // scheduler must hand that batch back rather than drop it.
+    for jobs in ["1", "8"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_fln"))
+            .args(["check-source", "--json", "--jobs", jobs])
+            .arg(&example)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "--jobs {jobs}: {output:?}");
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            json,
+            "--jobs {jobs}"
+        );
     }
     assert_eq!(std::fs::read(example).unwrap(), original);
 }

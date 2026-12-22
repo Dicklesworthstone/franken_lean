@@ -697,6 +697,7 @@ fn run_uncaptured(arguments: Arguments) -> MultiplexerOutput {
         .collect::<Vec<_>>()
         .join(",");
     let mut value_kind = None;
+    let mut word_bits = None;
     let (outcome, value, detail, code, steps, peak) = match &execution.outcome {
         fln::Outcome::Complete(exit @ fln::VmExit::Returned(done)) => {
             if execution.captured_output.is_some() {
@@ -706,7 +707,14 @@ fn run_uncaptured(arguments: Arguments) -> MultiplexerOutput {
             }
             let projected = match compiled.closed_float_value(exit) {
                 Ok(Some(value)) => Ok(Some(SourceFinalValue::Float(value))),
-                Ok(None) => closed_cli_value(exit),
+                Ok(None) => match compiled.closed_word_value(exit) {
+                    Ok(Some(word)) => {
+                        word_bits = Some(format!("0x{word:016x}"));
+                        Ok(Some(SourceFinalValue::Nat(word.to_string())))
+                    }
+                    Ok(None) => closed_cli_value(exit),
+                    Err(error) => Err(error),
+                },
                 Err(error) => Err(error),
             };
             match projected {
@@ -771,7 +779,7 @@ fn run_uncaptured(arguments: Arguments) -> MultiplexerOutput {
         Some(SourceFinalValue::Float(fln::ClosedFloatValue::Float32(bits))) => {
             Some(format!("0x{bits:08x}"))
         }
-        _ => None,
+        _ => word_bits,
     };
     let report = if arguments.json {
         let names = |names: &[fln::Name]| {

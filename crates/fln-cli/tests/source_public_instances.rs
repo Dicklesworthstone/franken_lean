@@ -17,7 +17,9 @@ impl Project {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir(&path).unwrap();
-        Self(path)
+        let project = Self(path);
+        project.write("Markers.lean", MARKERS);
+        project
     }
 
     fn write(&self, name: &str, source: &str) {
@@ -87,7 +89,13 @@ impl Drop for Project {
     }
 }
 
-const BASE: &str = "prelude\ninductive Token where\n| left\n| right\nclass Pick (A : Type) where\n  value : A\nstructure Box (A : Type) where\n  value : A\ndef chosen {A : Type} [p : Pick A] : A := p.value";
+/// The compiler's marker types, which Init.Prelude declares. A definition whose
+/// signature mentions a type variable cannot be compiled without them, and a
+/// `module` sees only what it imports.
+const MARKERS: &str = "module\nprelude\npublic unsafe axiom lcErased : Type\npublic unsafe axiom lcAny : Type\npublic unsafe axiom lcVoid : Type\n";
+
+/// A `module` may import only other modules, so the shared base is one too.
+const BASE: &str = "module\nprelude\nimport Markers\npublic section\ninductive Token where\n| left\n| right\nclass Pick (A : Type) where\n  value : A\nstructure Box (A : Type) where\n  value : A\n@[expose] def chosen {A : Type} [p : Pick A] : A := p.value";
 
 #[test]
 fn installed_doors_accept_named_and_anonymous_public_instances() {
@@ -95,12 +103,12 @@ fn installed_doors_accept_named_and_anonymous_public_instances() {
     p.write("Base.lean", BASE);
     p.write(
         "Api.lean",
-        "module\nprelude\npublic import Base\npublic instance named : Pick Token := Pick.mk Token.left\npublic instance {A : Type} [p : Pick A] : Pick (Box A) := Pick.mk (Box.mk p.value)",
+        "module\nprelude\nimport Markers\npublic import Base\npublic instance named : Pick Token := Pick.mk Token.left\npublic instance {A : Type} [p : Pick A] : Pick (Box A) := Pick.mk (Box.mk p.value)",
     );
     p.write("Facade.lean", "module\nprelude\npublic import Api");
     p.write(
         "Main.lean",
-        "prelude\nimport Facade\ndef boxed : Box Token := chosen\ndef correct (P : Token -> Prop) (h : P Token.left) : P boxed.value := h",
+        "prelude\nimport Facade\ndef boxed : Box Token := chosen\ntheorem correct (P : Token -> Prop) (h : P Token.left) : P boxed.value := h",
     );
     p.complete("check-source");
     p.complete("run");
@@ -112,7 +120,7 @@ fn installed_runtime_evaluates_the_exposed_instance_body() {
     let p = Project::new();
     p.write(
         "Base.lean",
-        "prelude\ninductive Bool where\n| false\n| true\nclass Pick where\n  value : Bool",
+        "module\nprelude\npublic section\ninductive Bool where\n| false\n| true\nclass Pick where\n  value : Bool",
     );
     p.write(
         "Api.lean",
@@ -142,16 +150,16 @@ fn installed_public_section_instances_keep_private_overrides_local() {
     p.write("Base.lean", BASE);
     p.write(
         "Api.lean",
-        "module\nprelude\npublic import Base\npublic section\ninstance selected : Pick Token := Pick.mk Token.left\nprivate instance (priority := 2000) hidden : Pick Token := Pick.mk Token.right\nend\ninstance (priority := 3000) afterSection : Pick Token := Pick.mk Token.right\ndef localChoice : Token := chosen\ndef localCorrect (P : Token -> Prop) (h : P Token.right) : P localChoice := h",
+        "module\nprelude\nimport Markers\npublic import Base\npublic section\ninstance selected : Pick Token := Pick.mk Token.left\nprivate instance (priority := 2000) hidden : Pick Token := Pick.mk Token.right\nend\ninstance (priority := 3000) afterSection : Pick Token := Pick.mk Token.right\ndef localChoice : Token := chosen\ntheorem localCorrect (P : Token -> Prop) (h : P Token.right) : P localChoice := h",
     );
-    let consumer = "module\nprelude\npublic import Api\npublic section\ndef observed : Token := chosen\ndef correct (P : Token -> Prop) (h : P Token.left) : P observed := h";
+    let consumer = "module\nprelude\npublic import Api\npublic section\ndef observed : Token := chosen\ntheorem correct (P : Token -> Prop) (h : P Token.left) : P observed := h";
     p.write("Main.lean", consumer);
     p.complete("check-source");
     p.complete("run");
     assert!(p.lean_complete().is_empty());
     p.write(
         "Main.lean",
-        "module\nprelude\npublic import Api\npublic section\ndef observed : Token := chosen\ndef wrong (P : Token -> Prop) (h : P Token.right) : P observed := h",
+        "module\nprelude\npublic import Api\npublic section\ndef observed : Token := chosen\ntheorem wrong (P : Token -> Prop) (h : P Token.right) : P observed := h",
     );
     p.refused("check-source");
     p.refused("run");
@@ -166,7 +174,7 @@ fn installed_public_instances_refuse_hidden_dependencies_and_recover() {
     p.write("Base.lean", BASE);
     p.write(
         "Secret.lean",
-        "prelude\nimport Base\ndef hidden : Token := Token.right\ninstance hiddenDictionary : Pick Token := Pick.mk Token.right",
+        "module\nprelude\nimport Markers\npublic import Base\npublic section\n@[expose] def hidden : Token := Token.right\ninstance hiddenDictionary : Pick Token := Pick.mk Token.right",
     );
     p.write("Main.lean", "prelude\nimport Api");
     for declaration in [
@@ -176,7 +184,9 @@ fn installed_public_instances_refuse_hidden_dependencies_and_recover() {
     ] {
         p.write(
             "Api.lean",
-            &format!("module\nprelude\npublic import Base\nimport Secret\n{declaration}"),
+            &format!(
+                "module\nprelude\nimport Markers\npublic import Base\nimport Secret\n{declaration}"
+            ),
         );
         p.refused("check-source");
         p.refused("run");
@@ -188,7 +198,7 @@ fn installed_public_instances_refuse_hidden_dependencies_and_recover() {
     // using its implementation in a public proof. Retain the original input.
     p.write(
         "Api.lean",
-        "module\nprelude\npublic import Base\nimport Secret\n@[no_expose] public instance leaked : Pick Token := Pick.mk Token.left",
+        "module\nprelude\nimport Markers\npublic import Base\nimport Secret\n@[no_expose] public instance leaked : Pick Token := Pick.mk Token.left",
     );
     for command in ["check-source", "run"] {
         let report = p.complete(command);
@@ -223,11 +233,11 @@ fn installed_public_instances_refuse_hidden_dependencies_and_recover() {
 
     p.write(
         "Api.lean",
-        "module\nprelude\npublic import Base\nimport Secret\n@[expose] public instance selected : Pick Token := Pick.mk Token.left",
+        "module\nprelude\nimport Markers\npublic import Base\nimport Secret\n@[expose] public instance selected : Pick Token := Pick.mk Token.left",
     );
     p.write(
         "Main.lean",
-        "prelude\nimport Api\ndef observed : Token := chosen\ndef correct (P : Token -> Prop) (h : P Token.left) : P observed := h",
+        "prelude\nimport Api\ndef observed : Token := chosen\ntheorem correct (P : Token -> Prop) (h : P Token.left) : P observed := h",
     );
     p.complete("check-source");
     p.complete("run");

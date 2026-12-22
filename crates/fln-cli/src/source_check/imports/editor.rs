@@ -118,6 +118,93 @@ pub(in crate::source_check) fn file_uri(path: &Path) -> Result<String, Failure> 
     Ok(uri)
 }
 
+/// The files an import closure was read from. A retained world was admitted from those bytes, so
+/// a later check only has to know that no file changed since, not read 600 modules again.
+///
+/// This decides freshness, never admission: a world enters the session only through
+/// `EditorWorld::admit`, and any doubt here means reading the closure again.
+pub(in crate::source_check) struct ClosureStamp {
+    roots: Vec<Name>,
+    files: Vec<(Name, PathBuf, [Option<FileStamp>; 3])>,
+}
+
+/// `changed` is the inode change time, which restoring a modification time also moves.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    device: u64,
+    inode: u64,
+    bytes: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+/// A file changed this recently may change again within one timestamp tick, so it has no stamp.
+const SETTLED_SECONDS: i64 = 2;
+
+#[cfg(unix)]
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(path).ok()?;
+    Some(FileStamp {
+        device: metadata.dev(),
+        inode: metadata.ino(),
+        bytes: metadata.size(),
+        modified: (metadata.mtime(), metadata.mtime_nsec()),
+        changed: (metadata.ctime(), metadata.ctime_nsec()),
+    })
+}
+
+/// No change time that an ordinary program cannot set back, so nothing to stamp.
+#[cfg(not(unix))]
+fn file_stamp(_: &Path) -> Option<FileStamp> {
+    None
+}
+
+fn part_stamps(artifact: &Path) -> [Option<FileStamp>; 3] {
+    [
+        file_stamp(artifact),
+        file_stamp(&artifact.with_extension("olean.server")),
+        file_stamp(&artifact.with_extension("olean.private")),
+    ]
+}
+
+impl ClosureStamp {
+    /// Stamp a closure whose read began at `started`. `None` when a file could have changed
+    /// during or after that read without a later stamp showing it.
+    pub(in crate::source_check) fn take(
+        roots: &[Name],
+        oleans: &[OleanImport],
+        started: std::time::SystemTime,
+    ) -> Option<Self> {
+        let started = started.duration_since(std::time::UNIX_EPOCH).ok()?;
+        let settled = i64::try_from(started.as_secs()).ok()? - SETTLED_SECONDS;
+        let mut files = Vec::with_capacity(oleans.len());
+        for import in oleans {
+            let parts = part_stamps(&import.artifact_path);
+            if parts[0].is_none() || parts.iter().flatten().any(|part| part.changed.0 >= settled) {
+                return None;
+            }
+            files.push((import.name.clone(), import.artifact_path.clone(), parts));
+        }
+        Some(Self {
+            roots: roots.to_vec(),
+            files,
+        })
+    }
+
+    /// Whether `roots` still resolve to the same unchanged files.
+    pub(in crate::source_check) fn is_current(&self, roots: &[Name]) -> bool {
+        if self.roots != roots {
+            return false;
+        }
+        let search = olean_search_path();
+        self.files.iter().all(|(name, artifact, parts)| {
+            matches!(find_olean(&search, name), Ok(Some(found)) if found == *artifact)
+                && part_stamps(artifact) == *parts
+        })
+    }
+}
+
 pub(in crate::source_check) fn load(
     uri: &str,
     text: &str,
@@ -133,9 +220,9 @@ pub(in crate::source_check) fn load(
         Ok(path) => project::Project::discover(&path)?,
         Err(_) => None,
     };
-    // Untitled and standalone import-free documents keep their filesystem-free
-    // checking path. Package files retain their actual module identity even
-    // when this particular version has no imports.
+    // Untitled and standalone import-free documents need no source files, only the implicit
+    // `Init` that every document without `prelude` imports. Package files retain their actual
+    // module identity even when this particular version has no imports.
     if header.imports.is_empty()
         && (!header.module_system || header.prelude)
         && discovered.is_none()
@@ -157,7 +244,11 @@ pub(in crate::source_check) fn load(
             sources: vec![text.as_bytes().to_vec()],
             uris: vec![uri.to_owned()],
             root: PathBuf::new(),
-            olean_roots: Vec::new(),
+            olean_roots: if header.prelude {
+                Vec::new()
+            } else {
+                vec![Name::from_components(["Init"])]
+            },
             absent_sources: Vec::new(),
         });
     }
@@ -227,7 +318,7 @@ pub(in crate::source_check) fn load(
                 let (class, authority, exit) = error.disposition();
                 Failure::new(class, &error.to_string(), authority, exit)
             })?;
-        if header.module_system && !header.prelude {
+        if !header.prelude {
             header.imports.insert(0, Name::from_components(["Init"]));
         }
         rows = rows

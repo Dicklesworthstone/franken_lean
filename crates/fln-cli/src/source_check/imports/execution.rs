@@ -29,6 +29,206 @@ fn evaluation_presentation(presentation: Presentation) -> fln::EvaluationPresent
     }
 }
 
+/// A Lake target with observable commands needs the same checked execution as
+/// `lean -o`. Declaration records cannot replay guards, VM exits or messages.
+pub(in crate::source_check) struct CommandBuild {
+    receipt: SourceOleanImport,
+    macros: Option<(
+        fln::source_check::modules::SourceModuleDeferredMacroInputs,
+        usize,
+    )>,
+    limits: SourceProgramLimits,
+}
+
+impl CommandBuild {
+    pub(in crate::source_check) fn new(
+        base: ModuleBuildBase,
+        modules: SourceModuleCheckLimits,
+    ) -> (Self, Option<ImportPostureReport>) {
+        let (receipt, macros, report) = match base {
+            ModuleBuildBase::Ordinary(None) => {
+                (SourceOleanImport::empty(&fln::KVMap::new()), None, None)
+            }
+            ModuleBuildBase::Ordinary(Some(base)) => {
+                let (receipt, report) = *base;
+                (receipt, None, Some(report))
+            }
+            ModuleBuildBase::ImportedMacros(base) => {
+                let (base, report) = *base;
+                (
+                    base.receipt,
+                    Some((base.input, base.ir_bytes)),
+                    Some(report),
+                )
+            }
+        };
+        let execution =
+            fln::EngineExecutionLimits::for_user_program(modules.source.admission.kernel);
+        (
+            Self {
+                receipt,
+                macros,
+                limits: SourceProgramLimits { execution, modules },
+            },
+            report,
+        )
+    }
+
+    pub(in crate::source_check) fn compile(
+        &self,
+        modules: &[SourceModuleInput<'_>],
+        targets: fln::source_check::modules::execution::SourceArtifactTargets<'_>,
+        budget: fln::OleanWriteBudget,
+        cancellation: Option<&dyn fln::CancellationProbe>,
+    ) -> Result<Outcome<(ModuleProducts, Option<ModuleMacroReport>)>, BuildBaseFailure> {
+        use fln::source_check::modules::execution::{
+            SourceProgramArtifactError, SourceProgramArtifacts, SourceProgramExecutionError,
+        };
+        use fln::source_check::modules::persisted::{
+            ModuleDecision, ModuleProvenance, ModuleRecordLookup, ModuleRecordWrite,
+        };
+        let options = fln::KVMap::new();
+        let mut messages = Vec::new();
+        let mut remaining = MAX_OUTPUT_BYTES;
+        let mut validate = |name: &Name, commands: &fln::SourceCommandBatchExecution| {
+            // Judge every module before its dependents run. A guard can
+            // consume a message or reject a successfully evaluated command.
+            validate_module_exits(name, commands)
+                .map_err(|error| (error.class, error.detail, error.authority))?;
+            let source = modules
+                .iter()
+                .find(|input| input.name == name)
+                .ok_or_else(|| ("internal-fault", "missing command source".to_owned(), false))?
+                .source;
+            let file = source_import_relative_path(name)
+                .map_err(|error| (error.class(), error.to_string(), false))?;
+            let output = render_lean_source_commands(
+                commands,
+                crate::WarningSink::Print {
+                    file: &file.to_string_lossy(),
+                    source,
+                },
+            );
+            if output.exit_code != 0 || commands.has_command_errors() {
+                let class = match output.exit_code {
+                    3 => "inconclusive",
+                    4 => "internal-fault",
+                    CAPABILITY_NOT_IMPLEMENTED_EXIT => "unsupported",
+                    _ => "input",
+                };
+                let detail = format!(
+                    "module `{}`: {}{}",
+                    name.to_display_string(),
+                    output.stdout,
+                    output.stderr
+                );
+                return Err((class, detail, false));
+            }
+            remaining = remaining.checked_sub(output.stdout.len()).ok_or_else(|| {
+                (
+                    "resource",
+                    "source program output exceeds 16 MiB".to_owned(),
+                    false,
+                )
+            })?;
+            if !output.stdout.is_empty() {
+                messages.push((name.clone(), output.stdout));
+            }
+            Ok(())
+        };
+        let execution_failure = |error| match error {
+            SourceProgramExecutionError::Validation { error, .. } => error,
+            SourceProgramExecutionError::Source(error) => {
+                let (class, authority, _) = error.disposition();
+                (class, error.to_string(), authority)
+            }
+        };
+        let encode_failure = |error: fln::source_check::modules::SourceModuleBuildError| {
+            let (class, authority, _) = error.disposition();
+            (class, error.to_string(), authority)
+        };
+        let mut report = None;
+        let built = if let Some((input, bytes)) = &self.macros {
+            let vm_cancel = cancellation.map(|probe| move || probe.is_cancelled());
+            let (executed, artifacts) = self
+                .receipt
+                .execute_lean_source_modules_with_deferred_macro_artifacts(
+                    modules,
+                    targets,
+                    &options,
+                    self.limits,
+                    input.clone(),
+                    vm_cancel.as_ref().map(|poll| poll as &_),
+                    fln::EvaluationPresentation::Lean,
+                    &mut |_, _| {},
+                    &mut validate,
+                    budget,
+                )
+                .map_err(encode_failure)?;
+            let attempts = macros::Report::from_attempts(
+                *bytes,
+                &executed.attempts,
+                executed.completed_vm_usage.steps,
+                executed.tree_usage.visits,
+            )
+            .map_err(|error| (error.class, error.detail, error.authority))?;
+            report = Some(ModuleMacroReport {
+                json: attempts.json(),
+                sentence: attempts.sentence(),
+            });
+            macros::result(executed.outcome)
+                .map_err(execution_failure)?
+                .map_complete(|execution| SourceProgramArtifacts {
+                    execution,
+                    artifacts,
+                })
+        } else {
+            self.receipt
+                .execute_lean_source_modules_with_artifacts(
+                    modules,
+                    targets,
+                    &options,
+                    self.limits,
+                    cancellation,
+                    fln::EvaluationPresentation::Lean,
+                    &mut |_, _| {},
+                    &mut validate,
+                    budget,
+                )
+                .map_err(|error| match error {
+                    SourceProgramArtifactError::Execution(error) => execution_failure(error),
+                    SourceProgramArtifactError::Encode(error) => encode_failure(error),
+                })?
+        };
+        Ok(built.map_complete(|built| {
+            let modules: Vec<_> = built
+                .execution
+                .modules
+                .into_iter()
+                .map(|module| ModuleProvenance {
+                    name: module.module,
+                    decision: ModuleDecision::Elaborated,
+                    key: None,
+                    record: ModuleRecordLookup::NotConsulted,
+                    record_write: ModuleRecordWrite::NotAttempted,
+                    result_root: module.commands.batch.result_logical_root,
+                })
+                .collect();
+            (
+                ModuleProducts {
+                    artifacts: built.artifacts,
+                    elaborated_modules: modules.len(),
+                    modules,
+                    reused_modules: 0,
+                    persisted_modules: 0,
+                    messages,
+                },
+                report,
+            )
+        }))
+    }
+}
+
 fn failure(error: Failure, presentation: Presentation) -> MultiplexerOutput {
     let json = match presentation {
         Presentation::Fln { json } => json,
@@ -303,9 +503,14 @@ type CachedOleanSlot = std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<Sou
 /// exact `(olean_roots, artifact bytes)` digest. Only consulted on read-only
 /// `lean` captures with no imported user macros; never weakens admission
 /// authority.
+///
+/// The key also says whether the capture reads per-module views: a sealed base image
+/// answers one plain file, and has none to give a file with local imports.
 #[derive(Default)]
 pub struct LeanImportBaseCache {
-    slots: std::sync::Mutex<std::collections::BTreeMap<fln_hash::domain::Digest, CachedOleanSlot>>,
+    slots: std::sync::Mutex<
+        std::collections::BTreeMap<(fln_hash::domain::Digest, bool), CachedOleanSlot>,
+    >,
 }
 
 impl LeanImportBaseCache {
@@ -313,7 +518,7 @@ impl LeanImportBaseCache {
         Self::default()
     }
 
-    fn slot(&self, key: fln_hash::domain::Digest) -> CachedOleanSlot {
+    fn slot(&self, key: (fln_hash::domain::Digest, bool)) -> CachedOleanSlot {
         let mut map = self
             .slots
             .lock()
@@ -430,6 +635,7 @@ fn run_with_capture(
         main_arguments,
         capture_modules,
         base_cache,
+        None,
     )
 }
 
@@ -452,6 +658,7 @@ pub(in crate::source_check) fn run_stdin(
         vm_limits,
         None,
         false,
+        None,
         None,
     )
     .0
@@ -485,11 +692,70 @@ pub(in crate::source_check) fn run_package(
         arguments,
         false,
         None,
+        None,
     )
     .0
     .unwrap_or_else(|| {
         failure(
             internal("the package source route lost its import context"),
+            Presentation::Lean,
+        )
+    })
+}
+
+/// Check and lower a Lake executable `PackageProgram` through the authoritative
+/// K1 + independent-checker source pipeline and return its validated FLBC bytes
+/// in memory for `--backend iron` / `--backend c` codegen.
+pub(in crate::source_check) fn compile_package_flbc(
+    program: PackageProgram,
+    max_bytes: usize,
+    jobs: std::num::NonZeroUsize,
+    posture: ImportPosture,
+    vm_limits: fln::VmExecutionLimits,
+) -> Result<Vec<u8>, MultiplexerOutput> {
+    let PackageProgram {
+        entry_path,
+        root,
+        modules,
+    } = program;
+    let (names, sources) = modules.into_iter().unzip();
+    let flbc_sink: std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let output = run_loaded(
+        vec![entry_path],
+        sources,
+        EntryOrigin::File,
+        Some((root, names)),
+        max_bytes,
+        Presentation::Fln { json: false },
+        SourcePublication::None,
+        jobs,
+        posture,
+        vm_limits,
+        None,
+        false,
+        None,
+        Some(std::sync::Arc::clone(&flbc_sink)),
+    )
+    .0
+    .unwrap_or_else(|| {
+        failure(
+            internal("the package FLBC compile route lost its import context"),
+            Presentation::Lean,
+        )
+    });
+    if output.exit_code != 0 {
+        return Err(output);
+    }
+    let bytes = flbc_sink.lock().ok().and_then(|mut guard| guard.take());
+    bytes.ok_or_else(|| {
+        failure(
+            Failure::new(
+                "execution",
+                "entry module has no executed definition or #eval command to lower to native FLBC",
+                true,
+                1,
+            ),
             Presentation::Lean,
         )
     })
@@ -510,6 +776,7 @@ fn run_loaded(
     main_arguments: Option<Vec<String>>,
     capture_modules: bool,
     base_cache: Option<std::sync::Arc<LeanImportBaseCache>>,
+    flbc_sink: Option<std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>>>,
 ) -> (Option<MultiplexerOutput>, Vec<crate::CapturedLeanModule>) {
     let ordinary_lean = matches!(presentation, Presentation::Lean);
     let captured_modules: std::sync::Arc<std::sync::Mutex<Vec<crate::CapturedLeanModule>>> =
@@ -517,10 +784,12 @@ fn run_loaded(
     let captured_for_worker = std::sync::Arc::clone(&captured_modules);
     // Only `lake exe` runs a package's `main`; `lake lean` passes no arguments.
     let build_log = package.is_some() && main_arguments.is_some();
+    let cli_overrides = super::reuse::current_cli_import_overrides();
     let worker = std::thread::Builder::new()
         .name("fln-imported-source-run".to_owned())
         .stack_size(OLEAN_CHECK_KERNEL_STACK_BYTES)
-        .spawn(move || {
+        .spawn(move || super::reuse::with_cli_import_overrides(cli_overrides, move || {
+            let _header_warmup = (jobs.get() >= 2).then(|| crate::source_check::HeaderWarmup::start(jobs.get()));
             let mut main_entered = false;
             let output = crate::stdout_capture::optional_json(
                 matches!(presentation, Presentation::Fln { json: true }), SCHEMA, || {
@@ -612,7 +881,7 @@ fn run_loaded(
             } else if ordinary_lean {
                 load_lean(&paths, sources, total, max_bytes)
             } else {
-                load(&paths, sources, total, max_bytes)
+                load(&paths, sources, total, SourceBudget::with_bytes(max_bytes))
             } {
                 Ok(loaded) => loaded,
                 Err(error) => {
@@ -635,7 +904,8 @@ fn run_loaded(
             if !explicit_world {
                 return None;
             }
-            let macro_inputs = match loaded.resolve_macros(macro_config.as_ref()) {
+            let bind_sidecar = matches!(&publication, SourcePublication::Flbc { sidecar: Some(_), .. });
+            let macro_inputs = match loaded.resolve_macros(macro_config.as_ref(), bind_sidecar) {
                 Ok(prepared) => prepared,
                 Err(error) => {
                     return Some(failure_in_source(error, presentation, &sources[0], &display));
@@ -668,6 +938,14 @@ fn run_loaded(
                     }
                 };
                 let mut imported_paths = Vec::new();
+                if let Some(prepared) = &macro_inputs {
+                    let policy = &prepared.partition_path;
+                    match std::fs::canonicalize(policy) {
+                        Ok(canonical) => imported_paths.push(canonical),
+                        Err(error) => return Some(failure(Failure::io(policy, error), presentation)),
+                    }
+                    imported_paths.push(policy.clone());
+                }
                 for import in imports {
                     let mut family = vec![import.artifact_path.clone()];
                     for (part, suffix) in import.parts[1..]
@@ -706,10 +984,10 @@ fn run_loaded(
                         ), presentation));
                     }
                 }
-                if macro_inputs.is_some() {
+                if macro_inputs.is_some() && ilean.is_some() {
                     return Some(failure(Failure::new(
                         "capability",
-                        "Lean artifact output with imported macro execution is unavailable",
+                        ".ilean references for imported macro execution are unavailable",
                         false, CAPABILITY_NOT_IMPLEMENTED_EXIT,
                     ), presentation));
                 }
@@ -724,12 +1002,31 @@ fn run_loaded(
             limits.modules.source.max_bytes = max_bytes;
             // Preserve graph/header/byte limits before admission. Imported
             // macro sessions parse bodies after the selected grammar is bound.
-            let preflight = if macro_inputs.is_some() {
-                preflight_source_program_headers(&inputs, limits.modules, ordinary_lean)
-            } else if ordinary_lean {
-                preflight_lean_source_program(&inputs, limits.modules)
+            // Overlap syntax preflight with parallel `.olean` reading when
+            // external imports are present; always check preflight errors first.
+            let run_preflight = || {
+                if macro_inputs.is_some() {
+                    preflight_source_program_headers(&inputs, limits.modules, ordinary_lean)
+                } else if ordinary_lean {
+                    preflight_lean_source_program(&inputs, limits.modules)
+                } else {
+                    preflight_source_program(&inputs, limits.modules)
+                }
+            };
+            let preflight = if macro_inputs.is_none()
+                && loaded.has_external_imports()
+                && jobs.get() >= 2
+            {
+                std::thread::scope(|scope| {
+                    let olean_warmup = scope.spawn(|| {
+                        let _ = loaded.oleans();
+                    });
+                    let res = run_preflight();
+                    let _ = olean_warmup.join();
+                    res
+                })
             } else {
-                preflight_source_program(&inputs, limits.modules)
+                run_preflight()
             };
             if let Err(error) = preflight
                 && !(ordinary_lean
@@ -766,7 +1063,7 @@ fn run_loaded(
                         }
                     }
                 {
-                    let slot = cache.slot(key);
+                    let slot = cache.slot((key, loaded.needs_module_views()));
                     let mut guard = slot
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -777,6 +1074,7 @@ fn run_loaded(
                             || Ok(fln::Engine::from_environment(fln::Environment::new())),
                             jobs,
                             posture,
+                            macro_inputs.as_ref(),
                         ) {
                             Ok(base) => base,
                             Err(error) => {
@@ -808,6 +1106,7 @@ fn run_loaded(
                     || Ok(fln::Engine::from_environment(fln::Environment::new())),
                     jobs,
                     posture,
+                    macro_inputs.as_ref(),
                 ) {
                     Ok((_, base)) => base,
                     Err(error) => {
@@ -815,20 +1114,21 @@ fn run_loaded(
                     }
                 }
             });
-            let mut empty;
-            if macro_inputs.is_some()
-                && matches!(&publication, SourcePublication::Flbc { sidecar: Some(_), .. })
+            if matches!(&publication, SourcePublication::LeanArtifacts { ilean: Some(_), .. })
+                && let Some(owned) = &mut *base
             {
-                return Some(failure(Failure::new(
-                    "capability",
-                    "source-closure sidecars do not yet bind imported macro IR; omit the sidecar request to execute or emit raw FLBC",
-                    false,
-                    5,
-                ), presentation));
+                owned.receipt.retain_projection_for_session();
             }
+            let mut empty;
+            let mut macro_artifacts = None;
             let evaluation_presentation = evaluation_presentation(presentation);
             let mut macro_report = None;
             let mut compiled_artifacts = None;
+            let write_budget = fln::OleanWriteBudget {
+                max_bytes: 64 * 1024 * 1024,
+                ..fln::OleanWriteBudget::default()
+            };
+            let capture_olean = matches!(&publication, SourcePublication::LeanArtifacts { olean: Some(_), .. });
             let sink = crate::WarningSink::Print { file: &display, source: &sources[0] };
             let mut observed_prefix = None;
             let mut observe = |module: &Name, observations: fln::SourceCommandObservation<'_>| {
@@ -836,7 +1136,11 @@ fn run_loaded(
                     observed_prefix = Some(crate::render_lean_source_observation(observations, sink));
                 }
             };
-            let execution = if let Some(prepared) = macro_inputs {
+            let execution = if let Some(mut prepared) = macro_inputs {
+                macro_artifacts = prepared.sidecar_inputs.take();
+                if bind_sidecar && macro_artifacts.is_none() {
+                    return Some(failure(internal("missing imported macro sidecar inputs"), presentation));
+                }
                 let receipt = match &mut *base {
                     Some(base) => &mut base.receipt,
                     None => {
@@ -852,14 +1156,32 @@ fn run_loaded(
                     Err(error) => return Some(failure(error, presentation)),
                 };
                 if ordinary_lean {
-                    let executed = receipt.execute_lean_source_modules_with_deferred_imported_macros_and_observer(
-                        &inputs, &names[0], &fln::KVMap::new(), limits,
-                        macro_inputs, None, evaluation_presentation,
-                        &mut observe,
-                        &mut |module: &Name, commands: &fln::SourceCommandBatchExecution| {
-                            validate_lean_module(module, commands, (module == &names[0]).then_some(sink))
-                        },
-                    );
+                    let mut validate = |module: &Name, commands: &fln::SourceCommandBatchExecution| {
+                        validate_lean_module(module, commands, (module == &names[0]).then_some(sink))
+                    };
+                    let executed = if capture_olean {
+                        match receipt.execute_lean_source_modules_with_deferred_macro_artifacts(
+                            &inputs, &names[0], &fln::KVMap::new(), limits,
+                            macro_inputs, None, evaluation_presentation,
+                            &mut observe, &mut validate, write_budget,
+                        ) {
+                            Ok((executed, artifacts)) => {
+                                compiled_artifacts = Some(artifacts);
+                                executed
+                            }
+                            Err(error) => {
+                                let (class, authority, exit) = error.disposition();
+                                let failed = failure(Failure::new(class, &error.to_string(), authority, exit), presentation);
+                                return Some(with_observed_prefix(failed, observed_prefix));
+                            }
+                        }
+                    } else {
+                        receipt.execute_lean_source_modules_with_deferred_imported_macros_and_observer(
+                            &inputs, &names[0], &fln::KVMap::new(), limits,
+                            macro_inputs, None, evaluation_presentation,
+                            &mut observe, &mut validate,
+                        )
+                    };
                     macro_report = match macros::Report::from_attempts(
                         ir_bytes, &executed.attempts, executed.completed_vm_usage.steps,
                         executed.tree_usage.visits,
@@ -912,14 +1234,10 @@ fn run_loaded(
                     }
                     fln::source_check::modules::execution::SourceProgramExecutionError::Validation { error, .. } => error,
                 };
-                if matches!(&publication, SourcePublication::LeanArtifacts { olean: Some(_), .. }) {
+                if capture_olean {
                     receipt.execute_lean_source_modules_with_artifacts(
                         &inputs, &names[0], &fln::KVMap::new(), limits, None, evaluation_presentation,
-                        &mut observe, &mut validate,
-                        fln::OleanWriteBudget {
-                            max_bytes: 64 * 1024 * 1024,
-                            ..fln::OleanWriteBudget::default()
-                        },
+                        &mut observe, &mut validate, write_budget,
                     )
                     .map(|outcome| outcome.map_complete(|built| {
                         compiled_artifacts = Some(built.artifacts);
@@ -1048,10 +1366,24 @@ fn run_loaded(
                     Err(error) => failure(error, presentation),
                 },
                 Presentation::Fln { json } => {
-                    let prepared = match prepare_publication(&publication, &completed, &inputs, &loaded) {
+                    let prepared = match prepare_publication(&publication, &completed, &inputs, &loaded, macro_artifacts.as_ref()) {
                         Ok(prepared) => prepared,
                         Err(error) => return Some(failure_with_evaluation_output(error, presentation, &completed)),
                     };
+                    if let Some(sink) = &flbc_sink {
+                        if let Err(error) = validate_exits(&completed) {
+                            return Some(failure_with_evaluation_output(error, presentation, &completed));
+                        }
+                        if let Some(bytes) = completed
+                            .modules
+                            .last()
+                            .and_then(|entry| entry.commands.batch.executions.last())
+                            .map(|exec| exec.flbc_artifact.clone())
+                            && let Ok(mut guard) = sink.lock()
+                        {
+                            *guard = Some(bytes);
+                        }
+                    }
                     // Validate and bound the complete report before linking
                     // either artifact. No recompile or second execution occurs.
                     match render(&completed, &names[0], loaded.total_bytes, base.as_ref(), json, prepared.as_ref(), macro_report.as_ref()) {
@@ -1068,7 +1400,7 @@ fn run_loaded(
                 Some(output) if build_log && !main_entered => Some(build_log_output(output)),
                 output => output,
             }
-        });
+        }));
     let output = match worker {
         Err(error) => Some(failure(
             Failure::resource(format!("could not start imported source worker: {error}")),
@@ -1330,6 +1662,7 @@ fn prepare_publication<'a>(
     program: &'a SourceProgramExecution,
     sources: &[SourceModuleInput<'_>],
     loaded: &Loaded,
+    macros: Option<&fln::SourceMacroInputs>,
 ) -> Result<Option<PreparedPublication<'a>>, Failure> {
     let SourcePublication::Flbc { path, sidecar } = publication else {
         return Ok(None);
@@ -1402,6 +1735,7 @@ fn prepare_publication<'a>(
         let sidecar = fln::build_source_program_flbc_sidecar(
             sources,
             &imports,
+            macros,
             &fln::KVMap::new(),
             image,
             program,
@@ -1972,10 +2306,6 @@ fn render_commands(
                 let fields = if example {
                     String::new()
                 } else {
-                    let term = check
-                        .parsed
-                        .query_term_normalized()
-                        .ok_or_else(|| internal("source program check has no query term"))?;
                     // The type is printed with the section variables the candidate is closed
                     // over free, as the pin prints it.
                     let mut printer = fln::pretty::Printer::in_scope(
@@ -1983,36 +2313,54 @@ fn render_commands(
                         &check.scope,
                     )
                     .with_notations(&check.notations);
-                    let type_ = match &check.declaration {
-                        fln::Declaration::Defn(definition) => printer
-                            .open_query_variables(
-                                check.scope.variables.declared(),
-                                &check.section_variables,
-                                check.query_metavariables,
-                                &definition.value,
-                                &check.checked_type,
-                            )
-                            .map(|(_, type_)| type_),
-                        _ => Ok(check.checked_type.clone()),
-                    }
-                    .and_then(|type_| printer.expr(&type_, 0))
-                    .map_err(|fln::pretty::Unsupported(what)| Failure::new(
-                        "capability", &format!("module `{module}`, command {command}: cannot print checked type {what}"),
-                        false, CAPABILITY_NOT_IMPLEMENTED_EXIT,
-                    ))?;
+                    let unsupported = |fln::pretty::Unsupported(what)| {
+                        Failure::new(
+                            "capability",
+                            &format!(
+                                "module `{module}`, command {command}: cannot print checked query {what}"
+                            ),
+                            false,
+                            CAPABILITY_NOT_IMPLEMENTED_EXIT,
+                        )
+                    };
+                    let opened = match &check.declaration {
+                        fln::Declaration::Defn(definition) => Some(
+                            printer
+                                .open_query_variables(
+                                    check.scope.variables.declared(),
+                                    &check.section_variables,
+                                    check.query_metavariables,
+                                    &definition.value,
+                                    &check.checked_type,
+                                )
+                                .map_err(unsupported)?,
+                        ),
+                        _ => None,
+                    };
+                    // Keep the user's spelling for ordinary queries. Generated
+                    // terms have no source slice, so print the checked value in
+                    // the same section context as its type.
+                    let generated;
+                    let term = if let Some(term) = check.parsed.query_term_normalized() {
+                        term.trim_ascii()
+                    } else if let Some((value, _)) = &opened {
+                        generated = printer.expr(value, 0).map_err(unsupported)?;
+                        &generated
+                    } else {
+                        return Err(internal("source program check has no value or query term"));
+                    };
+                    let type_ = opened.as_ref().map_or(&check.checked_type, |(_, ty)| ty);
+                    let type_ = printer.expr(type_, 0).map_err(unsupported)?;
                     if json {
                         format!(
                             ",\"term\":{},\"type\":{}",
-                            json_string(term.trim_ascii()),
+                            json_string(term),
                             json_string(&type_)
                         )
                     } else {
                         append(
                             output,
-                            &format!(
-                                "  command {command}, #check: {} : {type_}\n",
-                                term.trim_ascii()
-                            ),
+                            &format!("  command {command}, #check: {term} : {type_}\n"),
                         )?;
                         String::new()
                     }

@@ -15,6 +15,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use fln_bench::gate_bundle::{
+    corpus_root, hash_file, input_order_root, shared_dev_host_policy, strict_pg1_host_policy,
+};
 use fln_bench::{
     AttemptRecord, AttemptStatus, AttemptTelemetry, BENCHMARK_EVIDENCE_VERSION, BenchmarkTelemetry,
     CacheCondition, CacheState, ConfidenceAlgorithm, CounterReading, HostProfile,
@@ -22,7 +25,7 @@ use fln_bench::{
     OutlierPolicy, ProfilerState, QuantileAlgorithm, ResourceBounds, SamplePlan, WorkloadKind,
     WorkloadManifest, assemble_bundle, qualify_host, validate_bundle,
 };
-use fln_hash::domain::{Digest, Domain, hash};
+use fln_hash::domain::Digest;
 
 struct Config {
     workload_id: String,
@@ -167,66 +170,6 @@ fn parse_args() -> Result<Config, String> {
         allow_shared_host,
         out_dir,
     })
-}
-
-fn strict_pg1_host_policy() -> HostQualificationPolicy {
-    HostQualificationPolicy {
-        require_physical_topology: true,
-        require_power_governor: true,
-        require_thermal_sensors: true,
-        require_exclusive_cores: true,
-        require_stable_frequency: true,
-        require_thermal_stability: true,
-        allow_virtualization: false,
-        allow_translation: false,
-        allow_profiler: false,
-    }
-}
-
-fn shared_dev_host_policy() -> HostQualificationPolicy {
-    HostQualificationPolicy {
-        require_physical_topology: false,
-        require_power_governor: false,
-        require_thermal_sensors: false,
-        require_exclusive_cores: false,
-        require_stable_frequency: false,
-        require_thermal_stability: false,
-        allow_virtualization: true,
-        allow_translation: true,
-        allow_profiler: false,
-    }
-}
-
-fn hash_file(path: &Path) -> Result<Digest, String> {
-    let bytes = fs::read(path).map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
-    Ok(hash(Domain::OperationalMeta, &bytes))
-}
-
-fn corpus_root(sources: &[PathBuf]) -> Result<Digest, String> {
-    let mut corpus_bytes = Vec::new();
-    for path in sources {
-        let content =
-            fs::read(path).map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
-        corpus_bytes.extend_from_slice(&(content.len() as u64).to_le_bytes());
-        corpus_bytes.extend_from_slice(&content);
-    }
-    Ok(hash(Domain::OperationalMeta, &corpus_bytes))
-}
-
-fn input_order_root(sources: &[PathBuf], extra_args: &[String]) -> Digest {
-    let mut order_bytes = Vec::new();
-    order_bytes.extend_from_slice(&(extra_args.len() as u64).to_le_bytes());
-    for arg in extra_args {
-        order_bytes.extend_from_slice(&(arg.len() as u64).to_le_bytes());
-        order_bytes.extend_from_slice(arg.as_bytes());
-    }
-    order_bytes.extend_from_slice(&(sources.len() as u64).to_le_bytes());
-    for path in sources {
-        let display = path.to_string_lossy();
-        order_bytes.extend_from_slice(&(display.len() as u64).to_le_bytes());
-        order_bytes.extend_from_slice(display.as_bytes());
-    }
-    hash(Domain::OperationalMeta, &order_bytes)
 }
 
 fn now_unix_ns() -> u64 {

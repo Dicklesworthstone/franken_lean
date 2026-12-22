@@ -44,11 +44,13 @@ fn installed_indexed_smart_unfolding_checks_real_proofs_and_recovers() {
             assert_eq!(output.status.success(), success, "{output:?}");
             if success {
                 let json = String::from_utf8(output.stdout).unwrap();
-                // The engine test checks the exact identities of the two
-                // source theorems, two match proofs and two simp equations.
+                // The engine test checks the exact identities. Pin: 9. We add 15 `copyTrace._proof_N`
+                // by inlining the match where the pin applies `copyTrace.match_1`, and lack 5
+                // (`inj`, `injEq`, `sizeOf_spec`, `brecOn.eq`) that it generates only where
+                // `Eq.propIntro`, `SizeOf` and `Prod` exist; the seed has none.
                 for field in [
                     "\"commands\":4,",
-                    "\"theorems\":6,",
+                    "\"theorems\":19,",
                     "\"axioms\":0,",
                     "\"sorryDeclarations\":0,",
                     "\"executed\":false",

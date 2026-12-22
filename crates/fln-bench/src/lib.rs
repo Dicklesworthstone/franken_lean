@@ -17,6 +17,12 @@
 
 #![forbid(unsafe_code)]
 
+pub mod decision_evidence;
+pub mod gate_bundle;
+pub mod gates;
+pub mod profile;
+pub mod stats;
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};

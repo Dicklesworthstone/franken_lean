@@ -62,6 +62,12 @@ fn pinned_lib() -> Option<PathBuf> {
     lib
 }
 
+/// One import-reuse store for this whole test program. The first `lean` admits all of `Init`,
+/// which takes minutes; a store per test would repeat that admission for every program below.
+fn shared_records() -> PathBuf {
+    std::env::temp_dir().join(format!("fln-ordinary-loops-{}-records", std::process::id()))
+}
+
 fn source_command(binary: &str, lib: Option<&Path>, workspace: &Path) -> Option<Command> {
     let mut command = Command::new(binary);
     if binary == env!("CARGO_BIN_EXE_lean") {
@@ -69,7 +75,7 @@ fn source_command(binary: &str, lib: Option<&Path>, workspace: &Path) -> Option<
         let records = std::env::var_os("FLN_IMPORT_REUSE_DIR")
             .map(PathBuf::from)
             .filter(|directory| directory.is_absolute())
-            .unwrap_or_else(|| workspace.join("records"));
+            .unwrap_or_else(shared_records);
         command
             .current_dir(workspace)
             .env("LEAN_PATH", lib)

@@ -100,7 +100,7 @@ def ignore (unused : Nat) : Nat := 0
     assert!(prefix.starts_with("prefix-effect λ\n"), "{failed:?}");
     assert_eq!(prefix.matches("prefix-effect λ\n").count(), 1, "{failed:?}");
     assert!(
-        prefix.contains(": warning: unused variable `unused`"),
+        prefix.contains(": warning: Variable name `unused` is not explicitly referenced."),
         "{failed:?}"
     );
     assert!(prefix.ends_with("Nat : Type\n"), "{failed:?}");

@@ -15,7 +15,9 @@ impl Project {
             NEXT.fetch_add(1, Ordering::Relaxed),
         ));
         std::fs::create_dir(&path).unwrap();
-        Self(path)
+        let project = Self(path);
+        project.write("Markers.lean", MARKERS);
+        project
     }
     fn write(&self, path: &str, source: &str) {
         std::fs::write(self.0.join(path), source).unwrap();
@@ -75,8 +77,14 @@ impl Drop for Project {
     }
 }
 
+/// The pin compiles every definition, and a type-dependent signature names these markers. A
+/// `prelude` world has none until a module declares them publicly.
+const MARKERS: &str = "module\nprelude\npublic unsafe axiom lcErased : Type\npublic unsafe axiom lcAny : Type\npublic unsafe axiom lcVoid : Type";
 const ID: &str = "def identity.{u} {A : Sort u} (x : A) : A := x";
-const PRIVATE_ID: &str = "module\nprelude\ndef identity.{u} {A : Sort u} (x : A) : A := x\ndef again.{u} {A : Sort u} (x : A) : A := identity x";
+const PRIVATE_ID: &str = "module\nprelude\nimport Markers\ndef identity.{u} {A : Sort u} (x : A) : A := x\ndef again.{u} {A : Sort u} (x : A) : A := identity x";
+
+/// A dependency of a `module` file must be one too, and must export its declarations.
+const EXPOSED: &str = "module\nprelude\nimport Markers\n@[expose] public ";
 
 #[test]
 fn installed_check_run_and_lean_accept_private_module_commands() {
@@ -126,28 +134,31 @@ fn installed_imports_keep_private_siblings_and_transitive_imports_hidden() {
     p.write("A.lean", PRIVATE_ID);
     p.write("B.lean", PRIVATE_ID);
     p.write("Main.lean", "prelude\nimport A\nimport B");
-    assert!(p.complete("check-source").contains("\"files\":3"));
+    assert!(p.complete("check-source").contains("\"files\":4"));
     p.complete("run");
     p.write(
         "Main.lean",
-        "prelude\nimport A\ndef stolen.{u} {A : Sort u} (x : A) : A := identity x",
+        "prelude\nimport A\nimport Markers\ndef stolen.{u} {A : Sort u} (x : A) : A := identity x",
     );
     p.refused("check-source");
     p.refused("run");
-    p.write("A.lean", ID);
+    p.write(
+        "A.lean",
+        &format!("module\nprelude\nimport Markers\n@[expose] public {ID}"),
+    );
     p.write(
         "B.lean",
-        "module\nprelude\nimport A\ndef localUse.{u} {A : Sort u} (x : A) : A := identity x",
+        "module\nprelude\nimport Markers\nimport A\ndef localUse.{u} {A : Sort u} (x : A) : A := identity x",
     );
     p.write(
         "Main.lean",
-        "module\nprelude\npublic import B\npublic def use.{u} {A : Sort u} (x : A) : A := identity x",
+        "module\nprelude\nimport Markers\npublic import B\npublic def use.{u} {A : Sort u} (x : A) : A := identity x",
     );
     p.refused("check-source");
     p.refused("run");
     p.write(
         "Main.lean",
-        "module\nprelude\npublic import B\npublic import A\npublic def use.{u} {A : Sort u} (x : A) : A := identity x",
+        "module\nprelude\nimport Markers\npublic import B\npublic import A\npublic def use.{u} {A : Sort u} (x : A) : A := identity x",
     );
     p.complete("check-source");
     p.complete("run");
@@ -174,21 +185,21 @@ fn installed_module_uses_actual_init_and_prelude_suppresses_it() {
 #[test]
 fn installed_public_imports_reexport_the_selected_api_without_private_names() {
     let p = Project::new();
-    p.write("Api.lean", &format!("prelude\n{ID}"));
+    p.write("Api.lean", &format!("{EXPOSED}{ID}"));
     p.write(
         "Secret.lean",
-        "prelude\ndef hidden.{u} {A : Sort u} (x : A) : A := x",
+        &format!("{EXPOSED}def hidden.{{u}} {{A : Sort u}} (x : A) : A := x"),
     );
     p.write(
         "Wrapper.lean",
-        "module\nprelude\nimport Secret\npublic import Api\ndef localUse.{u} {A : Sort u} (x : A) : A := hidden (identity x)",
+        "module\nprelude\nimport Markers\nimport Secret\npublic import Api\ndef localUse.{u} {A : Sort u} (x : A) : A := hidden (identity x)",
     );
     p.write("Facade.lean", "module\nprelude\npublic import Wrapper");
     p.write(
         "Main.lean",
-        "module\nprelude\npublic import Facade\npublic def use.{u} {A : Sort u} (x : A) : A := identity x",
+        "module\nprelude\nimport Markers\npublic import Facade\npublic def use.{u} {A : Sort u} (x : A) : A := identity x",
     );
-    assert!(p.complete("check-source").contains("\"files\":5"));
+    assert!(p.complete("check-source").contains("\"files\":6"));
     p.complete("run");
     let output = Command::new(env!("CARGO_BIN_EXE_lean"))
         .arg("Main.lean")
@@ -206,7 +217,7 @@ fn installed_public_imports_reexport_the_selected_api_without_private_names() {
     for declaration in ["hidden", "localUse"] {
         p.write(
             "Main.lean",
-            &format!("module\nprelude\npublic import Facade\npublic def stolen.{{u}} {{A : Sort u}} (x : A) : A := {declaration} x"),
+            &format!("module\nprelude\nimport Markers\npublic import Facade\npublic def stolen.{{u}} {{A : Sort u}} (x : A) : A := {declaration} x"),
         );
         p.refused("check-source");
         p.refused("run");
@@ -249,12 +260,12 @@ fn installed_public_data_and_exposed_definitions_preserve_reduction_and_section_
 fn installed_public_signatures_and_exposed_bodies_cannot_use_private_dependencies() {
     let p = Project::new();
     p.write("Main.lean", "prelude\nimport Api");
-    p.write("Secret.lean", &format!("prelude\n{ID}"));
+    p.write("Secret.lean", &format!("{EXPOSED}{ID}"));
     for invalid in [
         "module\nprelude\ninductive Secret where | mk\n@[expose] public def reveal (x : Secret) : Secret := x",
-        "module\nprelude\ndef hidden.{u} {A : Sort u} (x : A) : A := x\n@[expose] public def reveal.{u} {A : Sort u} (x : A) : A := hidden x",
-        "module\nprelude\nimport Secret\n@[expose] public def reveal.{u} {A : Sort u} (x : A) : A := identity x",
-        "module\nprelude\n@[expose] public def wrong (A B : Type) (x : A) : B := x",
+        "module\nprelude\nimport Markers\ndef hidden.{u} {A : Sort u} (x : A) : A := x\n@[expose] public def reveal.{u} {A : Sort u} (x : A) : A := hidden x",
+        "module\nprelude\nimport Markers\nimport Secret\n@[expose] public def reveal.{u} {A : Sort u} (x : A) : A := identity x",
+        "module\nprelude\nimport Markers\n@[expose] public def wrong (A B : Type) (x : A) : B := x",
     ] {
         p.write("Api.lean", invalid);
         p.refused("check-source");
@@ -265,7 +276,7 @@ fn installed_public_signatures_and_exposed_bodies_cannot_use_private_dependencie
     // The same private implementation is still available to private commands.
     p.write(
         "Api.lean",
-        "module\nprelude\nimport Secret\nprivate def localUse.{u} {A : Sort u} (x : A) : A := identity x\n@[expose] public def reveal.{u} {A : Sort u} (x : A) : A := x",
+        "module\nprelude\nimport Markers\nimport Secret\nprivate def localUse.{u} {A : Sort u} (x : A) : A := identity x\n@[expose] public def reveal.{u} {A : Sort u} (x : A) : A := x",
     );
     p.write(
         "Main.lean",
@@ -281,7 +292,7 @@ fn installed_public_deriving_exports_the_checked_dictionary_and_its_helper() {
     let p = Project::new();
     p.write(
         "Core.lean",
-        "prelude\nuniverse u\nclass Inhabited (A : Sort u) where\n default : A",
+        "module\nprelude\nimport Markers\npublic section\nuniverse u\nclass Inhabited (A : Sort u) where\n default : A",
     );
     p.write(
         "Api.lean",
@@ -289,7 +300,7 @@ fn installed_public_deriving_exports_the_checked_dictionary_and_its_helper() {
     );
     p.write(
         "Main.lean",
-        "prelude\nimport Api\ndef chosen : Token := Inhabited.default\ndef verifies (P : Token -> Prop) (h : P Token.left) : P chosen := h",
+        "prelude\nimport Api\ndef chosen : Token := Inhabited.default\ntheorem verifies (P : Token -> Prop) (h : P Token.left) : P chosen := h",
     );
     p.complete("check-source");
     p.complete("run");
@@ -367,14 +378,22 @@ fn meta_imports_resolve_missing_modules_and_unsupported_declarations_still_refus
         p.write("Main.lean", &format!("module\nprelude\n{modifier} {ID}"));
         p.refused("check-source");
         p.refused("run");
+        assert!(!p.lean().status.success());
     }
     // Public definitions are supported. Preserve the original public input
     // as a positive control rather than refusing every visibility modifier.
-    p.write("Main.lean", &format!("module\nprelude\npublic {ID}"));
-    for command in ["check-source", "run"] {
+    p.write(
+        "Main.lean",
+        &format!("module\nprelude\nimport Markers\npublic {ID}"),
+    );
+    // `check-source` counts the three marker axioms too; `run` reports each module's own.
+    for (command, commands) in [
+        ("check-source", "\"files\":2,\"commands\":4,"),
+        ("run", "{\"module\":\"Main\",\"commands\":1,"),
+    ] {
         let report = p.complete(command);
         assert!(report.contains("\"authority\":true"), "{report}");
-        assert!(report.contains("\"commands\":1"), "{report}");
+        assert!(report.contains(commands), "{report}");
     }
     assert!(p.lean_complete().is_empty());
     p.write("Main.lean", PRIVATE_ID);
@@ -384,28 +403,29 @@ fn meta_imports_resolve_missing_modules_and_unsupported_declarations_still_refus
 #[test]
 fn installed_source_doors_accept_meta_imports_without_leaking_private_dependencies() {
     let p = Project::new();
-    p.write("Api.lean", &format!("prelude\n{ID}"));
+    p.write("Api.lean", &format!("{EXPOSED}{ID}"));
     p.write(
         "Secret.lean",
-        "prelude\ndef hidden.{u} {A : Sort u} (x : A) : A := x",
+        &format!("{EXPOSED}def hidden.{{u}} {{A : Sort u}} (x : A) : A := x"),
     );
+    // Only code of the `meta` phase may run a `meta` import, so the users here are not compiled.
     p.write(
         "Wrapper.lean",
-        "module\nprelude\npublic meta import Api\nmeta import Secret\n\
-         def localUse.{u} {A : Sort u} (x : A) : A := hidden (identity x)",
+        "module\nprelude\nimport Markers\npublic meta import Api\nmeta import Secret\n\
+         noncomputable def localUse.{u} {A : Sort u} (x : A) : A := hidden (identity x)",
     );
     p.write(
         "Main.lean",
-        "module\nprelude\npublic meta import Wrapper\n\
-         public def use.{u} {A : Sort u} (x : A) : A := identity x",
+        "module\nprelude\nimport Markers\npublic meta import Wrapper\n\
+         public noncomputable def use.{u} {A : Sort u} (x : A) : A := identity x",
     );
     p.complete("check-source");
     p.complete("run");
     assert!(p.lean_complete().is_empty());
     p.write(
         "Main.lean",
-        "module\nprelude\npublic meta import Wrapper\n\
-         public def leak.{u} {A : Sort u} (x : A) : A := hidden x",
+        "module\nprelude\nimport Markers\npublic meta import Wrapper\n\
+         public noncomputable def leak.{u} {A : Sort u} (x : A) : A := hidden x",
     );
     for command in ["check-source", "run"] {
         let error = p.refused(command);

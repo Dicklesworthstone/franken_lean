@@ -286,7 +286,9 @@ fn installed_module_local_grammar_uses_real_init_and_preserves_module_boundaries
     };
     let p = Project::new();
     std::fs::create_dir(p.0.join("reference")).unwrap();
-    let main = "module\npublic import Lib\npublic theorem total : Source.Shadow.answer = 42 := rfl\n#eval Source.Shadow.answer\n";
+    // `#eval` compiles a `meta` definition, so in a module the provider must be
+    // imported for that phase as well as publicly.
+    let main = "module\npublic import Lib\npublic meta import Lib\npublic theorem total : Source.Shadow.answer = 42 := rfl\n#eval Source.Shadow.answer\n";
     p.write("Lib.lean", MODULE_LOCAL_GRAMMAR);
     p.write("Main.lean", main);
     let compile_provider = || {
@@ -359,11 +361,13 @@ fn installed_module_local_grammar_uses_real_init_and_preserves_module_boundaries
     p.imported_complete(&library);
 
     // A global registration still generates an exported meta declaration;
-    // merely targeting a local syntax kind does not make that rule local.
+    // merely targeting a local syntax kind does not make that rule local. The pin
+    // accepts this file; exporting a rule whose parser stays local is not
+    // implemented here, and the refusal must say so instead of dropping the rule.
     p.write("Main.lean", "module\nlocal syntax \"kept! \" term:max : term\nmacro_rules | `(kept! $value) => `($value)\n");
     assert!(
         p.imported_refused(&library)
-            .contains("module-system exports")
+            .contains("an exported macro_rules registration requires a registered native parser")
     );
 
     // Runtime Init is present, but `prelude` suppresses its implicit meta

@@ -111,7 +111,7 @@ fn compare(path: &Path, expected: &[u8]) -> Result<(), ReceiptWriteError> {
     }
 }
 
-fn bind_name(hasher: &mut DomainHasher, name: &Name) {
+pub(crate) fn bind_name(hasher: &mut DomainHasher, name: &Name) {
     let bytes = name.to_canonical_bytes();
     hasher.update(&(bytes.len() as u64).to_le_bytes());
     hasher.update(&bytes);

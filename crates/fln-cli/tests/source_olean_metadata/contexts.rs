@@ -310,7 +310,7 @@ fn source_graph_errors_and_request_budgets_remain_atomic() {
 
 #[test]
 fn separate_context_artifacts_round_trip_through_both_checkers() {
-    let p = fixture();
+    let p = compiled_fixture();
     let receipt = imported(&p);
     let names = [n("Left"), n("Right"), n("Main")];
     let sources = [
@@ -440,12 +440,13 @@ fn metadata_and_encoding_budgets_remain_aggregate_and_unsupported_exports_refuse
             .compile_source_modules(&inputs, &n("Main"), &KVMap::new(), limits(), budget)
             .is_err()
     );
-    // Scoped instances are exported now (fd22c5dc). A simp erasure still has no
-    // `.olean` writer, so the export refuses after elaboration succeeds.
-    let source = b"prelude\nimport A\n@[simp] def ident (T : Type) (x : T) : T := x\nattribute [-simp] ident\n";
+    // A simp erasure is exported now, as at the pin. An instance over an `opaque` type, which
+    // the pin exports, has no index in the `.olean` writer yet, so the export refuses after
+    // elaboration succeeds.
+    let source = "prelude\nimport A\naxiom Item : Type\nopaque Hidden : Type := Item\nclass Held (A : Type) where\n  apply : A → A\naxiom held : Held Hidden\nattribute [instance] held\n";
     let inputs = [SourceModuleInput {
         name: &names[0],
-        source,
+        source: source.as_bytes(),
     }];
     assert!(matches!(
         receipt.compile_source_modules(
@@ -512,7 +513,7 @@ fn full_receipt_retains_checked_repeated_proofs_without_lending_them_to_a_subset
 
 #[test]
 fn private_context_sessions_reuse_artifacts_without_lending_sibling_dictionaries() {
-    let mut receipt = imported(&fixture());
+    let mut receipt = imported(&compiled_fixture());
     receipt.engine = Engine::from_environment(Environment::new());
     receipt.checked.modules.clear();
     let mut session = SourceModuleSession::from_imports(

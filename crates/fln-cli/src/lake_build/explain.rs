@@ -10,6 +10,16 @@
 //! which do not exist, so it is reported as unavailable rather than guessed.
 use super::snapshot::{self, Snapshot};
 use super::*;
+use crate::source_check::checked_module::{self, CheckedModuleOptions};
+use fln::OleanDecodeLimits;
+use fln::source_check::modules::reuse::ImportPosture;
+use fln_core::expr::{Expr, ExprNode};
+use fln_hash::canon::Canonical;
+use fln_hash::domain::{Digest, Domain, hash};
+use fln_ledger::{
+    BodyClass, ChangeClass, DeclDepEdge, DeclRecordInput, DependencyEdgeKind, Epoch, LedgerGraph,
+    LedgerLimits,
+};
 
 const MAX_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
 
@@ -72,6 +82,16 @@ impl From<Failure> for Refusal {
     }
 }
 
+struct NativeLedgerSummary {
+    decision: &'static str,
+    reason: String,
+    changed_declarations: Vec<String>,
+    reference_file_cone_decls: Vec<String>,
+    native_true_cone_decls: Vec<String>,
+    bypassed_decls: Vec<String>,
+    logical_root: String,
+}
+
 struct Report {
     package: String,
     snapshot: String,
@@ -83,6 +103,7 @@ struct Report {
     changed: Vec<Changed>,
     outputs: Vec<Changed>,
     modules: Vec<Explained>,
+    native_ledger: Option<NativeLedgerSummary>,
 }
 
 /// An unqualified module, a package-qualified module selector, or a source
@@ -207,7 +228,11 @@ fn recorded_target(
     Ok(format!("@{}/+{}:{facet}", owner.identity, row.name))
 }
 
-fn explain_report(directory: &Path, target: Option<&str>) -> std::result::Result<Report, Refusal> {
+fn explain_report(
+    directory: &Path,
+    target: Option<&str>,
+    budget: SourceBudget,
+) -> std::result::Result<Report, Refusal> {
     let macro_config =
         source_check::build_macro_config().map_err(|(class, detail, authority)| Failure {
             class,
@@ -281,17 +306,22 @@ fn explain_report(directory: &Path, target: Option<&str>) -> std::result::Result
             (old != new).then(|| (path, old.map(str::to_owned), new.map(str::to_owned)))
         })
         .collect();
-    if recorded.targets.len() > MAX_MODULES || recorded.modules.len() > MAX_MODULES {
-        return Err(
-            Failure::new("resource", "recorded build exceeds 256 targets or modules").into(),
-        );
+    if recorded.targets.len() > MAX_TARGETS {
+        return Err(Failure::new("resource", "recorded build exceeds 256 targets").into());
     }
+    budget.check_modules(recorded.modules.len())?;
     let targets = recorded
         .targets
         .iter()
         .map(|target| recorded_target(&root, &sources, &recorded, target))
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    let recorded_plan = plan_modules(&sources, &targets)?;
+    let recorded_plan = plan_modules(
+        &sources,
+        &targets,
+        true,
+        &mut SourceInputs::new(budget),
+        None,
+    )?;
     let resolve = |module: &Name| sources.resolve_build_package(module, &recorded_plan.owners);
     let mut selected_facet = None;
     let entries = match target {
@@ -336,9 +366,7 @@ fn explain_report(directory: &Path, target: Option<&str>) -> std::result::Result
             external.insert(module);
             continue;
         };
-        if current.len() >= MAX_MODULES {
-            return Err(Failure::new("resource", "source module count exceeds 256").into());
-        }
+        budget.check_modules(current.len() + 1)?;
         let mut artifact = source_import_relative_path(&module).map_err(Failure::from)?;
         artifact.set_extension("olean");
         let artifact = package
@@ -346,19 +374,19 @@ fn explain_report(directory: &Path, target: Option<&str>) -> std::result::Result
             .join(&package.config.build_dir)
             .join("lib/lean")
             .join(artifact);
-        let bytes = check_path(&package.root, &source, false)
-            .map_err(|failure| failure.detail)
-            .and_then(|()| {
-                read_bounded(
-                    &source,
-                    SOURCE_RUN_DEFAULT_MAX_BYTES - source_bytes,
-                    "Lake module source",
-                )
-                .map_err(|error| error.to_string())
-            });
-        if let Ok(bytes) = &bytes {
-            source_bytes += bytes.len();
-        }
+        let bytes = match check_path(&package.root, &source, false) {
+            Err(failure) => Err(failure.detail),
+            Ok(()) => match read_bounded_cumulative(
+                &source,
+                &mut source_bytes,
+                budget.max_bytes(),
+                "Lake module source",
+            ) {
+                Ok(bytes) => Ok(bytes),
+                Err(error @ BoundedReadFailure::Input { .. }) => Err(error.to_string()),
+                Err(error) => return Err(Failure::from(error).into()),
+            },
+        };
         let imports = bytes.as_ref().ok().and_then(|bytes| {
             parse_source_header(bytes).ok().map(|header| {
                 let mut imports = header.imports;
@@ -571,6 +599,7 @@ fn explain_report(directory: &Path, target: Option<&str>) -> std::result::Result
                 && selected == &module
             {
                 let produced = match facet {
+                    ModuleFacet::LeanArts | ModuleFacet::C => row.library.is_some(),
                     ModuleFacet::Olean => true,
                     ModuleFacet::OleanServer | ModuleFacet::OleanPrivate => {
                         row.companions.is_some()
@@ -621,7 +650,19 @@ fn explain_report(directory: &Path, target: Option<&str>) -> std::result::Result
             // The snapshot is untrusted provenance. Resolve every output from
             // the current package configuration rather than following a path
             // supplied by the snapshot, including for sibling packages.
-            for (artifact, previous_digest) in row.output_files(&now.artifact) {
+            let mut outputs_to_check = row.output_files(&now.artifact);
+            if let Some(digests) = &row.library {
+                let paths = library::paths(&module, &now.artifact)?.ok_or_else(|| {
+                    Refusal::Unavailable("unable to locate library output directory".to_owned())
+                })?;
+                outputs_to_check.extend(
+                    paths
+                        .into_iter()
+                        .zip(digests)
+                        .map(|(path, digest)| (path.display().to_string(), digest.as_str())),
+                );
+            }
+            for (artifact, previous_digest) in outputs_to_check {
                 let artifact = Path::new(&artifact);
                 let subject = relative(artifact);
                 let bytes = check_path(&now.package, artifact, true)
@@ -710,6 +751,13 @@ fn explain_report(directory: &Path, target: Option<&str>) -> std::result::Result
         }
     };
     sources.verify_configurations()?;
+    let native_ledger = if crate::policy_flags::build_explain_ledger_enabled() {
+        Some(compute_native_ledger_summary(
+            &root, &explained, &current, &changed, budget,
+        ))
+    } else {
+        None
+    };
     Ok(Report {
         package: config.name.clone(),
         snapshot: relative(&path),
@@ -721,7 +769,346 @@ fn explain_report(directory: &Path, target: Option<&str>) -> std::result::Result
         changed,
         outputs,
         modules: explained,
+        native_ledger,
     })
+}
+
+fn expr_const_refs(root_expr: &Expr) -> BTreeSet<Name> {
+    let mut refs = BTreeSet::new();
+    let mut stack = vec![root_expr];
+    while let Some(e) = stack.pop() {
+        match e.node() {
+            ExprNode::Const { name, .. } => {
+                refs.insert(name.clone());
+            }
+            ExprNode::App { f, a } => {
+                stack.push(f);
+                stack.push(a);
+            }
+            ExprNode::Lam {
+                binder_type, body, ..
+            }
+            | ExprNode::ForallE {
+                binder_type, body, ..
+            } => {
+                stack.push(binder_type);
+                stack.push(body);
+            }
+            ExprNode::LetE {
+                type_, value, body, ..
+            } => {
+                stack.push(type_);
+                stack.push(value);
+                stack.push(body);
+            }
+            ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => {
+                stack.push(expr);
+            }
+            _ => {}
+        }
+    }
+    refs
+}
+
+fn constant_body_class(info: &fln::ConstantInfo) -> BodyClass {
+    match info {
+        fln::ConstantInfo::Axiom(_) => BodyClass::Axiom,
+        fln::ConstantInfo::Defn(_) => BodyClass::Definition,
+        fln::ConstantInfo::Thm(_) => BodyClass::Theorem,
+        fln::ConstantInfo::Opaque(_) => BodyClass::Opaque,
+        fln::ConstantInfo::Quot(_) => BodyClass::Quotient,
+        fln::ConstantInfo::Induct(_) => BodyClass::Inductive,
+        fln::ConstantInfo::Ctor(_) => BodyClass::Constructor,
+        fln::ConstantInfo::Rec(_) => BodyClass::Recursor,
+    }
+}
+
+fn constant_value_expr(info: &fln::ConstantInfo) -> Option<&Expr> {
+    match info {
+        fln::ConstantInfo::Defn(v) => Some(&v.value),
+        fln::ConstantInfo::Thm(v) => Some(&v.value),
+        fln::ConstantInfo::Opaque(v) => Some(&v.value),
+        _ => None,
+    }
+}
+
+fn expr_digest(expr: &Expr) -> Digest {
+    hash(Domain::DeclContent, &expr.to_canonical_bytes())
+}
+
+fn compute_native_ledger_summary(
+    root: &Path,
+    explained: &[Explained],
+    current: &BTreeMap<Name, Current>,
+    changed: &[Changed],
+    budget: SourceBudget,
+) -> NativeLedgerSummary {
+    let mut graph = LedgerGraph::new();
+    let mut digest_by_name: BTreeMap<Name, Digest> = BTreeMap::new();
+    let opts_hash = DeclRecordInput::options_digest(&fln::KVMap::new());
+    let mode = crate::policy_flags::active_cli_policy().mode;
+
+    // 1. Build the baseline declaration Merkle DAG from every module's recorded `.olean`.
+    for exp in explained {
+        let mod_name = Name::from_components(exp.name.split('.'));
+        let Some(cur) = current.get(&mod_name) else {
+            continue;
+        };
+        let Ok(bytes) = std::fs::read(&cur.artifact) else {
+            continue;
+        };
+        let Ok(decoded) =
+            fln::decode_olean_artifact(&bytes, OleanDecodeLimits::new(bytes.len().max(64)))
+        else {
+            continue;
+        };
+        for info in &decoded.constants {
+            let decl_name = info.name().clone();
+            let stmt_hash = expr_digest(&info.constant_val().type_);
+            let val_expr = constant_value_expr(info);
+            let val_hash = val_expr.map(expr_digest);
+            let mut dep_edges = Vec::new();
+            let mut seen = BTreeSet::new();
+            for dep in expr_const_refs(&info.constant_val().type_) {
+                if let Some(&up_digest) = digest_by_name.get(&dep)
+                    && seen.insert((up_digest, DependencyEdgeKind::ReadsType.tag()))
+                {
+                    dep_edges.push(DeclDepEdge {
+                        dependency: up_digest,
+                        kind: DependencyEdgeKind::ReadsType,
+                    });
+                }
+            }
+            if let Some(ve) = val_expr {
+                for dep in expr_const_refs(ve) {
+                    if let Some(&up_digest) = digest_by_name.get(&dep) {
+                        let up_is_thm = graph
+                            .get(&up_digest)
+                            .is_some_and(|e| e.record.body_class == BodyClass::Theorem);
+                        let kind = if up_is_thm {
+                            DependencyEdgeKind::ReadsType
+                        } else {
+                            DependencyEdgeKind::ReadsValue
+                        };
+                        if seen.insert((up_digest, kind.tag())) {
+                            dep_edges.push(DeclDepEdge {
+                                dependency: up_digest,
+                                kind,
+                            });
+                        }
+                    }
+                }
+            }
+            let input = DeclRecordInput {
+                name: decl_name.clone(),
+                statement_hash: stmt_hash,
+                value_hash: val_hash,
+                body_class: constant_body_class(info),
+                dep_edges,
+                options_hash: opts_hash,
+                read_options: Vec::new(),
+                epoch: Epoch(1),
+                mode,
+            };
+            if let Ok(digest) = graph.insert_input(input, Some(mod_name.clone())) {
+                digest_by_name.insert(decl_name, digest);
+            }
+        }
+    }
+
+    let logical_root = graph.logical_root(None).0.to_hex();
+    if graph.is_empty() {
+        return NativeLedgerSummary {
+            decision: "unavailable",
+            reason: "no decoded .olean declarations found for Ledger graph".to_owned(),
+            changed_declarations: Vec::new(),
+            reference_file_cone_decls: Vec::new(),
+            native_true_cone_decls: Vec::new(),
+            bypassed_decls: Vec::new(),
+            logical_root,
+        };
+    }
+
+    // 2. For every module whose source changed, check the current `.lean` through Crucible
+    //    and classify exact declaration-level `(statement_hash, value_hash)` deltas!
+    let changed_source_mods: BTreeSet<&str> = changed
+        .iter()
+        .filter(|c| c.kind == "source")
+        .map(|c| c.module.as_str())
+        .collect();
+    if changed_source_mods.is_empty() {
+        return NativeLedgerSummary {
+            decision: "up-to-date",
+            reason: "no source declarations changed".to_owned(),
+            changed_declarations: Vec::new(),
+            reference_file_cone_decls: Vec::new(),
+            native_true_cone_decls: Vec::new(),
+            bypassed_decls: Vec::new(),
+            logical_root,
+        };
+    }
+
+    let mut changed_roots: Vec<(Digest, Name, ChangeClass)> = Vec::new();
+    let max_bytes = budget.max_bytes();
+    let jobs = crate::default_import_jobs();
+
+    for mod_str in &changed_source_mods {
+        let mod_name = Name::from_components(mod_str.split('.'));
+        let Some(cur) = current.get(&mod_name) else {
+            continue;
+        };
+        let src_path = root.join(&cur.source);
+        let checked = std::thread::Builder::new()
+            .name("fln-ledger-explain".to_owned())
+            .stack_size(crate::OLEAN_CHECK_KERNEL_STACK_BYTES)
+            .spawn(move || {
+                checked_module::check_file(
+                    &src_path,
+                    CheckedModuleOptions {
+                        max_bytes,
+                        jobs,
+                        posture: ImportPosture::ReuseVerified,
+                        cancellation: None,
+                    },
+                )
+            })
+            .ok()
+            .and_then(|h| h.join().ok())
+            .and_then(Result::ok);
+        let Some(view) = checked else {
+            return NativeLedgerSummary {
+                decision: "rebuild",
+                reason: format!(
+                    "modified module `{mod_str}` failed check; conservative full rebuild required"
+                ),
+                changed_declarations: Vec::new(),
+                reference_file_cone_decls: Vec::new(),
+                native_true_cone_decls: Vec::new(),
+                bypassed_decls: Vec::new(),
+                logical_root,
+            };
+        };
+
+        for decl in &view.declarations {
+            let name = &decl.admitted_name;
+            let new_stmt = expr_digest(&decl.info.constant_val().type_);
+            let new_val = constant_value_expr(&decl.info).map(expr_digest);
+            if let Some(old_entry) = graph.get_active(name) {
+                if old_entry.record.statement_hash != new_stmt {
+                    changed_roots.push((
+                        old_entry.record.hash,
+                        name.clone(),
+                        ChangeClass::Interface,
+                    ));
+                } else if old_entry.value_hash != new_val {
+                    let cls = if old_entry.record.body_class == BodyClass::Theorem {
+                        ChangeClass::Proof
+                    } else {
+                        ChangeClass::Body
+                    };
+                    changed_roots.push((old_entry.record.hash, name.clone(), cls));
+                }
+            } else {
+                // Brand-new declaration in modified module: anchor conservatively on module's first decl if present.
+                if let Some(anchor) = graph
+                    .active_entries()
+                    .find(|e| e.module_name.as_ref() == Some(&mod_name))
+                {
+                    changed_roots.push((anchor.record.hash, name.clone(), ChangeClass::Interface));
+                }
+            }
+        }
+    }
+
+    if changed_roots.is_empty() {
+        // Source bytes changed (e.g. comments/whitespace), but EVERY declaration's semantic hash is unchanged!
+        let all_ref: Vec<String> = graph
+            .active_entries()
+            .map(|e| e.record.name.to_display_string())
+            .collect();
+        return NativeLedgerSummary {
+            decision: "early-cutoff",
+            reason: "source edit produced zero semantic declaration hash changes (comment/whitespace early cutoff)".to_owned(),
+            changed_declarations: Vec::new(),
+            reference_file_cone_decls: all_ref.clone(),
+            native_true_cone_decls: Vec::new(),
+            bypassed_decls: all_ref,
+            logical_root,
+        };
+    }
+
+    // 3. Query `LedgerGraph::explain_rebuild` for every changed root and compute union cones!
+    let mut ref_cone: BTreeSet<String> = BTreeSet::new();
+    let mut native_cone: BTreeSet<String> = BTreeSet::new();
+    let mut changed_names: Vec<String> = Vec::new();
+    let mut all_proof_or_body = true;
+
+    for (root_digest, name, cls) in &changed_roots {
+        changed_names.push(name.to_display_string());
+        if !matches!(cls, ChangeClass::Proof | ChangeClass::Body) {
+            all_proof_or_body = false;
+        }
+        if let Ok(dual) = graph.explain_rebuild(
+            *root_digest,
+            *cls,
+            None,
+            name,
+            LedgerLimits::default(),
+            &mut || false,
+        ) {
+            for r in dual.reference_file_cone {
+                ref_cone.insert(r.to_display_string());
+            }
+            for n in dual.native_true_cone {
+                native_cone.insert(n.to_display_string());
+            }
+        }
+    }
+    let bypassed: Vec<String> = ref_cone.difference(&native_cone).cloned().collect();
+    let ref_vec: Vec<String> = ref_cone.into_iter().collect();
+    let nat_vec: Vec<String> = native_cone.into_iter().collect();
+
+    let (decision, reason) = if all_proof_or_body
+        && nat_vec.len() == changed_names.len()
+        && !bypassed.is_empty()
+    {
+        (
+            "early-cutoff",
+            format!(
+                "proof/body-only edit stopped at {} declaration(s); bypassed {} downstream declaration(s)",
+                nat_vec.len(),
+                bypassed.len()
+            ),
+        )
+    } else if !bypassed.is_empty() {
+        (
+            "true-cone-rebuild",
+            format!(
+                "true dependency cone rebuilds {} of {} file-cone declaration(s) ({} bypassed)",
+                nat_vec.len(),
+                ref_vec.len(),
+                bypassed.len()
+            ),
+        )
+    } else {
+        (
+            "true-cone-rebuild",
+            format!(
+                "true dependency cone rebuilds {} declaration(s)",
+                nat_vec.len()
+            ),
+        )
+    };
+
+    NativeLedgerSummary {
+        decision,
+        reason,
+        changed_declarations: changed_names,
+        reference_file_cone_decls: ref_vec,
+        native_true_cone_decls: nat_vec,
+        bypassed_decls: bypassed,
+        logical_root,
+    }
 }
 
 fn optional(value: &Option<String>) -> String {
@@ -791,8 +1178,23 @@ fn render(report: &Report, json: bool) -> String {
             })
             .collect::<Vec<_>>()
             .join(",");
+        let (native_decision, native_reason, ledger_extra) = match &report.native_ledger {
+            None => ("unavailable", "no Ledger records", String::new()),
+            Some(l) => (
+                l.decision,
+                l.reason.as_str(),
+                format!(
+                    ",\"native_ledger\":{{\"changedDeclarations\":[{}],\"referenceFileConeDecls\":[{}],\"nativeTrueConeDecls\":[{}],\"bypassedDecls\":[{}],\"logicalRoot\":{}}}",
+                    reasons(&l.changed_declarations),
+                    reasons(&l.reference_file_cone_decls),
+                    reasons(&l.native_true_cone_decls),
+                    reasons(&l.bypassed_decls),
+                    json_string(&l.logical_root),
+                ),
+            ),
+        };
         format!(
-            "{{\"schema\":\"fln.build-explain/2\",\"status\":{},\"package\":{},\"snapshot\":{},\"posture\":{},\"module_records\":{},\"target\":{},\"reference_model\":\"file-cone\",\"reference_decision\":{},\"reasons\":[{}],\"native_decision\":\"unavailable\",\"native_reason\":\"no Ledger records\",\"changed_inputs\":[{}],\"changed_outputs\":[{}],\"modules\":[{modules}]}}\n",
+            "{{\"schema\":\"fln.build-explain/2\",\"status\":{},\"package\":{},\"snapshot\":{},\"posture\":{},\"module_records\":{},\"target\":{},\"reference_model\":\"file-cone\",\"reference_decision\":{},\"reasons\":[{}],\"native_decision\":{},\"native_reason\":{}{ledger_extra},\"changed_inputs\":[{}],\"changed_outputs\":[{}],\"modules\":[{modules}]}}\n",
             json_string(if report.decision == Decision::Unknown {
                 "incomplete"
             } else {
@@ -805,6 +1207,8 @@ fn render(report: &Report, json: bool) -> String {
             optional(&report.target),
             json_string(report.decision.as_str()),
             reasons(&report.decision_reasons),
+            json_string(native_decision),
+            json_string(native_reason),
             changed_json(&report.changed),
             changed_json(&report.outputs),
         )
@@ -840,8 +1244,12 @@ fn render(report: &Report, json: bool) -> String {
                 report.decision_reasons.join("; ")
             )
         };
+        let native_line = match &report.native_ledger {
+            None => "unavailable (no Ledger records)".to_owned(),
+            Some(l) => format!("{} ({})", l.decision, l.reason),
+        };
         format!(
-            "{} (package: {})\n  Snapshot:           {} (posture {}, module records {})\n  Reference decision: {decision}\n  Native decision:    unavailable (no Ledger records)\n  Changed inputs:     {}  Changed outputs:    {}  Modules:\n{modules}",
+            "{} (package: {})\n  Snapshot:           {} (posture {}, module records {})\n  Reference decision: {decision}\n  Native decision:    {native_line}\n  Changed inputs:     {}  Changed outputs:    {}  Modules:\n{modules}",
             match &report.target {
                 Some(target) => format!("Target: {target}"),
                 None => "Targets: the recorded build's".to_owned(),
@@ -857,14 +1265,15 @@ fn render(report: &Report, json: bool) -> String {
 }
 
 /// `fln build explain [--dir D] [TARGET]`. Exit 0 with a decision; exit 5 when no
-/// snapshot exists, or when the requested decision cannot be computed because an
+/// snapshot exists, exit 3 for a resource stop, or exit 5 when an
 /// input cannot be read (the report still says which); exit 1 on a refused input.
 pub(crate) fn explain(
     directory: Option<&Path>,
     target: Option<&str>,
+    budget: SourceBudget,
     json: bool,
 ) -> MultiplexerOutput {
-    match explain_report(directory.unwrap_or(Path::new(".")), target) {
+    match explain_report(directory.unwrap_or(Path::new(".")), target, budget) {
         Ok(report) => {
             let mut output = MultiplexerOutput::success(render(&report, json));
             if report.decision == Decision::Unknown {
@@ -882,6 +1291,9 @@ pub(crate) fn explain(
                 format!("fln build explain: unsupported: {detail}\n")
             };
             MultiplexerOutput::failure(text, 5)
+        }
+        Err(Refusal::Failure(failure)) if failure.class == "resource" => {
+            failure.render_as(json, "fln.build-explain/2", "fln build explain")
         }
         Err(Refusal::Failure(failure)) => {
             let text = if json {

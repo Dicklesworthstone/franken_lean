@@ -207,6 +207,104 @@ fn a_no_op_rebuild_and_an_mtime_touch_reuse_every_module_by_content() {
 }
 
 #[test]
+fn serial_and_parallel_builds_share_source_keys_and_preflight_diagnostics() {
+    let package = Package::new();
+    let run = |jobs: &str| package.run(&["--jobs", jobs], "+Lib.Top:olean");
+    let cold = run("1");
+    assert!(cold.status.success(), "{cold:?}");
+    let cold = Report(String::from_utf8(cold.stdout).unwrap());
+    assert_eq!(cold.count("module_elaborations"), 4);
+    let artifacts = package.artifacts();
+
+    let parallel = run("2");
+    assert!(parallel.status.success(), "{parallel:?}");
+    assert_eq!(package.artifacts(), artifacts);
+    let serial = run("1");
+    assert_eq!(parallel, serial);
+    // Three jobs also allow the builtin parser table to load during discovery.
+    assert_eq!(run("3"), serial);
+    // Four let executable identification start before both helpers join.
+    assert_eq!(run("4"), serial);
+    assert_eq!(package.artifacts(), artifacts);
+    let warm = Report(String::from_utf8(parallel.stdout).unwrap());
+    assert_eq!(warm.decisions(), vec![row("cached", "hit"); 4]);
+    for name in MODULES {
+        assert_eq!(warm.module(name).3, cold.module(name).3, "{name}");
+    }
+
+    // With no external roots, a preflight refusal must still leave the
+    // previous artifacts intact when identity and grammar work overlap.
+    package.write("Lib/Base.lean", format!("{BASE}this is not lean )))(\n"));
+    let local = run("4");
+    assert_eq!(local.status.code(), Some(1), "{local:?}");
+    assert!(String::from_utf8_lossy(&local.stderr).contains("parse refused source"));
+    assert_eq!(local, run("1"));
+    assert_eq!(package.artifacts(), artifacts);
+
+    // Missing Init must not mask the parse error, even with records on disk.
+    package.write("Lib/Base.lean", "def answer := 42\nthis is not lean )))(\n");
+    let refused = run("2");
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("parse refused source"));
+    assert_eq!(refused, run("1"));
+    assert_eq!(refused, run("3"));
+    assert_eq!(refused, run("4"));
+    assert_eq!(package.artifacts(), artifacts);
+}
+
+#[test]
+fn serial_and_parallel_discovery_refuse_the_same_header_at_the_original_byte() {
+    let package = Package::new();
+    let malformed = "prelude\r\nimport\r\n";
+    let run = |jobs: &str| package.run(&["--jobs", jobs], "+Lib.Top:olean");
+    let check = |file: &str| {
+        let serial = run("1");
+        assert_eq!(serial.status.code(), Some(1), "{serial:?}");
+        assert!(serial.stdout.is_empty(), "{serial:?}");
+        let error = String::from_utf8_lossy(&serial.stderr);
+        assert!(
+            error.contains(&format!(
+                "{file}: unexpected end of input; expected identifier at byte {}",
+                malformed.len()
+            )),
+            "{error}"
+        );
+        for jobs in ["2", "3", "4", "8"] {
+            assert_eq!(run(jobs), serial, "--jobs {jobs}");
+        }
+        assert!(!package.0.join(".lake").exists());
+        assert!(!package.store().exists());
+    };
+
+    // The first header can fail while the parser helpers are active.
+    package.write("Lib/Top.lean", malformed);
+    check("Top.lean");
+
+    // Both dependencies fail. The pending module order chooses Left, even
+    // though the entry imports Right first. Keep original CRLF byte offsets.
+    package.write(
+        "Lib/Top.lean",
+        "prelude\nimport Lib.Right\nimport Lib.Left\n",
+    );
+    package.write("Lib/Left.lean", malformed);
+    package.write("Lib/Right.lean", "public import Lib.Base\n");
+    check("Left.lean");
+}
+
+#[test]
+fn a_discovery_limit_after_the_first_header_leaves_no_records_or_artifacts() {
+    let package = Package::new();
+    let run = |jobs: &str| package.run(&["--jobs", jobs, "--max-modules=1"], "+Lib.Top:olean");
+    let serial = run("1");
+    assert_eq!(serial.status.code(), Some(3), "{serial:?}");
+    assert!(serial.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&serial.stderr).contains("source module count exceeds 1"));
+    assert_eq!(run("4"), serial);
+    assert!(!package.0.join(".lake").exists());
+    assert!(!package.store().exists());
+}
+
+#[test]
 fn a_body_edit_rebuilds_exactly_the_module_and_its_dependents() {
     let package = Package::new();
     package.build();

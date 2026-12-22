@@ -498,6 +498,20 @@ fn run_stats(dir: Option<PathBuf>, max_bytes: usize, json: bool) -> MultiplexerO
         t.0 += 1;
         t.1 = t.1.saturating_add(obj.entry.size_bytes);
     }
+    let total_entries = store.len().max(1) as f64;
+    let contention_prob = ((store.quarantine_records().len() + disk.staging_files()) as f64
+        / total_entries)
+        .clamp(0.0, 1.0);
+    let calibration_score = if store.quarantine_records().is_empty() {
+        0.98
+    } else {
+        0.70
+    };
+    let policy_eval = evaluate_cache_policy_decision(
+        fln_ledger::decision_contracts::PolicyMode::Adaptive,
+        contention_prob,
+        calibration_score,
+    );
     if json {
         let planes_json: Vec<String> = by_plane
             .iter()
@@ -507,8 +521,17 @@ fn run_stats(dir: Option<PathBuf>, max_bytes: usize, json: bool) -> MultiplexerO
             .iter()
             .map(|(k, (c, b))| format!("{}:{{\"entries\":{c},\"bytes\":{b}}}", json_string(k)))
             .collect();
+        let policy_json = match &policy_eval {
+            Ok((outcome, ledger)) => format!(
+                "{{\"action\":{},\"fallbackActive\":{},\"evidenceValid\":{}}}",
+                json_string(&outcome.action_name),
+                outcome.fallback_active,
+                ledger.is_valid(),
+            ),
+            Err(_) => "null".to_owned(),
+        };
         let out = format!(
-            "{{\"schema\":{},\"action\":\"stats\",\"outcome\":\"ok\",\"dir\":{},\"generation\":{},\"entries\":{},\"totalBytes\":{},\"quarantined\":{},\"stagingFiles\":{},\"byPlane\":{{{}}},\"byTier\":{{{}}}}}\n",
+            "{{\"schema\":{},\"action\":\"stats\",\"outcome\":\"ok\",\"dir\":{},\"generation\":{},\"entries\":{},\"totalBytes\":{},\"quarantined\":{},\"stagingFiles\":{},\"byPlane\":{{{}}},\"byTier\":{{{}}},\"decisionPolicy\":{}}}\n",
             json_string(CACHE_SCHEMA),
             json_string(&root.display().to_string()),
             disk.generation(),
@@ -518,6 +541,7 @@ fn run_stats(dir: Option<PathBuf>, max_bytes: usize, json: bool) -> MultiplexerO
             disk.staging_files(),
             planes_json.join(","),
             tiers_json.join(","),
+            policy_json,
         );
         MultiplexerOutput::success(out)
     } else {
@@ -530,6 +554,14 @@ fn run_stats(dir: Option<PathBuf>, max_bytes: usize, json: bool) -> MultiplexerO
             store.quarantine_records().len(),
             disk.staging_files(),
         );
+        if let Ok((outcome, ledger)) = &policy_eval {
+            out.push_str(&format!(
+                "  decision policy: {} (fallback={}, evidence_valid={})\n",
+                outcome.action_name,
+                outcome.fallback_active,
+                ledger.is_valid(),
+            ));
+        }
         for (p, (c, b)) in &by_plane {
             out.push_str(&format!("  plane {p}: {c} entries, {b} bytes\n"));
         }
@@ -862,6 +894,34 @@ fn run_clear(
     }
 }
 
+/// Evaluate a FrankenSuite `franken-decision` contract for CLI cache/policy
+/// routing using the pinned `franken-decision`, `franken-evidence`, and
+/// `franken-kernel` crates (zero forking, bead `U2`).
+pub(crate) fn evaluate_cache_policy_decision(
+    mode: fln_ledger::decision_contracts::PolicyMode,
+    high_contention_prob: f64,
+    calibration_score: f64,
+) -> Result<
+    (
+        franken_decision::DecisionOutcome,
+        franken_evidence::EvidenceLedger,
+    ),
+    franken_decision::ValidationError,
+> {
+    let contract = fln_ledger::decision_contracts::TwoStateLossContract::occ_batching();
+    let p_low = (1.0 - high_contention_prob).clamp(0.0, 1.0);
+    let posterior = franken_decision::Posterior::new(vec![p_low, 1.0 - p_low])?;
+    let ctx = franken_decision::EvalContext {
+        calibration_score,
+        e_process: 1.0,
+        ci_width: 0.1,
+        decision_id: franken_kernel::DecisionId::from_raw(1),
+        trace_id: franken_kernel::TraceId::from_parts(1_700_000_000_000, 1),
+        ts_unix_ms: 1_700_000_000_000,
+    };
+    fln_ledger::decision_contracts::evaluate_with_evidence(&contract, &posterior, &ctx, mode)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -875,5 +935,28 @@ mod tests {
         ])
         .expect_err("zero --max-bytes must be refused");
         assert!(err.0.contains("positive"), "{err:?}");
+    }
+
+    #[test]
+    fn cache_policy_decision_wires_pinned_franken_decision_and_evidence() {
+        let (out_adapt, ledger_adapt) = evaluate_cache_policy_decision(
+            fln_ledger::decision_contracts::PolicyMode::Adaptive,
+            0.1,
+            0.95,
+        )
+        .expect("adaptive evaluation succeeds");
+        assert!(!out_adapt.fallback_active);
+        assert_eq!(out_adapt.action_name, "speculative_batch");
+        assert!(ledger_adapt.is_valid());
+
+        let (out_drift, ledger_drift) = evaluate_cache_policy_decision(
+            fln_ledger::decision_contracts::PolicyMode::Adaptive,
+            0.1,
+            0.60,
+        )
+        .expect("drifted evaluation succeeds");
+        assert!(out_drift.fallback_active);
+        assert_eq!(out_drift.action_name, "serialized_conservative");
+        assert!(ledger_drift.is_valid());
     }
 }

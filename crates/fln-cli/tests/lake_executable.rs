@@ -997,6 +997,64 @@ fn lean_driver_attributes_and_fields_require_checked_unambiguous_values() {
 }
 
 #[test]
+fn library_test_drivers_build_only_the_selected_package_and_preserve_prior_outputs() {
+    let config = "name = 'root'\ntestDriver = 'Proofs'\n[[lean_lib]]\nname = 'Proofs'\n";
+    let package = Package::new(config);
+    package.write(
+        "Proofs.lean",
+        "prelude\ntheorem keep (P : Prop) (h : P) : P := h\n",
+    );
+    let built = package.run(&["--json", "test"], None);
+    assert!(built.status.success(), "{built:?}");
+    assert!(
+        text(&built.stdout).contains("\"facet\":\"leanArts\""),
+        "{built:?}"
+    );
+    let object = package.0.join(".lake/build/lib/lean/Proofs.olean");
+    let good = std::fs::read(&object).unwrap();
+    assert!(!good.is_empty() && package.0.join(".lake/build/ir/Proofs.c").is_file());
+    package.write(
+        "Proofs.lean",
+        "prelude\ntheorem wrong (P : Prop) : P := P\n",
+    );
+    let refused = package.run(&["--json", "test"], None);
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert!(
+        text(&refused.stderr).contains("fln.lake-test/1"),
+        "{refused:?}"
+    );
+    assert_eq!(std::fs::read(&object).unwrap(), good);
+
+    let tools = Package::new(concat!(
+        "name = 'root'\ntestDriver = 'tools/Proofs'\nlintDriver = 'tools/Proofs'\n",
+        "[[require]]\nname = 'tools'\npath = 'child'\n",
+        "[[lean_lib]]\nname = 'Proofs'\n",
+    ));
+    tools.write("Proofs.lean", "invalid unrelated target");
+    tools.write(
+        "child/lakefile.toml",
+        "name = 'other'\n[[lean_lib]]\nname = 'Proofs'\n",
+    );
+    tools.write("child/Proofs.lean", "prelude\n");
+    let lint = tools.run(&["lint"], None);
+    assert_eq!(lint.status.code(), Some(1), "{lint:?}");
+    assert!(!tools.0.join("child/.lake").exists());
+    let built = tools.run(&["test"], None);
+    assert!(built.status.success(), "{built:?}");
+    assert!(tools.0.join("child/.lake/build/ir/Proofs.c").is_file());
+    assert!(!tools.0.join(".lake/build/ir/Proofs.c").exists());
+
+    let configured = Package::new(&format!("testDriverArgs = ['']\n{config}"));
+    let refused = configured.run(&["test"], None);
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    assert!(
+        text(&refused.stderr).contains("arguments cannot be passed to a library"),
+        "{refused:?}"
+    );
+    assert!(!configured.0.join(".lake").exists());
+}
+
+#[test]
 fn driver_selection_is_root_scoped_and_refuses_missing_or_unsupported_drivers() {
     let config = concat!(
         "name = 'root'\ntestDriver = 'runner'\nlintDriver = 'runner'\n",
@@ -1004,7 +1062,7 @@ fn driver_selection_is_root_scoped_and_refuses_missing_or_unsupported_drivers() 
         "[[lean_lib]]\nname = 'Proofs'\n",
     );
     let package = Package::new(config);
-    package.write("Proofs.lean", "prelude\n");
+    package.write("Proofs.lean", "module\nprelude\n");
     package.write("tools/lakefile.toml", SIMPLE_CONFIG);
     package.write("tools/Main.lean", "prelude\n");
     for command in ["test", "lint"] {
@@ -1017,15 +1075,14 @@ fn driver_selection_is_root_scoped_and_refuses_missing_or_unsupported_drivers() 
         );
         assert!(text(&unqualified.stderr).contains(&format!("fln.lake-{command}/1")));
     }
-    for (selector, diagnostic, class) in [
-        ("", "no test driver configured", "input"),
-        ("absent", "unknown script", "input"),
-        ("missing/runner", "unknown test driver package", "input"),
-        ("isolated/runner", "unknown test driver package", "input"),
-        ("@toolAlias/runner", "unknown test driver package", "input"),
-        ("/runner", "unknown test driver package", "input"),
-        ("toolAlias/runner/extra", "too many '/'", "input"),
-        ("Proofs", "default library build facets", "unsupported"),
+    for (selector, diagnostic) in [
+        ("", "no test driver configured"),
+        ("absent", "unknown script"),
+        ("missing/runner", "unknown test driver package"),
+        ("isolated/runner", "unknown test driver package"),
+        ("@toolAlias/runner", "unknown test driver package"),
+        ("/runner", "unknown test driver package"),
+        ("toolAlias/runner/extra", "too many '/'"),
     ] {
         package.write(
             "lakefile.toml",
@@ -1035,21 +1092,19 @@ fn driver_selection_is_root_scoped_and_refuses_missing_or_unsupported_drivers() 
             ),
         );
         let refused = package.run(&["--json", "test"], None);
-        assert_eq!(
-            refused.status.code(),
-            Some(if class == "unsupported" { 5 } else { 1 }),
-            "{selector}: {refused:?}"
-        );
+        assert_eq!(refused.status.code(), Some(1), "{selector}: {refused:?}");
         assert!(refused.stdout.is_empty(), "{refused:?}");
         assert!(
             text(&refused.stderr).contains(diagnostic),
             "{selector}: {refused:?}"
         );
         assert!(
-            text(&refused.stderr).contains(&format!("\"class\":\"{class}\"")),
+            text(&refused.stderr).contains("\"class\":\"input\""),
             "{refused:?}"
         );
     }
+    let library = config.replace("testDriver = 'runner'", "testDriver = 'Proofs'");
+    package.write("lakefile.toml", &library);
     let library_args = package.run(&["test", "--", "not-a-library-argument"], None);
     assert!(
         text(&library_args.stderr).contains("arguments cannot be passed to a library"),
@@ -1066,6 +1121,30 @@ fn driver_selection_is_root_scoped_and_refuses_missing_or_unsupported_drivers() 
         "{selected:?}"
     );
     assert!(!package.0.join(".lake").exists());
+    assert!(!package.0.join("tools/.lake").exists());
+    // The same library is a driver: the pinned lake builds it ("Built Proofs", exit 0). A
+    // `module` file gets a runtime and a meta initializer as well as its own.
+    let package = Package::new(&library);
+    package.write("Proofs.lean", "module\nprelude\n");
+    package.write("tools/lakefile.toml", SIMPLE_CONFIG);
+    package.write("tools/Main.lean", "prelude\n");
+    let built = package.run(&["--json", "test"], None);
+    assert_eq!(built.status.code(), Some(0), "{built:?}");
+    assert!(
+        text(&built.stdout).contains("\"facet\":\"leanArts\""),
+        "{built:?}"
+    );
+    let compiled = std::fs::read_to_string(package.0.join(".lake/build/ir/Proofs.c")).unwrap();
+    for initializer in [
+        "runtime_initialize_root_Proofs",
+        "meta_initialize_root_Proofs",
+        " *initialize_root_Proofs",
+    ] {
+        assert!(
+            compiled.contains(&format!("{initializer}(uint8_t builtin)")),
+            "{initializer}: {compiled}"
+        );
+    }
     assert!(!package.0.join("tools/.lake").exists());
     let script = Package::with_configuration(
         "lakefile.lean",

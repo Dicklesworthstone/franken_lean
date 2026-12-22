@@ -5,6 +5,9 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[path = "support/tiny_init.rs"]
+mod tiny_init;
+
 fn quoted(text: &str) -> String {
     let mut out = String::from("\"");
     for c in text.chars() {
@@ -59,6 +62,7 @@ fn run(binary: &str, argument: &str, messages: &[String]) -> Vec<String> {
         fln_server::transport::write_message(&mut input, message.as_bytes()).unwrap();
     }
     let mut child = Command::new(binary)
+        .envs(tiny_init::environment())
         .arg(argument)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -431,7 +435,8 @@ fn public_theorem_completion_switches_from_public_header_to_private_proof() {
 #[test]
 fn both_front_doors_complete_locals_and_keep_shadowed_globals_distinct() {
     let uri = "file:///tmp/fln-local-completion.lean";
-    let source = "prelude\ndef value : Bool := true\ndef pending (value : Bool) : Nat := let value := 7; val";
+    let source =
+        "def value : Bool := true\ndef pending (value : Bool) : Nat := let value := 7; val";
     let proof =
         "prelude\ntheorem pending (P : Prop) : P -> P := by\n  intro hypothesis\n  exact hyp";
     for (binary, arg) in front_doors() {
@@ -464,11 +469,11 @@ fn both_front_doors_complete_locals_and_keep_shadowed_globals_distinct() {
 #[test]
 fn both_front_doors_rebuild_local_contexts_after_edits_and_invalidated_overlays() {
     let uri = "file:///tmp/fln-local-completion-edits.lean";
-    let good = "prelude\ndef local_global : Nat := 1\ndef pending (local_old : Nat) : Nat := loc";
+    let good = "def local_global : Nat := 1\ndef pending (local_old : Nat) : Nat := loc";
     let implicit =
-        "prelude\ndef local_global : Nat := 1\ndef pending (local_bad : MissingType) : Nat := loc";
-    let bad = "prelude\nset_option autoImplicit false\ndef local_global : Nat := 1\ndef pending (local_bad : MissingType) : Nat := loc";
-    let recovered = "prelude\ndef pending (local_new : Nat) : Nat := loc";
+        "def local_global : Nat := 1\ndef pending (local_bad : MissingType) : Nat := loc";
+    let bad = "set_option autoImplicit false\ndef local_global : Nat := 1\ndef pending (local_bad : MissingType) : Nat := loc";
+    let recovered = "def pending (local_new : Nat) : Nat := loc";
     for (binary, arg) in front_doors() {
         let messages = run(
             binary,

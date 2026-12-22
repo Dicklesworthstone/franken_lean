@@ -802,21 +802,18 @@ impl Sources {
             return Ok((package, executable));
         }
         if matches!(kind, DriverKind::Test)
-            && package.config.targets.iter().any(|candidate| {
+            && let Some(library) = package.config.targets.iter().find(|candidate| {
                 identity.as_ref() == Some(&fln_lake::canonical_package_name(&candidate.name))
                     && candidate.kind == TargetKind::Library
             })
         {
-            return Err(if has_arguments {
-                Failure::input(format!(
+            if has_arguments {
+                return Err(Failure::input(format!(
                     "{}: arguments cannot be passed to a library test driver",
-                    package.config.name,
-                ))
-            } else {
-                Failure::unsupported(
-                    "library test drivers require default library build facets, which are unavailable",
-                )
-            });
+                    package.identity,
+                )));
+            }
+            return Ok((package, library));
         }
         Err(Failure::input(format!(
             "{}: invalid {label} driver: unknown {} '{target}'",
@@ -1475,6 +1472,7 @@ mod tests {
             Module {
                 source: Vec::new(),
                 imports: vec![shared.clone()],
+                import_specs: Vec::new(),
                 module_system: false,
             },
         )]);

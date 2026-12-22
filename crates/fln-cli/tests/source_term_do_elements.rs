@@ -2,7 +2,8 @@
 //! `Term.termFor`, `Term.termReturn`): the pin's `toDoElem` macros (`Lean/Elab/Do/Switch.lean`)
 //! make each the one-element block `do <element>`, a fresh do block of its own. And `return` with
 //! no value, in a do sequence or outside one: the pin's `elabDoReturn` returns `PUnit.unit`. Its
-//! term is read only on the same line (`checkLineEq`).
+//! term is read only on the same line (`checkLineEq`). And `let rec` as a do statement, beside
+//! `mut` variables, in a loop and in a branch.
 //!
 //! Through `fln check-source` over `prelude` with `Init.Control.Except`, `Init.Data.List.Control`
 //! and `Init.System.IO`. Every program here was run through the pinned `lean` v4.32.0 with the same
@@ -87,6 +88,22 @@ const ACCEPTED: &[(&str, &str)] = &[
         "do_at_except_alias",
         "def Res := Except String Nat\ndef r : Res := do\n  let y := 2\n  pure y\n",
     ),
+    (
+        "let_rec_io",
+        "def f (n : Nat) : IO Nat := do\n  let rec go : Nat → Nat\n    | 0 => 0\n    | k+1 => go k + n\n  let x ← pure (go 3)\n  return x\nexample : f.go 2 3 = 6 := rfl\n",
+    ),
+    (
+        "let_rec_reads_mutable",
+        "def f (n : Nat) : Except String Nat := do\n  let mut t := n\n  t := t + 1\n  let rec go : Nat → Nat\n    | 0 => t\n    | k+1 => go k + 2\n  t := t + go 3\n  return t\nexample : f 4 = Except.ok 16 := rfl\n",
+    ),
+    (
+        "let_rec_in_loop",
+        "def f (xs : List Nat) : Except String Nat := do\n  let mut acc := 0\n  for x in xs do\n    let rec dbl : Nat → Nat\n      | 0 => 0\n      | k+1 => dbl k + 2\n    acc := acc + dbl x\n  return acc\nexample : (match f [1, 2, 3] with | .ok n => n == 12 | .error _ => false) = true := by decide\n",
+    ),
+    (
+        "let_rec_in_branch",
+        "def f (n : Nat) (b : Bool) : Except String Nat := do\n  let mut t := 0\n  if b then\n    let rec go : Nat → Nat\n      | 0 => 1\n      | k+1 => go k + 1\n    t := go n\n  let go := 5\n  return t + go\nexample : f 4 true = Except.ok 10 := rfl\nexample : f 4 false = Except.ok 5 := rfl\n",
+    ),
 ];
 
 const REFUSED: &[(&str, &str)] = &[
@@ -165,6 +182,14 @@ const REFUSED: &[(&str, &str)] = &[
     (
         "do_bare_list",
         "def l (xs : List Nat) : List Nat := do\n  xs\n",
+    ),
+    (
+        "let_rec_reads_old_value",
+        "def f (n : Nat) : Except String Nat := do\n  let mut t := n\n  t := t + 1\n  let rec go : Nat → Nat\n    | 0 => t\n    | k+1 => go k + 2\n  t := t + go 3\n  return t\nexample : f 4 = Except.ok 15 := rfl\n",
+    ),
+    (
+        "let_rec_assigns_outer_mutable",
+        "def f (n : Nat) : Except String Nat := do\n  let mut t := n\n  let rec go (k : Nat) : Except String Nat := do\n    t := k\n    return t\n  go 3\n",
     ),
 ];
 

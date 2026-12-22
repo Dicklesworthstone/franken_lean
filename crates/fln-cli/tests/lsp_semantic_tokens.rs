@@ -3,6 +3,9 @@
 use std::io::{Cursor, Write};
 use std::process::{Command, Stdio};
 
+#[path = "support/tiny_init.rs"]
+mod tiny_init;
+
 const URI: &str = "file:///tmp/fln-semantic-tokens.lean";
 
 fn quoted(text: &str) -> String {
@@ -41,6 +44,7 @@ fn run(binary: &str, argument: &str, messages: &[String]) -> Vec<String> {
         fln_server::transport::write_message(&mut input, message.as_bytes()).unwrap();
     }
     let mut child = Command::new(binary)
+        .envs(tiny_init::environment())
         .arg(argument)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

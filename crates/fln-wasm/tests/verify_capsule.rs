@@ -2022,7 +2022,8 @@ process.exitCode = code;
         let wasm_out = run_command_with_stdin(JudgeRunner::Node, &node_args, &vector.input);
 
         // The browser worker must return the same bytes under its restricted WASI host.
-        let browser_host = concat!(env!("CARGO_MANIFEST_DIR"), "/browser/worker-parity.cjs");
+        let browser_host = fln_core::checked_manifest_dir!().join("browser/worker-parity.cjs");
+        let browser_host = browser_host.to_str().expect("utf8 worker path");
         let mut worker_args = vec![browser_host, wasm_path_str];
         worker_args.extend(vector.args.iter().map(String::as_str));
         let worker = run_command_with_stdin(JudgeRunner::Node, &worker_args, &vector.input);

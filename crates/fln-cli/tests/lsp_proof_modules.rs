@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[path = "support/tiny_init.rs"]
+mod tiny_init;
+
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 fn scratch() -> PathBuf {
     let path = std::env::temp_dir().join(format!(
@@ -85,6 +88,7 @@ fn run(binary: &str, args: &[&str], events: &[String]) -> Vec<String> {
         transport::write_message(&mut frames, body.as_bytes()).unwrap();
     }
     let mut child = Command::new(binary)
+        .envs(tiny_init::environment())
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

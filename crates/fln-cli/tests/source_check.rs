@@ -1,4 +1,15 @@
 //! Installed and library CLI source-proof checking. No fake compiler or checker.
+//!
+//! The `"theorems"` counts include generated ones, and differ from the pin's for three reasons.
+//!
+//! - Inlined-match proofs: where the pin applies a matcher (`f.match_1`), we inline the `match`,
+//!   and on an indexed family the inlined proofs become extra `f._proof_N` theorems.
+//! - Seed-gated lemmas: the pin generates `C.inj`, `C.injEq`, `C.sizeOf_spec` and `brecOn.eq`
+//!   only where `Eq.propIntro`, `SizeOf`, `PUnit` and `Prod` exist (`Meta/Injective.lean`,
+//!   `Meta/SizeOf.lean`, `Elab/MutualInductive.lean`). These files are checked on the built-in
+//!   seed, which has neither `Eq.propIntro`, `SizeOf` nor `Prod`.
+//! - Proof shapes: our `cases` builds a bare `X.rec` where the pin builds `X.casesOn` with index
+//!   transports that become `f._proof_N` (bead `fln-1uysz`, which lists what each count should be).
 #![forbid(unsafe_code)]
 
 #[test]
@@ -22,7 +33,8 @@ fn indexed_recursive_functions_are_checked_without_publishing_a_bad_suffix() {
         );
         if success {
             let json = String::from_utf8(output.stdout).unwrap();
-            for expected in ["\"commands\":12", "\"theorems\":6", "\"executed\":false"] {
+            // Pin: 15. We add 8 inlined-match proofs and lack 5 seed-gated lemmas (module notes).
+            for expected in ["\"commands\":12", "\"theorems\":18", "\"executed\":false"] {
                 assert!(json.contains(expected), "{json}");
             }
             assert!(output.stderr.is_empty());
@@ -133,6 +145,57 @@ fn lean_keeps_completed_query_output_before_a_later_source_failure() {
     assert_eq!(recovered.exit_code, 0, "{recovered:?}");
     assert_eq!(recovered.stdout, "Type : Type 1\nProp : Type\n");
     assert!(recovered.stderr.is_empty(), "{recovered:?}");
+}
+
+#[test]
+fn generated_checks_print_checked_values_and_preserve_written_queries() {
+    let lib = std::env::var_os("FLN_REFERENCE_LIB")
+        .map(PathBuf::from)
+        .filter(|path| path.join("Init/Notation.olean").is_file());
+    let Some(lib) = lib else {
+        assert!(std::env::var_os("FLN_REQUIRE_REFERENCE").is_none());
+        eprintln!("SKIP: set FLN_REFERENCE_LIB to the pinned Reference lib/lean");
+        return;
+    };
+    let path = file(
+        r#"
+module
+prelude
+public import Init.Notation
+macro "showTerm " t:term : command => `(#check $t)
+macro "showFixed" : command => `(#check 42)
+showFixed
+showTerm (Nat.succ 1)
+#check (Nat.succ 2)
+"#,
+    );
+    let records = path.parent().unwrap().join("records");
+    let run = |command: &mut Command| {
+        let output = command
+            .arg(&path)
+            .env("LEAN_PATH", &lib)
+            .env("FLN_IMPORT_REUSE_DIR", &records)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let lean = run(&mut Command::new(env!("CARGO_BIN_EXE_lean")));
+    assert_eq!(lean, "42 : Nat\nNat.succ 1 : Nat\nNat.succ 2 : Nat\n");
+    let json = run(Command::new(env!("CARGO_BIN_EXE_fln")).args(["run", "--json"]));
+    assert_eq!(json.matches(r#""event":"check""#).count(), 3, "{json}");
+    let mut remaining = json.as_str();
+    for text in [
+        r#""term":"42","type":"Nat""#,
+        r#""term":"Nat.succ 1","type":"Nat""#,
+        r#""term":"(Nat.succ 2)","type":"Nat""#,
+    ] {
+        let (_, after) = remaining
+            .split_once(text)
+            .unwrap_or_else(|| panic!("{json}"));
+        remaining = after;
+    }
 }
 
 #[test]
@@ -586,7 +649,7 @@ fn installed_binary_checks_quantified_simp_and_selected_definition_proofs() {
     let text = String::from_utf8(output.stdout).unwrap();
     for field in [
         "\"commands\":7",
-        "\"theorems\":6",
+        "\"theorems\":7",
         "\"executed\":false",
         "\"outcome\":\"complete\"",
     ] {
@@ -1173,7 +1236,9 @@ fn installed_binary_checks_real_induction_and_dependent_case_proofs() {
     let text = String::from_utf8(output.stdout).unwrap();
     for expected in [
         "\"commands\":12",
-        "\"theorems\":5",
+        // Pin: 20, 10 of them seed-gated, and `unpack._proof_1`, a proof shape we lack
+        // (module notes).
+        "\"theorems\":9",
         "\"authority\":true",
         "\"executed\":false",
     ] {
@@ -1248,7 +1313,8 @@ fn installed_binary_checks_generic_collection_laws_through_both_checkers() {
     let text = String::from_utf8(output.stdout).unwrap();
     for expected in [
         "\"commands\":14",
-        "\"theorems\":7",
+        // Pin: 25, 12 of them seed-gated (module notes).
+        "\"theorems\":13",
         "\"authority\":true",
         "\"executed\":false",
     ] {
@@ -1379,7 +1445,9 @@ fn installed_binary_checks_indexed_induction_and_dependent_cases() {
         INDEXED_ELIMINATION,
         &[
             "\"commands\":11",
-            "\"theorems\":5",
+            // Pin: 16. We add 4 inlined-match proofs, and lack 6 seed-gated lemmas and
+            // `extract._proof_1`, a proof shape (module notes).
+            "\"theorems\":13",
             "\"authority\":true",
             "\"executed\":false",
         ],
@@ -1551,7 +1619,8 @@ fn installed_binary_checks_dependent_index_recursion_and_retains_failure_isolati
         );
         if success {
             let json = String::from_utf8(output.stdout).unwrap();
-            for required in ["\"commands\":9", "\"theorems\":4", "\"executed\":false"] {
+            // Pin: 11. We add 44 inlined-match proofs and lack 5 seed-gated lemmas (module notes).
+            for required in ["\"commands\":9", "\"theorems\":50", "\"executed\":false"] {
                 assert!(json.contains(required), "{json}");
             }
             assert!(output.stderr.is_empty());
@@ -1587,7 +1656,7 @@ fn installed_binary_checks_inductive_propositions_and_atomic_refusals() {
             let json = String::from_utf8(output.stdout).unwrap();
             for expected in [
                 "\"commands\":15",
-                "\"theorems\":7",
+                "\"theorems\":8",
                 "\"authority\":true",
                 "\"executed\":false",
             ] {
@@ -1623,7 +1692,8 @@ fn installed_constructor_equality_checks_real_proofs_and_failure_isolation() {
         );
         if success {
             let json = String::from_utf8(output.stdout).unwrap();
-            for required in ["\"commands\":11", "\"theorems\":7", "\"executed\":false"] {
+            // Pin: 14, 6 of them seed-gated (module notes).
+            for required in ["\"commands\":11", "\"theorems\":8", "\"executed\":false"] {
                 assert!(json.contains(required), "{json}");
             }
         } else {
@@ -1791,7 +1861,9 @@ fn installed_fixed_index_cases_preserve_checked_computation_and_batch_isolation(
         INDEX_REFINEMENT,
         &[
             "\"commands\":15",
-            "\"theorems\":5",
+            // Pin: 26, 8 of them seed-gated. For their proof shapes we add 22 on `head`, `second`
+            // and `tail`, and lack `getWitness._proof_1` and `repeated._proof_1` (module notes).
+            "\"theorems\":38",
             "\"executed\":false",
             "\"authority\":true",
         ],
@@ -1878,7 +1950,8 @@ fn installed_fixed_index_matches_check_real_terms_and_recover_after_failure() {
         CONSTRAINED_MATCHING,
         &[
             "\"commands\":20",
-            "\"theorems\":8",
+            // Pin: 23. We add 39 inlined-match proofs and lack 15 seed-gated lemmas (module notes).
+            "\"theorems\":47",
             "\"authority\":true",
             "\"executed\":false",
         ],
@@ -1978,7 +2051,9 @@ fn installed_promoted_index_induction_checks_both_engines_without_partial_succes
         PROMOTED_INDUCTION,
         &[
             "\"commands\":16",
-            "\"theorems\":6",
+            // Pin: 38. We add 2 inlined-match proofs and, for their shape, 5 more on
+            // `nonemptyHead`, and lack 18 seed-gated lemmas (module notes).
+            "\"theorems\":27",
             "\"executed\":false",
             "\"authority\":true",
         ],
@@ -2078,7 +2153,8 @@ fn installed_promoted_index_induction_checks_proofs_and_rejects_a_false_suffix()
         PROMOTED_INDUCTION_PROOFS,
         &[
             "\"commands\":12",
-            "\"theorems\":6",
+            // Pin: 27. We add 2 inlined-match proofs and lack 15 seed-gated lemmas (module notes).
+            "\"theorems\":14",
             "\"authority\":true",
             "\"executed\":false",
         ],
@@ -2161,7 +2237,8 @@ fn installed_fixed_parameter_recursion_checks_computations_proofs_and_failure_re
         FIXED_PARAMETER_RECURSION,
         &[
             "\"commands\":16",
-            "\"theorems\":6",
+            // Pin: 23, 15 of them seed-gated (module notes).
+            "\"theorems\":8",
             "\"authority\":true",
             "\"executed\":false",
         ],
@@ -2202,7 +2279,8 @@ fn installed_local_proofs_are_checked_and_never_publish_a_false_suffix() {
             let json = String::from_utf8(output.stdout).unwrap();
             for expected in [
                 "\"commands\":12",
-                "\"theorems\":8",
+                // Pin: 13, 3 of them seed-gated (module notes).
+                "\"theorems\":10",
                 "\"executed\":false",
                 "\"authority\":true",
             ] {
@@ -2240,7 +2318,9 @@ fn installed_pattern_matrices_check_all_files_and_preserve_failure_isolation() {
             let json = String::from_utf8(output.stdout).unwrap();
             for field in [
                 "\"commands\":15",
-                "\"theorems\":8",
+                // Pin: 17. We add 28 inlined-match proofs and lack 9 seed-gated lemmas
+                // (module notes).
+                "\"theorems\":36",
                 "\"executed\":false",
                 "\"authority\":true",
             ] {
@@ -2326,7 +2406,8 @@ fn installed_recursive_matrices_compute_check_proofs_and_isolate_failed_suffixes
         MATRIX_RECURSION,
         &[
             "\"commands\":16",
-            "\"theorems\":7",
+            // Pin: 19. We add 18 inlined-match proofs and lack 10 seed-gated lemmas (module notes).
+            "\"theorems\":27",
             "\"authority\":true",
             "\"executed\":false",
         ],
@@ -2364,7 +2445,9 @@ fn installed_equation_definitions_check_real_terms_and_reject_late_failures() {
             let json = String::from_utf8(result.stdout).unwrap();
             for expected in [
                 "\"commands\":15",
-                "\"theorems\":7",
+                // Pin: also 19, but not the same 19: we add 10 inlined-match proofs and lack 10
+                // seed-gated lemmas (module notes).
+                "\"theorems\":19",
                 "\"authority\":true",
                 "\"executed\":false",
             ] {
@@ -2443,7 +2526,9 @@ fn installed_structural_selection_checks_later_inputs_without_partial_success() 
             let json = String::from_utf8(output.stdout).unwrap();
             for field in [
                 "\"commands\":9",
-                "\"theorems\":4",
+                // Pin: 11. We add 2 inlined-match proofs and lack 5 seed-gated lemmas
+                // (module notes).
+                "\"theorems\":8",
                 "\"executed\":false",
                 "\"authority\":true",
             ] {
@@ -2481,7 +2566,8 @@ fn installed_literal_patterns_compute_and_preserve_failed_suffix_isolation() {
             let json = String::from_utf8(result.stdout).unwrap();
             for required in [
                 "\"commands\":12",
-                "\"theorems\":7",
+                // Pin: 13, 4 of them seed-gated (module notes).
+                "\"theorems\":9",
                 "\"authority\":true",
                 "\"executed\":false",
             ] {
@@ -2629,7 +2715,8 @@ fn installed_refinement_checks_scoped_holes_and_preserves_failure_isolation() {
             let json = String::from_utf8(result.stdout).unwrap();
             for expected in [
                 "\"commands\":17",
-                "\"theorems\":8",
+                // Pin: 16, 6 of them seed-gated (module notes).
+                "\"theorems\":10",
                 "\"authority\":true",
                 "\"executed\":false",
             ] {
@@ -2798,7 +2885,8 @@ fn installed_goal_controls_check_scopes_and_isolate_failed_suffixes() {
             let json = String::from_utf8(result.stdout).unwrap();
             for expected in [
                 "\"commands\":12",
-                "\"theorems\":8",
+                // Pin: 13, 3 of them seed-gated (module notes).
+                "\"theorems\":10",
                 "\"authority\":true",
                 "\"executed\":false",
             ] {
@@ -2836,7 +2924,8 @@ fn installed_tactic_sequencing_preserves_checked_frontiers_and_failure_atomicity
             let json = String::from_utf8(result.stdout).unwrap();
             for expected in [
                 "\"commands\":12",
-                "\"theorems\":8",
+                // Pin: 13, 3 of them seed-gated (module notes).
+                "\"theorems\":10",
                 "\"authority\":true",
                 "\"executed\":false",
             ] {
@@ -4228,6 +4317,16 @@ fn lean_door_elaborates_around_parse_errors_and_splits_trailing_commands() {
 
     for (label, source) in [
         (
+            "module-visibility",
+            concat!(
+                "module\r\nprelude\r\n-- λ\r\n",
+                "set_option pp.universes true in\r\n",
+                "deprecated_syntax Lean.Parser.Term.app (since := 42)\r\n",
+                "public def p : Prop := )\r\n",
+                "public def Q : Type := Prop\r\n#check Q\r\n",
+            ),
+        ),
+        (
             "frob-between",
             "prelude\nimport Init.Core\n#check Nat\npartial def frob : Nat → Nat | i =>\ni\n#check Nat\n",
         ),
@@ -4406,13 +4505,44 @@ fn elaboration_subset_stops_classify_as_capability_exit_5_not_rejection() {
     let root = anchor.parent().unwrap();
     let records = root.join("records");
 
+    // Programs that used to stop at these subsets and are now elaborated, as at the pin.
+    for (label, source) in [
+        (
+            "contradiction-order",
+            "prelude\nimport Init.Core\ndef foo (x : Nat) (h : Nat.succ x < 0) : Bool := by contradiction\n",
+        ),
+        (
+            "deriving-reflbeq",
+            "prelude\nimport Init.LawfulBEqTactics\nstructure Power where\n  k : Nat\n  deriving BEq, ReflBEq\n",
+        ),
+        (
+            "mutual-structural-nested",
+            "prelude\nimport Init.Data.List.Basic\ninductive Tree (α : Type) : Type where\n  | node : α → (Bool → List (Tree α)) → Tree α\nmutual\ndef Tree.size : Tree α → Nat\n  | .node _ tsf => Nat.add 1 (Nat.add (size_aux (tsf true)) (size_aux (tsf false)))\ntermination_by structural t => t\ndef Tree.size_aux : List (Tree α) → Nat\n  | [] => 0\n  | t :: ts => Nat.add (size t) (size_aux ts)\nend\n",
+        ),
+    ] {
+        let path = root.join(format!("Dz1l_{label}.lean"));
+        std::fs::write(&path, source).unwrap();
+        for executable in [&pinned, &PathBuf::from(env!("CARGO_BIN_EXE_lean"))] {
+            let output = Command::new(executable)
+                .arg(&path)
+                .env("LEAN_PATH", &lib)
+                .env("LEAN_BACKTRACE", "0")
+                .env("FLN_IMPORT_REUSE_DIR", &records)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(0), "{label}: {output:?}");
+            assert!(output.stdout.is_empty(), "{label}: {output:?}");
+            assert!(output.stderr.is_empty(), "{label}: {output:?}");
+        }
+    }
+
     // Pin-accepted programs hitting FrankenLean's bounded deriving, recursion,
     // or contradiction subsets must exit 5 (`lean: capability:`), NEVER exit 1
     // (FL-INV-07, bead `fln-elaboration-limits-reported-as-rejections-dz1l`).
     for (label, source, expected_fragment) in [
         (
             "contradiction-subset",
-            "prelude\nimport Init.Core\ndef foo (x : Nat) (h : Nat.succ x < 0) : Bool := by contradiction\n",
+            "prelude\nimport Init.Core\ntheorem foo (f : Nat → False) : (False.elim (f 0) : Nat) = 1 := by contradiction\n",
             "no supported contradictory evidence",
         ),
         (
@@ -4422,12 +4552,12 @@ fn elaboration_subset_stops_classify_as_capability_exit_5_not_rejection() {
         ),
         (
             "deriving-unsupported-handler",
-            "prelude\nimport Init.LawfulBEqTactics\nstructure Power where\n  k : Nat\n  deriving BEq, ReflBEq\n",
+            "prelude\nimport Init.Dynamic\nstructure Power where\n  k : Nat\n  deriving TypeName\n",
             "unsupported deriving handler",
         ),
         (
             "mutual-structural-unsupported",
-            "prelude\nimport Init.Data.List.Basic\ninductive Tree (α : Type) : Type where\n  | node : α → (Bool → List (Tree α)) → Tree α\nmutual\ndef Tree.size : Tree α → Nat\n  | .node _ tsf => Nat.add 1 (Nat.add (size_aux (tsf true)) (size_aux (tsf false)))\ntermination_by structural t => t\ndef Tree.size_aux : List (Tree α) → Nat\n  | [] => 0\n  | t :: ts => Nat.add (size t) (size_aux ts)\nend\n",
+            "prelude\nimport Init.Data.List.Basic\nmutual\ndef f : Nat → Nat\n  | 0 => 0\n  | Nat.succ n => g n n\ntermination_by structural n => n\ndef g : Nat → Nat → Nat\n  | _, 0 => 0\n  | k, Nat.succ n => f n\ntermination_by structural _ n => n\nend\n",
             "mutual structural recursion is not supported here",
         ),
     ] {

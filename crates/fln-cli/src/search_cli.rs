@@ -16,8 +16,9 @@ use fln_core::name::Name;
 use fln_doc::hex_32;
 use fln_hash::domain::{Domain, DomainHasher};
 use fln_hound::{
-    BloodhoundIndex, CandidateGrade, HoundError, HoundLimits, IndexedDeclaration, SearchQuery,
-    SearchQueryKind, search_with_pipeline,
+    BloodhoundIndex, CandidateCard, CandidateGrade, CandidateVerification, HoundError, HoundLimits,
+    IndexedDeclaration, RefinementScore, RerankerIdentity, RetrievalChannel, SearchQuery,
+    SearchQueryKind, SubmodularCandidate, search_with_pipeline, select_diverse_minoux_lazy_greedy,
 };
 use fln_server::json_string;
 use std::collections::BTreeMap;
@@ -32,12 +33,14 @@ const DEFAULT_LIMIT: u32 = 20;
 
 pub(crate) const SEARCH_USAGE: &str = concat!(
     "Usage:\n",
-    "  fln search [--text | --pattern] [--limit N] [--import-posture recheck|reuse-verified] [--jobs N] [--max-bytes BYTES] [--json] QUERY FILE...\n",
+    "  fln search [--text | --pattern] [--verify] [--diverse] [--limit N] [--import-posture recheck|reuse-verified] [--jobs N] [--max-bytes BYTES] [--json] QUERY FILE...\n",
     "\n",
     "Checks `.lean` source modules through the admission-only checked module pipeline (without\n",
     "executing `#eval`) and/or decodes `.olean` artifacts into per-root Bloodhound indexes\n",
     "(`fln-hound`, plan §16.1), returning deterministically ranked matches.\n",
     "Use `--pattern` for Loogle-style type-shape queries (e.g. `Nat -> Nat`).\n",
+    "Use `--verify` to promote K1/checker-admitted declarations to `verified` with content digests.\n",
+    "Use `--diverse` to apply Minoux Lazy Accelerated Greedy submodular diversification (emitting a SubmodularSelectionCertificate).\n",
 );
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +53,8 @@ pub(crate) enum SearchMode {
 pub(crate) struct SearchCommand {
     pub(crate) help: bool,
     pub(crate) mode: SearchMode,
+    pub(crate) verify: bool,
+    pub(crate) diverse: bool,
     pub(crate) limit: u32,
     pub(crate) import_posture: ImportPosture,
     pub(crate) jobs: NonZeroUsize,
@@ -86,6 +91,8 @@ pub(crate) fn parse(arguments: Vec<OsString>) -> Result<SearchCommand, UsageErro
     let mut iter = arguments.into_iter();
     let mut text_flag = false;
     let mut pattern_flag = false;
+    let mut verify = false;
+    let mut diverse = false;
     let mut limit = DEFAULT_LIMIT;
     let mut max_bytes = DEFAULT_MAX_BYTES;
     let mut json = false;
@@ -101,6 +108,8 @@ pub(crate) fn parse(arguments: Vec<OsString>) -> Result<SearchCommand, UsageErro
             return Ok(SearchCommand {
                 help: true,
                 mode: SearchMode::Text,
+                verify: false,
+                diverse: false,
                 limit,
                 import_posture,
                 jobs,
@@ -120,6 +129,14 @@ pub(crate) fn parse(arguments: Vec<OsString>) -> Result<SearchCommand, UsageErro
         }
         if options && arg == "--pattern" {
             pattern_flag = true;
+            continue;
+        }
+        if options && arg == "--verify" {
+            verify = true;
+            continue;
+        }
+        if options && arg == "--diverse" {
+            diverse = true;
             continue;
         }
         if options {
@@ -188,6 +205,8 @@ pub(crate) fn parse(arguments: Vec<OsString>) -> Result<SearchCommand, UsageErro
     Ok(SearchCommand {
         help: false,
         mode,
+        verify,
+        diverse,
         limit,
         import_posture,
         jobs,
@@ -292,6 +311,10 @@ struct DeclMeta {
     admitted_name: Name,
     kind: &'static str,
     is_private: bool,
+    is_simp: bool,
+    is_instance: bool,
+    admitted_by_kernel: bool,
+    content_digest: [u8; 32],
     origin: Option<CheckedDeclarationOrigin>,
 }
 
@@ -319,6 +342,7 @@ struct RankedHit {
     origin: Option<CheckedDeclarationOrigin>,
     score: f64,
     grade: CandidateGrade,
+    receipt_digest: Option<[u8; 32]>,
 }
 
 fn run_inner(cmd: SearchCommand) -> MultiplexerOutput {
@@ -402,6 +426,10 @@ fn run_inner(cmd: SearchCommand) -> MultiplexerOutput {
                         admitted_name: name,
                         kind: info.kind_name(),
                         is_private,
+                        is_simp: false,
+                        is_instance: false,
+                        admitted_by_kernel: false,
+                        content_digest: fln::Environment::decl_content_digest(info).0,
                         origin: None,
                     },
                 );
@@ -457,6 +485,10 @@ fn run_inner(cmd: SearchCommand) -> MultiplexerOutput {
                         admitted_name: decl_entry.admitted_name.clone(),
                         kind: decl_entry.info.kind_name(),
                         is_private: decl_entry.is_private,
+                        is_simp: decl_entry.is_simp,
+                        is_instance: decl_entry.is_instance,
+                        admitted_by_kernel: true,
+                        content_digest: fln::Environment::decl_content_digest(&decl_entry.info).0,
                         origin: decl_entry.origin.clone(),
                     },
                 );
@@ -481,27 +513,81 @@ fn run_inner(cmd: SearchCommand) -> MultiplexerOutput {
         SearchMode::Text => SearchQueryKind::Text(cmd.query.clone()),
         SearchMode::Pattern => SearchQueryKind::TypePattern(cmd.query.clone()),
     };
+    let retrieval_limit = if cmd.diverse {
+        cmd.limit.saturating_mul(8).clamp(cmd.limit, 1000)
+    } else {
+        cmd.limit
+    };
     let query = SearchQuery {
         kind,
-        limit: cmd.limit,
+        limit: retrieval_limit,
         min_grade: CandidateGrade::Initial,
-        verify: false,
+        verify: cmd.verify,
+    };
+    let query_lower = cmd.query.trim().to_ascii_lowercase();
+    let reranker = RerankerIdentity {
+        model_id: "fln-hound-structural-rrf".to_owned(),
+        version: "1".to_owned(),
     };
 
     let mut stale_index = false;
     let mut hits: Vec<RankedHit> = Vec::new();
     for source in &sources {
         let mut never_cancel = || false;
+        let decl_meta_ref = &source.decl_meta;
+        let query_lower_ref = &query_lower;
+        let refiner = move |card: &CandidateCard| -> Result<RefinementScore, String> {
+            let mut delta = 0.0f64;
+            let mut channel = None;
+            if let Some(meta) = decl_meta_ref.get(&card.name) {
+                let display = meta.display_name.to_display_string().to_ascii_lowercase();
+                let tail = display.rsplit('.').next().unwrap_or(&display);
+                if display == *query_lower_ref {
+                    delta += 0.35;
+                    channel = Some(RetrievalChannel::NameLexical);
+                } else if tail == *query_lower_ref {
+                    delta += 0.20;
+                    channel = Some(RetrievalChannel::NameLexical);
+                }
+                if meta.is_simp {
+                    delta += 0.04;
+                    channel.get_or_insert(RetrievalChannel::SimpMembership);
+                }
+                if meta.is_instance {
+                    delta += 0.03;
+                    channel.get_or_insert(RetrievalChannel::InstanceMembership);
+                }
+            }
+            Ok(RefinementScore {
+                delta_score: delta,
+                channel,
+            })
+        };
+        let verifier = move |card: &CandidateCard| -> CandidateVerification {
+            match decl_meta_ref.get(&card.name) {
+                Some(meta) if meta.admitted_by_kernel => CandidateVerification::Accepted {
+                    receipt_digest: meta.content_digest,
+                    kernel_cost: 1,
+                },
+                Some(_) => CandidateVerification::Rejected {
+                    reason: "raw decoded .olean entry has not undergone K1/checker admission"
+                        .to_owned(),
+                },
+                None => CandidateVerification::Rejected {
+                    reason: "candidate absent from checked declaration catalog".to_owned(),
+                },
+            }
+        };
         let report = match search_with_pipeline(
             &source.index,
             &query,
             &[],
             Some(source.logical_root),
-            None,
+            Some(reranker.clone()),
             limits,
             &mut never_cancel,
-            None::<fn(&fln_hound::CandidateCard) -> Result<fln_hound::RefinementScore, String>>,
-            None::<fn(&fln_hound::CandidateCard) -> fln_hound::CandidateVerification>,
+            Some(refiner),
+            Some(verifier),
         ) {
             Ok(r) => r,
             Err(e) => return hound_err_to_output(e, cmd.json),
@@ -510,6 +596,7 @@ fn run_inner(cmd: SearchCommand) -> MultiplexerOutput {
         let root_hex = hex_32(&source.logical_root);
         for c in report.outcome.candidates {
             let score = if c.score.is_finite() { c.score } else { 0.0 };
+            let receipt_digest = report.verified_receipts.get(&c.name).copied();
             let (display_name, admitted_name, kind_str, is_private, origin) = source
                 .decl_meta
                 .get(&c.name)
@@ -538,6 +625,7 @@ fn run_inner(cmd: SearchCommand) -> MultiplexerOutput {
                 origin,
                 score,
                 grade: c.grade,
+                receipt_digest,
             });
         }
     }
@@ -550,7 +638,72 @@ fn run_inner(cmd: SearchCommand) -> MultiplexerOutput {
             .then_with(|| a.source_path.cmp(&b.source_path))
             .then_with(|| a.logical_root_hex.cmp(&b.logical_root_hex))
     });
-    hits.truncate(cmd.limit as usize);
+
+    let submodular_cert = if cmd.diverse && !hits.is_empty() {
+        let max_score = hits
+            .iter()
+            .map(|h| h.score.max(0.0))
+            .fold(0.0f64, f64::max)
+            .max(1e-9);
+        let submod_cands: Vec<SubmodularCandidate> = hits
+            .iter()
+            .map(|h| {
+                let mut fw: BTreeMap<String, f64> = BTreeMap::new();
+                fw.insert(format!("module:{}", h.module_name), 0.35);
+                fw.insert(format!("kind:{}", h.kind), 0.25);
+                let display = h.display_name.as_str();
+                if let Some((ns, leaf)) = display.rsplit_once('.') {
+                    fw.insert(format!("ns:{ns}"), 1.0);
+                    let stem: String = leaf
+                        .split('_')
+                        .take_while(|part| {
+                            !part.is_empty() && !part.chars().all(|c| c.is_ascii_digit())
+                        })
+                        .collect::<Vec<_>>()
+                        .join("_");
+                    if !stem.is_empty() {
+                        fw.insert(format!("stem:{ns}.{stem}"), 1.0);
+                    }
+                } else {
+                    let stem: String = display
+                        .split('_')
+                        .take_while(|part| {
+                            !part.is_empty() && !part.chars().all(|c| c.is_ascii_digit())
+                        })
+                        .collect::<Vec<_>>()
+                        .join("_");
+                    if !stem.is_empty() {
+                        fw.insert(format!("stem:{stem}"), 1.0);
+                    }
+                }
+                for tok in display
+                    .split(['.', '_'])
+                    .filter(|t| !t.is_empty() && !t.chars().all(|c| c.is_ascii_digit()))
+                {
+                    fw.insert(format!("tok:{}", tok.to_ascii_lowercase()), 0.30);
+                }
+                SubmodularCandidate {
+                    id: h.display_name.clone(),
+                    relevance: (h.score.max(0.0) / max_score).clamp(0.0, 1.0),
+                    feature_weights: fw,
+                }
+            })
+            .collect();
+        let (selected_indices, cert) =
+            select_diverse_minoux_lazy_greedy(&submod_cands, cmd.limit as usize, 1.0, 0.25);
+        let mut reordered = Vec::with_capacity(selected_indices.len());
+        let mut slots: Vec<Option<RankedHit>> = hits.into_iter().map(Some).collect();
+        for idx in selected_indices {
+            if let Some(hit) = slots.get_mut(idx).and_then(Option::take) {
+                reordered.push(hit);
+            }
+        }
+        hits = reordered;
+        Some(cert)
+    } else {
+        hits.truncate(cmd.limit as usize);
+        None
+    };
 
     let mode_label = match cmd.mode {
         SearchMode::Text => "text",
@@ -578,8 +731,11 @@ fn run_inner(cmd: SearchCommand) -> MultiplexerOutput {
                         )
                     },
                 );
+                let receipt_json = h
+                    .receipt_digest
+                    .map_or_else(|| "null".to_owned(), |d| json_string(&hex_32(&d)));
                 format!(
-                    "{{\"name\":{},\"admittedName\":{},\"kind\":{},\"module\":{},\"source\":{},\"sourceKind\":{},\"logicalRoot\":{},\"isPrivate\":{},\"span\":{span_json},\"score\":{:.4},\"grade\":{}}}",
+                    "{{\"name\":{},\"admittedName\":{},\"kind\":{},\"module\":{},\"source\":{},\"sourceKind\":{},\"logicalRoot\":{},\"isPrivate\":{},\"span\":{span_json},\"score\":{:.4},\"grade\":{},\"receiptDigest\":{receipt_json}}}",
                     json_string(&h.display_name),
                     json_string(&h.admitted_name),
                     json_string(h.kind),
@@ -612,8 +768,23 @@ fn run_inner(cmd: SearchCommand) -> MultiplexerOutput {
                 )
             })
             .collect();
+        let submod_field = match &submodular_cert {
+            Some(cert) => format!(
+                ",\"submodularCertificate\":{{\"kRequested\":{},\"objectiveValue\":{:.6},\"certifiedOptUpperBound\":{:.6},\"certifiedRatioLowerBound\":{:.6},\"theoreticalNemhauserBound\":{:.6},\"lazyEvalsSkipped\":{},\"totalMarginalEvals\":{},\"distinctFeaturesCovered\":{},\"fingerprint\":{}}}",
+                cert.k_requested,
+                cert.objective_value,
+                cert.certified_opt_upper_bound,
+                cert.certified_ratio_lower_bound,
+                cert.theoretical_nemhauser_bound,
+                cert.lazy_evals_skipped,
+                cert.total_marginal_evals,
+                cert.distinct_features_covered,
+                json_string(&hex_32(&cert.certificate_fingerprint)),
+            ),
+            None => String::new(),
+        };
         let out = format!(
-            "{{\"schema\":{},\"outcome\":\"searched\",\"mode\":{},\"query\":{},\"importPosture\":{},\"files\":{},\"indexedDeclarations\":{},\"staleIndex\":{},\"sources\":[{}],\"candidates\":[{}]}}\n",
+            "{{\"schema\":{},\"outcome\":\"searched\",\"mode\":{},\"query\":{},\"importPosture\":{},\"files\":{},\"indexedDeclarations\":{},\"staleIndex\":{},\"sources\":[{}],\"candidates\":[{}]{submod_field}}}\n",
             json_string(SEARCH_SCHEMA),
             json_string(mode_label),
             json_string(&cmd.query),

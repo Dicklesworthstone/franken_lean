@@ -6,21 +6,42 @@
 use std::{
     path::{Path, PathBuf},
     process::{Command, Output},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{Arc, Mutex, PoisonError, Weak},
 };
 
-static NEXT: AtomicUsize = AtomicUsize::new(0);
+use fln_core::scratch::ScratchRoot;
 
-fn write_temp_lean(tag: &str, source: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "fln-eval-pres-guards-{tag}-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir(&dir).unwrap();
-    let path = dir.join("Main.lean");
+/// One source file and the directory it lives in, which goes when this does.
+struct SourceFile {
+    path: PathBuf,
+    _root: ScratchRoot,
+}
+
+impl std::ops::Deref for SourceFile {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+fn write_temp_lean(tag: &str, source: &str) -> SourceFile {
+    let root = ScratchRoot::suite(tag).unwrap();
+    let path = root.join("Main.lean");
     std::fs::write(&path, source).unwrap();
-    path
+    SourceFile { path, _root: root }
+}
+
+/// The import records the running tests share, so an import is admitted once per process.
+/// Each test holds them for its whole body and the last one to finish reclaims them.
+fn records() -> Arc<ScratchRoot> {
+    static SHARED: Mutex<Weak<ScratchRoot>> = Mutex::new(Weak::new());
+    let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
+    shared.upgrade().unwrap_or_else(|| {
+        let root = Arc::new(ScratchRoot::suite("eval-guard-records").unwrap());
+        *shared = Arc::downgrade(&root);
+        root
+    })
 }
 
 fn pinned_lib() -> Option<PathBuf> {
@@ -60,12 +81,7 @@ fn run_native(path: &Path, lib: Option<&Path>) -> Output {
         cmd.env_remove("ELAN_HOME");
     }
     if std::env::var_os("FLN_IMPORT_REUSE_DIR").is_none() {
-        let reuse_dir = std::env::temp_dir().join(format!(
-            "fln-eval-pres-guards-records-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::create_dir_all(&reuse_dir);
-        cmd.env("FLN_IMPORT_REUSE_DIR", reuse_dir);
+        cmd.env("FLN_IMPORT_REUSE_DIR", records().path());
     }
     cmd.arg(path).output().unwrap()
 }
@@ -153,6 +169,7 @@ fn assert_parity_success(tag: &str, source: &str, expected_stdout: &str, lib: Op
 
 #[test]
 fn acceptance_1_numeric_eval_minimal_and_lean_importing_environments_match_pin() {
+    let _records = records();
     // Minimal headerless seed environment via `fln run --json` (no external `.olean` required).
     let seed_path = write_temp_lean("at1-seed-num", "#eval 2 + 2\n");
     let seed = run_fln_seed(&seed_path);
@@ -182,6 +199,7 @@ fn acceptance_1_numeric_eval_minimal_and_lean_importing_environments_match_pin()
 
 #[test]
 fn acceptance_1_overlapping_printers_and_absent_printer_cli() {
+    let _records = records();
     // End-to-end CLI execution over real pinned `Init.Data.Repr` + `Init.Data.ToString.Basic`
     // + `Init.Notation` + `Lean.MessageData` / `Lean.Expr` / `Lean.ToExpr` contracts.
     if let Some(lib) = reference_lib() {
@@ -274,6 +292,7 @@ fn acceptance_1_overlapping_printers_and_absent_printer_cli() {
 
 #[test]
 fn acceptance_2_proposition_proof_type_value_widths_and_eval_type_match_pin() {
+    let _records = records();
     let Some(lib) = reference_lib() else {
         return;
     };
@@ -361,6 +380,7 @@ fn acceptance_2_proposition_proof_type_value_widths_and_eval_type_match_pin() {
 
 #[test]
 fn acceptance_3_guard_msgs_match_mismatch_extra_diagnostic_diff_and_no_leak() {
+    let _records = records();
     let Some(lib) = reference_lib() else {
         return;
     };

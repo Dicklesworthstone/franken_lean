@@ -9,6 +9,16 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[path = "support/tiny_init.rs"]
+mod tiny_init;
+
+/// `fln`, finding a small `Init`: the files here have no `prelude`.
+fn fln() -> Command {
+    let mut command = Command::new(fln_bin());
+    command.envs(tiny_init::environment());
+    command
+}
+
 static COUNTER: AtomicU64 = AtomicU64::new(1);
 
 fn temp_dir(label: &str) -> PathBuf {
@@ -92,7 +102,7 @@ theorem sameStmt : MyEq MyBool MyBool.tt MyBool.tt := MyEq.refl
     );
 
     // 1. Identical file diff -> unchanged: true, allChangesProofOnly: true.
-    let same = Command::new(fln_bin())
+    let same = fln()
         .args(["diff", "--source", "--json"])
         .arg(&v1)
         .arg(&v1)
@@ -116,7 +126,7 @@ theorem sameStmt : MyEq MyBool MyBool.tt MyBool.tt := MyEq.refl
     );
 
     // 2. Proof-only edit -> modified contains ONLY `sameStmt` with `isProofOnly: true`.
-    let proof_diff = Command::new(fln_bin())
+    let proof_diff = fln()
         .args(["diff", "--source", "--json"])
         .arg(&v1)
         .arg(&v2_proof_only)
@@ -144,7 +154,7 @@ theorem sameStmt : MyEq MyBool MyBool.tt MyBool.tt := MyEq.refl
     );
 
     // 3. Semantic edit (`keepDef` body changed + `addedDef` added) -> allChangesProofOnly: false.
-    let sem_diff = Command::new(fln_bin())
+    let sem_diff = fln()
         .args(["diff", "--source", "--json"])
         .arg(&v1)
         .arg(&v3_semantic)
@@ -166,7 +176,7 @@ theorem sameStmt : MyEq MyBool MyBool.tt MyBool.tt := MyEq.refl
 
     // 4. Malformed / ill-typed file is refused (exit 1), never producing a fake diff.
     let bad = write_lean(&dir, "bad.lean", "def broken : Prop := Type\n");
-    let bad_out = Command::new(fln_bin())
+    let bad_out = fln()
         .args(["diff", "--source", "--json"])
         .arg(&v1)
         .arg(&bad)
@@ -180,7 +190,7 @@ theorem sameStmt : MyEq MyBool MyBool.tt MyBool.tt := MyEq.refl
     );
 
     // 5. Mutual-exclusion usage check for `--source --merge`.
-    let diff_conflict = Command::new(fln_bin())
+    let diff_conflict = fln()
         .args(["diff", "--source", "--merge"])
         .arg(&v1)
         .arg(&v1)
@@ -236,7 +246,7 @@ def a : Bit := Bit.z
 def b : Bit := Bit.z
 ",
     );
-    let ok = Command::new(fln_bin())
+    let ok = fln()
         .args(["diff", "--merge", "--json"])
         .arg(&base)
         .arg(&left_ok)
@@ -270,7 +280,7 @@ def b : Bit := Bit.o
 def c : Bit := a
 ",
     );
-    let blocked = Command::new(fln_bin())
+    let blocked = fln()
         .args(["diff", "--merge", "--json"])
         .arg(&base)
         .arg(&left_ok)
@@ -310,7 +320,7 @@ def primaryRed : Color := Color.red
     );
 
     // 1. Lexical `--text` search.
-    let text_res = Command::new(fln_bin())
+    let text_res = fln()
         .args(["search", "--text", "--json", "flipColor"])
         .arg(&src)
         .output()
@@ -331,7 +341,7 @@ def primaryRed : Color := Color.red
     assert!(text_out.contains("\"staleIndex\":false"), "{text_out}");
 
     // 2. Loogle-style `--pattern` type-shape search (`Color -> Color`).
-    let pat_res = Command::new(fln_bin())
+    let pat_res = fln()
         .args(["search", "--pattern", "--json", "Color -> Color"])
         .arg(&src)
         .output()
@@ -346,7 +356,7 @@ def primaryRed : Color := Color.red
     assert!(pat_out.contains("\"name\":\"flipColor\""), "{pat_out}");
 
     // 3. Human output & `--help`.
-    let human = Command::new(fln_bin())
+    let human = fln()
         .args(["search", "primaryRed"])
         .arg(&src)
         .output()
@@ -355,7 +365,7 @@ def primaryRed : Color := Color.red
     let human_out = String::from_utf8_lossy(&human.stdout);
     assert!(human_out.contains("primaryRed"), "{human_out}");
 
-    let help = Command::new(fln_bin())
+    let help = fln()
         .args(["search", "--help"])
         .output()
         .expect("run fln search --help");
@@ -372,7 +382,7 @@ def mainVal : Nat := flipNat 7
 ",
     );
     let olean_path = dir.join("lib.olean");
-    let emit = Command::new(fln_bin())
+    let emit = fln()
         .arg("run")
         .arg("--emit-olean-snapshot")
         .arg(&olean_path)
@@ -385,7 +395,7 @@ def mainVal : Nat := flipNat 7
         String::from_utf8_lossy(&emit.stdout),
         String::from_utf8_lossy(&emit.stderr)
     );
-    let olean_search = Command::new(fln_bin())
+    let olean_search = fln()
         .args(["search", "--pattern", "--json", "Nat -> Nat"])
         .arg(&olean_path)
         .output()
@@ -404,7 +414,7 @@ def mainVal : Nat := flipNat 7
     );
 
     // 5. Existing `fln diff` without `--source`/`--merge` still routes to `.olean` diff!
-    let olean_diff = Command::new(fln_bin())
+    let olean_diff = fln()
         .args(["diff", "--json"])
         .arg(&olean_path)
         .arg(&olean_path)
@@ -424,7 +434,7 @@ def mainVal : Nat := flipNat 7
 
     // 6. Searching for literal query `"help"` is NOT hijacked as `--help`,
     //    and `--text --pattern` rejects mutual exclusion with exit 2.
-    let help_query = Command::new(fln_bin())
+    let help_query = fln()
         .args(["search", "--json", "help"])
         .arg(&src)
         .output()
@@ -435,7 +445,7 @@ def mainVal : Nat := flipNat 7
         "{}",
         String::from_utf8_lossy(&help_query.stdout)
     );
-    let search_conflict = Command::new(fln_bin())
+    let search_conflict = fln()
         .args(["search", "--text", "--pattern", "flipColor"])
         .arg(&src)
         .output()

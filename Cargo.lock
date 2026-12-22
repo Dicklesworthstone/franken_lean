@@ -597,7 +597,11 @@ dependencies = [
 name = "fln-bench"
 version = "0.0.0"
 dependencies = [
+ "fln-core",
  "fln-hash",
+ "franken-decision",
+ "franken-evidence",
+ "franken-kernel",
 ]
 
 [[package]]
@@ -641,6 +645,10 @@ dependencies = [
  "fln-syntax",
  "fln-trace",
  "fln-tui",
+ "fln-unsafe-jit",
+ "franken-decision",
+ "franken-evidence",
+ "franken-kernel",
 ]
 
 [[package]]
@@ -864,7 +872,9 @@ dependencies = [
  "fln",
  "fln-checker",
  "fln-core",
+ "fln-env",
  "fln-hash",
+ "fln-kernel",
 ]
 
 [[package]]

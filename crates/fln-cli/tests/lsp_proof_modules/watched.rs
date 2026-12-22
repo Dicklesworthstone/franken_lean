@@ -19,6 +19,7 @@ struct Live {
 impl Live {
     fn start(binary: &str, args: &[&str], decline: bool) -> Self {
         let mut child = Command::new(binary)
+            .envs(super::tiny_init::environment())
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

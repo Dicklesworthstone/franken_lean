@@ -53,21 +53,26 @@ const ACCEPTED: &[(&str, &str)] = &[
     ),
 ];
 
-const REFUSED: &[(&str, &str)] = &[
+/// The class name's column on line 3, where the pin reports the refusal, and the program.
+const REFUSED: &[(&str, usize, &str)] = &[
     (
         "dependent_paren",
+        6,
         "class C1 (x : outParam Nat) (y : { n : Nat // n > x }) (α : Type) :=\n(val : α)\n",
     ),
     (
         "dependent_where",
+        6,
         "class C1 (x : outParam Nat) (y : { n : Nat // n > x }) (α : Type) where\n  val : α\n",
     ),
     (
         "typed_by_regular",
+        6,
         "class F (β : outParam Type) (b : β) where\n  val : Nat\n",
     ),
     (
         "class_inductive_dependent_regular",
+        16,
         "class inductive NativeInvalidOutput (β : outParam Type) (b : β) where\n  | mk : NativeInvalidOutput β b\n",
     ),
 ];
@@ -107,8 +112,11 @@ fn workspace() -> PathBuf {
     path
 }
 
-/// The drop-in `lean` on `HEADER` + `program`, and the pinned binary's exit code when present.
-fn run(lib: &Path, root: &Path, name: &str, program: &str) -> (i32, String, Option<i32>) {
+type Run = (i32, String, String);
+
+/// The drop-in `lean` on `HEADER` + `program`, and the pinned binary when present: each exit code,
+/// stdout and stderr.
+fn run(lib: &Path, root: &Path, name: &str, program: &str) -> (Run, Option<Run>) {
     let entry = root.join(format!("{name}.lean"));
     std::fs::write(&entry, format!("{HEADER}{program}")).unwrap();
     let ours = Command::new(env!("CARGO_BIN_EXE_lean"))
@@ -124,19 +132,22 @@ fn run(lib: &Path, root: &Path, name: &str, program: &str) -> (i32, String, Opti
         .map(|toolchain| toolchain.join("bin/lean"))
         .filter(|lean| lean.is_file())
         .map(|pinned| {
-            Command::new(pinned)
-                .arg(&entry)
-                .env("LEAN_PATH", lib)
-                .output()
-                .expect("run the pinned lean")
-                .status
-                .code()
-                .expect("normal pinned exit")
+            read(
+                Command::new(pinned)
+                    .arg(&entry)
+                    .env("LEAN_PATH", lib)
+                    .output()
+                    .expect("run the pinned lean"),
+            )
         });
+    (read(ours), theirs)
+}
+
+fn read(output: std::process::Output) -> Run {
     (
-        ours.status.code().expect("normal process exit"),
-        String::from_utf8_lossy(&ours.stderr).into_owned(),
-        theirs,
+        output.status.code().expect("normal process exit"),
+        String::from_utf8(output.stdout).unwrap(),
+        String::from_utf8(output.stderr).unwrap(),
     )
 }
 
@@ -147,17 +158,26 @@ fn a_regular_class_parameter_may_not_depend_on_an_out_parameter() {
     };
     let root = workspace();
     for (name, program) in ACCEPTED {
-        let (code, stderr, pinned) = run(&lib, &root, name, program);
-        assert_eq!(code, 0, "{name} is a class at the pin: {stderr}");
-        assert_eq!(pinned.unwrap_or(0), 0, "{name}: the pinned lean refuses it");
+        let ((code, stdout, stderr), pinned) = run(&lib, &root, name, program);
+        assert_eq!(code, 0, "{name} is a class at the pin: {stdout}{stderr}");
+        if let Some((code, ..)) = pinned {
+            assert_eq!(code, 0, "{name}: the pinned lean refuses it");
+        }
     }
-    for (name, program) in REFUSED {
-        let (code, stderr, pinned) = run(&lib, &root, name, program);
-        assert_ne!(code, 0, "{name} is the pin's invalid class");
+    for (name, column, program) in REFUSED {
+        let ((code, stdout, stderr), pinned) = run(&lib, &root, name, program);
+        assert_eq!((code, stderr.as_str()), (1, ""), "{name}: {stdout}");
+        let entry = root.join(format!("{name}.lean"));
         assert!(
-            stderr.contains("parameter #2 depends on `outParam`, but it is not an `outParam`"),
-            "{name}: {stderr}"
+            stdout.ends_with(&format!(
+                "{}:3:{column}: error: invalid class, parameter #2 depends on `outParam`, but it \
+                 is not an `outParam`\n",
+                entry.display()
+            )),
+            "{name}: {stdout}"
         );
-        assert_ne!(pinned.unwrap_or(1), 0, "{name}: the pinned lean accepts it");
+        if let Some(pinned) = pinned {
+            assert_eq!((code, stdout, stderr), pinned, "{name}: the pin differs");
+        }
     }
 }

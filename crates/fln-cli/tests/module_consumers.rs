@@ -20,6 +20,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+#[path = "support/tiny_init.rs"]
+mod tiny_init;
+
 const LAKEFILE_TOML: &str = concat!(
     "name = \"checked_proofs\"\n",
     "defaultTargets = [\"Proofs\"]\n",
@@ -637,7 +640,8 @@ fn native_lake_fixture_end_to_end_across_lake_check_source_docs_search_diff_and_
         "{blocked_json}"
     );
 
-    // 10. Header-free positive control: removing only `prelude` still succeeds across all consumers.
+    // 10. Header-free positive control: without `prelude` the file imports `Init`, and it still
+    //     succeeds across all consumers.
     let no_header = scratch.path().join("HeaderFree.lean");
     let no_header_src = PROOFS_BASE_LEAN
         .strip_prefix("prelude\n")
@@ -666,6 +670,7 @@ fn native_lake_fixture_end_to_end_across_lake_check_source_docs_search_diff_and_
         "cross-seed logical roots must remain distinct"
     );
     let hf_docs = Command::new(fln_bin())
+        .envs(tiny_init::environment())
         .args(["docs", "--format", "both", "--out"])
         .arg(scratch.path().join("hf_docs"))
         .arg("--json")
@@ -676,17 +681,19 @@ fn native_lake_fixture_end_to_end_across_lake_check_source_docs_search_diff_and_
     let hf_docs_json = parse_json_stdout(&hf_docs, "docs header-free");
     assert_eq!(hf_docs_json["moduleDetails"][0]["seed"], "empty");
     assert_eq!(hf_docs_json["moduleDetails"][0]["prelude"], false);
-    assert_eq!(
-        hf_docs_json["moduleDetails"][0]["logicalRoot"],
-        base_docs_root
+    assert_ne!(
+        hf_docs_json["moduleDetails"][0]["logicalRoot"], base_docs_root,
+        "the root of a file that imports `Init` covers that closure too"
     );
     let hf_search = Command::new(fln_bin())
+        .envs(tiny_init::environment())
         .args(["search", "--text", "--json", "identity"])
         .arg(&no_header)
         .output()
         .expect("search header-free");
     assert_eq!(hf_search.status.code(), Some(0), "{hf_search:?}");
     let hf_diff = Command::new(fln_bin())
+        .envs(tiny_init::environment())
         .args(["diff", "--source", "--json"])
         .arg(&no_header)
         .arg(&no_header)
@@ -700,6 +707,7 @@ fn native_lake_fixture_end_to_end_across_lake_check_source_docs_search_diff_and_
     // Cross-context diff (`Proofs/Base.lean` vs `HeaderFree.lean`) MUST refuse root comparison
     // (`logicalRootsComparable: false`) because their module identities differ (`Proofs.Base` vs `HeaderFree`).
     let cross_diff = Command::new(fln_bin())
+        .envs(tiny_init::environment())
         .args(["diff", "--source", "--json"])
         .arg(&base_path)
         .arg(&no_header)

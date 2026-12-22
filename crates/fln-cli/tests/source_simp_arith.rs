@@ -78,6 +78,20 @@ const ACCEPTED: &[(&str, &str)] = &[
         "theorem ex6 (a b : Nat) (p : Nat → Prop) (h : p (a + 1 + a + 2 + b)) : p (2*a + b + 3) := by\n  \
          simp +arith at h\n  guard_hyp h :ₛ p (2 * a + b + 3)\n  assumption\n",
     ),
+    // A field of another slot than `arith`, on its own and beside it.
+    (
+        "other_configuration",
+        "example (x : Nat) : x + 0 = x := by simp (config := { contextual := true })\n",
+    ),
+    (
+        "contextual_rewrites_with_the_premise",
+        "example (f : Nat → Nat) (x : Nat) : x = 0 → f x = f 0 := by\n  \
+         simp (config := { contextual := true })\n",
+    ),
+    (
+        "contextual_and_arith",
+        "example (x : Nat) : x + 1 ≤ 1 → x + 2 ≤ 2 := by simp +contextual +arith\n",
+    ),
 ];
 
 /// Rejected at the pin and here.
@@ -93,13 +107,18 @@ const REJECTED: &[(&str, &str)] = &[
         "example (a b : Nat) (h : a ≤ 2) : a + b + 1 + a < b + 4 + a := by\n  simp +arith\n  \
          guard_target =ₛ a + 1 ≤ 3\n  exact h\n",
     ),
+    // `contextual := false` is the default: the premise is no rule.
+    (
+        "contextual_is_off_by_default",
+        "example (f : Nat → Nat) (x : Nat) : x = 0 → f x = f 0 := by simp\n",
+    ),
 ];
 
 /// Refused here as unsupported: a configuration field this engine does not honour, set away
 /// from its default (`source_simp_config.rs` reads the slot as a whole).
 const REFUSED: &[(&str, &str, &str)] = &[(
-    "other_configuration",
-    "example (x : Nat) : x + 0 = x := by simp (config := { contextual := true })\n",
+    "unhonoured_configuration",
+    "example (x : Nat) : x + 0 = x := by simp (config := { memoize := false })\n",
     "expected default simplification configuration",
 )];
 

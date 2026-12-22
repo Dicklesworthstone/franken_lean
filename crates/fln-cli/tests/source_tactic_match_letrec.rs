@@ -466,6 +466,41 @@ decreasing_by
 "#,
         r#""#,
     ),
+    // An alternative shows its pattern variables, not the constructors it was split through.
+    (
+        r#"NestedCtor.lean"#,
+        r#"prelude
+import Init.Core
+def nested (n : Nat) : Nat :=
+  match n with
+  | .zero => by trace_state; exact 0
+  | .succ (.succ m) => by trace_state; exact m
+  | .succ .zero => by trace_state; exact 0
+"#,
+        "n : Nat\n⊢ Nat\nn m : Nat\n⊢ Nat\nn : Nat\n⊢ Nat\n",
+    ),
+    (
+        r#"NestedPairs.lean"#,
+        r#"prelude
+import Init.Core
+def pairs (n : Nat × Nat) : Nat :=
+  match n with
+  | (0, k) => by trace_state; exact k
+  | (.succ k, 0) => by trace_state; exact k
+  | (_, .succ j) => by trace_state; exact j
+def chain (n : Nat) : Nat :=
+  match n with
+  | .succ (.succ m) => by trace_state; exact m
+  | .succ _ => by trace_state; exact 1
+  | .zero => by trace_state; exact 0
+"#,
+        concat!(
+            "n : Nat × Nat\nk : Nat\n⊢ Nat\n",
+            "n : Nat × Nat\nk : Nat\n⊢ Nat\n",
+            "n : Nat × Nat\nfst✝ j : Nat\n⊢ Nat\n",
+            "n m : Nat\n⊢ Nat\nn n✝ : Nat\n⊢ Nat\nn : Nat\n⊢ Nat\n",
+        ),
+    ),
     (
         r#"RefineHoleAssigned.lean"#,
         r#"prelude
@@ -581,13 +616,25 @@ example (p : Nat × Nat) : Nat := by
     std::fs::write(root.join(name), program).unwrap();
     if let Some((code, stdout)) = pinned(&lib, &root, name) {
         assert_eq!(code, 1, "{stdout}");
-        assert!(stdout.contains("depends on 'value'"), "{stdout}");
+        assert!(
+            stdout.starts_with(
+                "ClearNamedPattern.lean:5:2: error: \
+                 Tactic `clear` failed: variable 'h✝' depends on 'value'\n"
+            ),
+            "{stdout}"
+        );
     }
+    // The pin's `pair` is a variable with a hypothesis `h✝ : pair = ⟨value, result⟩`. Here it
+    // is still a local definition, so the refusal names it instead of the hypothesis.
     let (code, stdout, stderr) = ours(&lib, &root, name);
-    assert_eq!(code, 5, "{stdout}{stderr}");
-    assert!(
-        stderr.contains("clearing a named pattern binder requires its equality witness"),
-        "{stderr}"
+    assert_eq!(
+        (code, stdout.as_str(), stderr.as_str()),
+        (
+            1,
+            "ClearNamedPattern.lean:3:0: error: \
+             Tactic `clear` failed: variable 'pair' depends on 'value'\n",
+            ""
+        )
     );
 }
 
@@ -676,20 +723,20 @@ fn tactic_match_let_rec_and_refine_prime_fail_where_the_pin_fails() {
 /// `(file, program, this engine's exit code, its refusal)`: programs the pin accepts
 /// and this engine refuses, typed.
 const TYPED: &[(&str, &str, i32, &str)] = &[(
-    r#"NestedCtor.lean"#,
+    r#"OffsetPairHypothesis.lean"#,
     r#"prelude
 import Init.Core
-def nested (n : Nat) : Nat :=
+example (n m : Nat) (h : n = n) : n + m = n + m := by
   match n with
-  | .zero => by trace_state; exact 0
-  | .succ (.succ m) => by trace_state; exact m
-  | .succ .zero => by trace_state; exact 0
+  | 0 => trace_state; rfl
+  | 1 => trace_state; rfl
+  | k + 2 => trace_state; rfl
 "#,
     5,
     r#"not implemented: the original inaccessible goal name is unavailable"#,
 )];
 
-/// The pin displays a local its match keeps inaccessible.
+/// The pin displays a hypothesis its match generalized and split twice.
 #[test]
 fn unsupported_match_goal_display_is_refused_typed() {
     let Some(lib) = pinned_lib() else {

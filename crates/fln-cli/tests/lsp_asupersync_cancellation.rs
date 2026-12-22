@@ -13,23 +13,18 @@
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use fln_cli::runtime_plane::{RUNTIME_EVENT_LOG_ENV, RegionCounters, RuntimeEventSink};
+use fln_core::scratch::ScratchRoot;
 use fln_server::{json_string as q, transport};
 
-static NEXT: AtomicUsize = AtomicUsize::new(0);
+#[path = "support/tiny_init.rs"]
+mod tiny_init;
 
-fn scratch_dir(tag: &str) -> PathBuf {
-    let path = std::env::temp_dir().join(format!(
-        "fln-otk7-{tag}-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&path).expect("create scratch dir");
-    path
+fn scratch_dir(tag: &str) -> ScratchRoot {
+    ScratchRoot::suite(tag).expect("create scratch dir")
 }
 
 fn file_uri(path: &Path) -> String {
@@ -122,12 +117,12 @@ impl ServerDoor {
         match self {
             Self::FlnServeLsp => {
                 let mut cmd = Command::new(env!("CARGO_BIN_EXE_fln"));
-                cmd.arg("serve-lsp");
+                cmd.arg("serve-lsp").envs(tiny_init::environment());
                 cmd
             }
             Self::LeanServer => {
                 let mut cmd = Command::new(env!("CARGO_BIN_EXE_lean"));
-                cmd.arg("--server");
+                cmd.arg("--server").envs(tiny_init::environment());
                 cmd
             }
         }
@@ -539,7 +534,7 @@ fn real_lake_build_asupersync_region_cancellation_drains_and_recovers() {
     });
 
     let cancelled_out = fln_cli::run_lake_build_in_region(
-        root.clone(),
+        root.to_path_buf(),
         vec!["+CancelDemo:olean".to_owned()],
         true,
         std::num::NonZeroUsize::MIN,
@@ -592,7 +587,7 @@ fn real_lake_build_asupersync_region_cancellation_drains_and_recovers() {
 
     // 2. Subsequent fresh Lake build in a new ChildRegion recovers cleanly!
     let recovered_out = fln_cli::run_lake_build_in_region(
-        root.clone(),
+        root.to_path_buf(),
         vec!["+CancelDemo:olean".to_owned()],
         true,
         std::num::NonZeroUsize::MIN,

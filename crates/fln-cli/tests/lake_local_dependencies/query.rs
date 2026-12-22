@@ -486,9 +486,9 @@ fn query_empty_targets_and_unavailable_requests_never_invent_products() {
         assert_eq!(build_success(workspace.run(&arguments, None)), "");
     }
     for arguments in [
-        vec!["--json", "query", "+App.Top:olean", "+App.Top:c"],
+        vec!["--json", "query", "+App.Top:olean", "+App.Top:o"],
         vec!["--json", "query", "Bundle:olean"],
-        vec!["--json", "query", "+App.Top"],
+        vec!["--json", "query", "+App.Top:default"],
     ] {
         refusal(
             workspace.run(&arguments, None),
@@ -612,6 +612,10 @@ fn query_module_facets_match_pinned_text_and_json_output() {
             "@/+App.Top:olean",
             "@right/+Feature.Right:ilean",
             "@/+App.Top:ilean",
+            "@right/+Feature.Right:c",
+            "+App.Top",
+            "@/+App.Top:leanArts",
+            "+App.Top:c",
         ];
         arguments.extend(&flags);
         let expected = Command::new(&lake)
@@ -630,12 +634,30 @@ fn query_module_facets_match_pinned_text_and_json_output() {
             normalize_query_output(build_success(native.run(&arguments, None)), &native, json);
         assert_eq!(actual, expected, "flags: {flags:?}");
         let lines: Vec<_> = actual.lines().collect();
-        assert_eq!(lines.len(), 6, "{actual}");
+        assert_eq!(lines.len(), 10, "{actual}");
         assert_eq!(lines[0], lines[2], "{actual}");
         assert!(lines[1].contains("Top.ir"), "{actual}");
         assert!(lines[3].contains("Top.olean"), "{actual}");
         assert!(lines[4].contains("Right.ilean"), "{actual}");
         assert!(lines[5].contains("Top.ilean"), "{actual}");
+        assert!(lines[6].contains("Right.c"), "{actual}");
+        assert_eq!(lines[7], if json { "null" } else { "" });
+        assert_eq!(lines[8], lines[7]);
+        assert!(lines[9].contains("Top.c"), "{actual}");
+        for path in [
+            native.0.join("root/output/ir/App/Top.c"),
+            native
+                .0
+                .join("right")
+                .join(proof_build_directory())
+                .join("ir/Feature/Right.c"),
+        ] {
+            assert!(
+                std::fs::read_to_string(path)
+                    .unwrap()
+                    .contains("runtime_initialize_")
+            );
+        }
         for relative in [
             PathBuf::from("root/output/lib/lean/App/Top.ilean"),
             PathBuf::from("right")

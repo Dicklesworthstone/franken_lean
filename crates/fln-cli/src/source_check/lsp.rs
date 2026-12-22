@@ -4,7 +4,7 @@
 //! Each document check generation opens an owned `asupersync::cx::ChildRegion`
 //! on a stack-calibrated runtime worker and passes a `Cx`-backed
 //! [`crate::runtime_plane::CxCancellationProbe`] into
-//! `SourceModuleSession::check_with_cancel`. When a superseding `didChange` or
+//! the ordinary or imported-macro source checker. When a superseding `didChange` or
 //! `didClose` arrives while checking, the server cancels the old generation's
 //! child region, awaits full region drain and quiescence, discards stale output
 //! without acquiring publication authority, and serves the newer generation in a
@@ -12,9 +12,9 @@
 //!
 //! A document whose imports include `.olean` modules is checked against that import
 //! world, resolved and obtained exactly as `fln check-source` obtains it, under the
-//! `reuse-verified` posture (bead `fln-uyuz`). The world's bytes are read afresh on
-//! every check; the worker reuses a bounded set of sessions only when the
-//! corresponding closure is byte-identical. Switching between documents does
+//! `reuse-verified` posture (bead `fln-uyuz`). The world's bytes are read again unless
+//! their `ClosureStamp` shows that no file changed; the worker reuses a bounded set of
+//! sessions only when the corresponding closure is byte-identical. Switching between documents does
 //! not discard another document's admitted world or checked source prefixes.
 use super::imports::EditorWorld;
 use super::imports::editor::{self, Sources};
@@ -26,9 +26,11 @@ use crate::runtime_plane::{
 use asupersync::Cx;
 use asupersync::cx::ChildRegionSpec;
 use asupersync::runtime::Runtime;
+use fln::source_check::modules::imported::SourceOleanImport;
 use fln::source_check::modules::reuse::{ImportPosture, ImportPostureReport};
 use fln::source_check::modules::{
-    SourceModuleCacheLimits, SourceModuleCheckError, SourceModuleCheckLimits, SourceModuleSession,
+    SourceModuleCacheLimits, SourceModuleCheckError, SourceModuleCheckLimits,
+    SourceModuleDeferredMacroInputs, SourceModuleSession, SourceModuleSessionCheck,
 };
 use fln_server::dispatch::{
     CheckOutcome, IncomingCheckAction, OpenDocumentSource, classify_incoming_for_active_check,
@@ -63,6 +65,9 @@ pub(crate) struct Checker {
     sink: RuntimeEventSink,
     generations: BTreeMap<String, u64>,
     dependencies: dependencies::Dependencies,
+    /// Live per-URI lossless Rope + GrammarEpoch incremental parser state (plan §9.1–§9.3).
+    incremental_docs: BTreeMap<String, fln_syntax::incremental::IncrementalDocument>,
+    last_edit_reports: BTreeMap<String, fln_syntax::incremental::EditReport>,
 }
 
 impl Drop for Checker {
@@ -85,6 +90,8 @@ impl Checker {
             sink: RuntimeEventSink::from_env(),
             generations: BTreeMap::new(),
             dependencies: dependencies::Dependencies::default(),
+            incremental_docs: BTreeMap::new(),
+            last_edit_reports: BTreeMap::new(),
         }
     }
 
@@ -102,6 +109,61 @@ impl Checker {
             sink,
             generations: BTreeMap::new(),
             dependencies: dependencies::Dependencies::default(),
+            incremental_docs: BTreeMap::new(),
+            last_edit_reports: BTreeMap::new(),
+        }
+    }
+
+    /// Update the live per-URI lossless Rope + `GrammarEpoch` incremental document
+    /// by diffing the minimal UTF-8 byte replacement window against the prior state.
+    fn sync_incremental_document(&mut self, uri: &str, text: &str) {
+        use fln_syntax::incremental::{IncrementalConfig, IncrementalDocument};
+        use fln_syntax::source::{BytePos, ByteSpan};
+
+        let config = IncrementalConfig::default();
+        if let Some(doc) = self.incremental_docs.get_mut(uri) {
+            let old = doc.to_string_lossless();
+            if old == text {
+                return;
+            }
+            let old_bytes = old.as_bytes();
+            let new_bytes = text.as_bytes();
+            let min_len = old_bytes.len().min(new_bytes.len());
+            let mut prefix = 0usize;
+            while prefix < min_len && old_bytes[prefix] == new_bytes[prefix] {
+                prefix += 1;
+            }
+            while prefix > 0 && (!old.is_char_boundary(prefix) || !text.is_char_boundary(prefix)) {
+                prefix -= 1;
+            }
+            let mut suffix = 0usize;
+            let max_suffix = min_len - prefix;
+            while suffix < max_suffix
+                && old_bytes[old_bytes.len() - 1 - suffix]
+                    == new_bytes[new_bytes.len() - 1 - suffix]
+            {
+                suffix += 1;
+            }
+            let mut old_end = old_bytes.len() - suffix;
+            let mut new_end = new_bytes.len() - suffix;
+            while old_end < old_bytes.len() && !old.is_char_boundary(old_end) {
+                old_end += 1;
+            }
+            while new_end < new_bytes.len() && !text.is_char_boundary(new_end) {
+                new_end += 1;
+            }
+            if prefix <= old_end
+                && prefix <= new_end
+                && let Some(span) = ByteSpan::new(BytePos(prefix), BytePos(old_end))
+                && let Ok(report) = doc.apply_edit(span, &text[prefix..new_end])
+            {
+                self.last_edit_reports.insert(uri.to_owned(), report);
+                return;
+            }
+        }
+        if let Ok(fresh) = IncrementalDocument::from_utf8(text.as_bytes(), config) {
+            self.incremental_docs.insert(uri.to_owned(), fresh);
+            self.last_edit_reports.remove(uri);
         }
     }
 
@@ -144,6 +206,7 @@ impl Checker {
         documents: &[OpenDocumentSource<'_>],
         allow_cancel: bool,
     ) -> CheckOutcome {
+        self.sync_incremental_document(uri, text);
         self.dependencies.begin(uri, documents);
         if text.len() > SOURCE_RUN_DEFAULT_MAX_BYTES {
             return CheckOutcome::Complete(project(
@@ -155,9 +218,7 @@ impl Checker {
         // Header parsing uses the complete lexical source view. Keep its exact
         // error offset instead of flattening a syntax error into an I/O failure.
         match fln::source_check::modules::parse_source_header(text.as_bytes()) {
-            Ok(header)
-                if header.imports.is_empty() && (!header.module_system || header.prelude) =>
-            {
+            Ok(header) if header.imports.is_empty() && header.prelude => {
                 self.dependencies.no_imports(uri)
             }
             Ok(_) => {}
@@ -534,7 +595,7 @@ impl Checker {
             Ok(outcome) => outcome,
             Err(_) => {
                 // A faulted worker never leaves a previous success authoritative.
-                // Reset sessions so a later check starts from a fresh seed/cache.
+                // Reset sessions so a later check starts from a fresh import world.
                 self.sessions = Arc::new(Mutex::new(Sessions::default()));
                 CheckOutcome::Complete(project(
                     uri,
@@ -646,14 +707,14 @@ fn failure(
     }
 }
 
-/// The worker's sessions: separate seed/unseeded worlds and a bounded LRU of
+/// The worker's sessions: the empty world of `prelude` documents and a bounded LRU of
 /// admitted `.olean` closures. These are process-local checked objects, never
 /// producer-trusted serialized environments.
 #[derive(Default)]
 struct Sessions {
-    seed: Option<SourceModuleSession>,
-    unseeded: Option<SourceModuleSession>,
+    prelude: Option<SourceModuleSession>,
     worlds: VecDeque<World>,
+    partition: imports::macros::PartitionCache,
 }
 
 // Bound both the number of independent source caches and their import input
@@ -665,9 +726,56 @@ const MAX_RETAINED_ARTIFACT_BYTES: usize = 1 << 30;
 /// An `.olean` world's session, reusable only for the exact captured closure.
 struct World {
     identity: fln_hash::domain::Digest,
+    /// The files it was read from, when a later check can tell that they did not change.
+    stamp: Option<editor::ClosureStamp>,
     artifact_bytes: usize,
     report: ImportPostureReport,
-    session: SourceModuleSession,
+    /// Admitted with per-module data, so it also serves `module` files and local imports.
+    module_views: bool,
+    session: RetainedSession,
+}
+
+/// An ordinary session consumes the receipt's contexts and discards its
+/// journals. Keep the receipt itself when those journals drive elaboration.
+enum RetainedSession {
+    Ordinary(Box<SourceModuleSession>),
+    Macros(Box<SourceOleanImport>),
+}
+
+enum Selected<'a> {
+    Ordinary(&'a mut SourceModuleSession),
+    Macros(&'a SourceOleanImport, Box<SourceModuleDeferredMacroInputs>),
+}
+
+impl Selected<'_> {
+    fn check_with_cancel(
+        self,
+        inputs: &[fln::SourceModuleInput<'_>],
+        entry: &fln::Name,
+        cancellation: Option<&dyn fln::CancellationProbe>,
+    ) -> Result<fln::Outcome<SourceModuleSessionCheck>, SourceModuleCheckError> {
+        match self {
+            Self::Ordinary(session) => session.check_with_cancel(inputs, entry, cancellation),
+            Self::Macros(receipt, input) => {
+                let run = receipt.check_source_modules_with_deferred_imported_macros(
+                    inputs,
+                    entry,
+                    &fln::KVMap::new(),
+                    check_limits(),
+                    *input,
+                    Some(&|| cancellation.is_some_and(fln::CancellationProbe::is_cancelled)),
+                );
+                // No source result survives a change in companion code or policy.
+                imports::macros::result(run.outcome).map(|outcome| {
+                    outcome.map_complete(|checked| SourceModuleSessionCheck {
+                        elaborated_modules: checked.module_order.len(),
+                        reused_modules: 0,
+                        checked,
+                    })
+                })
+            }
+        }
+    }
 }
 
 /// How a check's `.olean` world was obtained, for `$/frankenLean/sourceCheck`.
@@ -693,46 +801,76 @@ fn check_limits() -> SourceModuleCheckLimits {
 }
 
 /// The session a document is checked in. Every lookup first reads and hashes
-/// the current complete artifact closure. A stale or damaged artifact cannot
-/// select a cached world by path, module name, mtime, or a prior success.
+/// the current complete artifact closure: by its unchanged files, or by the digest
+/// of their bytes. A changed artifact cannot select a cached world by its path,
+/// module name, modification time, or a prior success.
 /// Misses evict least recently used worlds before admitting a new one.
 fn select<'a>(
     sessions: &'a mut Sessions,
     sources: &Sources,
-) -> Result<(&'a mut SourceModuleSession, Option<WorldUse>), Unavailable> {
+) -> Result<(Selected<'a>, Option<WorldUse>), Unavailable> {
+    // Only a `prelude` closure imports nothing; every other document imports `Init`.
     if sources.olean_roots.is_empty() {
-        if sources.sources.iter().any(|source| {
-            fln::source_check::modules::parse_source_header(source)
-                .is_ok_and(|header| header.module_system)
-        }) {
-            let session = sessions.unseeded.get_or_insert_with(|| {
-                SourceModuleSession::new(
-                    fln::Engine::builder().build_empty(),
-                    fln::KVMap::new(),
-                    check_limits(),
-                    SourceModuleCacheLimits::default(),
-                )
-            });
-            return Ok((session, None));
-        }
-        ensure_session(&mut sessions.seed).map_err(Unavailable::Snapshot)?;
-        return Ok((
-            sessions.seed.as_mut().expect("initialized seed session"),
-            None,
-        ));
+        let session = sessions.prelude.get_or_insert_with(|| {
+            SourceModuleSession::new(
+                fln::Engine::builder().build_empty(),
+                fln::KVMap::new(),
+                check_limits(),
+                SourceModuleCacheLimits::default(),
+            )
+        });
+        return Ok((Selected::Ordinary(session), None));
     }
-    let world =
-        EditorWorld::read(&sources.olean_roots, &sources.root).map_err(Unavailable::Failure)?;
-    let position = sessions
-        .worlds
-        .iter()
-        .position(|kept| kept.identity == world.identity);
-    let retained = position.is_some();
-    if let Some(position) = position {
+    // Between edits the import files normally stay as they are, and then the world admitted from
+    // them is still the right one. A world with imported user macros resolves its code afresh.
+    let module_views = imports::Consumer::of_sources(&sources.sources).needs_module_views();
+    if !imports::macros::may_apply(&sources.olean_roots).map_err(Unavailable::Failure)?
+        && let Some(position) = sessions.worlds.iter().position(|kept| {
+            matches!(kept.session, RetainedSession::Ordinary(_))
+                && (kept.module_views || !module_views)
+                && kept
+                    .stamp
+                    .as_ref()
+                    .is_some_and(|stamp| stamp.is_current(&sources.olean_roots))
+        })
+    {
         let kept = sessions
             .worlds
             .remove(position)
             .expect("matched retained world");
+        sessions.worlds.push_back(kept);
+        let kept = sessions.worlds.back_mut().expect("retained world");
+        let RetainedSession::Ordinary(session) = &mut kept.session else {
+            unreachable!("retained world selection includes the session kind");
+        };
+        return Ok((
+            Selected::Ordinary(session),
+            Some(WorldUse {
+                imports: format!("{{{}}}", posture_json(&kept.report)),
+                retained: true,
+            }),
+        ));
+    }
+    let mut world = EditorWorld::read(&sources.olean_roots, &sources.root, &sources.sources)
+        .map_err(Unavailable::Failure)?;
+    let stamp = world.stamp.take();
+    let prepared = world
+        .macros(&mut sessions.partition)
+        .map_err(Unavailable::Failure)?;
+    // Imported macros are read from per-module views, whatever the document is.
+    let module_views = module_views || prepared.is_some();
+    let position = sessions.worlds.iter().position(|kept| {
+        kept.identity == world.identity
+            && matches!(kept.session, RetainedSession::Macros(_)) == prepared.is_some()
+            && (kept.module_views || !module_views)
+    });
+    let retained = position.is_some();
+    if let Some(position) = position {
+        let mut kept = sessions
+            .worlds
+            .remove(position)
+            .expect("matched retained world");
+        kept.stamp = stamp;
         sessions.worlds.push_back(kept);
     } else {
         let artifact_bytes = world.artifact_bytes();
@@ -757,23 +895,43 @@ fn select<'a>(
             .and_then(|n| std::num::NonZeroUsize::new(n.get().min(8)))
             .unwrap_or(std::num::NonZeroUsize::MIN);
         let (receipt, report) = world
-            .admit(jobs, ImportPosture::ReuseVerified)
+            .admit(jobs, ImportPosture::ReuseVerified, prepared.as_ref())
             .map_err(Unavailable::Failure)?;
-        sessions.worlds.push_back(World {
-            identity: world.identity,
-            artifact_bytes,
-            report,
-            session: SourceModuleSession::from_imports(
+        let session = if prepared.is_some() {
+            RetainedSession::Macros(Box::new(receipt))
+        } else {
+            RetainedSession::Ordinary(Box::new(SourceModuleSession::from_lean_imports(
                 receipt,
                 fln::KVMap::new(),
                 check_limits(),
                 SourceModuleCacheLimits::default(),
-            ),
+            )))
+        };
+        sessions.worlds.push_back(World {
+            identity: world.identity,
+            stamp,
+            artifact_bytes,
+            report,
+            module_views,
+            session,
         });
     }
     let kept = sessions.worlds.back_mut().expect("admitted world");
     let imports = format!("{{{}}}", posture_json(&kept.report));
-    Ok((&mut kept.session, Some(WorldUse { imports, retained })))
+    let session = match (&mut kept.session, prepared) {
+        (RetainedSession::Ordinary(session), None) => Selected::Ordinary(session),
+        (RetainedSession::Macros(receipt), Some(prepared)) => {
+            prepared
+                .enable_syntax(receipt)
+                .map_err(Unavailable::Failure)?;
+            let (input, _) = prepared
+                .into_inputs(receipt, None)
+                .map_err(Unavailable::Failure)?;
+            Selected::Macros(receipt, Box::new(input))
+        }
+        _ => unreachable!("retained world selection includes the session kind"),
+    };
+    Ok((session, Some(WorldUse { imports, retained })))
 }
 
 fn check_sources_with_cancel(
@@ -1074,33 +1232,6 @@ impl fln_server::dispatch::WorkspaceChecker for Checker {
     }
 }
 
-fn ensure_session(
-    session: &mut Option<SourceModuleSession>,
-) -> Result<(), Box<ProjectionSnapshot>> {
-    if session.is_none() {
-        let admission = fln::EngineAdmissionLimits::new(fln::Budget::for_stack_bytes(
-            SOURCE_RUN_KERNEL_STACK_BYTES,
-        ));
-        let engine = match fln::Engine::with_coercion_seed(admission) {
-            Ok(fln::Outcome::Complete(engine)) => engine,
-            Ok(fln::Outcome::Inconclusive(reason)) => {
-                return Err(Box::new(nonanswer("seed", &format!("{reason:?}"))));
-            }
-            Ok(fln::Outcome::InternalFault(reason)) => {
-                return Err(Box::new(fault("seed-admission", &format!("{reason:?}"))));
-            }
-            Err(error) => return Err(Box::new(fault("seed-admission", &error.to_string()))),
-        };
-        *session = Some(SourceModuleSession::new(
-            engine,
-            fln::KVMap::new(),
-            check_limits(),
-            SourceModuleCacheLimits::default(),
-        ));
-    }
-    Ok(())
-}
-
 fn inspect_sources(
     sessions: &mut Sessions,
     sources: &Sources,
@@ -1108,9 +1239,12 @@ fn inspect_sources(
     kind: QueryKind,
 ) -> Result<QueryResponse, String> {
     let session = match select(sessions, sources) {
-        Ok((session, _)) => session,
+        Ok((Selected::Ordinary(session), _)) => session,
+        Ok((Selected::Macros(..), _)) => {
+            return Err("editor observations with imported macros are unsupported".to_owned());
+        }
         Err(Unavailable::Snapshot(_)) => {
-            return Err("native seed admission did not complete".to_owned());
+            return Err("the import world is too large to retain".to_owned());
         }
         Err(Unavailable::Failure(failure)) => return Err(failure.detail),
     };

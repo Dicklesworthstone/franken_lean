@@ -109,6 +109,24 @@ termination_by structural xs
 example : len2 [1,2,3,4,5] = 5 := rfl
 "#;
 
+/// The recursive call's `β` is elaborated from the expected type `(fun _ => β) k`, which is
+/// still the fixed parameter: without a hint, and under `termination_by structural`.
+const REDEX: &str = r#"inductive Assoc (α : Type) (β : α → Type) where
+  | nil : Assoc α β
+  | cons (k : α) (v : β k) (t : Assoc α β) : Assoc α β
+def getD {α β : Type} [BEq α] (a : α) (d : β) : Assoc α (fun _ => β) → β
+  | .nil => d
+  | .cons k v es => @cond ((fun _ : α => β) k) (k == a) v (getD a d es)
+example (k v d : Nat) : getD 0 d (.cons k v .nil) = cond (k == 0) v d := rfl
+#eval getD 3 0 (.cons 1 2 (.cons 3 4 .nil))
+#print axioms getD
+def last {α β : Type} (d : β) : Assoc α (fun _ => β) → β
+  | .nil => d
+  | .cons k v es => @id ((fun _ : α => β) k) (last v es)
+termination_by structural es => es
+example : last 0 (.cons 1 2 (.cons 3 4 .nil)) = 4 := rfl
+"#;
+
 /// The control: no parameter admits structural recursion (`(n+1) / 2` is no subterm), so the
 /// pin falls back to well-founded recursion, here with a supplied decreasing proof.
 const WELL_FOUNDED: &str = r#"import Init.Data.Nat.Div.Basic
@@ -239,6 +257,11 @@ fn fixed_parameters_and_auto_bound_universes_keep_course_of_values_recursion() {
 #[test]
 fn termination_by_structural_accepts_deeper_calls() {
     accepted("Hint", HINT, "121393\n");
+}
+
+#[test]
+fn a_fixed_parameter_written_as_a_redex_stays_fixed() {
+    accepted("Redex", REDEX, "4\n'getD' does not depend on any axioms\n");
 }
 
 #[test]

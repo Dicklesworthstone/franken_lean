@@ -44,7 +44,9 @@ fn installed_binary_infers_wrappers_and_record_valued_functions() {
         "\"outcome\":\"complete\"",
         "\"authority\":true",
         "\"commands\":7",
-        "\"theorems\":2",
+        // Pin: 6. We lack `Wrap.mk.inj`, `Wrap.mk.injEq` and `Wrap.mk.sizeOf_spec`: the built-in
+        // seed has no `Eq.propIntro` or `SizeOf`.
+        "\"theorems\":3",
         "\"executed\":false",
     ] {
         assert!(report.contains(required), "{report}");
