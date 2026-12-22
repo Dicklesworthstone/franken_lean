@@ -1,27 +1,27 @@
 schema fln-contract-handoff/1
 definition-root fnv1a64:bbeefd58635fa819
-inventory-root fnv1a64:d9756fb89105f7fc
-suite-lock-root fnv1a64:563703766d0be591
+inventory-root fnv1a64:85931c4532c8545e
+suite-lock-root fnv1a64:3ca175d3c37563f7
 policy-root fnv1a64:316fff3ad9eb14bc
-output-root fnv1a64:b7ab186fa21be3ff
+output-root fnv1a64:d6200791f65dea08
 row-count 17
 domain-count 4
 output-bytes 251106507
-row abi-contract-markdown path=ABI_CONTRACT.md domain=abi role=markdown bytes=74589 content-root=fnv1a64:b4e729425ac8b3d6 identity=fnv1a64:979260f6849ae74e authority=observed support=required
-row abi-inventory path=contracts/abi_inventory.json domain=abi role=canonical-intermediate bytes=271009 content-root=fnv1a64:4f1a1ec696e6cb23 identity=fnv1a64:a33cc40f206d1040 authority=observed support=required
-row abi-layout path=contracts/ABI_TARGET_LAYOUT.txt domain=abi role=target-contract bytes=9985 content-root=fnv1a64:09c6ad5413155e5f identity=fnv1a64:d68f518434e042db authority=observed support=required
-row abi-rust-boundary path=crates/fln-unsafe-abi/src/contract.rs domain=abi role=rust-boundary bytes=13192 content-root=fnv1a64:20da8f7cb488e400 identity=fnv1a64:6a9aaa3a4740b58e authority=observed support=required
-row abi-rust-public path=crates/fln-rt/src/abi.rs domain=abi role=rust-public bytes=248100 content-root=fnv1a64:fe1ee7550418a047 identity=fnv1a64:17af125a01bc7184 authority=observed support=required
-row builtin-environment-000 path=contracts/builtin_environment.tsv domain=environment role=observation-shard bytes=58211349 content-root=fnv1a64:e9188b3869f01c00 identity=fnv1a64:da5fb2873edfa1fc authority=observed support=required
-row builtin-environment-001 path=contracts/builtin_environment.001.tsv domain=environment role=observation-shard bytes=87362241 content-root=fnv1a64:e16a5d54953f2857 identity=fnv1a64:ff4f979685495adb authority=observed support=required
-row builtin-environment-002 path=contracts/builtin_environment.002.tsv domain=environment role=observation-shard bytes=76994226 content-root=fnv1a64:5b5d751c7de42ce1 identity=fnv1a64:a33420df9b739190 authority=observed support=required
-row builtin-partition path=contracts/builtin_partition.tsv domain=environment role=policy-projection bytes=27680600 content-root=fnv1a64:c8abce8795bdbc28 identity=fnv1a64:3cdb99a76dd55aeb authority=observed support=required
-row contract-inventory path=contracts/PIN_TARGET_INVENTORY.txt domain=inventory role=canonical-join bytes=5500 content-root=fnv1a64:45e3e475b42dec47 identity=fnv1a64:3b8ca635215f7acc authority=observed support=required
-row extern-census path=contracts/extern_census.tsv domain=environment role=extern-census bytes=194352 content-root=fnv1a64:df546c22b3392eaa identity=fnv1a64:0af98424f7f897c8 authority=observed support=required
-row extern-environment-envelope path=contracts/EXTERN_BUILTIN_ENVIRONMENT.txt domain=environment role=publication-envelope bytes=858 content-root=fnv1a64:4132ce05b1722452 identity=fnv1a64:84889e3c58e5e65d authority=observed support=required
-row format-contract-markdown path=OLEAN_CONTRACT.md domain=format role=markdown bytes=8844 content-root=fnv1a64:ddafe93e0a1662c4 identity=fnv1a64:fc14db3d1b6452c0 authority=observed support=required
-row format-inventory path=contracts/olean_inventory.json domain=format role=canonical-intermediate bytes=6309 content-root=fnv1a64:e939cb57e14bc820 identity=fnv1a64:132b4ab651185e09 authority=observed support=required
-row format-rust-public path=crates/fln-olean/src/format.rs domain=format role=rust-public bytes=4962 content-root=fnv1a64:77ba3ae1c9422bbc identity=fnv1a64:655c023535117988 authority=observed support=required
-row format-rust-region path=crates/fln-rt/src/region_contract.rs domain=format role=rust-region bytes=2682 content-root=fnv1a64:ea45ae991f8bf314 identity=fnv1a64:ecc468559609fbda authority=observed support=required
-row olean-ilean-format path=contracts/OLEAN_ILEAN_FORMAT.txt domain=format role=exact-format-contract bytes=17709 content-root=fnv1a64:59bdeb4bf8614cbf identity=fnv1a64:ca5ef3ce6e49b99a authority=observed support=required
-handoff-root fnv1a64:fb8e805548084132
+row abi-contract-markdown path=ABI_CONTRACT.md domain=abi role=markdown bytes=74589 content-root=fnv1a64:b4e729425ac8b3d6 identity=fnv1a64:d40964279849fb6f authority=observed support=required
+row abi-inventory path=contracts/abi_inventory.json domain=abi role=canonical-intermediate bytes=271009 content-root=fnv1a64:4f1a1ec696e6cb23 identity=fnv1a64:c24f0184604f9dd5 authority=observed support=required
+row abi-layout path=contracts/ABI_TARGET_LAYOUT.txt domain=abi role=target-contract bytes=9985 content-root=fnv1a64:09c6ad5413155e5f identity=fnv1a64:a6dae5bf9756cd98 authority=observed support=required
+row abi-rust-boundary path=crates/fln-unsafe-abi/src/contract.rs domain=abi role=rust-boundary bytes=13192 content-root=fnv1a64:20da8f7cb488e400 identity=fnv1a64:9453828f39b301d9 authority=observed support=required
+row abi-rust-public path=crates/fln-rt/src/abi.rs domain=abi role=rust-public bytes=248100 content-root=fnv1a64:fe1ee7550418a047 identity=fnv1a64:f8b45464877e7413 authority=observed support=required
+row builtin-environment-000 path=contracts/builtin_environment.tsv domain=environment role=observation-shard bytes=58211349 content-root=fnv1a64:df994f6a5e3451c7 identity=fnv1a64:026008fb8c625ae2 authority=observed support=required
+row builtin-environment-001 path=contracts/builtin_environment.001.tsv domain=environment role=observation-shard bytes=87362241 content-root=fnv1a64:3b18fb8802747158 identity=fnv1a64:ad67c65a87001fdc authority=observed support=required
+row builtin-environment-002 path=contracts/builtin_environment.002.tsv domain=environment role=observation-shard bytes=76994226 content-root=fnv1a64:beb8b3fecec0a60c identity=fnv1a64:3e243d7a7bffe8c4 authority=observed support=required
+row builtin-partition path=contracts/builtin_partition.tsv domain=environment role=policy-projection bytes=27680600 content-root=fnv1a64:c8abce8795bdbc28 identity=fnv1a64:c38140202d37aed2 authority=observed support=required
+row contract-inventory path=contracts/PIN_TARGET_INVENTORY.txt domain=inventory role=canonical-join bytes=5500 content-root=fnv1a64:5d54eb5c206be356 identity=fnv1a64:7414b09801bdcf56 authority=observed support=required
+row extern-census path=contracts/extern_census.tsv domain=environment role=extern-census bytes=194352 content-root=fnv1a64:df546c22b3392eaa identity=fnv1a64:e711105b584ce3a9 authority=observed support=required
+row extern-environment-envelope path=contracts/EXTERN_BUILTIN_ENVIRONMENT.txt domain=environment role=publication-envelope bytes=858 content-root=fnv1a64:79717f03c5b864f0 identity=fnv1a64:0d8e24a6f388c7ec authority=observed support=required
+row format-contract-markdown path=OLEAN_CONTRACT.md domain=format role=markdown bytes=8844 content-root=fnv1a64:ddafe93e0a1662c4 identity=fnv1a64:6234a064e1468cf3 authority=observed support=required
+row format-inventory path=contracts/olean_inventory.json domain=format role=canonical-intermediate bytes=6309 content-root=fnv1a64:e939cb57e14bc820 identity=fnv1a64:eb708fb038fdc7b0 authority=observed support=required
+row format-rust-public path=crates/fln-olean/src/format.rs domain=format role=rust-public bytes=4962 content-root=fnv1a64:77ba3ae1c9422bbc identity=fnv1a64:49348075e2757657 authority=observed support=required
+row format-rust-region path=crates/fln-rt/src/region_contract.rs domain=format role=rust-region bytes=2682 content-root=fnv1a64:ea45ae991f8bf314 identity=fnv1a64:8c1026041b494b95 authority=observed support=required
+row olean-ilean-format path=contracts/OLEAN_ILEAN_FORMAT.txt domain=format role=exact-format-contract bytes=17709 content-root=fnv1a64:59bdeb4bf8614cbf identity=fnv1a64:eb4dc6776135aaeb authority=observed support=required
+handoff-root fnv1a64:65cb5639bcd81e2a

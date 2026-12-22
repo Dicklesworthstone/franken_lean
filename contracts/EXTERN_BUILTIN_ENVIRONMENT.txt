@@ -1,9 +1,9 @@
 # EXTERN_BUILTIN_ENVIRONMENT.txt — GENERATED publication envelope.
 schema fln-extern-builtin-environment/1
 extractor	lean-reference-environment-walk-v2
-suite-lock-sha256	237ed67a40cef30ad7391b0413d2b56e400e8fec5dcfa14f72ed38f41446c36d
+suite-lock-sha256	7118e344b81d5afa5d9630b47d22a20eaab72377c7aa9cb9a0bc64de384602a0
 extern-census-sha256	452eb1b82ea3df43894e817d45663304a2e12e3f8699ee603f1bfb8a88a7291b
-builtin-environment-sha256	1532172957713c496fd64a50a3601bc938b3c16c4a2802c6caa53afde7e0759c
+builtin-environment-sha256	b7ffb0e0fa7edf910618f7d03bddfc5817dc93066d08b79d1c003e0672859348
 builtin-partition-sha256	21bd1dc7903cacc696c25e9a8ab6bf86e1452213fe5f4052bb008f19b5cdeb95
 partition-policy-sha256	db2d3d1688cd767534521912fb8b399b2efcceb7322b2d5adceaf210480df288
 constant-count	212552
@@ -14,4 +14,4 @@ toolchain-api-count	82945
 library-code-count	118545
 user-facing-data-count	11062
 unresolved-count	0
-manifest-root	sha256:b0dc6946796e13a2c60cf41ef9b2eccae40bd269f77619e6a44df74745f57983
+manifest-root	sha256:1c251a283e7e37ed7035b4ae0e7cb11eccc7b8a2deb7a8e6ef2d0940cce7b794

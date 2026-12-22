@@ -100,12 +100,129 @@ The replay returns scalar `42`. You can move the whole `toolchain` directory.
 The sibling `build` directory contains the two Lake packages, import records
 and JSON reports. A failed build leaves its inputs there for inspection.
 
-The six modules are `Init.Prelude`, `Init.Coe`, `Init.Data.Cast`,
-`Init.Data.Option.Coe`, `Init.Data.OfScientific.Basic` and
-`Init.MethodSpecsSimp`. Use explicit imports after `prelude`. Ordinary files
+The prefix includes eleven modules. The base is `Init.Prelude`. The second
+package builds `Init.Coe`, `Init.Data.Cast`, `Init.Data.Option.Coe`,
+`Init.Data.OfScientific.Basic`, `Init.MethodSpecsSimp`, `Init.Notation`,
+`Init.LetFun`, `Init.Grind.Annotated`, `Init.Internal.Order.Tactic` and
+`Init.Control.Lawful.MonadLift.Basic`. Use explicit imports after `prelude`. Ordinary files
 with implicit `Init` still need a full library on `LEAN_PATH`. This development
-prefix lacks the full compiler signatures, macro census, native headers and
-link libraries required for general Lean development.
+prefix lacks the full compiler signatures and compiled standard libraries
+required for general Lean development.
+
+### Link generated C on 64-bit little-endian Linux
+
+For C clients, build Marrow as a static library alongside the four programs
+and request it explicitly when assembling the prefix.
+
+```bash
+cargo rustc --offline --locked -p fln-unsafe-abi --crate-type staticlib --release
+bash scripts/build_local_toolchain.sh --with-marrow target/release ./native-build
+./native-build/build/marrow
+```
+
+The installer puts `libfln_unsafe_abi.a` in `toolchain/lib/lean` and the
+native C interface in `toolchain/include/lean`. It uses Python 3 to extract
+declarations and layouts from the pinned ABI inventory, checking the inventory
+and both Rust contracts first. The inline operations in `lean.h` use Marrow.
+The installer links `build/marrow.c` through the staged driver before building
+the Lean sources. The last command above runs the program, which checks large
+natural numbers, single and counted retains (`lean_inc_n` and
+`lean_inc_ref_n`), balanced releases and a string with an embedded NUL.
+The default source-only installation skips these steps.
+
+The installed `leanc` finds the headers and archive relative to its executable
+or an explicit `LEAN_SYSROOT`. For a self-contained library rooted at `Lib`,
+run these commands in the package directory with `toolchain/bin` on `PATH`.
+The C client supplies `main` and calls the module initializer.
+
+```bash
+lake build
+leanc -O2 -c .lake/build/ir/Lib.c -o Lib.o
+leanc -O2 main.c Lib.o -o demo
+./demo
+```
+
+Include every imported module's C object on the link line. The installed
+header covers the emitted subset, including object projections, constructor
+allocation and field stores, string literals and borrowed binary natural number operations.
+An import such as `Init.Notation` still requires a compiled initializer
+that the source-built prefix does not provide.
+
+### Inspect the installed source modules
+
+The builder requests the `:ir` target for each of the ten modules built
+against the source-built Prelude. Each installs `.ir` and `.ir.sig` beside
+the three logical files. Prelude itself has no standalone IR file. Its
+logical files carry compiler information for downstream builds, including
+the numeric instance `instOfNatNat`. After erasure its one-field constructor
+returns the original natural number. The compiler exports that identity in
+the monomorphic phase and records the borrowed argument and boxed adapter.
+This lets a downstream compiler eliminate the dictionary when compiling
+a natural number literal. The source declaration keeps its dependent type.
+For a closed value that lowers to a single immediate natural number, the
+native IR returns the tagged value directly under the source name. Larger
+numbers retain the separate value producer and its ownership adapter.
+
+The same lowering handles other definitions of the form
+`fun n : Nat => D.mk Nat n n` when the checked constructor layout reduces
+to that field. Only definitions exposed in the checked public interface
+receive an inline body. A changed field expression or an executable replacement
+does not qualify. Requesting `+Init.Prelude:ir` still stops at the computed fields
+of `Lean.Name`.
+
+### Export and consume optional values
+
+With the installed prefix on `PATH`, start in a fresh directory. This
+example uses only the source-built library in that prefix.
+
+```bash
+cat > lakefile.toml <<'EOF'
+name = "capsule"
+[[lean_lib]]
+name = "Client"
+EOF
+cat > Client.lean <<'EOF'
+module
+prelude
+public import Init.Data.Cast
+public import Init.Data.Option.Coe
+public section
+
+def answer : Nat := @Nat.cast Nat instNatCastNat 42
+def wrapped : Option Nat := @Coe.coe Nat (Option Nat) (@optionCoe Nat) answer
+theorem answer_ok : Eq wrapped (@Option.some Nat 42) := Eq.refl (@Option.some Nat 42)
+EOF
+lake --json build +Client:ir
+fln ir inspect --json --declarations .lake/build/lib/lean/Client.ir
+```
+
+The IR exports both `answer` and `wrapped`. The checked theorem stays in
+the logical module. A downstream module can import `Client` and use
+`answer_ok` directly. A second identical Lake build reuses the module.
+
+The compiler accepts uniform sums with an initial nullary constructor,
+at least one constructor with fields, and a fixed representation across
+instantiations. Each field must be a type parameter or a direct recursive
+occurrence. Source signatures can instantiate the parameters with `Nat`,
+`String` or `Bool`. Generic fields occupy object slots, including a Boolean
+in `Option Bool`. A user-defined sum of this shape also exports its generated
+constructor index and eliminators. Nested parameter applications, proof
+fields and mixed fixed-width fields remain outside this executable profile.
+
+`Init.MethodSpecsSimp` and `Init.Data.OfScientific.Basic` have empty function
+inventories. Use `fln ir inspect --json FILE.ir` to count functions in each
+module. The release-policy check in `build/checked.json` checks logical
+declarations. The Lake tests exercise coercions, option construction and
+natural number casts under fresh names and withhold IR as a control.
+
+For compiled macro imports, run `bash scripts/extract/census_materialize.sh`
+before building the prefix. The builder installs `contracts/builtin_partition.tsv`
+under `share/franken_lean` and checks the copy against the digest in
+`contracts/EXTERN_BUILTIN_ENVIRONMENT.txt`. A mismatched file stops the build.
+If the file is absent, the builder warns that compiled macro imports need it.
+To test a compiled macro, run the client in a separate directory with the
+producer's build output on `LEAN_PATH`. A nearby producer source file can
+otherwise satisfy the import without exercising the compiled macro.
 
 The native loader validates a plain package version such as `v!"0.1.0"` in
 a declarative package header. This covers the generated Lean project templates.
@@ -215,9 +332,29 @@ External dependencies can be inherited through local source imports. Builds
 whose source modules require different external environments currently refuse
 instead of exposing an unrelated sibling's imports.
 
-Source modules are reused across builds by content, under the same posture
-(bead `franken_lean-z8j.1.1`). Under `reuse-verified`, every module a successful
-build elaborates leaves a record in the record directory's `source-modules/`.
+### Source commands and reuse
+
+An explicit artifact build can contain queries such as `#check` alongside
+declarations. Lake runs the checked command stream in dependency order.
+For example, append `#check Prop` to the `Proofs.lean` example above and run
+`lake build +Proofs:olean`. Look for `Prop : Type` before the build summary.
+With `--json`, the corresponding module row carries the text in
+`commandOutput`. A successful `lake query` still prints only its requested
+results. A failed command or message guard stops publication of the entire
+build, including artifacts of earlier targets.
+
+Source records cannot replay command output or validate a guard. Lake
+rechecks a target's source closure when it contains these commands. Adjacent
+overlapping command targets with the same ordered external imports can share
+one execution. Each module still sees only its own imports. The JSON report
+uses `disabled-source-commands` for this path and `partial-source-commands`
+when another target also uses source records. Imported macro execution
+retains its own `disabled-imported-macros` status. Checked external import
+records remain separate. Editor metadata for a command closure is unsupported.
+
+Ordinary declaration builds reuse source modules by content under the same
+posture (bead `franken_lean-z8j.1.1`). Under `reuse-verified`, a successful
+build stores eligible modules in the record directory's `source-modules/`.
 The record is keyed by one digest over:
 - the running binary's identity;
 - the options;
@@ -251,12 +388,59 @@ Existing output files, their timestamps and old placeholder contents never take
 part: a hit republishes the re-encoded artifact without reading the build
 directory.
 
+When several targets in one session share a checked dependency, Lake can
+reuse its logical file bytes, including the fresh encoding that verified a
+persisted record. The cache holds up to 64 MiB per generation. The compiler
+input must be the same in-memory snapshot. Each request charges the public,
+server and private regions against its remaining byte and object limits.
+Changing a source or a dependency invalidates the snapshot. A failed or
+cancelled build leaves the previous generation intact.
+
 Re-admission does not show that the recorded declarations are the ones the
 source elaborates to. Like an import record, a module record is only as
 trustworthy as the store it sits in. Re-admission also still needs the module's
 imported environment, so a module under the implicit `Init` pays for the reused
 `Init` closure even when nothing changed. `--import-posture recheck` elaborates
 every module and reads and writes no record.
+
+### Rebuild on demand in one Lake process
+
+`lake build --watch=stdin` builds immediately. Press Enter after a save to
+request another build with the same targets and options. End input to exit
+with the last build's status. A caller can send LF or CRLF. Other input
+ends the session with an error. The caller decides when to rebuild, so
+Lake does no filesystem polling between requests.
+
+For example, run this from the Proofs package above. The initial build
+and the two blank lines produce three JSON results.
+
+```sh
+printf '\n\n' | lake --json build --watch=stdin +Proofs:olean
+```
+
+In this mode `--json` writes one `fln.lake-build/2` result per build to
+stdout, including build errors. Wait for a result before editing inputs
+for the next request. A source error keeps the process available for a
+correction. The normal one-shot command still writes errors to stderr.
+
+Each request reloads configuration, resolves the graph, reads sources and
+checks the output set. Under `reuse-verified`, Lake retains at most one
+ordinary declaration context. Reuse requires the same ordered import roots
+and a matching digest over the newly read external object parts, including
+server and private data. Source and dependency identities still control
+each local check. When automatic discovery finds only builtin registrations,
+Lake can reuse that determination for the identical import closure. It
+reads and verifies the installed census again on every such hit.
+The first request still pays for admission or record
+verification. A failed build drops the context. Source commands and
+imported macro execution take their usual fresh paths. Use
+`--import-posture recheck` to disable reuse across requests.
+
+A context hit adds `"reused_build_context":true`. The `imports` list
+reports only fresh admission or record work for this request.
+`module_checks_reused` includes local checks reused in memory and
+`modules_cached` counts re-admissions from disk. Reuse saves checking
+work but still goes through artifact generation and publication.
 
 ### Running declared executables
 
@@ -416,12 +600,18 @@ example `"«tool-package»/testRunner"`. Build-selector shorthands such as `@too
 and `/` do not apply to drivers. Local and materialized locked dependencies use
 the existing checked package resolution and source containment rules.
 
-This path executes source without emitting a native executable or build
-snapshot. It inherits the caller's environment and working directory, as the
-existing `lake exe` source path does. Script drivers, library test drivers
-requiring default build facets, and builtin environment linting remain
-explicitly unsupported. Test and lint configuration does not weaken the
-requirements for checked imports or executable source.
+Executable drivers run source without emitting a native executable or build
+snapshot. They inherit the caller's environment and working directory as
+`lake exe` does. Script drivers and builtin environment linting remain
+unsupported.
+
+For `lake test`, a driver can also name a declared library. With
+`testDriver = "Proofs"`, the command builds the root package's `Proofs`
+library. With `testDriver = "tools/Proofs"`, it builds the library in the
+selected dependency. It uses the same checked `leanArts` path, manifest,
+artifact transaction and snapshot as a named build. The test succeeds
+when the build succeeds. Library drivers take no configured or command-line
+arguments. They are unavailable to `lake lint`.
 
 ### Querying module sources and artifacts
 
@@ -450,12 +640,46 @@ only the descendants. Both require the directory to exist. As in Lake,
 directory entries are visited depth first in filesystem order, which can
 vary across copies of a project. Imports from other libraries are omitted.
 The query refuses symlinks and limits discovery to 32,768 directory entries
-per invocation, 128 name components and 256 source modules.
+per invocation and 128 name components. The default source budget allows
+256 modules.
+
+`lake build` builds the libraries named by `defaultTargets`. Use
+`lake build Hello` or `lake build Hello:leanArts` to select a declared library.
+The build selects its configured roots or globs, then follows their imports
+across local packages. A root named `Hello` needs a `Hello.lean` file even if
+the `Hello/` directory exists. Directory selections are sorted for compilation.
+
+For example, with the full `Init` library data on the search path, the following
+commands build the generated package and check its default target again.
+
+```sh
+lake new hello lib
+cd hello
+lake build
+lake --json build Hello
+```
+
+To compile one module and its imports, use `lake build +Hello`,
+`lake build +Hello:leanArts` or `lake build +Hello:c`. A source path such
+as `Hello.lean:c` also selects the module. All three facets build the
+complete family. The C facet selects the generated source for linking.
+
+Each module in the local closure has `.olean` and `.ilean` files under
+`lib/lean` and `.c` and `.setup.json` files under `ir`, relative to the
+owning package's build directory. Files beginning with `module` also have
+`.olean.server`, `.olean.private`, `.ir.sig` and `.ir` files. The setup
+lists visible local dependencies. A normal import sees the public and
+server objects and both IR files. An `import all` edge also selects the
+private object. The C initializer calls direct imports in source order.
+Each object, IR file, editor file and C file has a Lake-format `.hash`
+companion. Each module also has a `.trace` with a native dependency hash
+covering the emitter version, source, setup and checked environment. The
+native record store controls reuse. A trace confers no admission authority.
 
 `lake build +Proofs:lean` checks the source file exists. A bare build with
 no configured default targets succeeds with a warning unless `--allow-empty`
 is supplied. Neither operation compiles modules or replaces the last checked
-build snapshot. A configured default still needs its complete build facets.
+build snapshot.
 
 `lake query` builds the same checked module facets as `lake build` and prints
 their actual output paths. For example:
@@ -463,11 +687,13 @@ their actual output paths. For example:
 ```sh
 lake query +Proofs:olean
 lake query --json @dependency/+Support:olean +Proofs:olean
+lake query --json +Proofs:c
 ```
 
 Results follow the requested target order, including duplicate requests.
 `--json` (or `-J`) emits one JSON string per path, and `--text` selects
-plain paths. The last format option takes effect. Package-qualified selections
+plain paths. An aggregate module query (`+Proofs` or `+Proofs:leanArts`)
+returns JSON `null` or a blank text line. The last format option takes effect. Package-qualified selections
 retain the selected package's source and output directories. Dependencies are
 built as needed but do not add result lines unless explicitly requested.
 Supported queries include `:olean`, checked editor metadata through `:ilean`,
@@ -496,16 +722,40 @@ fln ilean inspect --json .lake/build/lib/lean/Proofs.ilean
 fln build explain --json +Proofs:ilean
 ```
 
-Metadata generation uses its own bounded source observations; an existing
-`.ilean` file or a cached module artifact cannot supply missing reference data.
+After re-admitting an ordinary source module, a one-shot `reuse-verified` build
+can reuse a complete editor observation from the per-user `source-ilean/`
+record directory. The executable, checking limits, imports, checked result
+and every source byte in the module's dependency closure must match.
+Lake checks the record's checksum, module name and canonical encoding.
+The checksum detects damage, but a writer with access to the store can
+forge metadata. Editor records and build outputs confer no admission authority.
+Missing, invalid or oversized records (over 4 MiB of metadata or 524,288 JSON
+values) trigger fresh source observation. Watch mode and
+`--import-posture recheck` bypass disk editor records. Source commands and imported macro
+execution still cannot produce this facet.
+
 Supported forms include the native declaration, binder, application, lambda,
 and let paths, plus proof scripts using `exact`, `apply`, `refine`, `intro`,
 `intros`, and `assumption`, with `first` and `try` alternatives. Nested proofs
 and indented, parenthesized, or braced tactic sequences retain the resolved
 global references from their checked terms. Failed alternatives preserve their
 observed references and resource charges; unvisited branches and local
-hypotheses add no references. Other tactic controls, tactic-selected lemmas,
-imported macro execution, patterns, and unsupported reference forms refuse the
+hypotheses add no references.
+
+For ordinary structures with named fields, the record owns the definition
+sites of its fields and any explicitly named constructor. The implicit
+`.mk` has no definition site. Its uses still refer to the checked declaring
+module. Field types resolve in the record's binder scope. Inheritance, field
+defaults and deriving clauses remain outside this metadata path.
+
+Single inductives can have parameters and constructor fields. Field types
+refer to their resolved globals, including the family itself for recursive
+fields. A flat constructor match such as `match x with | .none => 0 | .some n => n`
+records the written constructor heads, including their dots, under the enclosing
+declaration. The bound `n` stays local. Use `lean -o File.olean -i File.ilean File.lean`
+or request both `+File:ir` and `+File:ilean` from Lake. Nested patterns and
+unresolved heads, other tactic controls, tactic-selected lemmas,
+imported macro execution and unsupported reference forms refuse the
 requested facet before any output is replaced. The native metadata path's
 existing restrictions still apply; this is not complete InfoTree or
 source-language coverage.
@@ -524,9 +774,64 @@ module and every local source dependency. It requires module-system source
 files (those beginning with `module`) and publishes each `.ir` together with
 the checked `.olean`, `.olean.server`, and `.olean.private` family. The logical
 companions also carry the signatures needed by downstream Lean compilation.
-Mixed
-`:ir` and `:olean` targets are supported; an admission-only target outside an
-executable target's dependency closure does not acquire an IR requirement.
+Mixed `:ir` and `:olean` targets are supported. An admission-only target outside
+an executable target's dependency closure does not acquire an IR requirement.
+
+#### Compile notation and a dependent function from source
+
+From the repository root, set `FLN_BIN` to the absolute path of the installed
+FrankenLean bin directory. The following Bash example builds three unchanged
+modules in a fresh package and runs a separate client. It copies only the
+installed native Prelude into the import directory so that the installed
+copies of Coe, Notation and LetFun cannot satisfy the build. To compare with
+the reference fixture, repeat in a fresh directory and use the three
+`crates/fln-conformance/fixtures/tag_attributes/prelude.olean*` files instead.
+
+```bash
+set -eu
+repo=$PWD
+mkdir notation-build
+cd notation-build
+mkdir -p inputs/Init Init client
+for part in olean olean.server olean.private; do
+    cp "$FLN_BIN/../lib/lean/Init/Prelude.$part" \
+        "inputs/Init/Prelude.$part"
+done
+cp "$repo/vendor/lean4-src/src/Init/"{Coe,Notation,LetFun}.lean Init/
+cat > lakefile.toml <<'EOF'
+name = "foundation"
+[[lean_lib]]
+name = "Selected"
+roots = ["Init.Coe", "Init.Notation", "Init.LetFun"]
+EOF
+LEAN_PATH="$PWD/inputs" "$FLN_BIN/lake" --json build +Init.LetFun:ir
+cp -R .lake/build/lib/lean imports
+cp inputs/Init/Prelude.olean* imports/Init/
+"$FLN_BIN/fln" check-olean --json --policy release imports
+export LEAN_PATH="$PWD/imports"
+cd client
+cat > Main.lean <<'EOF'
+prelude
+import Init.Notation
+import Init.LetFun
+
+theorem pipe_ok : Eq ((41 : Nat) |> Nat.succ) 42 := rfl
+def answer : Nat := Nat.succ $ (41 : Nat)
+EOF
+"$FLN_BIN/lean" Main.lean
+"$FLN_BIN/fln" run --emit-flbc answer.flbc --emit-sidecar answer.meta Main.lean
+LEAN_PATH='' "$FLN_BIN/fln" flbc run --json --sidecar answer.meta answer.flbc
+```
+
+Each of the three local modules should have five files, including `.ir` and
+`.ir.sig`. The replay should return 42. The checker verifies the logical
+family. Runtime tests use fresh declaration names so a builtin in the
+reference interpreter cannot mask missing code. Supported conversions
+include unboxing and rewrapping typed syntax, singleton lists with checked
+layouts, and direct application of a dependent callback to its argument.
+This does not establish equivalence of all private helper names or layouts.
+
+#### Other supported declarations
 
 For example, a module under a declared `Demo` library root can contain:
 
@@ -546,10 +851,11 @@ checked implementation environment, including private bodies, on both fresh
 and reused builds. It does not recover compiler authority from output files.
 Supported source signatures use Nat, String, Bool, and the compiler's supported
 function carriers; the backend handles pure closures, acyclic branches, and
-the vetted explicit Nat operations and `String.append`. Imported typeclass
-dictionaries, including the dictionary used by ordinary `n + 1`, can require
-unsupported runtime layouts; use the explicit primitive when it has the same
-intended operation. Source-body analysis also conservatively refuses some
+the vetted explicit Nat operations and `String.append`. The standard Nat
+instances for `+`, `-` and `*` can also use those operations when the compiler
+verifies the closed dictionary and its selected native implementation.
+Other imported dictionaries can require unsupported runtime layouts.
+Source-body analysis also conservatively refuses some
 multiargument calls and local Boolean bindings when it cannot establish the
 pinned reduced calling convention. Supported carriers alone do not make every
 pure body compilable. Unsupported definitions refuse the entire facet before
@@ -577,14 +883,22 @@ dependency before relying on execution. Use `lean -o` for a single-file build
 that must fail on unsupported code generation. Exhausted budgets and internal
 faults stop both commands before publication.
 
-This remains a bounded compiler facet. Unsafe or partial exports, definitions
-carrying executable-replacement or extern attributes, unsupported source
-carriers, and cyclic control flow are also refused. Native object-code
+When an imported module defines a public opaque extern that takes a type
+and a value of that type and returns `Nat`, the logical module can carry
+its compiler interface even if the whole module cannot produce IR. This
+lets a downstream compiler generate constructor indices using the Prelude's
+`getObjTagNat`. The type slot is erased. The value is boxed. Borrowing and
+the result representation come from the checked declaration and its
+attributes at compilation time. Exporting a signature grants no permission
+to call an arbitrary foreign function.
+
+This remains a bounded compiler facet. Unsupported unsafe bodies, partial
+exports, source carriers and cyclic control flow are refused. Native object-code
 generation, linking, and executable build facets remain unavailable.
 
-The JSON report uses `fln.lake-build/2`, identifies `ir` when executable
-companions are produced, `ilean` when only editor companions are produced, and
-otherwise `olean`. It lists every emitted path.
+The JSON report uses `fln.lake-build/2` and lists every emitted path.
+Library builds report `leanArts`. Explicit module builds report the requested
+facet, giving precedence to `ir`, `ir.sig` and then `ilean` for mixed requests.
 It also reports:
 
 - `executable_modules`: modules with an emitted `.ir` companion;
@@ -610,33 +924,143 @@ An interrupted publication can leave locks and requires inspection before
 retrying. A failed rollback is reported explicitly and retains the locks. Source
 and output symlinks are refused.
 
-The current limits are 64 KiB of configuration, 1 MiB of source, 256 source
-modules, 4,096 import rows, and 64 MiB of emitted artifacts. Compiler and checker
-work also use the ordinary bounded source-check budgets. Resource exhaustion
-is reported as non-authoritative failure, never as successful compilation.
+By default, `lake build`, `lake query` and `fln build explain` allow 1 MiB of
+local source and 256 source modules. For a larger library, set both limits
+explicitly on each invocation that needs them. For example,
 
-Bare `lake build` of a library still refuses: its default `leanArts` facet also
-requires the complete artifact set, including compiler outputs beyond the
-explicit facets above. Executable
-build facets and native linking, dependency fetching, custom globs, custom compiler
+```sh
+lake query --max-bytes 33554432 --max-modules 1024 +Lib:transImports
+lake build --max-bytes 33554432 --max-modules 1024 +Lib:olean
+fln build explain --max-bytes 33554432 --max-modules 1024
+```
+
+Both options take positive decimal integers, up to 67,108,864 bytes and
+4,096 modules. A mixed query counts each shared source once. Each
+`--watch=stdin` generation gets a fresh budget. A snapshot cannot grant a
+larger budget to a later invocation. Exceeding a source limit returns exit
+code 3 with a non-authoritative resource result before publication.
+
+For an entry file with local imports, `fln check-source --max-bytes 33554432
+--max-modules 1024 Lib.lean` checks that source closure without building
+artifacts. The count includes the entry file. This command retains its
+existing byte-limit syntax.
+
+Separate limits still apply to configuration (64 KiB), build targets (256),
+import rows (4,096), emitted artifacts (64 MiB) and checker work. Raising
+the source budget does not change which Lean constructs the compiler supports.
+
+Library builds require complete artifacts. The C emitter accepts modules
+with no runtime declarations, nullary string and small natural number literals,
+their retained exports, and checked argument projections. The following
+self-contained `Lib.lean` also builds and links with the installed Marrow runtime.
+
+```lean
+prelude
+inductive Token where
+  | atom
+  | more (tail : Token)
+  | pair (left right : Token)
+def leaf : Token := Token.atom
+def wrap (x : Token) : Token := Token.more x
+def twin (x : Token) : Token := Token.pair (Token.more x) (Token.more x)
+def pooled : Token := Token.more Token.atom
+def deep : Token := Token.more (Token.more Token.atom)
+def reuse (x : Token) : Token := Token.pair x pooled
+```
+
+Here `leaf` is an immediate tag. Both functions consume their input. The
+compiler allocates the shared child of `twin` once and retains it for the
+second field. This path requires a checked monomorphic layout with object
+fields, all parameters used and no packed scalar payload.
+
+For closed constructor trees over immediate tags, the C backend reserves
+static storage for each distinct node. It uses the same flexible array
+initializer extension as Lean's C backend on GCC and Clang. The module
+initializer fills the fields in dependency order using the runtime's
+tag representation. The nodes have persistent reference counts.
+Call the module initializer before reading any exports. In this example
+`deep` and the second field of `reuse x` share the object exported by
+`pooled`. A repeated module initialization leaves its address unchanged.
+The compiler also handles one private nullary producer used by a checked
+constructor body. More general initialization actions remain unsupported.
+For equal subtrees in separate definitions, helper names can differ from
+the pin. The native compiler chooses an owner deterministically even when
+the cache supplies declarations in a different order.
+
+The emitter also accepts straight-line expressions of pure binary `Nat` primitives that borrow both
+operands and return an owned result. For example, the following declarations
+work in a library module with `prelude` and `import Init.Prelude`.
+
+```lean
+def triple (n : Nat) : Nat := Nat.add (Nat.add n n) n
+def affine (x y z : Nat) : Nat := Nat.add (Nat.mul x y) z
+def shared (x y : Nat) : Nat := let s := Nat.add x y; Nat.add (Nat.add s s) s
+```
+
+With `import Init.Notation`, the same examples can use ordinary operators.
+
+```lean
+def triple (n : Nat) : Nat := n + n + n
+def affine (x y z : Nat) : Nat := x * y + z
+def shared (x y : Nat) : Nat := let s := x + y; s + s + s
+```
+
+The compiler shares identical pure calls and immediate literals. Each heap
+temporary is released after its last use. The boxed entry also releases its
+owned inputs. Ordinary `let` bindings are supported in editor metadata.
+The source compiler still needs to establish which parameters survive
+specialization. Some expressions, such as `Nat.mul x 0`, stop at this step.
+For small fieldless enums, functions returning one of their byte arguments
+export direct and boxed entry points. The example below needs no imports.
+
+```lean
+module
+prelude
+public inductive Token where
+  | left
+  | right
+@[expose] public def chooseSecond (_x y : Token) : Token := y
+```
+
+The C file for a `module` source exports separate runtime and meta
+initializers. Both call the runtime entry points of their respective
+direct imports. The combined initializer initializes direct dependencies
+and then both local phases. Call the combined entry before using exports.
+The generated IR and C come from the same checked compilation.
+
+Unsupported functions, local meta initialization, initialization actions and unknown external
+initializer packages stop the build before publication. An explicit module
+rebuild also refreshes an existing library artifact family. The publisher
+leaves byte-identical files untouched, including their modification times.
+Verified record hits still require import loading, metadata work and encoding.
+
+Executable build facets and native linking, dependency fetching, custom compiler
 options, Lake configuration outside the slice above, and native
 extension metadata without a pinned export encoding remain unsupported.
 Unsupported TOML build settings are rejected rather than silently ignored.
 These boundaries are not full Lake compatibility, fresh-artifact byte identity
 with the Reference, or a claim that the Lake convergence bead is complete.
 
-Every successful build writes a snapshot, `buildDir/fln-build.snapshot`, in the
+Every successful build generates a snapshot, `buildDir/fln-build.snapshot`, in the
 invoking package (bead `franken_lean-z8j.1.2`). Schema
-`fln.lake-build-snapshot/5` records the path and exact content hash of every
-selected TOML configuration. For every module it records the source path and
+`fln.lake-build-snapshot/6` records the path and exact content hash of every
+selected TOML configuration. Schema `/7` adds hashes for the C file, setup,
+three hash companions and trace when library outputs are present.
+For every module the snapshot records the source path and
 content hash, the ordered imports, the output family paths and content hashes,
 the record key and the decision. It also records the content hash of every
 external `.olean` in the closure, with that module's imports. Paths within the
 invoking package are relative; sibling package paths are absolute. The report
 says `"snapshot":"written"`, or
 `"failed"` with `snapshot_reason`; a failed write does not fail a published
-build. A failed build leaves the last successful snapshot in place. No build
-reads the snapshot: module reuse is decided by the record store alone.
+build. A failed build leaves the last successful snapshot in place.
+
+Only the record store decides module reuse. After publishing the outputs,
+Lake serializes a fresh snapshot. On Unix, if the existing file has a single
+link and matches the new bytes exactly, Lake can sync the file and its
+directory without replacing it. This preserves the timestamp on repeated
+builds. A change from elaboration to re-admission changes the snapshot and
+still requires an atomic replacement.
 
 `fln build explain [--dir D] [--json] [MODULE]` compares that snapshot with the
 current tree and reports why each module of the recorded build (or of `MODULE`'s

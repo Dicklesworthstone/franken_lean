@@ -23,6 +23,134 @@ The evidence matrix and Beads tracker remain authoritative where they carry stro
 
 ---
 
+## Reality check, 2026-12-21
+
+**FrankenLean does not yet replace Lean for ordinary use.** On a random 500 of the pin's own test files it accepts 41% of what the pin accepts. A project made by `lake new` does not build. The `Std.HashMap` programs I tried do not run. The editor needs 15 to 22 seconds to show a first goal, where the pin needs half a second.
+
+**What it accepts, it checks correctly.** It refused all 58 programs in my sample that the pin refuses. The checker accepts all 2,591 installed toolchain modules, and the pin loads the object files it writes.
+
+**The most urgent problem was where the work was.** Everything since December 17 sat uncommitted in one working tree: 526 changed and 159 new files. It landed on December 22 as thirteen commits. CI has to judge it next.
+
+Measurements used release builds of that tree, frozen at 20:30:59 UTC, and of `origin/main` at `c8f91d76e8222923453a52e75886c04d8a376e78`. The pin is Lean v4.36.0. Times are from a shared 64-thread host, so treat small ratios as rough.
+
+### Update at the landing, 2026-12-22
+
+The table below re-measures what the landing changed. Everything else in this section is still the December 21 measurement.
+
+| What | December 21 | At the landing |
+|---|---:|---:|
+| `Init` source files accepted, of 668 | 284 | 293, none lost |
+| `Init` files accepted with all their `Init` imports | 12 | 12 |
+| One-line `#eval` examples from the pin's own documentation, of 1,310 | not measured | 1,283 print the same (97.9%) |
+| Function programs, one for every pair of 7 features, of 75 | not measured | 45 the same, 3 more miss only a warning |
+| Data type programs, one for every pair of 6 features, of 112 | not measured | 93 the same |
+| Theorem programs, one for every pair of 6 features, of 57 | not measured | 18 the same, most others miss a linter warning |
+
+**Single features mostly work; combinations often do not.** That is the clearest reading of the last four rows, and it is why ordinary programs still fail. Epic `fln-5p88l` holds one bead per cause.
+
+The landing also fixed wrong answers, not only refusals: `sizeOf (x :: xs) = 0` was accepted, and `maxHeartbeats` was accepted and ignored. False acceptances that are known and still open: `have` with unsolved parts (`fln-9xagz`), some statements about `do` blocks (`fln-aav9h`), `#eval` in a monad the pin cannot run (`fln-07elk`), and imports that a `module` file should not see (`fln-tv81v`). In all four the kernel still checks every term it is given; what differs is which programs are accepted.
+
+Full workspace tests: 18,546 passed and 218 failed, in 1,212 programs. Of the failures, 201 count files of the earlier pin (`fln-old-pin-census-tests-egh96`). The commit messages of the landing say what became of the other 17.
+
+### The five questions
+
+**What works?** The Judge on the installed toolchain. Writing objects the pin can read. Many ordinary programs and proofs through `lean`, `lean --run` and `fln run`. The second and later runs of `lean`, now under 2 seconds where published `main` takes 23. Semantic diff and merge, documentation pages and MCP tactic steps, on small files.
+
+**What does not?** `lake new` projects, hash maps, native executables with a `main`, user tactics that `import Lean`, `bv_decide` at 8 bits, and an editor fast enough to use.
+
+**What blocks progress?** Three things, in this order: CI that has been red since September, front doors that each load a file differently, and gaps low in `Init`. Until December 22 the uncommitted tree came first.
+
+**Would finishing every open and in-progress bead close the gap?** On paper, now yes. In practice, not at the current standard for closing one. Thirteen children of the current program were closed while a bead that blocks them was open. Gate G2 closed on a script that mostly looks for names in source files. The editor latency gate closed on a sum of five constants. The native backend closed on programs it already supported, and hello world does not build.
+
+**Which goals had no bead?** All 20 promises in plan §24 have an umbrella bead. Eight concrete gaps had none, and nine beads now cover them (last table).
+
+### Measured today
+
+| What | FrankenLean | Pin | Note |
+|---|---:|---:|---|
+| Pin test files accepted, of 442 | 182 (41.2%) | 442 | same stdout on 164; 0 false acceptances |
+| Same measure on 100 files, published `main` against this tree | 34 and 34 | 93 | five days of work changed nothing on this sample |
+| `Init` source files accepted | 284 of 668 | its own source | acceptance only, no statement comparison |
+| `Init` files accepted with all their `Init` imports | 12 of 668 | its own source | the number that tracks G3 |
+| Installed toolchain modules re-checked | 2,591, all accepted | not run | 224,237 declarations, 338 s, 16 jobs, 7.2 GB |
+| First `lean` run, empty store | 302 s, 5.2 GB | 0.4 to 0.7 s | repeats after an upgrade that changes the kernel, checker or decoder |
+| Later `lean` runs | 1.2 to 1.8 s | 0.4 to 0.7 s | published `main`: 23 to 24 s |
+| `fln goals`, `docs`, `search` on seven lines | 12 s | n/a | these skip the fast path `lean` uses |
+| Editor, first goal | 15 to 22 s | 0.55 s | |
+| Editor, edit to new goal | 1.9 to 3.5 s | 11 to 37 ms | reads 732 MB per edit; the pin reads 1 MB |
+| `fib 33` | 0.11 s JIT, 6.3 s interpreter | about 4 s | PG-7 wants the interpreter 3 times faster than the pin |
+| Sum of a million-element list | 0.9 s | 0.36 s | the JIT falls back; static backends refuse |
+| `bv_decide`, 4 bits, then 8 bits | 55 s, then out of steps | 0.7 s, then accepted | |
+
+### Vision checklist
+
+Numbers follow [plan §24](COMPREHENSIVE_PLAN_FOR_THE_DESIGN_OF_FRANKEN_LEAN.md#24-the-leapfrog-catalog). `.N` means `fln-rc1218-bridge-program-gtxv.N`. "Not re-run" means the December 14 row below still stands.
+
+| # and promise | State | Evidence today | Owner |
+|---|---|---|---|
+| 1 Independent Judge | PARTIAL, closest to shipping | Toolchain complete. The full 11,726 modules were not re-run. Exact agreement with the pin is still known for only 46 modules | `.9`, `.10` |
+| 2 Seconds-scale iteration | PARTIAL | `doctor` itself says declaration-level rebuilds are not implemented | `.25`, `.26` |
+| 3 One daemon, one heap | NOT_STARTED | No daemon or shared-heap code exists, though `.29` closed with that title | `.64`, `.65`, `franken_lean-v2p` |
+| 4 Same result at any thread count | PARTIAL | Not re-run | `franken_lean-feo`, `.38` |
+| 5 Native Mirror | PARTIAL | 41% of pin tests, 12 closed `Init` files. `import Lean` stops at a 1 GiB limit | `franken_lean-z8j.1.12`, `.19`, `.63` |
+| 6 Readable trusted base | PARTIAL | The second engine is written and has no caller. The kernel reaches 482 functions in other crates, against a declared budget of 400, so `tcb_inventory` is red. The snapshot had also moved 24 trusted helpers to `fln-core`, which hid them from the kernel's line count; they are back | `.15`, `franken_lean-z8j.1.17` |
+| 7 Standalone toolchain | PARTIAL | No release. Generated package and native `main` fail | `fln-lake-new-library-fu53`, `.66`, `.68` |
+| 8 Proof states as a service | PARTIAL | Goals and tactic steps work over MCP with an explicit import. Without one there is no `Init`. Lemma search returned nothing | `.64`, `franken_lean-87av` |
+| 9 Explanations | PARTIAL | Rejections match the pin's text in 4 of 58 cases. A failed `omega` gives no counterexample | `fln-error-position-and-text-0zdv1`, `franken_lean-05g`, `fln-eae` |
+| 10 Time travel | PARTIAL | `fln replay FILE:LINE` works and took 69 s on seven lines | `franken_lean-k18`, `.64` |
+| 11 SQL build history | PARTIAL | Real rows inside a built package. Elsewhere it answers from a built-in sample | `.25`, `fln-doctor-surface-truth-gasd` |
+| 12 Discovery | PARTIAL | Finds names in a file you pass it, in 12 s | `.45`, `franken_lean-xqb` |
+| 13 Documentation | WORKING on small inputs, UNPROVEN at scale | HTML and PDF for three declarations in 12 s | `franken_lean-8de`, `.35` |
+| 14 Federated cache | NOT_STARTED end to end | No crate depends on `atp`. The proof-of-retrieval module has no caller | `franken_lean-kna`, `.35` |
+| 15 Public receipts | PARTIAL | Not re-run | `franken_lean-nix9` |
+| 16 Causal graph and merge | PARTIAL | A clean merge and a real conflict were both judged correctly, on hand-made files | `franken_lean-0tn` |
+| 17 Proof repair | UNPROVEN | A repair command appeared in the tree after my snapshot. I did not test it | `franken_lean-xqb`, `.45` |
+| 18 Browser Judge | WORKING for one tested capsule | Re-run December 21 in Chromium: it accepted a sealed `Init.Prelude` capsule, 2,352 declarations, in under 25 s and refused an altered copy. The page is not published | `fln-wasm-judge-browser-kvj` |
+| 19 Deterministic computation | PARTIAL | Not re-run | `franken_lean-yzd` |
+| 20 Scoped metaprograms | PARTIAL | `lean --no-plugins`, `lean --reproducible` and `fln --mode faithful` are refused | `franken_lean-hgu`, `.37` |
+
+### Gates
+
+| Gate | State today |
+|---|---|
+| G1 | Open. Needs the full comparison with the pin and a download someone else can verify |
+| G2 | Its bead `.17` is closed, its verification `.18` is not. Treat it as open. Constructor reuse is never measured, and the interpreter is slower than the pin's on all three programs I tried |
+| G3 | Open. 12 of 668 `Init` files |
+| G4 to G6 | Open. Closed beads `.29`, `.30`, `.33` and `.34` do not establish their parts |
+| Core CI | `ci`, `product gate` and `windows-functional`: no success in the last nine push runs each. Product gate has been failing since September 25 |
+| Local tests, core crates | 2,930 passed, 8 failed, 4 ignored. Three failures are new in the uncommitted tree, three are already on `main`, two came from my copy having no `.git` |
+
+### What to start
+
+| Order | Bead | Outcome | Size |
+|---|---|---|---|
+| 1 | `.3` and `.4`, now that `.61` has landed the tree | CI judges the work, and goes green or to a named failure | L |
+| 2 | `fln-8p4wj` and `.62`, then the causes under `fln-5p88l` | Programs that combine ordinary features behave as in the pin. The suite is written before the fixes, so they cannot choose their own tests | L |
+| 3 | `fln-lake-new-library-fu53`, `.63` | `lake new` builds. `{}` and hash maps work | M |
+| 4 | `.64`, then `.65` | One loader for the editor, MCP and `fln`. The first step is small and should take about 10 seconds off five commands | L |
+| 5 | `franken_lean-z8j.1.12` | Fix the nine failing `Init` modules that most others import, before any lemma file | XL |
+| 6 | `.66`, then `.67` | A new user's first run takes seconds. Needs a decision on trusting an image built by the release | M |
+| 7 | `.68`, `.69` | Native programs with a `main`. Each unused module gets a caller or a "parked" label | XL, M |
+
+The Judge comparison (`.9`, `.10`) can run beside all of this and is still the shortest path to something people can use.
+
+**Close a bead only when someone other than its author has run it from a commit, on inputs the author did not pick.** That would have caught most of the overstated closures listed here.
+
+### Corrections to earlier text
+
+- Refused `set_option` lines are the first stop in 125 failing `Init` files. They look like a cheap win and are not: with those lines blanked, 7 of a random 40 passed.
+- `README.md` said no WASM artifact is built, that `--listen` is a future target, that there are zero committed baselines, and that capsules use a v4.32.0 pin. All four are corrected.
+
+### Limits of this check
+
+- I did not re-run the Mathlib population, the browser Judge, the thread-count matrix, the math library or the transparency log.
+- The 100-file comparison could miss a change of a few percent.
+- The December 21 rows describe the tree at 20:31 UTC that day.
+- The four feature tables compare printed output and exit codes with the pin. They do not compare the stored declarations.
+- Raw results: `/data/ssd/work/rc1221/out`.
+
+---
+
 ## Reality check, 2026-12-14
 
 **The closest product to shipping is a standalone auditor for compiled Lean modules. Keep the toolchain at research status.** The strongest evidence covers the contents of an installed v4.36.0 corpus. Native Lake can build logical objects for the original Prelude, Coe and four direct consumers. Pinned Lean can check proofs over those objects but fails to compile Coe against the native Prelude. A user can already build, check and share a small proof across native, upstream and browser readers.
@@ -179,7 +307,7 @@ The numbers follow [plan §24](COMPREHENSIVE_PLAN_FOR_THE_DESIGN_OF_FRANKEN_LEAN
 
 ### Performance and evidence that would change the order
 
-The README's zero-baseline statement is outdated. There is a [PG-1 binary](crates/fln-bench/src/bin/pg1-bench.rs) and a [v4.36.0 observation](crates/fln-conformance/evidence/pg1_baseline/v4.36.0.json). Its recorded native standard-library run took 291.37 seconds and its live Reference measurement 150.68 seconds. Different captures, shared host, different work from the 11,726-module run. No same-invocation speed claim follows. [The thread matrix](crates/fln-conformance/evidence/corpus_thread_matrix/v4.36.0.jsonl) records equal results for 215,480 units across 2,591 modules at widths 1, 8 and 32, once in 733,662 ms. The Base source JSON was byte-identical across those three job counts here. Neither result proves that the complete source corpus took the parallel path.
+There is a [PG-1 binary](crates/fln-bench/src/bin/pg1-bench.rs) and a [v4.36.0 observation](crates/fln-conformance/evidence/pg1_baseline/v4.36.0.json). Its recorded native standard-library run took 291.37 seconds and its live Reference measurement 150.68 seconds. Different captures, shared host, different work from the 11,726-module run. No same-invocation speed claim follows. [The thread matrix](crates/fln-conformance/evidence/corpus_thread_matrix/v4.36.0.jsonl) records equal results for 215,480 units across 2,591 modules at widths 1, 8 and 32, once in 733,662 ms. The Base source JSON was byte-identical across those three job counts here. Neither result proves that the complete source corpus took the parallel path.
 
 Use the following exit tests from §19.2. **All remain unproven at their required scope.** Preserve the candidate and live incumbent in one invocation, identical inputs, cache state, hardware and thread counts, raw attempts including failures, and semantic outputs. Recheck correctness before comparing times. Hardware ratification under `fln-544` still requires both declared hosts. An honestly scoped G1 observation can precede that ratification.
 
