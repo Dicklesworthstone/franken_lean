@@ -1497,6 +1497,42 @@ impl<'a> Printer<'a> {
         Ok(Format::text(format!("{term} : ")).then(type_).pretty(WIDTH))
     }
 
+    /// Combine a checked `#eval` `Std.Format` value with its pretty-printed type
+    /// (`m!"{res} : {type}"`, `BuiltinEvalCommand.lean:257`) under bounded rendering limits.
+    pub(crate) fn eval_format_with_type(
+        &mut self,
+        value_format: Format,
+        type_: &Expr,
+        width: usize,
+        limits: format::FormatRenderLimits,
+    ) -> Result<Result<String, format::FormatRenderError>, Unsupported> {
+        let type_doc = self.doc(type_, 0)?;
+        Ok(value_format
+            .then(Format::text(" : "))
+            .then(type_doc)
+            .try_pretty(width, limits))
+    }
+
+    /// Render a checked `ToExpr` `Lean.Expr` value (and optional `eval.type` ascription)
+    /// under bounded rendering limits (`BuiltinEvalCommand.lean:169,256-259`).
+    pub(crate) fn eval_expr(
+        &mut self,
+        value: &Expr,
+        type_: Option<&Expr>,
+        width: usize,
+        limits: format::FormatRenderLimits,
+    ) -> Result<Result<String, format::FormatRenderError>, Unsupported> {
+        let value_doc = self.doc(value, 0)?;
+        let combined = match type_ {
+            Some(type_) => {
+                let type_doc = self.doc(type_, 0)?;
+                value_doc.then(Format::text(" : ")).then(type_doc)
+            }
+            None => value_doc,
+        };
+        Ok(combined.try_pretty(width, limits))
+    }
+
     /// `e` as the pin's formatter lays it out, with the pin's `pp.proofs`: a proof inside the
     /// printed term that is not atomic is `⋯`, unless the term itself is a proof (the
     /// delaborator then sets `pp.proofs`, vendored `PrettyPrinter/Delaborator/Basic.lean:510-514`).

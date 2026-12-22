@@ -52,11 +52,18 @@ async function verify(moduleBytes, file, options) {
             for (let i = 0; i < count; i++) {
                 const p = iov + 8 * i, start = get(p), length = get(p + 4);
                 outputSize += length;
-                if (outputSize > 65536) throw new Error("Verifier output exceeded 64 KiB.");
+                if (outputSize > 4 * 1024 * 1024) throw new Error("Verifier output exceeded 4 MiB.");
                 output[fd - 1].push(bytes().slice(start, start + length));
                 written += length;
             }
             put(result, written);
+            return 0;
+        },
+        // Monotonic/realtime wall clock for explicit --max-time-ms budgets only.
+        clock_time_get(clockId, _precision, outPtr) {
+            if (clockId !== 0 && clockId !== 1) return 28; // EINVAL
+            const nowNs = BigInt(Math.floor(Date.now())) * 1_000_000n;
+            view().setBigUint64(outPtr, nowNs, true);
             return 0;
         },
         // The worker runs one guest synchronously and has no peer WASI threads.
@@ -83,11 +90,21 @@ async function verify(moduleBytes, file, options) {
     catch (error) { if (error !== exited) throw error; }
     const reportText = await new Blob(output[0]).text();
     const report = JSON.parse(reportText);
-    const statuses = ["accepted", "rejected", "malformed", "inconclusive"];
-    if (report.schema !== "fln.wasm-judge-verdict/1" ||
-        report.status !== statuses[code] || !Number.isInteger(code) || code < 0 || code > 3 ||
-        report.accepted !== (code === 0) || report.authority !== (code < 2))
-        throw new Error("Verifier output disagrees with its exit status or schema.");
+    if (!Number.isInteger(code) || code < 0 || code > 3)
+        throw new Error("Verifier exited with out-of-range status: " + code);
+    if (report.schema === "fln.wasm-judge-verdict/1") {
+        const statuses = ["accepted", "rejected", "malformed", "inconclusive"];
+        if (report.status !== statuses[code] ||
+            report.accepted !== (code === 0) || report.authority !== (code < 2))
+            throw new Error("Verifier output disagrees with its exit status or schema.");
+    } else if (report.schema === "fln.offline-capsule-judgment/1") {
+        const statuses = ["accept", "reject", "unsupported", "inconclusive"];
+        if (report.status !== statuses[code] ||
+            report.gate_satisfied !== (code === 0) || report.authoritative !== (code < 2))
+            throw new Error("Qualified judgment output disagrees with its exit status or schema.");
+    } else {
+        throw new Error("Unexpected verifier output schema: " + report.schema);
+    }
     return reportText;
 }
 

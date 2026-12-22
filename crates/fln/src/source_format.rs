@@ -65,6 +65,7 @@ pub enum Error {
     IntegerRange,
     AllocationFailure,
     Render(FormatRenderError),
+    UnsupportedPrint(&'static str),
 }
 
 impl Error {
@@ -72,7 +73,9 @@ impl Error {
     /// exhaustion and malformed VM values cannot be presented as user answers.
     pub fn disposition(&self) -> (&'static str, bool, u8) {
         match self {
-            Self::UnexpectedType | Self::UnsupportedContract { .. } => ("capability", false, 5),
+            Self::UnexpectedType | Self::UnsupportedContract { .. } | Self::UnsupportedPrint(_) => {
+                ("capability", false, 5)
+            }
             Self::NonReturningExit | Self::Representation { .. } => ("internal-fault", false, 4),
             Self::Limit { .. } | Self::IntegerRange | Self::AllocationFailure | Self::Render(_) => {
                 ("resource", false, 3)
@@ -105,6 +108,9 @@ impl fmt::Display for Error {
             Self::IntegerRange => f.write_str("format indentation exceeds the native signed range"),
             Self::AllocationFailure => f.write_str("format projection allocation failed"),
             Self::Render(error) => error.fmt(f),
+            Self::UnsupportedPrint(reason) => {
+                write!(f, "cannot pretty-print evaluated expression: {reason}")
+            }
         }
     }
 }
@@ -136,6 +142,19 @@ pub fn render_vm(
     width: usize,
     limits: Limits,
 ) -> Result<String, Error> {
+    decode_vm(environment, runtime_type, exit, limits)?
+        .try_pretty(width, limits.rendering)
+        .map_err(Error::Render)
+}
+
+/// Decode a checked `Std.Format` VM exit without rendering it yet, allowing
+/// callers (such as `eval.type`) to compose additional checked `Format` parts.
+pub(crate) fn decode_vm(
+    environment: &Environment,
+    runtime_type: &Expr,
+    exit: &VmExit,
+    limits: Limits,
+) -> Result<Format, Error> {
     if !is_constant(runtime_type, FORMAT) {
         return Err(Error::UnexpectedType);
     }
@@ -143,10 +162,105 @@ pub fn render_vm(
     let VmExit::Returned(returned) = exit else {
         return Err(Error::NonReturningExit);
     };
-    Decoder::new(contract, limits)
-        .decode(&returned.value)?
-        .try_pretty(width, limits.rendering)
-        .map_err(Error::Render)
+    Decoder::new(contract, limits).decode(&returned.value)
+}
+
+const LEAN_EXPR: &str = "Lean.Expr";
+const LEAN_EXPR_CTORS: [&str; 12] = [
+    "Lean.Expr.bvar",
+    "Lean.Expr.fvar",
+    "Lean.Expr.mvar",
+    "Lean.Expr.sort",
+    "Lean.Expr.const",
+    "Lean.Expr.app",
+    "Lean.Expr.lam",
+    "Lean.Expr.forallE",
+    "Lean.Expr.letE",
+    "Lean.Expr.lit",
+    "Lean.Expr.mdata",
+    "Lean.Expr.proj",
+];
+
+fn validate_lean_expr_contract(environment: &Environment) -> Result<(), Error> {
+    let invalid = Error::UnsupportedContract { family: LEAN_EXPR };
+    let family_name = name(LEAN_EXPR);
+    let Some(ConstantInfo::Induct(induct)) = environment.find(&family_name) else {
+        return Err(invalid);
+    };
+    if induct.base.name != family_name
+        || !induct.base.level_params.is_empty()
+        || !matches!(induct.base.type_.node(), ExprNode::Sort { level } if level == &Level::one())
+        || induct.num_params != 0
+        || induct.num_indices != 0
+        || induct.num_nested != 0
+        || induct.all.as_slice() != [family_name.clone()]
+        || induct.ctors.len() != LEAN_EXPR_CTORS.len()
+        || induct.is_unsafe
+        || induct.is_reflexive
+    {
+        return Err(invalid);
+    }
+    for (index, label) in LEAN_EXPR_CTORS.iter().enumerate() {
+        let ctor_name = name(label);
+        let Some(ConstantInfo::Ctor(ctor)) = environment.find(&ctor_name) else {
+            return Err(invalid);
+        };
+        if induct.ctors[index] != ctor_name
+            || ctor.base.name != ctor_name
+            || !ctor.base.level_params.is_empty()
+            || ctor.induct != family_name
+            || usize::try_from(ctor.cidx).ok() != Some(index)
+            || ctor.num_params != 0
+            || ctor.is_unsafe
+        {
+            return Err(invalid);
+        }
+    }
+    Ok(())
+}
+
+/// Decode a checked `Lean.Expr` returned by `Lean.ToExpr.toExpr` under bounded
+/// projection limits. Grants no kernel admission authority to the decoded term.
+pub(crate) fn decode_expr_vm(
+    environment: &Environment,
+    runtime_type: &Expr,
+    exit: &VmExit,
+    limits: Limits,
+) -> Result<Expr, Error> {
+    if !is_constant(runtime_type, LEAN_EXPR) {
+        return Err(Error::UnexpectedType);
+    }
+    validate_lean_expr_contract(environment)?;
+    let VmExit::Returned(returned) = exit else {
+        return Err(Error::NonReturningExit);
+    };
+    let mut conversion =
+        fln_rt::convert::Conversion::with_budgets(limits.max_nodes, limits.max_text_bytes);
+    conversion
+        .check_expr(&returned.value)
+        .map(|checked| checked.expression().clone())
+        .map_err(|error| match error {
+            fln_rt::convert::ConvertError::NodeBudgetExhausted {
+                visited, budget, ..
+            } => Error::Limit {
+                resource: "nodes",
+                limit: budget,
+                observed: visited,
+            },
+            fln_rt::convert::ConvertError::ByteBudgetExhausted {
+                visited, budget, ..
+            } => Error::Limit {
+                resource: "text bytes",
+                limit: budget,
+                observed: visited,
+            },
+            fln_rt::convert::ConvertError::NativeOverflow { .. } => Error::IntegerRange,
+            fln_rt::convert::ConvertError::NativeHeap(_) => Error::AllocationFailure,
+            fln_rt::convert::ConvertError::MalformedCompat { family, .. }
+            | fln_rt::convert::ConvertError::UnsupportedConstructor { family, .. } => {
+                Error::Representation { expected: family }
+            }
+        })
 }
 
 fn name(label: &str) -> Name {

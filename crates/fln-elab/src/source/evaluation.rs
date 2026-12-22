@@ -19,7 +19,7 @@ impl std::fmt::Display for PrintingError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::MissingPrinter => f.write_str(
-                "#eval could not synthesize a Repr or ToString instance for the result type",
+                "#eval could not synthesize a ToExpr, Repr, or ToString instance for the result type",
             ),
             Self::MissingComponent(name) => write!(
                 f,
@@ -27,7 +27,7 @@ impl std::fmt::Display for PrintingError {
                 name.to_display_string(),
             ),
             Self::MessageData => f.write_str(
-                "#eval printing through Lean.MessageData and its higher-priority ToExpr instances is not implemented",
+                "#eval printing requires a supported Lean.MessageData presentation contract",
             ),
             Self::Proof => f.write_str("Cannot evaluate, proofs are not computationally relevant"),
             Self::Type => f.write_str("Cannot evaluate, types are not computationally relevant"),
@@ -59,14 +59,20 @@ fn decide(context: &mut Context, proposition: Expr) -> Result<Typed, NatDefiniti
     })
 }
 
-/// BuiltinEvalCommand.elabTermForEval decides propositions after synthesis,
-/// before choosing a printer. Raw callers must compile the same Bool.
+/// BuiltinEvalCommand.elabTermForEval refuses proofs, decides propositions after
+/// synthesis, and refuses types before choosing a printer. Raw callers must
+/// compile the same Bool.
 fn eval_term(
     syntax: &Syntax,
     generated_name: &Name,
     context: &mut Context,
 ) -> Result<Typed, NatDefinitionElabError> {
     let QueryTerm { term, .. } = query_term(syntax, generated_name, context, true)?;
+    if let Some(sort) = context.known_type(&term.type_)?
+        && matches!(context.whnf(&sort)?.node(), ExprNode::Sort { level } if level.is_zero())
+    {
+        return Err(error(PrintingError::Proof));
+    }
     let type_ = context.whnf(&term.type_)?;
     if let ExprNode::Sort { level } = type_.node() {
         if !level.is_zero() {
@@ -76,11 +82,6 @@ fn eval_term(
         let term = context.finish(term)?;
         context.check_compiled_recursors(&term)?;
         return Ok(term);
-    }
-    if let Some(sort) = context.known_type(&term.type_)?
-        && matches!(context.whnf(&sort)?.node(), ExprNode::Sort { level } if level.is_zero())
-    {
-        return Err(error(PrintingError::Proof));
     }
     Ok(term)
 }
@@ -145,11 +146,26 @@ pub struct PreparedEvaluation {
     safety: DefinitionSafety,
 }
 
-/// An unadmitted action whose successful result is either silent Unit or a
-/// checked Format. The caller must still admit and execute the declaration.
+/// An unadmitted pure `#eval` printer candidate whose checked value is either
+/// a `Std.Format` (`Repr`/`ToString`) or a `Lean.Expr` (`Lean.ToExpr` under
+/// `Lean.MessageData.ofFormat` with `eval.pp = true`).
+pub enum PreparedFormat {
+    Format(Declaration),
+    Expr(Declaration),
+}
+
+/// An unadmitted action whose successful result is silent Unit, a checked
+/// `Std.Format`, or a checked `Lean.Expr`. The caller must still admit and
+/// execute the declaration.
 pub enum PreparedIoEvaluation {
     Unit(Declaration),
     Format(Declaration),
+    Expr(Declaration),
+}
+
+enum FormattedValue {
+    Format(Typed),
+    Expr(Typed),
 }
 
 impl PreparedEvaluation {
@@ -191,25 +207,68 @@ impl PreparedEvaluation {
         &self.term.type_
     }
 
+    /// Configured `format.width` option value (default `Std.Format.defWidth = 120`).
+    pub fn format_width(&self) -> usize {
+        match self.context.txn.options.find(&name("format.width")) {
+            Some(DataValue::OfNat(width)) => usize::try_from(*width).unwrap_or(usize::MAX),
+            _ => 120,
+        }
+    }
+
+    /// Whether `eval.type` is enabled in the effective evaluation scope.
+    pub fn eval_type(&self) -> bool {
+        self.context.txn.options.get_bool(&name("eval.type"), false)
+    }
+
+    /// Whether `eval.pp` (`ToExpr` priority when `MessageData` is imported) is enabled.
+    pub fn eval_pp(&self) -> bool {
+        self.context.txn.options.get_bool(&name("eval.pp"), true)
+    }
+
+    /// Whether the imported environment carries `Lean.MessageData.ofFormat`.
+    pub fn has_message_data_surface(&self) -> bool {
+        self.context
+            .txn
+            .env
+            .contains(&name("Lean.MessageData.ofFormat"))
+    }
+
+    /// Elaboration heartbeats consumed so far, including any failed printer searches.
+    pub fn heartbeats_consumed(&self) -> u64 {
+        self.context.txn.budget.heartbeats_consumed
+    }
+
     /// Retain the original evaluation candidate without adding a printer.
     pub fn into_raw(self) -> Declaration {
         query_declaration(self.name, self.term, Vec::new(), self.safety)
     }
 
-    /// Use the pin's Init-level order: `repr value`, then
+    /// Resolve the presentation instance in the actual imported environment:
+    /// when `Lean.MessageData.ofFormat` is present and `eval.pp` is true, try
+    /// `Lean.ToExpr.toExpr` first; otherwise (or on fallback) try `Repr` then
     /// `Std.Format.text (ToString.toString value)`. Each application retains
-    /// the original expression exactly once. A missing printer leaves the
-    /// original candidate and spent work available for one admitted deriving
-    /// attempt; no user expression has been executed.
-    pub fn format(&mut self) -> Result<Declaration, NatDefinitionElabError> {
-        let result = self.format_value()?;
-        self.context.check_compiled_recursors(&result)?;
-        Ok(query_declaration(
-            self.name.clone(),
-            result,
-            Vec::new(),
-            self.safety,
-        ))
+    /// the original expression exactly once and never refunds spent work.
+    pub fn format(&mut self) -> Result<PreparedFormat, NatDefinitionElabError> {
+        match self.format_value()? {
+            FormattedValue::Format(result) => {
+                self.context.check_compiled_recursors(&result)?;
+                Ok(PreparedFormat::Format(query_declaration(
+                    self.name.clone(),
+                    result,
+                    Vec::new(),
+                    self.safety,
+                )))
+            }
+            FormattedValue::Expr(result) => {
+                self.context.check_compiled_recursors(&result)?;
+                Ok(PreparedFormat::Expr(query_declaration(
+                    self.name.clone(),
+                    result,
+                    Vec::new(),
+                    self.safety,
+                )))
+            }
+        }
     }
 
     /// Map the selected printer over one already resolved IO action, using its
@@ -279,7 +338,10 @@ impl PreparedEvaluation {
         // local or execute the action more than once.
         self.context.txn.lctx = saved_locals;
         self.term = original.clone();
-        let printed = printed?;
+        let (printed, is_expr) = match printed? {
+            FormattedValue::Format(printed) => (printed, false),
+            FormattedValue::Expr(printed) => (printed, true),
+        };
         let printer = Typed {
             value: Expr::lam(
                 Name::anonymous(),
@@ -320,16 +382,21 @@ impl PreparedEvaluation {
         let map = self.context.match_apply(map, printer)?;
         let result = self.context.match_apply(map, original)?;
         let result = self.context.finish(result)?;
-        let expected = Expr::app(monad, Expr::const_(name("Std.Format"), Vec::new()));
+        let expected_target = if is_expr {
+            name("Lean.Expr")
+        } else {
+            name("Std.Format")
+        };
+        let expected = Expr::app(monad, Expr::const_(expected_target, Vec::new()));
         self.context.constrain_type(&result.type_, &expected)?;
         self.context.flush(true)?;
         self.context.check_compiled_recursors(&result)?;
-        Ok(PreparedIoEvaluation::Format(query_declaration(
-            self.name.clone(),
-            result,
-            Vec::new(),
-            self.safety,
-        )))
+        let declaration = query_declaration(self.name.clone(), result, Vec::new(), self.safety);
+        Ok(if is_expr {
+            PreparedIoEvaluation::Expr(declaration)
+        } else {
+            PreparedIoEvaluation::Format(declaration)
+        })
     }
 
     /// The pin's `mkFormat` fallback derives only the outer inductive type;
@@ -397,28 +464,93 @@ impl PreparedEvaluation {
         Ok(())
     }
 
-    fn format_value(&mut self) -> Result<Typed, NatDefinitionElabError> {
-        if self
-            .context
-            .txn
-            .env
-            .contains(&name("Lean.MessageData.ofFormat"))
+    fn validate_presentation_options(&self) -> Result<(), NatDefinitionElabError> {
+        let width_option = name("format.width");
+        if let Some(value) = self.context.txn.options.find(&width_option)
+            && !matches!(value, DataValue::OfNat(_))
         {
-            return Err(error(PrintingError::MessageData));
+            return Err(error(PrintingError::UnsupportedOption(width_option)));
         }
-        for (option, supported) in [
-            ("format.width", DataValue::OfNat(120)),
-            ("eval.type", DataValue::OfBool(false)),
-        ] {
-            let option = name(option);
-            if self
-                .context
-                .txn
-                .options
-                .find(&option)
-                .is_some_and(|value| value != &supported)
+        for option_name in ["eval.type", "eval.pp"] {
+            let option = name(option_name);
+            if let Some(value) = self.context.txn.options.find(&option)
+                && !matches!(value, DataValue::OfBool(_))
             {
                 return Err(error(PrintingError::UnsupportedOption(option)));
+            }
+        }
+        Ok(())
+    }
+
+    fn is_unary_const_fn(
+        &mut self,
+        fn_name: &Name,
+        arg_name: &Name,
+        ret_name: &Name,
+    ) -> Result<bool, NatDefinitionElabError> {
+        let Some(info) = self.context.txn.env.find(fn_name).cloned() else {
+            return Ok(false);
+        };
+        let val = info.constant_val();
+        if !val.level_params.is_empty() {
+            return Ok(false);
+        }
+        let fn_type = self.context.whnf(&val.type_)?;
+        let ExprNode::ForallE {
+            binder_type,
+            body,
+            binder_info,
+            ..
+        } = fn_type.node()
+        else {
+            return Ok(false);
+        };
+        if *binder_info != BinderInfo::Default || body.has_loose_bvars() {
+            return Ok(false);
+        }
+        let arg_whnf = self.context.whnf(binder_type)?;
+        let ret_whnf = self.context.whnf(body)?;
+        Ok(matches!(
+            arg_whnf.node(),
+            ExprNode::Const { name, levels } if name == arg_name && levels.is_empty()
+        ) && matches!(
+            ret_whnf.node(),
+            ExprNode::Const { name, levels } if name == ret_name && levels.is_empty()
+        ))
+    }
+
+    fn has_valid_message_data_surface(&mut self) -> Result<bool, NatDefinitionElabError> {
+        let of_format = name("Lean.MessageData.ofFormat");
+        if !self.context.txn.env.contains(&of_format) {
+            return Ok(false);
+        }
+        let format_name = name("Std.Format");
+        let message_data_name = name("Lean.MessageData");
+        if !self.is_unary_const_fn(&of_format, &format_name, &message_data_name)? {
+            return Err(error(PrintingError::MessageData));
+        }
+        Ok(true)
+    }
+
+    fn format_value(&mut self) -> Result<FormattedValue, NatDefinitionElabError> {
+        self.validate_presentation_options()?;
+        let message_data = self.has_valid_message_data_surface()?;
+        if message_data && self.eval_pp() {
+            let expr_name = name("Lean.Expr");
+            let of_expr = name("Lean.MessageData.ofExpr");
+            if self.context.txn.env.contains(&of_expr)
+                && !self.is_unary_const_fn(&of_expr, &expr_name, &name("Lean.MessageData"))?
+            {
+                return Err(error(PrintingError::MessageData));
+            }
+            if self.context.txn.env.contains(&name("Lean.ToExpr"))
+                && self.context.txn.env.contains(&expr_name)
+                && let Some(expr_result) = self.try_printer("Lean.ToExpr", "Lean.ToExpr.toExpr")?
+            {
+                let expr_type = self.context.constant(&expr_name)?;
+                self.context
+                    .constrain_type(&expr_result.type_, &expr_type.value)?;
+                return Ok(FormattedValue::Expr(expr_result));
             }
         }
         let result = if let Some(repr) = self.try_printer("Repr", "repr")? {
@@ -440,7 +572,7 @@ impl PreparedEvaluation {
         }
         let format = self.context.constant(&format_name)?;
         self.context.constrain_type(&result.type_, &format.value)?;
-        Ok(result)
+        Ok(FormattedValue::Format(result))
     }
 
     fn try_printer(

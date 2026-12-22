@@ -21,3 +21,9 @@ public_bytes=$(wc -c < M.olean)
 server_bytes=$(wc -c < M.olean.server)
 cat M.olean M.olean.server M.olean.private | fln-wasm-judge --olean-parts "$((public_bytes))" "$((server_bytes))"
 ```
+
+For the formal offline gate mode (`fln.offline-capsule-judgment/1`) with explicit supported versions, permitted axiom allowlists, recomputed logical roots, statement-identity bindings, and time/memory/reduction budgets, pass `--qualify` (see `docs/OFFLINE_CAPSULE_JUDGE.md`):
+
+```sh
+fln-wasm-judge --qualify --standard-axioms --max-memory-bytes 67108864 --max-reductions 1000000 --max-time-ms 30000 < capsule.flnpack
+```

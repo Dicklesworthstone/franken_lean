@@ -276,6 +276,19 @@ pub const ROWS: &[Row] = &[
     ),
     // Read by the elaborator's monad-lift coercion (`coercions/monad.rs`).
     row("autoLift", Bool(true), "Lean/Meta/Coe.lean:72", Honored),
+    // `#eval` presentation options (`Lean/Elab/BuiltinEvalCommand.lean`).
+    row(
+        "eval.pp",
+        Bool(true),
+        "Lean/Elab/BuiltinEvalCommand.lean:23",
+        Honored,
+    ),
+    row(
+        "eval.type",
+        Bool(false),
+        "Lean/Elab/BuiltinEvalCommand.lean:29",
+        Honored,
+    ),
     // `#eval` may derive a checked Repr instance in its private evaluation world.
     row(
         "eval.derive.repr",
@@ -353,11 +366,12 @@ pub const ROWS: &[Row] = &[
         "Lean/CoreM.lean:25",
         Inert("it filters `diagnostics` output, which is refused unless off"),
     ),
+    // Read at `#guard_msgs` capture sites; controls diff vs raw output on mismatch.
     row(
         "guard_msgs.diff",
         Bool(true),
         "Lean/Elab/GuardMsgs.lean:27",
-        Inert("it formats `#guard_msgs` failures, and `#guard_msgs` is not implemented"),
+        Honored,
     ),
     // `linter.all` is the default of every linter option left unset (`getLinterAll`), so the
     // unused-variables linter reads it; switching it on would switch on linters this engine
@@ -1255,7 +1269,15 @@ mod tests {
                 .iter()
                 .find_map(|line| line.trim().strip_prefix("defValue"))
                 .and_then(|rest| rest.trim().strip_prefix(":="))
-                .map(|value| value.trim().trim_end_matches(',').to_owned())
+                .map(|value| {
+                    value
+                        .split("--")
+                        .next()
+                        .unwrap_or(value)
+                        .trim()
+                        .trim_end_matches(',')
+                        .to_owned()
+                })
                 .unwrap_or_else(|| panic!("{}: no defValue", row.declared_at));
             // Resolve named defaults where the pin defines them.
             let definition = match value.as_str() {
@@ -1361,6 +1383,8 @@ mod tests {
                 "tactic.customEliminators",
                 "tactic.fun_induction.unfolding",
                 "autoLift",
+                "eval.pp",
+                "eval.type",
                 "eval.derive.repr",
                 "stderrAsMessages",
                 "maxHeartbeats",
@@ -1369,6 +1393,7 @@ mod tests {
                 "autoImplicit",
                 "relaxedAutoImplicit",
                 "Elab.async",
+                "guard_msgs.diff",
                 "linter.all",
                 "linter.unusedVariables",
                 "linter.unusedSimpArgs",

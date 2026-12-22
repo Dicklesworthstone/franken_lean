@@ -333,24 +333,33 @@ pub(super) fn has_checked_presentation<'a>(
         execution.evaluation_presentation(),
         Some(
             fln::EvaluationResultPresentation::Format { .. }
+                | fln::EvaluationResultPresentation::Expr { .. }
                 | fln::EvaluationResultPresentation::IoFormat { .. }
+                | fln::EvaluationResultPresentation::IoExpr { .. }
                 | fln::EvaluationResultPresentation::IoUnit
                 | fln::EvaluationResultPresentation::Guard
         )
     )
 }
 
+#[derive(Clone, Copy)]
+enum IoKind {
+    Unit,
+    Format(usize),
+    Expr(usize),
+}
+
 /// Project the result of the already-run action. Neither reading its outcome
 /// nor rendering its Format executes the action or calls its printer again.
 fn io_formatted<'a>(
     execution: impl Into<fln::SourceEvaluationObservation<'a>>,
-    width: Option<usize>,
+    kind: IoKind,
 ) -> Result<PresentedEvaluation, Error> {
     let execution = execution.into();
     match execution.io_evaluation_outcome().map_err(Error::Io)? {
-        Some(fln::IoEvaluationOutcome::Returned { runtime_type, exit }) => match width {
-            Some(width) => execution
-                .render_format(
+        Some(fln::IoEvaluationOutcome::Returned { runtime_type, exit }) => match kind {
+            IoKind::Format(width) => execution
+                .render_format_presentation(
                     &runtime_type,
                     &exit,
                     width,
@@ -358,7 +367,16 @@ fn io_formatted<'a>(
                 )
                 .map(PresentedEvaluation::Text)
                 .map_err(Error::Format),
-            None => {
+            IoKind::Expr(width) => execution
+                .render_expr_presentation(
+                    &runtime_type,
+                    &exit,
+                    width,
+                    fln::source_format::Limits::default(),
+                )
+                .map(PresentedEvaluation::Text)
+                .map_err(Error::Format),
+            IoKind::Unit => {
                 unit_payload(execution, &runtime_type, &exit)?;
                 Ok(PresentedEvaluation::IoUnit)
             }
@@ -370,7 +388,7 @@ fn io_formatted<'a>(
     }
 }
 
-/// A selected Lean printer returns an admitted Format, either directly or in
+/// A selected Lean printer returns an admitted Format or Expr, either directly or in
 /// a checked IO result. The private execution marker selects the projection;
 /// any refusal remains a refusal and never retries the scalar presentation.
 pub(super) fn formatted<'a>(
@@ -380,7 +398,17 @@ pub(super) fn formatted<'a>(
     match execution.evaluation_presentation() {
         None => Ok(None),
         Some(fln::EvaluationResultPresentation::Format { width }) => execution
-            .render_format(
+            .render_format_presentation(
+                execution.runtime_type(),
+                execution.exit(),
+                width,
+                fln::source_format::Limits::default(),
+            )
+            .map(PresentedEvaluation::Text)
+            .map(Some)
+            .map_err(Error::Format),
+        Some(fln::EvaluationResultPresentation::Expr { width }) => execution
+            .render_expr_presentation(
                 execution.runtime_type(),
                 execution.exit(),
                 width,
@@ -390,9 +418,14 @@ pub(super) fn formatted<'a>(
             .map(Some)
             .map_err(Error::Format),
         Some(fln::EvaluationResultPresentation::IoFormat { width }) => {
-            io_formatted(execution, Some(width)).map(Some)
+            io_formatted(execution, IoKind::Format(width)).map(Some)
         }
-        Some(fln::EvaluationResultPresentation::IoUnit) => io_formatted(execution, None).map(Some),
+        Some(fln::EvaluationResultPresentation::IoExpr { width }) => {
+            io_formatted(execution, IoKind::Expr(width)).map(Some)
+        }
+        Some(fln::EvaluationResultPresentation::IoUnit) => {
+            io_formatted(execution, IoKind::Unit).map(Some)
+        }
         Some(fln::EvaluationResultPresentation::Guard) => {
             match fln::closed_vm_value(execution.exit()) {
                 Ok(Some(fln::ClosedVmValue::Scalar(1))) => Ok(Some(PresentedEvaluation::IoUnit)),
@@ -582,8 +615,8 @@ mod tests {
         for execution in [unit_execution(), execute("#eval 42")] {
             assert!(!has_checked_presentation(&execution));
             assert!(formatted(&execution).unwrap().is_none());
-            for width in [None, Some(120)] {
-                let error = io_formatted(&execution, width).unwrap_err();
+            for kind in [IoKind::Unit, IoKind::Format(120), IoKind::Expr(120)] {
+                let error = io_formatted(&execution, kind).unwrap_err();
                 assert!(matches!(error, Error::InvalidIoPresentation));
                 let refusal = error.failure(7, SourcePresentation::Lean);
                 assert_eq!(refusal.exit_code, 4);

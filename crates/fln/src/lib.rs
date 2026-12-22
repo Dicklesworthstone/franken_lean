@@ -4157,10 +4157,18 @@ impl Engine {
                                         "`#guard_msgs` expecting an error or warning message",
                                     ));
                                 }
+                                let diff = scopes.current.options.get_bool(
+                                    &Name::from_components(["guard_msgs", "diff"]),
+                                    options.get_bool(
+                                        &Name::from_components(["guard_msgs", "diff"]),
+                                        true,
+                                    ),
+                                );
                                 guards.push(SourceGuard {
                                     command_index,
                                     expected,
                                     spec,
+                                    diff,
                                 });
                                 queue.push_front(Step::Command {
                                     assigned_index: Some(command_index),
@@ -5190,7 +5198,9 @@ impl Engine {
                         && !guarded_recovery_definition
                         && !(matches!(
                             parsed.kind(),
-                            SourceCommandKind::Check | SourceCommandKind::Example
+                            SourceCommandKind::Check
+                                | SourceCommandKind::Example
+                                | SourceCommandKind::Evaluation
                         ) && !(has_inline_simp
                             || has_inline_default
                             || has_inline_symm
@@ -5697,7 +5707,7 @@ impl Engine {
                                     error: Box::new(error),
                                     at: Some(original_offset),
                                 })?;
-                        source_evaluation::elaborate(
+                        match source_evaluation::elaborate(
                             &engine,
                             parsed.syntax(),
                             name,
@@ -5705,9 +5715,8 @@ impl Engine {
                             options,
                             limits,
                             presentation,
-                        )
-                        .map(|outcome| {
-                            outcome.map_complete(|evaluation| {
+                        ) {
+                            Ok(outcome) => Ok(outcome.map_complete(|evaluation| {
                                 (
                                     fln_elab::source::ElaboratedDeclaration {
                                         declaration: evaluation.declaration,
@@ -5725,9 +5734,30 @@ impl Engine {
                                     },
                                     evaluation.presentation,
                                     evaluation.deriving,
+                                    evaluation.eval_type,
                                 )
-                            })
-                        })
+                            })),
+                            Err(error) => {
+                                if let Some(message) = guarded_elaboration_error(
+                                    guards.last(),
+                                    command_index,
+                                    &error,
+                                    engine.environment(),
+                                    &scope,
+                                    Some(&grammar.notations()),
+                                ) {
+                                    guarded_errors.push(SourceWarning {
+                                        command_index,
+                                        at: original_offset,
+                                        message,
+                                        severity: SourceSeverity::Error,
+                                        follows_output: false,
+                                    });
+                                    return Ok(Outcome::Complete(()));
+                                }
+                                Err(error)
+                            }
+                        }
                     } else if fln_elab::source::trace::contains_trace(parsed.syntax())
                         || (fln_elab::source::trace::may_emit_trace(
                             parsed.syntax(),
@@ -5757,7 +5787,7 @@ impl Engine {
                         .map(|outcome| {
                             outcome.map_complete(|observed| {
                                 traces = observed.traces;
-                                (observed.candidate, None, None)
+                                (observed.candidate, None, None, None)
                             })
                         })
                     } else {
@@ -5820,7 +5850,7 @@ impl Engine {
                             });
                         }
                     })
-                    .map(|outcome| outcome.map_complete(|declaration| (declaration, None, None)))
+                    .map(|outcome| outcome.map_complete(|declaration| (declaration, None, None, None)))
                     }
                     .map_err(|error| {
                         let error = if guarded_recovery_definition
@@ -5843,7 +5873,7 @@ impl Engine {
                             Some(&grammar.notations()),
                         )
                     })?;
-                    let (elaborated, evaluation_presentation, evaluation_deriving) =
+                    let (elaborated, evaluation_presentation, evaluation_deriving, evaluation_type) =
                         match declaration {
                             Outcome::Complete(declaration) => declaration,
                             Outcome::Inconclusive(reason) => {
@@ -6115,6 +6145,7 @@ impl Engine {
                             evaluation_presentation,
                             Some(
                                 EvaluationResultPresentation::IoFormat { .. }
+                                    | EvaluationResultPresentation::IoExpr { .. }
                                     | EvaluationResultPresentation::IoUnit
                             )
                         )
@@ -6480,7 +6511,9 @@ impl Engine {
                             evaluation_presentation,
                             Some(
                                 EvaluationResultPresentation::Format { .. }
+                                    | EvaluationResultPresentation::Expr { .. }
                                     | EvaluationResultPresentation::IoFormat { .. }
+                                    | EvaluationResultPresentation::IoExpr { .. }
                                     | EvaluationResultPresentation::IoUnit
                             )
                         );
@@ -6717,6 +6750,25 @@ impl Engine {
                         scopes.admitted(&execution.declaration);
                     }
                     execution.evaluation_presentation = evaluation_presentation;
+                    execution.evaluation_type = evaluation_type;
+                    if is_evaluation
+                        && (execution.evaluation_type.is_some()
+                            || matches!(
+                                evaluation_presentation,
+                                Some(
+                                    EvaluationResultPresentation::Expr { .. }
+                                        | EvaluationResultPresentation::IoExpr { .. }
+                                )
+                            ))
+                    {
+                        let mut render_scope = scope.clone();
+                        render_scope.options = options.clone();
+                        for (name, value) in scope.options.entries() {
+                            render_scope.options.insert(name.clone(), value.clone());
+                        }
+                        execution.evaluation_scope = Some(Box::new(render_scope));
+                        execution.evaluation_notations = Some(grammar.notations());
+                    }
                     if !is_evaluation {
                         for helper in &execution.local_functions {
                             scopes.admitted(&helper.declaration);
@@ -6734,7 +6786,9 @@ impl Engine {
                             evaluation_presentation,
                             Some(
                                 EvaluationResultPresentation::Format { .. }
+                                    | EvaluationResultPresentation::Expr { .. }
                                     | EvaluationResultPresentation::IoFormat { .. }
+                                    | EvaluationResultPresentation::IoExpr { .. }
                                     | EvaluationResultPresentation::IoUnit
                                     | EvaluationResultPresentation::Guard
                             )
@@ -8907,6 +8961,9 @@ impl Engine {
             runtime_type,
             io_result_types,
             evaluation_presentation: None,
+            evaluation_type: None,
+            evaluation_scope: None,
+            evaluation_notations: None,
             evaluation_output: None,
             io_stdout: None,
             base_logical_root: admission.base_logical_root,
@@ -10265,6 +10322,12 @@ pub struct DefinitionExecution {
     /// Set only by the opt-in source command adapter after executing a checked
     /// printer or a checked silent Unit action. Raw APIs never set this marker.
     evaluation_presentation: Option<EvaluationResultPresentation>,
+    /// Retained checked value type for `eval.type = true` presentation.
+    evaluation_type: Option<Expr>,
+    /// Merged command scope for pretty-printing `ToExpr` values or `eval.type` types.
+    evaluation_scope: Option<Box<fln_elab::source::scope::SourceScope>>,
+    /// Active notations at the evaluation command for `ToExpr` or `eval.type` printing.
+    evaluation_notations: Option<fln_parse::extensions::Notations>,
     /// Isolated stdout/stderr text for an explicitly presented source evaluation.
     /// None keeps the raw API's ordinary native stream behavior.
     evaluation_output: Option<String>,
@@ -10605,10 +10668,26 @@ impl<'a> SourceEvaluationObservation<'a> {
         self.execution.evaluation_presentation()
     }
 
+    pub fn evaluation_type(&self) -> Option<&'a Expr> {
+        self.execution.evaluation_type()
+    }
+
     pub fn io_evaluation_outcome(
         &self,
     ) -> Result<Option<IoEvaluationOutcome>, IoEvaluationProjectionError> {
         self.execution.io_evaluation_outcome()
+    }
+
+    fn evaluation_printer(&self) -> pretty::Printer<'_> {
+        let env = self.execution.engine.environment();
+        let printer = match self.execution.evaluation_scope.as_deref() {
+            Some(scope) => pretty::Printer::in_scope(env, scope),
+            None => pretty::Printer::new(env),
+        };
+        match self.execution.evaluation_notations.as_ref() {
+            Some(notations) => printer.with_notations(notations),
+            None => printer,
+        }
     }
 
     /// Render an already-computed Format in the checked evaluation world.
@@ -10627,6 +10706,81 @@ impl<'a> SourceEvaluationObservation<'a> {
             width,
             limits,
         )
+    }
+
+    /// Render an already-computed `Std.Format` payload, appending ` : <type>` when
+    /// `eval.type` was enabled for this command. Never re-executes the action or printer.
+    pub fn render_format_presentation(
+        &self,
+        runtime_type: &Expr,
+        exit: &VmExit,
+        width: usize,
+        limits: source_format::Limits,
+    ) -> Result<String, source_format::Error> {
+        let Some(eval_type) = self.execution.evaluation_type() else {
+            return self.render_format(runtime_type, exit, width, limits);
+        };
+        let format = source_format::decode_vm(
+            self.execution.engine.environment(),
+            runtime_type,
+            exit,
+            limits,
+        )?;
+        let mut printer = self.evaluation_printer();
+        match printer.eval_format_with_type(format, eval_type, width, limits.rendering) {
+            Ok(Ok(text)) => Ok(text),
+            Ok(Err(error)) => Err(source_format::Error::Render(error)),
+            Err(unsupported) => Err(source_format::Error::UnsupportedPrint(unsupported.0)),
+        }
+    }
+
+    /// Decode and pretty-print an already-computed `ToExpr` `Lean.Expr` payload,
+    /// appending ` : <type>` when `eval.type` was enabled. Never re-executes the action or printer.
+    pub fn render_expr_presentation(
+        &self,
+        runtime_type: &Expr,
+        exit: &VmExit,
+        width: usize,
+        limits: source_format::Limits,
+    ) -> Result<String, source_format::Error> {
+        let expr = source_format::decode_expr_vm(
+            self.execution.engine.environment(),
+            runtime_type,
+            exit,
+            limits,
+        )?;
+        let mut printer = self.evaluation_printer();
+        match printer.eval_expr(
+            &expr,
+            self.execution.evaluation_type(),
+            width,
+            limits.rendering,
+        ) {
+            Ok(Ok(text)) => Ok(text),
+            Ok(Err(error)) => Err(source_format::Error::Render(error)),
+            Err(unsupported) => Err(source_format::Error::UnsupportedPrint(unsupported.0)),
+        }
+    }
+
+    /// Render a scalar (`PreferRaw`) evaluation payload with its `eval.type` ascription when enabled.
+    pub fn render_scalar_with_eval_type(
+        &self,
+        value_text: &str,
+    ) -> Result<Option<String>, source_format::Error> {
+        let Some(eval_type) = self.execution.evaluation_type() else {
+            return Ok(None);
+        };
+        let mut printer = self.evaluation_printer();
+        match printer.eval_format_with_type(
+            pretty::format::Format::text(value_text),
+            eval_type,
+            120,
+            source_format::Limits::default().rendering,
+        ) {
+            Ok(Ok(text)) => Ok(Some(text)),
+            Ok(Err(error)) => Err(source_format::Error::Render(error)),
+            Err(unsupported) => Err(source_format::Error::UnsupportedPrint(unsupported.0)),
+        }
     }
 }
 
@@ -11640,6 +11794,8 @@ pub struct SourceGuard {
     pub expected: String,
     /// Parsed comparison/filter policy, retained for the presentation that judges messages.
     pub spec: fln_parse::command_scope::guard_spec::GuardSpec,
+    /// Value of `guard_msgs.diff` in force at the guard command (default `true`).
+    pub diff: bool,
 }
 
 /// A closed dependency graph followed by its selected entry command stream.

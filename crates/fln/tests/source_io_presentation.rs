@@ -505,8 +505,9 @@ fn admitted_io_printing_refuses_before_effects_and_skips_printers_on_exceptions(
         }), "{raw:?}");
         assert_eq!(std::fs::read(&sentinel).unwrap(), b"unchanged\n");
 
-        // Silent Unit has no printer options or MessageData requirement. The
-        // same inputs remain explicit refusals when a payload needs printing.
+        // Silent Unit never prints a type even when `eval.type` is true; non-Unit
+        // IO payloads now honor `format.width` and `eval.type`, while mistyped
+        // option values and malformed `MessageData.ofFormat` contracts remain explicit refusals.
         let mut options = KVMap::new();
         options.insert(name("format.width"), fln_core::options::DataValue::OfNat(80));
         options.insert(name("eval.type"), fln_core::options::DataValue::OfBool(true));
@@ -515,16 +516,38 @@ fn admitted_io_printing_refuses_before_effects_and_skips_printers_on_exceptions(
                 source.as_bytes(), &options, limits(), EvaluationPresentation::Lean,
             ).unwrap().into_complete().unwrap();
             let execution = &result.batch.executions[0];
+            assert!(execution.evaluation_type().is_none());
             assert_unit(execution, &replay(execution));
         }
-        let option_refusal = engine.execute_source_commands_with_presentation(
+        let typed_io = engine.execute_source_commands_with_presentation(
             b"#eval (pure 42 : IO Nat)", &options, limits(), EvaluationPresentation::Lean,
+        ).unwrap().into_complete().unwrap();
+        let typed_execution = &typed_io.batch.executions[0];
+        assert_eq!(typed_execution.evaluation_type(), Some(&Expr::const_(name("Nat"), vec![])));
+        let Some(IoEvaluationOutcome::Returned { runtime_type, exit }) =
+            typed_execution.io_evaluation_outcome().unwrap()
+        else {
+            panic!("expected returned IO Nat payload");
+        };
+        assert_eq!(
+            fln::SourceEvaluationObservation::from(typed_execution)
+                .render_format_presentation(&runtime_type, &exit, 120, fln::source_format::Limits::default())
+                .unwrap(),
+            "42 : Nat"
+        );
+        let mut bad_options = KVMap::new();
+        bad_options.insert(
+            name("format.width"),
+            fln_core::options::DataValue::OfString("wide".to_owned()),
+        );
+        let option_refusal = engine.execute_source_commands_with_presentation(
+            b"#eval (pure 42 : IO Nat)", &bad_options, limits(), EvaluationPresentation::Lean,
         ).unwrap_err();
         assert!(matches!(reason(&option_refusal), SourceInferenceError::EvaluationPrinting(
             PrintingError::UnsupportedOption(option),
         ) if option == &name("format.width")));
-        // This is a checked presence sentinel for the existing unsupported
-        // MessageData gate, not an implementation or imported MessageData model.
+        // A malformed `Lean.MessageData.ofFormat` declaration (not `Std.Format → Lean.MessageData`)
+        // remains an explicit MessageData refusal.
         let message_engine = checked(engine, "def Lean.MessageData.ofFormat : Nat := 0");
         let unit = run(&message_engine, "#eval (pure () : IO Unit)");
         assert_unit(&unit.batch.executions[0], &replay(&unit.batch.executions[0]));

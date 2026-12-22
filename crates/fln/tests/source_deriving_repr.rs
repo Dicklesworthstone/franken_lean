@@ -2117,7 +2117,10 @@ def needs [Need] : Bool := true
         assert!(matches!(reason(&unresolved), SourceInferenceError::InstanceSynthesisRequired(_)));
         let mut options = KVMap::new();
         options.insert(name("format.width"), fln_core::options::DataValue::OfNat(80));
-        let width = run(b"#eval true", &options).unwrap_err();
+        assert!(run(b"#eval true", &options).is_ok());
+        let mut bad_options = KVMap::new();
+        bad_options.insert(name("format.width"), fln_core::options::DataValue::OfBool(true));
+        let width = run(b"#eval true", &bad_options).unwrap_err();
         assert!(matches!(reason(&width), SourceInferenceError::EvaluationPrinting(
             PrintingError::UnsupportedOption(option),
         ) if option == &name("format.width")));

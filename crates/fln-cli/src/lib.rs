@@ -15104,6 +15104,7 @@ fn render_lean_source_observation(
                         execution.evaluation_presentation(),
                         Some(
                             fln::EvaluationResultPresentation::IoFormat { .. }
+                                | fln::EvaluationResultPresentation::IoExpr { .. }
                                 | fln::EvaluationResultPresentation::IoUnit
                         )
                     )
@@ -15201,16 +15202,36 @@ fn render_lean_source_observation(
                         }
                         continue;
                     }
-                    match lean_evaluation_line(command_index, &value) {
-                        Ok(line) => guard.info(&line, false, &mut stdout),
+                    let line = match lean_evaluation_line(command_index, &value) {
+                        Ok(line) => match execution
+                            .render_scalar_with_eval_type(line.trim_end_matches('\n'))
+                        {
+                            Ok(Some(typed)) => format!("{typed}\n"),
+                            Ok(None) => line,
+                            Err(error) => {
+                                return source_evaluation::Error::Format(error)
+                                    .failure(command_index, SourcePresentation::Lean);
+                            }
+                        },
                         Err(refused) => return refused,
-                    }
+                    };
+                    guard.info(&line, false, &mut stdout);
                     continue;
                 }
-                match lean_evaluation_line(command_index, &value) {
-                    Ok(line) => stdout.push_str(&line),
+                let line = match lean_evaluation_line(command_index, &value) {
+                    Ok(line) => {
+                        match execution.render_scalar_with_eval_type(line.trim_end_matches('\n')) {
+                            Ok(Some(typed)) => format!("{typed}\n"),
+                            Ok(None) => line,
+                            Err(error) => {
+                                return source_evaluation::Error::Format(error)
+                                    .failure(command_index, SourcePresentation::Lean);
+                            }
+                        }
+                    }
                     Err(refused) => return refused,
-                }
+                };
+                stdout.push_str(&line);
             }
             fln::SourceCommandOutput::Check { check_index, .. }
             | fln::SourceCommandOutput::Example { check_index, .. } => {
@@ -15294,6 +15315,12 @@ fn render_lean_source_observation(
             });
         let produced = guard.spec.combine(messages.checked);
         if !guard.spec.matches(&guard.expected, &produced) {
+            let feedback = if guard.diff {
+                guard_messages::diff_lines(&guard.expected, &produced)
+            } else {
+                produced.clone()
+            };
+            let feedback = feedback.trim_end_matches('\n');
             // This door's `#check` line is the pin's on the shapes measured, but its pretty
             // printer is not proven equal to the pin's in general: a mismatch there may be
             // this rendering, so it is a non-answer, never a rejection.
@@ -15307,7 +15334,7 @@ fn render_lean_source_observation(
                         &format!(
                             "command {}: `#guard_msgs` over `#check`, a raw goal trace or an expected error produced a \
                          message that differs from the docstring, and this door's goal/`#check`/error rendering \
-                         is not proven to be the pin's:\n\n{produced}",
+                         is not proven to be the pin's:\n\n{feedback}",
                             guard.command_index
                         ),
                         false,
@@ -15324,7 +15351,7 @@ fn render_lean_source_observation(
                     "guard-msgs",
                     &format!(
                         "command {}: ❌️ Docstring on `#guard_msgs` does not match generated \
-                     message:\n\n{produced}",
+                     message:\n\n{feedback}",
                         guard.command_index
                     ),
                     false,
