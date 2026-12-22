@@ -187,6 +187,87 @@ pub struct EncodedModule {
     pub report: ModuleWriteReport,
 }
 
+/// A fresh source image kept immutable until all identical companions have
+/// been emitted. Caller-editable `EncodedModule` bytes and reports cannot be
+/// turned back into one of these.
+#[derive(Debug)]
+pub struct FreshSourceModule<'a> {
+    image: EncodedModule,
+    companion_header: Option<OleanWriteHeader<'a>>,
+    preflight_slack: u64,
+}
+
+impl<'a> FreshSourceModule<'a> {
+    pub fn encode(
+        input: ModuleWriteInput<'_>,
+        metadata: &source::SourceMetadata,
+        header: OleanWriteHeader<'a>,
+        budget: WriteBudget,
+    ) -> WResult<Self> {
+        let image = source::encode_module_with_source_metadata(input, metadata, header, budget)?;
+        // The backward tag array is preflighted before unioning the two
+        // journals. The final charge can omit up to one slot per shared name.
+        let overlap = metadata.defeq.len().min(metadata.backward_defeq.len());
+        Ok(Self {
+            image,
+            companion_header: input.is_module.then_some(header),
+            preflight_slack: (overlap as u64).saturating_mul(size_of::<u64>() as u64),
+        })
+    }
+
+    pub fn report(&self) -> ModuleWriteReport {
+        self.image.report
+    }
+
+    pub fn into_encoded(self) -> EncodedModule {
+        self.image
+    }
+
+    /// Produce the same self-contained graph at a later, disjoint address.
+    /// On any miss the caller must run the ordinary encoder, which determines
+    /// the first failing charge and its precise attempted value.
+    pub fn try_companion(&self, base_addr: u64, budget: WriteBudget) -> Option<EncodedModule> {
+        let original = self.companion_header?;
+        let report = self.report();
+        if report.runtime_objects > budget.max_objects
+            || report.file_bytes.checked_add(self.preflight_slack)? > budget.max_bytes
+            || original.base_addr.checked_add(report.file_bytes)? > base_addr
+        {
+            return None;
+        }
+        base_addr.checked_add(report.file_bytes)?;
+        let header = build_header(OleanWriteHeader {
+            base_addr,
+            ..original
+        })
+        .ok()?;
+        // Only pointer words depend on the payload base. Retain the exact
+        // compactor order, sharing, v3 size prefix and empty table framing.
+        let envelope = fln_rt::region::parse_olean_envelope(&self.image.bytes).ok()?;
+        let end = envelope.payload_offset.checked_add(envelope.payload_len)?;
+        let target = base_addr.checked_add(envelope.payload_offset as u64)?;
+        let mut bytes = self.image.bytes.clone();
+        bytes.get_mut(..header.len())?.copy_from_slice(&header);
+        let region = fln_rt::region::relocate(
+            bytes.get_mut(envelope.payload_offset..end)?,
+            envelope.payload_base(),
+            target,
+        )
+        .ok()?;
+        if region.objects != report.runtime_objects
+            || region.root.checked_sub(target)?
+                != self.image.root.checked_sub(envelope.payload_base())?
+        {
+            return None;
+        }
+        Some(EncodedModule {
+            bytes,
+            root: region.root,
+            report,
+        })
+    }
+}
+
 fn align8(value: u64) -> WResult<u64> {
     value
         .checked_add(7)
@@ -316,8 +397,10 @@ struct Encoder {
     levels: HashMap<Level, Obj>,
     strings: HashMap<String, Obj>,
     exprs: HashMap<*const ExprNode, Obj>,
-    // Generated compiler carriers have no caller-owned Expr graph. Keep their
-    // roots alive until encoding ends: `exprs` preserves allocation identity.
+    // The identity map uses allocation addresses. A synthesized type can die
+    // between two calls to expression(), letting a different node reuse its
+    // address. One owning root keeps its entire newly encoded DAG alive.
+    expr_roots: Vec<Expr>,
     compiler_types: HashMap<&'static str, Expr>,
     expr_presentations: u64,
 }
@@ -355,6 +438,7 @@ impl Encoder {
             levels: HashMap::new(),
             strings: HashMap::new(),
             exprs: HashMap::new(),
+            expr_roots: Vec::new(),
             compiler_types: HashMap::new(),
             expr_presentations: 0,
         })
@@ -879,6 +963,7 @@ impl Encoder {
     }
 
     fn expression(&mut self, root: &Expr) -> WResult<Obj> {
+        let before = self.exprs.len();
         let mut stack = vec![(root, false)];
         while let Some((expr, exit)) = stack.pop() {
             if !exit {
@@ -1011,6 +1096,9 @@ impl Encoder {
             };
             let object = self.ctor(tag, children, &scalars)?;
             self.exprs.insert(key, object);
+        }
+        if self.exprs.len() != before {
+            self.expr_roots.push(root.clone());
         }
         self.expression_object(root)
     }
@@ -2001,6 +2089,112 @@ mod tests {
     }
 
     #[test]
+    fn fresh_companion_matches_a_second_encoding_at_the_exact_budget() {
+        let shared = Expr::lit(Literal::Nat(NatLit::from_limbs_le(vec![0, 1])));
+        let constants = [ConstantInfo::Axiom(AxiomVal {
+            base: base("carrier", &Expr::app(shared.clone(), shared)),
+            is_unsafe: false,
+        })];
+        let metadata = source::SourceMetadata {
+            namespaces: vec![name("Demo")],
+            ..Default::default()
+        };
+        let input = ModuleWriteInput {
+            is_module: true,
+            imports: &[ModuleImport {
+                module: name("Demo"),
+                import_all: false,
+                is_exported: true,
+                is_meta: false,
+            }],
+            constants: &constants,
+            extra_const_names: &[name(&"x".repeat(format::REGION_ALIGN))],
+        };
+        let align = format::REGION_ALIGN as u64;
+        for original in [header(), v3_header()] {
+            let public =
+                FreshSourceModule::encode(input, &metadata, original, WriteBudget::default())
+                    .unwrap();
+            let report = public.report();
+            assert!(report.shared_expr_presentations > 0);
+            assert!(report.file_bytes > align);
+            let base_addr = (original.base_addr + report.file_bytes).next_multiple_of(align);
+            let exact = WriteBudget {
+                max_bytes: report.file_bytes,
+                max_objects: report.runtime_objects,
+            };
+            let independent = source::encode_module_with_source_metadata(
+                input,
+                &metadata,
+                OleanWriteHeader {
+                    base_addr,
+                    ..original
+                },
+                exact,
+            )
+            .unwrap();
+            let server = public.try_companion(base_addr, exact).unwrap();
+            assert_eq!(server, independent);
+            OleanView::parse(&server.bytes)
+                .unwrap()
+                .shared_audit()
+                .unwrap();
+            for invalid in [original.base_addr + align, base_addr + 1, !(align - 1)] {
+                assert!(public.try_companion(invalid, exact).is_none());
+            }
+            for tight in [
+                WriteBudget {
+                    max_bytes: exact.max_bytes - 1,
+                    ..exact
+                },
+                WriteBudget {
+                    max_objects: exact.max_objects - 1,
+                    ..exact
+                },
+            ] {
+                assert!(public.try_companion(base_addr, tight).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn fresh_companion_preserves_the_pre_union_backward_tag_budget_check() {
+        let tags: Vec<_> = (0..512).map(|i| Name::num(name("tag"), i)).collect();
+        let metadata = source::SourceMetadata {
+            defeq: tags.clone(),
+            backward_defeq: tags,
+            ..Default::default()
+        };
+        let input = ModuleWriteInput {
+            is_module: true,
+            imports: &[],
+            constants: &[],
+            extra_const_names: &[],
+        };
+        let public =
+            FreshSourceModule::encode(input, &metadata, header(), WriteBudget::default()).unwrap();
+        let server = OleanWriteHeader {
+            base_addr: 1 << 40,
+            ..header()
+        };
+        let tight = WriteBudget {
+            max_bytes: public.report().file_bytes,
+            ..WriteBudget::default()
+        };
+        assert!(matches!(
+            source::encode_module_with_source_metadata(input, &metadata, server, tight),
+            Err(WriteError::Budget { resource: WriteResource::Bytes, limit, attempted })
+                if limit == tight.max_bytes && attempted > limit
+        ));
+        assert!(public.try_companion(server.base_addr, tight).is_none());
+        assert!(
+            public
+                .try_companion(server.base_addr, WriteBudget::default())
+                .is_some()
+        );
+    }
+
+    #[test]
     fn empty_complete_module_is_a_valid_nonmodule_image() {
         let encoded = encode_module(
             ModuleWriteInput {
@@ -2235,6 +2429,31 @@ mod tests {
                 && data.find(&name("dup")) == Some(&DataValue::OfNat(1))
                 && data.len() == 3)
         );
+    }
+
+    #[test]
+    fn temporary_compiler_types_do_not_alias_earlier_expression_nodes() {
+        use fln_rt::{convert::Conversion, native_heap::NativeHeap};
+
+        let mut encoder = Encoder::new(WriteBudget::default(), header().version).unwrap();
+        let ty = |i| {
+            let domain = Expr::const_(Name::num(name("Family"), i), vec![]);
+            Expr::forall_e(
+                name("x"),
+                domain.clone(),
+                domain,
+                fln_core::expr::BinderInfo::Default,
+            )
+        };
+        let mut encoded = Vec::new();
+        for i in 0..128 {
+            encoded.push(encoder.expression(&ty(i)).unwrap());
+        }
+        for (i, object) in encoded.iter().enumerate() {
+            let mut heap = NativeHeap::new();
+            let id = Conversion::new().project_expr(&mut heap, object).unwrap();
+            assert_eq!(heap.get(id).unwrap(), &ty(i as u64));
+        }
     }
 
     #[test]

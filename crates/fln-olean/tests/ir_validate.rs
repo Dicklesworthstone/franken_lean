@@ -811,6 +811,105 @@ fn explicit_census_signature_closes_an_external_call() {
 }
 
 #[test]
+fn census_only_partial_call_and_matching_extern_preserve_exact_costs() {
+    let partial = IrExpr::Pap {
+        function: name("Native.foo"),
+        args: vec![var(0)],
+    };
+    let full = IrExpr::Fap {
+        function: name("Native.local"),
+        args: vec![var(1)],
+    };
+    let modules = [module(vec![
+        main_body(
+            vec![bind(1, partial), bind(2, full)],
+            IrTerminal::Ret(var(2)),
+        ),
+        external("Native.local", &[0]),
+    ])];
+    let mut census = BTreeMap::from([
+        (name("Native.foo"), 2),
+        (name("Native.local"), 1),
+        (name("Native.unused"), 7),
+    ]);
+    let limits = IrValidationLimits {
+        max_declarations: 5,
+        max_work: 26,
+        ..IrValidationLimits::default()
+    };
+    assert_eq!(
+        validate_ir(&modules, &census, limits).unwrap(),
+        IrValidationSummary {
+            modules: 1,
+            declarations: 2,
+            extern_declarations: 1,
+            census_signatures: 3,
+            bodies: 1,
+            statements: 2,
+            parameters: 2,
+            arguments: 3,
+            dynamic_calls: 0,
+            work: 26,
+        }
+    );
+    census.insert(name("Native.foo"), 1);
+    assert_eq!(
+        validate_ir(&modules, &census, limits).unwrap_err(),
+        IrValidationError {
+            declaration: Some(name("Main")),
+            kind: Kind::Arity {
+                target: IrCallTarget::Declaration(name("Native.foo")),
+                provided: 1,
+                expected: 1,
+                partial: true,
+            },
+        }
+    );
+}
+
+#[test]
+fn unused_census_conflict_follows_entry_limits_and_precedes_body_errors() {
+    let modules = [module(vec![
+        main_body(vec![], IrTerminal::Ret(var(99))),
+        external("Z", &[0]),
+    ])];
+    let census = BTreeMap::from([(name("Z"), 2), (name("A"), 0)]);
+    // The module, two declarations and census-only A precede the conflict at Z.
+    for (max_work, max_declarations, kind) in [
+        (4, 3, Kind::Limit { resource: "work" }),
+        (
+            5,
+            3,
+            Kind::Limit {
+                resource: "declarations",
+            },
+        ),
+        (
+            5,
+            4,
+            Kind::ConflictingExternalArity {
+                name: name("Z"),
+                ir: 1,
+                census: 2,
+            },
+        ),
+    ] {
+        let limits = IrValidationLimits {
+            max_work,
+            max_declarations,
+            ..IrValidationLimits::default()
+        };
+        assert_eq!(
+            validate_ir(&modules, &census, limits).unwrap_err(),
+            IrValidationError {
+                declaration: Some(name("Z")),
+                kind,
+            }
+        );
+    }
+}
+
+#[test]
 fn census_cannot_shadow_functions_or_disagree_with_ir_extern_arity() {
     let census = BTreeMap::from([(name("Main"), 1)]);
     let modules = [module(vec![main_body(vec![], IrTerminal::Ret(var(0)))])];

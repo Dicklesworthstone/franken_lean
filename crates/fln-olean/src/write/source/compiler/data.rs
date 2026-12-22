@@ -11,11 +11,14 @@
 //! Nonrecursive single-field wrappers use their underlying field's carrier and
 //! persist both trivial-structure caches. Erased fields, wider scalars, annotated
 //! field domains, aliases, dependencies and mutual families are excluded.
+//! A separate runtime profile accepts closed applications of uniform mixed sums
+//! with boxed parameter fields, a leading nullary tag and direct recursion.
 //! The metadata path additionally covers Nat, String, uniform parameters and
 //! wrappers with provably erased fields. It also projects dictionaries over
 //! unary type constructors, including their methods and checked parents. Ordinary
 //! records and sums can also contain nondependent callbacks over builtin data,
-//! type parameters and nested function arguments. Saturated applications of
+//! closed data, type parameters and nested function arguments. A closed
+//! ReaderT over EStateM preserves the borrowed reader domain. Saturated applications of
 //! nontrivial families with uniform type parameters retain their projected
 //! carrier and recursively converted mono arguments. These do not authorize FIR lowering.
 //! Object fields precede Bool scalar bytes; each group preserves source order.
@@ -59,6 +62,7 @@ struct DataConstructor {
 #[derive(Clone, Copy)]
 enum DataProfile<'a> {
     Runtime,
+    AppliedSum,
     /// Metadata-only projection for `.olean` compiler caches (`ctorLayoutExt`,
     /// `impureTypeExt`, `monoTypeExt`, `trivialStructureInfoExt`). Extends
     /// `Runtime` with fields whose types are other closed monomorphic inductives
@@ -210,6 +214,7 @@ fn unary_constructor(ty: &Expr) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MethodBinder {
     Type,
+    SortParameter,
     Unary,
     Value,
 }
@@ -240,6 +245,12 @@ fn parameter_kind<'a>(
     }
     if type_sort(ty) {
         MethodBinder::Type
+    } else if matches!(ty.node(), ExprNode::Sort { level }
+        if matches!(level.view(), LevelView::Param(_)))
+    {
+        // An abstract Sort u in a method becomes lcAny at the generic
+        // boundary. This says nothing about the ABI at u = 0.
+        MethodBinder::SortParameter
     } else if unary_constructor(ty) {
         MethodBinder::Unary
     } else {
@@ -380,6 +391,16 @@ fn applied_data_mono<'a, E>(
     }
     let mut mono = Expr::const_(name.clone(), vec![]);
     for argument in arguments.into_iter().rev() {
+        // The pin also unfolds closed type abbreviations inside an applied
+        // field (e.g. List MacroScope). Keep the same one-step, checked
+        // abbreviation rule as for a direct field, without unfolding values.
+        let normalized;
+        let argument = if matches!(argument.node(), ExprNode::Const { .. }) {
+            normalized = metadata_domain(argument, find, charge)?;
+            &normalized
+        } else {
+            argument
+        };
         let Some(argument) = method_mono(argument, scope, depth + 1, find, charge, visited)? else {
             return Ok(None);
         };
@@ -433,7 +454,10 @@ fn method_mono<'a, E>(
             Ok(result.map(|body| Expr::forall_e(binder_name.clone(), domain, body, *binder_info)))
         }
         ExprNode::BVar { idx }
-            if scope.iter().rev().nth(*idx as usize) == Some(&MethodBinder::Type) =>
+            if matches!(
+                scope.iter().rev().nth(*idx as usize),
+                Some(MethodBinder::Type | MethodBinder::SortParameter)
+            ) =>
         {
             Ok(Some(Expr::const_(Name::from_components(["lcAny"]), vec![])))
         }
@@ -444,7 +468,18 @@ fn method_mono<'a, E>(
             Ok(Some(Expr::const_(Name::from_components(["lcAny"]), vec![])))
         }
         ExprNode::App { .. } => {
+            if let Some(arrow) = reader_state_arrow(ty, find, charge)? {
+                return method_mono(&arrow, scope, depth + 1, find, charge, visited);
+            }
             Ok(applied_data_mono(ty, scope, depth, find, charge, visited)?.map(|(_, mono)| mono))
+        }
+        ExprNode::MData { data, expr }
+            if data.len() == 1
+                && data.get_bool(&Name::from_components(["borrowed"]), false)
+                && matches!(expr.node(), ExprNode::Const { .. }) =>
+        {
+            Ok(method_mono(expr, scope, depth + 1, find, charge, visited)?
+                .map(|ty| Expr::mdata(data.clone(), ty)))
         }
         ExprNode::Const { name, levels } if levels.is_empty() => {
             // These builtin carriers survive mono-type conversion unchanged.
@@ -459,10 +494,183 @@ fn method_mono<'a, E>(
             {
                 return Ok(Some(ty.clone()));
             }
-            Ok(unit_mono(name, find))
+            if let Some(unit) = unit_mono(name, find) {
+                return Ok(Some(unit));
+            }
+            // Closed nontrivial data keeps its logical type in a callback, including
+            // inside an applied result. Share the enclosing traversal's cycle
+            // guard. This never licenses inspecting a callback's payload.
+            let Some(ConstantInfo::Induct(family)) = find(name) else {
+                return Ok(None);
+            };
+            if family.base.name != *name
+                || !family.base.level_params.is_empty()
+                || family.num_params != 0
+                || !matches!(family.base.type_.node(), ExprNode::Sort { level } if level.is_never_zero())
+            {
+                return Ok(None);
+            }
+            if nested_tagged_field(family, find, charge)? {
+                return Ok(Some(ty.clone()));
+            }
+            let profile = if name == &Name::from_components(["Lean", "Name"]) {
+                DataProfile::Computed {
+                    logical: name,
+                    carrier: None,
+                }
+            } else {
+                DataProfile::Metadata
+            };
+            let data = CompilerData::project(family, find, charge, profile, visited)?;
+            Ok(data
+                .filter(|row| {
+                    row.trivial.is_none() && matches!(row.carrier, IrType::Object | IrType::TObject)
+                })
+                .map(|_| ty.clone()))
         }
         _ => Ok(None),
     }
+}
+
+/// Peel a checked transformer applied to its first two arguments at Type 0.
+/// Inspect the body below all three lambdas before substituting anything.
+fn transformer<'a>(
+    applied: &'a Expr,
+    arity: usize,
+    find: &mut impl FnMut(&Name) -> Option<&'a ConstantInfo>,
+) -> Option<(&'a Expr, &'a Expr, &'a Expr, &'a [Name])> {
+    let ExprNode::App { f, a: second } = applied.node() else {
+        return None;
+    };
+    let ExprNode::App { f, a: first } = f.node() else {
+        return None;
+    };
+    let ExprNode::Const { name, levels } = f.node() else {
+        return None;
+    };
+    let ConstantInfo::Defn(def) = find(name)? else {
+        return None;
+    };
+    if def.base.name != *name
+        || def.safety != DefinitionSafety::Safe
+        || def.base.level_params.len() != arity
+        || levels.len() != arity
+        || !levels.iter().all(Level::is_zero)
+    {
+        return None;
+    }
+    let mut value = &def.value;
+    for _ in 0..3 {
+        let ExprNode::Lam { body, .. } = value.node() else {
+            return None;
+        };
+        value = body;
+    }
+    Some((first, second, value, &def.base.level_params))
+}
+
+/// Expand a closed reader over a state-and-exception transformer. Verify
+/// both definitions, including the order of the result parameters. The
+/// original binder names and metadata are part of the persisted mono type.
+fn reader_state_arrow<'a, E>(
+    ty: &Expr,
+    find: &mut impl FnMut(&Name) -> Option<&'a ConstantInfo>,
+    charge: &mut impl FnMut(usize) -> Result<(), E>,
+) -> Result<Option<Expr>, E> {
+    let ExprNode::App { f, a: output } = ty.node() else {
+        return Ok(None);
+    };
+    let ExprNode::Const { name, levels } = f.node() else {
+        return Ok(None);
+    };
+    if !levels.is_empty() || output.has_loose_bvars() {
+        return Ok(None);
+    }
+    charge(1)?;
+    let Some(ConstantInfo::Defn(alias)) = find(name) else {
+        return Ok(None);
+    };
+    if alias.base.name != *name
+        || !alias.base.level_params.is_empty()
+        || alias.hints != ReducibilityHints::Abbrev
+        || alias.safety != DefinitionSafety::Safe
+        || !matches!(alias.base.type_.node(), ExprNode::ForallE { binder_type, body, .. }
+            if [binder_type, body].iter().all(|t| matches!(t.node(), ExprNode::Sort { level } if *level == Level::one())))
+    {
+        return Ok(None);
+    }
+    charge(36)?;
+    let Some((context, inner, reader, _)) = transformer(&alias.value, 2, find) else {
+        return Ok(None);
+    };
+    let Some((error, state, action, [u])) = transformer(inner, 1, find) else {
+        return Ok(None);
+    };
+    if ![context, error, state]
+        .iter()
+        .all(|t| matches!(t.node(), ExprNode::Const { levels, .. } if levels.is_empty()))
+    {
+        return Ok(None);
+    }
+    let ExprNode::ForallE {
+        binder_name,
+        binder_type,
+        body,
+        binder_info,
+    } = reader.node()
+    else {
+        return Ok(None);
+    };
+    let ExprNode::MData { data, expr } = binder_type.node() else {
+        return Ok(None);
+    };
+    if data.len() != 1
+        || !data.get_bool(&Name::from_components(["borrowed"]), false)
+        || !matches!(expr.node(), ExprNode::BVar { idx: 2 })
+        || !matches!(body.node(), ExprNode::App { f, a }
+            if matches!(f.node(), ExprNode::BVar { idx: 2 }) && matches!(a.node(), ExprNode::BVar { idx: 1 }))
+    {
+        return Ok(None);
+    }
+    let ExprNode::ForallE {
+        binder_name: state_name,
+        binder_type: domain,
+        body,
+        binder_info: state_info,
+    } = action.node()
+    else {
+        return Ok(None);
+    };
+    if !matches!(domain.node(), ExprNode::BVar { idx: 1 }) {
+        return Ok(None);
+    }
+    let mut head = body;
+    for i in 1..=3 {
+        let ExprNode::App { f, a } = head.node() else {
+            return Ok(None);
+        };
+        if !matches!(a.node(), ExprNode::BVar { idx } if *idx == i) {
+            return Ok(None);
+        }
+        head = f;
+    }
+    let ExprNode::Const { name, levels } = head.node() else {
+        return Ok(None);
+    };
+    if !matches!(levels.as_slice(), [level] if matches!(level.view(), LevelView::Param(p) if p == u))
+    {
+        return Ok(None);
+    }
+    let mut result = Expr::const_(name.clone(), vec![Level::zero()]);
+    for arg in [error, state, output] {
+        result = Expr::app(result, arg.clone());
+    }
+    Ok(Some(Expr::forall_e(
+        binder_name.clone(),
+        Expr::mdata(data.clone(), context.clone()),
+        Expr::forall_e(state_name.clone(), state.clone(), result, *state_info),
+        *binder_info,
+    )))
 }
 
 fn is_opt_param(definition: &fln_env::constants::DefinitionVal) -> bool {
@@ -525,8 +733,157 @@ fn metadata_domain<'a, E>(
         {
             Ok(a.clone())
         }
+        ExprNode::App { .. } => {
+            Ok(reader_state_arrow(ty, find, charge)?.unwrap_or_else(|| ty.clone()))
+        }
         _ => Ok(ty.clone()),
     }
+}
+
+/// A type projected from an opaque package stays abstract after whnf.
+/// Recognize the actual projection body and its closed operand. A transparent
+/// package might reduce to a scalar, so its type alone is insufficient.
+fn abstract_field<'a>(
+    alias: &fln_env::constants::DefinitionVal,
+    find: &mut impl FnMut(&Name) -> Option<&'a ConstantInfo>,
+) -> bool {
+    if alias.safety != DefinitionSafety::Safe
+        || !alias.base.level_params.is_empty()
+        || !matches!(alias.base.type_.node(), ExprNode::Sort { level } if *level == Level::one())
+    {
+        return false;
+    }
+    let ExprNode::App { f, a } = alias.value.node() else {
+        return false;
+    };
+    let (
+        ExprNode::Const { name, levels },
+        ExprNode::Const {
+            name: package,
+            levels: args,
+        },
+    ) = (f.node(), a.node())
+    else {
+        return false;
+    };
+    // Public module data exposes an opaque constant as an axiom. Neither
+    // form has a reducible value in its own checked world.
+    let base = match find(package) {
+        Some(ConstantInfo::Opaque(value)) if !value.is_unsafe => &value.base,
+        Some(ConstantInfo::Axiom(value)) if !value.is_unsafe => &value.base,
+        _ => return false,
+    };
+    if !args.is_empty()
+        || base.name != *package
+        || !base.level_params.is_empty()
+        || !matches!(base.type_.node(), ExprNode::Const { name, levels }
+            if *name == Name::from_components(["NonemptyType"]) && levels.as_slice() == [Level::zero()])
+        || name != &Name::from_components(["NonemptyType", "type"])
+        || levels.as_slice() != [Level::zero()]
+    {
+        return false;
+    }
+    let Some(ConstantInfo::Defn(getter)) = find(name) else {
+        return false;
+    };
+    let ExprNode::Lam { body, .. } = getter.value.node() else {
+        return false;
+    };
+    let ExprNode::App { f, a } = body.node() else {
+        return false;
+    };
+    if getter.base.name != *name
+        || getter.safety != DefinitionSafety::Safe
+        || getter.base.level_params.len() != 1
+        || !matches!(a.node(), ExprNode::BVar { idx: 0 })
+    {
+        return false;
+    }
+    let mut head = f;
+    for _ in 0..2 {
+        let ExprNode::App { f, .. } = head.node() else {
+            return false;
+        };
+        head = f;
+    }
+    let value = Name::from_components(["Subtype", "val"]);
+    let Some(ConstantInfo::Defn(projection)) = find(&value) else {
+        return false;
+    };
+    if !matches!(head.node(), ExprNode::Const { name, levels } if *name == value && levels.len() == 1)
+        || projection.base.name != value
+        || projection.safety != DefinitionSafety::Safe
+        || projection.base.level_params.len() != 1
+    {
+        return false;
+    }
+    let mut term = &projection.value;
+    for _ in 0..3 {
+        let ExprNode::Lam { body, .. } = term.node() else {
+            return false;
+        };
+        term = body;
+    }
+    matches!(term.node(), ExprNode::Proj { struct_name, idx: 0, expr }
+        if *struct_name == Name::from_components(["Subtype"])
+            && matches!(expr.node(), ExprNode::BVar { idx: 0 }))
+}
+
+/// A nested inductive need not have a complete constructor layout here to
+/// establish its carrier as a field. A nullary constructor and a constructor
+/// with a definitely relevant argument witness both halves of a tagged sum.
+/// This does not authorize construction or deconstruction of the nested type.
+fn nested_tagged_field<'a, E>(
+    family: &InductiveVal,
+    find: &mut impl FnMut(&Name) -> Option<&'a ConstantInfo>,
+    charge: &mut impl FnMut(usize) -> Result<(), E>,
+) -> Result<bool, E> {
+    if family.num_nested == 0
+        || family.num_params != 0
+        || family.num_indices != 0
+        || family.is_unsafe
+        || !family.base.level_params.is_empty()
+        || !matches!(family.base.type_.node(), ExprNode::Sort { level } if *level == Level::one())
+        || runtime_special_family(&family.base.name)
+    {
+        return Ok(false);
+    }
+    let mut immediate = false;
+    let mut allocated = false;
+    for (index, name) in family.ctors.iter().enumerate() {
+        charge(1)?;
+        let Some(ConstantInfo::Ctor(ctor)) = find(name) else {
+            return Ok(false);
+        };
+        if ctor.base.name != *name
+            || ctor.induct != family.base.name
+            || ctor.cidx as usize != index
+            || ctor.num_params != 0
+            || ctor.is_unsafe
+            || !ctor.base.level_params.is_empty()
+        {
+            return Ok(false);
+        }
+        let mut ty = &ctor.base.type_;
+        for _ in 0..ctor.num_fields {
+            charge(1)?;
+            let ExprNode::ForallE {
+                binder_type, body, ..
+            } = ty.node()
+            else {
+                return Ok(false);
+            };
+            allocated |= matches!(binder_type.node(), ExprNode::Const { name, levels }
+                if levels.is_empty() && (*name == Name::from_components(["String"])
+                    || *name == Name::from_components(["Nat"])));
+            ty = body;
+        }
+        if !family_application(ty, family, ctor.num_fields, charge)? {
+            return Ok(false);
+        }
+        immediate |= ctor.num_fields == 0;
+    }
+    Ok(immediate && allocated)
 }
 
 /// String has a primitive runtime representation. Check its logical input
@@ -610,6 +967,74 @@ impl CompilerData {
         )
     }
 
+    /// Project an executable source signature at a concrete instantiation.
+    /// A generic parameter always occupies an object slot, including at Bool.
+    /// Only accept arguments FIR can supply boxed without another data layout.
+    pub fn from_applied_sum<'a, E>(
+        ty: &Expr,
+        mut find: impl FnMut(&Name) -> Option<&'a ConstantInfo>,
+        mut charge: impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<Option<Self>, E> {
+        let mut head = without_metadata(ty, &mut charge)?;
+        let mut arity = 0usize;
+        while let ExprNode::App { f, a } = head.node() {
+            charge(1)?;
+            let ExprNode::Const { name, levels } = without_metadata(a, &mut charge)?.node() else {
+                return Ok(None);
+            };
+            if !levels.is_empty()
+                || !["Nat", "String", "Bool"]
+                    .into_iter()
+                    .any(|primitive| name == &Name::from_components([primitive]))
+            {
+                return Ok(None);
+            }
+            arity += 1;
+            head = without_metadata(f, &mut charge)?;
+        }
+        let ExprNode::Const { name, levels } = head.node() else {
+            return Ok(None);
+        };
+        let Some(ConstantInfo::Induct(family)) = find(name) else {
+            return Ok(None);
+        };
+        if arity == 0
+            || family.base.name != *name
+            || family.num_params as usize != arity
+            || family.base.level_params.len() != levels.len()
+        {
+            return Ok(None);
+        }
+        Self::from_uniform_sum(family, find, charge)
+    }
+
+    /// Check the representation common to every instantiation. Generated
+    /// tag tests never interpret the payload, so they need only this part of
+    /// the contract. Ordinary source signatures must check actual arguments.
+    pub fn from_uniform_sum<'a, E>(
+        family: &InductiveVal,
+        mut find: impl FnMut(&Name) -> Option<&'a ConstantInfo>,
+        mut charge: impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<Option<Self>, E> {
+        if family.num_params == 0 {
+            return Ok(None);
+        }
+        let layout = Self::project(
+            family,
+            &mut find,
+            &mut charge,
+            DataProfile::AppliedSum,
+            &mut std::collections::BTreeSet::new(),
+        )?;
+        // Reduced-arity adapters supply immediate zero for an unused TObject.
+        // This must be an inhabitant even when the family is recursive.
+        Ok(layout.filter(|data| {
+            data.carrier == IrType::TObject
+                && data.trivial.is_none()
+                && matches!(data.constructors().next(), Some((_, [])))
+        }))
+    }
+
     /// Project `.olean` compiler caches (`ctorLayoutExt`, `impureTypeExt`,
     /// `monoTypeExt`, `trivialStructureInfoExt`) for a checked inductive,
     /// including structures and sums whose fields are other closed monomorphic
@@ -630,6 +1055,55 @@ impl CompilerData {
             DataProfile::Metadata,
             &mut visited,
         )
+    }
+
+    /// Check a closed action's runtime shape for forwarding a callback.
+    /// Both extra arguments must be heap objects, the first borrowed and
+    /// the second owned. The result must also be a nontrivial heap object.
+    /// This grants no permission to open any of the three objects.
+    pub fn is_boxed_reader_state<'a, E>(
+        ty: &Expr,
+        mut find: impl FnMut(&Name) -> Option<&'a ConstantInfo>,
+        mut charge: impl FnMut(usize) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        let Some(arrow) = reader_state_arrow(ty, &mut find, &mut charge)? else {
+            return Ok(false);
+        };
+        let mut result = &arrow;
+        for _ in 0..2 {
+            charge(2)?;
+            let ExprNode::ForallE {
+                binder_type, body, ..
+            } = result.node()
+            else {
+                return Ok(false);
+            };
+            let ExprNode::Const { name, .. } = without_metadata(binder_type, &mut charge)?.node()
+            else {
+                return Ok(false);
+            };
+            let Some(ConstantInfo::Induct(ind)) = find(name) else {
+                return Ok(false);
+            };
+            if ind.base.name != *name
+                || !Self::from_inductive_metadata(ind, &mut find, &mut charge)?
+                    .is_some_and(|data| data.carrier == IrType::Object && data.trivial.is_none())
+            {
+                return Ok(false);
+            }
+            result = body;
+        }
+        Ok(matches!(
+            applied_data_mono(
+                result,
+                &mut Vec::new(),
+                0,
+                &mut find,
+                &mut charge,
+                &mut Default::default()
+            )?,
+            Some((IrType::Object, _))
+        ))
     }
 
     /// Project compiler metadata for a checked computed-field family or its
@@ -763,7 +1237,8 @@ impl CompilerData {
         let metadata = matches!(profile, DataProfile::Metadata);
         let nat = metadata && name == &Name::from_components(["Nat"]);
         let string = metadata && name == &Name::from_components(["String"]);
-        let parametric = metadata && inductive.num_params != 0;
+        let applied = matches!(profile, DataProfile::AppliedSum);
+        let parametric = (metadata || applied) && inductive.num_params != 0;
         let singleton = metadata && sort_singleton(inductive, find);
         if name.is_anonymous()
             || (runtime_special_family(name) && !computed_name && !nat && !string)
@@ -799,8 +1274,16 @@ impl CompilerData {
             else {
                 return Ok(None);
             };
+            if applied && !type_sort(binder_type) {
+                return Ok(None);
+            }
             let kind = parameter_kind(binder_type, find);
             scope.push(kind);
+            // Preserve the restriction to trivial wrappers for parameters
+            // that may specialize to Prop. A fixed Prop is still a value.
+            if kind == MethodBinder::SortParameter {
+                wrapper_only = true;
+            }
             if kind == MethodBinder::Value {
                 wrapper_only = true;
                 let mut range = binder_type;
@@ -823,13 +1306,16 @@ impl CompilerData {
             );
             result = body;
         }
-        let dictionary = parametric && !wrapper_only;
+        let dictionary = metadata && parametric && !wrapper_only;
         let ExprNode::Sort { level } = result.node() else {
             return Ok(None);
         };
         // A closed record with a polymorphic callback can live above Type 0.
         // Its universe erases in metadata; the runtime ABI stays monomorphic.
-        if !(singleton || level == &Level::one() || (metadata && level.is_never_zero())) {
+        if !(singleton
+            || level == &Level::one()
+            || ((metadata || applied) && level.is_never_zero()))
+        {
             return Ok(None);
         }
         charge(inductive.ctors.len())?;
@@ -1023,6 +1509,10 @@ impl CompilerData {
                             Expr::const_(Name::from_components(["lcAny"]), vec![]),
                         )
                     }
+                    // Keep the applied profile to direct, uniform recursive
+                    // occurrences and type parameters. In particular a fixed
+                    // Bool field would need a packed slot.
+                    _ if applied => return Ok(None),
                     ExprNode::Const { name, levels }
                         if levels.is_empty() && name == &Name::from_components(["Nat"]) =>
                     {
@@ -1037,6 +1527,36 @@ impl CompilerData {
                         if levels.is_empty() && name == &Name::from_components(["Bool"]) =>
                     {
                         (IrType::UInt8, field_type.clone())
+                    }
+                    ExprNode::Const {
+                        name: field_name,
+                        levels,
+                    } if levels.is_empty()
+                        && metadata
+                        && !parametric
+                        && let Some(ConstantInfo::Defn(alias)) = find(field_name)
+                        && alias.base.name == *field_name
+                        && {
+                            charge(16)?;
+                            abstract_field(alias, find)
+                        } =>
+                    {
+                        (
+                            IrType::TObject,
+                            Expr::const_(Name::from_components(["lcAny"]), vec![]),
+                        )
+                    }
+                    ExprNode::Const {
+                        name: field_name,
+                        levels,
+                    } if levels.is_empty()
+                        && metadata
+                        && !parametric
+                        && let Some(ConstantInfo::Induct(field)) = find(field_name)
+                        && field.base.name == *field_name
+                        && nested_tagged_field(field, find, charge)? =>
+                    {
+                        (IrType::TObject, field_type.clone())
                     }
                     ExprNode::Const {
                         name: field_name,

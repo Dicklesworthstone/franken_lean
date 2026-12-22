@@ -12,7 +12,7 @@ use crate::source_extensions::{
     DeprecationEntry, DiscrTreeKey, ExtEntry, ExternAttribute, ExternEntry, GrindPatternEntry,
     ImplementedByEntry, InlineEntry, InstanceEntry, OriginalConstKindEntry, ParserAttributeEntry,
     ProjectionEntry, ReducibilityEntry, ReducibilityExtraEntry, SimpEntry, SimpKind, SimpTheorem,
-    StructureEntry, StructureField, StructureParent, SymmEntry,
+    StructureEntry, StructureField, StructureParent, SymmEntry, SyntaxDeprecationEntry,
 };
 use std::collections::HashSet;
 
@@ -106,6 +106,8 @@ pub struct SourceMetadata {
     /// Owned exposed definitions carrying `[match_pattern]`, sorted by `Name.quickLt`.
     /// These tags only select bodies for ordinary checked pattern elaboration.
     pub match_patterns: Vec<Name>,
+    /// Local disjoint matchers, in declaration order.
+    pub matcher_infos: Vec<crate::source_extensions::MatcherInfoEntry>,
     /// Chronological global/scoped symmetry registrations with their original paths.
     /// Targets may be dependency declarations and repeated entries remain ordered.
     pub symms: Vec<SymmEntry>,
@@ -125,6 +127,8 @@ pub struct SourceMetadata {
     pub coercions: Vec<CoeEntry>,
     /// Owned plain `pp_using_anonymous_constructor` tags, sorted by `Name.quickLt`.
     pub pp_anonymous_constructor: Vec<Name>,
+    /// Owned `pp_nodot` tags, sorted by `Name.quickLt`.
+    pub pp_nodot: Vec<Name>,
     /// Owned definitional-equality tags. The pin's defeq attribute also records
     /// backward_defeq; emit both sorted tag arrays, never just the subset.
     /// These flags are metadata, not a certificate of equality.
@@ -150,6 +154,8 @@ pub struct SourceMetadata {
     pub externs: Vec<ExternAttribute>,
     /// Module-owned deprecation parameters, sorted by the pin's Name.quickLt.
     pub deprecations: Vec<DeprecationEntry>,
+    /// Syntax deprecations are replayed in registration order.
+    pub syntax_deprecations: Vec<SyntaxDeprecationEntry>,
     /// Sparse, per-declaration options for lazy equation theorem generation.
     pub equation_options: Vec<(Name, fln_core::options::EquationOptions)>,
     /// Module-owned structure interfaces, including physical parent subobjects.
@@ -316,6 +322,9 @@ impl Encoder {
         if !metadata.deprecations.is_empty() {
             blocks.push(self.deprecation_block(&metadata.deprecations)?);
         }
+        if !metadata.syntax_deprecations.is_empty() {
+            blocks.push(self.syntax_deprecation_block(&metadata.syntax_deprecations)?);
+        }
         if !metadata.structures.is_empty() {
             blocks.push(self.structure_block(&metadata.structures)?);
         }
@@ -416,6 +425,9 @@ impl Encoder {
                 "anonymous or duplicate computed-field declaration",
             )?);
         }
+        if !metadata.matcher_infos.is_empty() {
+            blocks.push(self.matcher_block(&metadata.matcher_infos)?);
+        }
         if !metadata.match_patterns.is_empty() {
             blocks.push(self.tagged_names_block(
                 layout::MATCH_PATTERN_EXTENSION,
@@ -428,6 +440,13 @@ impl Encoder {
                 layout::PP_ANONYMOUS_CONSTRUCTOR_EXTENSION,
                 &metadata.pp_anonymous_constructor,
                 "anonymous or duplicate pp_using_anonymous_constructor declaration",
+            )?);
+        }
+        if !metadata.pp_nodot.is_empty() {
+            blocks.push(self.tagged_names_block(
+                layout::PP_NODOT_EXTENSION,
+                &metadata.pp_nodot,
+                "anonymous or duplicate pp_nodot declaration",
             )?);
         }
         if !metadata.defeq.is_empty() {
@@ -466,6 +485,77 @@ impl Encoder {
             )?);
         }
         Ok(blocks)
+    }
+
+    fn matcher_block(
+        &mut self,
+        rows: &[crate::source_extensions::MatcherInfoEntry],
+    ) -> WResult<Obj> {
+        use crate::source_extensions::MATCHER_INFO_EXTENSION;
+
+        self.source_array_bound(rows.len())?;
+        let mut names = HashSet::new();
+        let mut entries = Vec::with_capacity(rows.len());
+        // Overlaps wraps a HashMap. Its empty representation is shared by
+        // all disjoint matches, but is still a real map the reader can query.
+        let zeros = |count| (0..count).map(|_| Obj::mk_nat(0)).collect::<Vec<_>>();
+        let buckets = self.array(zeros(layout::MATCHER_EMPTY_BUCKETS))?;
+        let overlaps = self.ctor(0, vec![Obj::mk_nat(0), buckets], &[])?;
+        for row in rows {
+            self.source_array_bound(row.discr_h_names.len())?;
+            self.source_array_bound(row.alt_infos.len())?;
+            if row.matcher.is_anonymous()
+                || !names.insert(&row.matcher)
+                || row.num_discrs == 0
+                || row.discr_h_names.len() != row.num_discrs as usize
+                || row.discr_h_names.iter().any(Option::is_some)
+                || row.alt_infos.is_empty()
+            {
+                return Err(WriteError::Contract {
+                    what: "invalid, duplicate or unsupported matcher information",
+                });
+            }
+            let mut alternatives = Vec::with_capacity(row.alt_infos.len());
+            for alt in &row.alt_infos {
+                if alt.num_overlaps != 0 || alt.has_unit_thunk != (alt.num_fields == 0) {
+                    return Err(WriteError::Contract {
+                        what: "overlapping or malformed matcher alternative",
+                    });
+                }
+                let mut fields = zeros(layout::MATCHER_ALT_POINTERS);
+                fields[layout::MATCHER_ALT_NUM_FIELDS] = self.nat_u64(alt.num_fields.into())?;
+                fields[layout::MATCHER_ALT_NUM_OVERLAPS] = self.nat_u64(alt.num_overlaps.into())?;
+                let mut scalar = [0; layout::MATCHER_ALT_SCALAR_BYTES];
+                scalar[layout::MATCHER_ALT_HAS_UNIT_THUNK_SCALAR] = alt.has_unit_thunk.into();
+                alternatives.push(self.ctor(0, fields, &scalar)?);
+            }
+            let mut info = zeros(layout::MATCHER_INFO_POINTERS);
+            info[layout::MATCHER_INFO_NUM_PARAMS] = self.nat_u64(row.num_params.into())?;
+            info[layout::MATCHER_INFO_NUM_DISCRS] = self.nat_u64(row.num_discrs.into())?;
+            info[layout::MATCHER_INFO_ALT_INFOS] = self.array(alternatives)?;
+            info[layout::MATCHER_INFO_U_ELIM_POS_OPTION] = if let Some(pos) = row.u_elim_pos {
+                let mut fields = zeros(layout::OPTION_SOME_POINTERS);
+                fields[layout::OPTION_SOME_VAL] = self.nat_u64(pos.into())?;
+                self.ctor(layout::OPTION_SOME, fields, &[])?
+            } else {
+                Obj::mk_nat(layout::OPTION_NONE)
+            };
+            // DiscrInfo is an unboxed Option Name.
+            let discriminants = row
+                .discr_h_names
+                .iter()
+                .map(|_| Obj::mk_nat(layout::OPTION_NONE))
+                .collect();
+            info[layout::MATCHER_INFO_DISCR_INFOS] = self.array(discriminants)?;
+            info[layout::MATCHER_INFO_OVERLAPS] = overlaps.clone_ref();
+            let mut fields = zeros(layout::MATCHER_ENTRY_POINTERS);
+            fields[layout::MATCHER_ENTRY_NAME] = self.name(&row.matcher)?;
+            fields[layout::MATCHER_ENTRY_INFO] = self.ctor(0, info, &[])?;
+            entries.push(self.ctor(0, fields, &[])?);
+        }
+        let entries = self.array(entries)?;
+        let name = self.name(&Name::from_components(MATCHER_INFO_EXTENSION.split('.')))?;
+        self.ctor(0, vec![name, entries], &[])
     }
 
     fn class_block(&mut self, classes: &[ClassEntry]) -> WResult<Obj> {
@@ -571,6 +661,48 @@ mod tests {
             protected: Vec::new(),
             ..SourceMetadata::default()
         }
+    }
+    #[test]
+    fn disjoint_matchers_roundtrip_and_refuse_lossy_rows() {
+        use source_extensions::{MatcherAltParamInfo, MatcherInfoEntry};
+        let mut metadata = SourceMetadata {
+            matcher_infos: vec![MatcherInfoEntry {
+                matcher: Name::from_components(["test", "match_1"]),
+                num_params: 1,
+                num_discrs: 2,
+                alt_infos: [0, 2]
+                    .map(|num_fields| MatcherAltParamInfo {
+                        num_fields,
+                        num_overlaps: 0,
+                        has_unit_thunk: num_fields == 0,
+                    })
+                    .into(),
+                u_elim_pos: Some(0),
+                discr_h_names: vec![None, None],
+            }],
+            ..SourceMetadata::default()
+        };
+        let encode = |data: &SourceMetadata| {
+            encode_module_with_source_metadata(input(), data, header(), WriteBudget::default())
+        };
+        let bytes = encode(&metadata).unwrap().bytes;
+        let blocks = crate::region::OleanView::parse(&bytes)
+            .unwrap()
+            .extension_payloads(Default::default(), 1024 * 1024)
+            .unwrap();
+        let decoded = source_extensions::decode(&blocks, DecodeLimits::default()).unwrap();
+        assert_eq!(decoded.matcher_infos, metadata.matcher_infos);
+        metadata.matcher_infos[0].alt_infos[1].num_overlaps = 1;
+        assert!(matches!(
+            encode(&metadata),
+            Err(WriteError::Contract { .. })
+        ));
+        metadata.matcher_infos[0].alt_infos[1].num_overlaps = 0;
+        metadata.matcher_infos[0].discr_h_names[0] = Some(Name::from_components(["h"]));
+        assert!(matches!(
+            encode(&metadata),
+            Err(WriteError::Contract { .. })
+        ));
     }
     #[test]
     fn computed_field_tags_roundtrip_and_refuse_duplicate_or_anonymous_names() {

@@ -217,7 +217,7 @@ fn validate_modules<'a>(
         summary: IrValidationSummary::default(),
     };
     let mut declarations = BTreeMap::new();
-    let mut signatures = BTreeMap::new();
+    let mut local_signatures = BTreeMap::new();
     for module in modules {
         budget.charge(None)?;
         budget.summary.modules += 1;
@@ -234,7 +234,7 @@ fn validate_modules<'a>(
                 IrDecl::Function { params, .. } => (params, false),
                 IrDecl::Extern { params, .. } => (params, true),
             };
-            signatures.insert(
+            local_signatures.insert(
                 name.clone(),
                 Signature {
                     arity: params.len(),
@@ -245,9 +245,11 @@ fn validate_modules<'a>(
             budget.summary.extern_declarations += u64::from(is_extern);
         }
     }
+    // Charge and check every census entry before visiting bodies, including
+    // unused entries. Calls can then borrow the census without copying it.
     for (name, &arity) in census_externs {
         budget.reserve_entry(name)?;
-        match signatures.get(name) {
+        match local_signatures.get(name) {
             Some(Signature {
                 is_extern: false, ..
             }) => {
@@ -266,16 +268,7 @@ fn validate_modules<'a>(
                     },
                 ));
             }
-            Some(_) => {}
-            None => {
-                signatures.insert(
-                    name.clone(),
-                    Signature {
-                        arity,
-                        is_extern: true,
-                    },
-                );
-            }
+            Some(_) | None => {}
         }
         budget.summary.census_signatures += 1;
     }
@@ -284,7 +277,8 @@ fn validate_modules<'a>(
             IrDecl::Function { params, .. } | IrDecl::Extern { params, .. } => params,
         };
         let mut checker = Checker {
-            signatures: &signatures,
+            local_signatures: &local_signatures,
+            census_externs,
             declaration: declaration.name(),
             budget: &mut budget,
             seen_vars: BTreeSet::new(),
@@ -328,7 +322,8 @@ enum Step<'a> {
 }
 
 struct Checker<'a> {
-    signatures: &'a BTreeMap<Name, Signature>,
+    local_signatures: &'a BTreeMap<Name, Signature>,
+    census_externs: &'a BTreeMap<Name, usize>,
     declaration: &'a Name,
     budget: &'a mut Budget,
     /// Never rolled back: variable and join-point indices are unique within
@@ -416,15 +411,19 @@ impl Checker<'_> {
         partial: bool,
     ) -> Result<(), IrValidationError> {
         self.charge()?;
-        let Some(signature) = self.signatures.get(name).copied() else {
+        let Some(arity) = self
+            .local_signatures
+            .get(name)
+            .map(|signature| signature.arity)
+            .or_else(|| self.census_externs.get(name).copied())
+        else {
             return Err(self.fail(IrValidationErrorKind::UnknownCallee { name: name.clone() }));
         };
-        if (partial && args.len() >= signature.arity) || (!partial && args.len() != signature.arity)
-        {
+        if (partial && args.len() >= arity) || (!partial && args.len() != arity) {
             return Err(self.fail(IrValidationErrorKind::Arity {
                 target: IrCallTarget::Declaration(name.clone()),
                 provided: args.len(),
-                expected: signature.arity,
+                expected: arity,
                 partial,
             }));
         }

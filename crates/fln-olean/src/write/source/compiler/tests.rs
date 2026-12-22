@@ -561,7 +561,7 @@ fn pure_compiler_signatures_emit_opaque_base_and_mono_lcnf_decls_and_reject_mism
         result: IrType::UInt8,
         safe: false,
         declaration: None,
-        pure_signature: Some(PureCompilerSignature {
+        pure_signature: Some(PureCompilerSignature::Opaque {
             type_: full_ty.clone(),
             param_types: vec![value_ty.clone(), value_ty.clone()],
         }),
@@ -673,16 +673,17 @@ fn pure_compiler_signatures_emit_opaque_base_and_mono_lcnf_decls_and_reject_mism
 
     // Mismatched arity, loose bvars, and polymorphic level params are refused.
     let mut wrong_arity = row.clone();
-    wrong_arity
-        .pure_signature
-        .as_mut()
-        .unwrap()
-        .param_types
-        .pop();
+    fn opaque(row: &mut CompilerSignature) -> (&mut Expr, &mut Vec<Expr>) {
+        let Some(PureCompilerSignature::Opaque { type_, param_types }) = &mut row.pure_signature
+        else {
+            panic!("expected an opaque declaration");
+        };
+        (type_, param_types)
+    }
+    opaque(&mut wrong_arity).1.pop();
     let mut open_type = row.clone();
-    open_type.pure_signature.as_mut().unwrap().type_ = Expr::bvar(0).unwrap();
-    row.pure_signature.as_mut().unwrap().param_types[0] =
-        Expr::const_(n("Bridge.Value"), vec![Level::param(n("u"))]);
+    *opaque(&mut open_type).0 = Expr::bvar(0).unwrap();
+    opaque(&mut row).1[0] = Expr::const_(n("Bridge.Value"), vec![Level::param(n("u"))]);
     for bad in [wrong_arity, open_type, row] {
         let metadata = SourceMetadata {
             compiler_signatures: vec![bad],
@@ -690,6 +691,74 @@ fn pure_compiler_signatures_emit_opaque_base_and_mono_lcnf_decls_and_reject_mism
         };
         assert!(matches!(
             encode(&metadata, WriteBudget::default()),
+            Err(WriteError::Contract { .. })
+        ));
+    }
+}
+
+#[test]
+fn mono_identity_returns_the_parameter_only_in_the_mono_phase() {
+    let identity = CompilerSignature {
+        name: n("wrap"),
+        params: vec![IrParam {
+            x: 17,
+            borrow: true,
+            ty: IrType::TObject,
+        }],
+        result: IrType::TObject,
+        safe: false,
+        declaration: None,
+        pure_signature: Some(PureCompilerSignature::NatIdentity { binder: n("input") }),
+    };
+    let metadata = |row| SourceMetadata {
+        compiler_signatures: vec![row],
+        ..Default::default()
+    };
+    let encoded = encode(&metadata(identity.clone()), WriteBudget::default()).unwrap();
+    let view = OleanView::parse(&encoded.bytes).unwrap();
+    let blocks = view
+        .extension_payloads(Default::default(), 1 << 20)
+        .unwrap();
+    let mut extensions: Vec<_> = blocks.iter().map(|b| b.name.to_display_string()).collect();
+    extensions.sort();
+    assert_eq!(
+        extensions,
+        [
+            "Lean.Compiler.LCNF.impureSigExt",
+            "Lean.Compiler.LCNF.monoExt",
+            "Lean.IR.declMapExt"
+        ]
+    );
+    let mono = blocks
+        .iter()
+        .find(|b| b.name == n(ir::LCNF_MONO_EXTENSION))
+        .unwrap();
+    let decl = fln_rt::region::materialize(&mono.entries[0], 0).unwrap();
+    let sig = decl.ctor_child(ir::LCNF_DECL_TO_SIGNATURE);
+    let param = sig.ctor_child(ir::LCNF_SIGNATURE_PARAMS).array_child(0);
+    let value = decl.ctor_child(ir::LCNF_DECL_VALUE);
+    assert_eq!(value.obj_tag(), usize::from(ir::LCNF_DECL_VALUE_CODE));
+    let code = value.ctor_child(ir::LCNF_DECL_VALUE_CODE_CODE);
+    assert_eq!(code.obj_tag(), usize::from(ir::LCNF_CODE_RETURN));
+    let mut conversion = Conversion::new();
+    for id in [
+        param.ctor_child(ir::LCNF_PARAM_FVAR_ID),
+        code.ctor_child(ir::LCNF_CODE_RETURN_FVAR_ID),
+    ] {
+        assert_eq!(
+            conversion.project_name(&id).unwrap(),
+            Name::num(Name::anonymous(), 17)
+        );
+    }
+    let mut owned = identity.clone();
+    owned.params[0].borrow = false;
+    let mut scalar = identity.clone();
+    scalar.result = IrType::UInt8;
+    let mut nullary = identity;
+    nullary.params.clear();
+    for bad in [owned, scalar, nullary] {
+        assert!(matches!(
+            encode(&metadata(bad), WriteBudget::default()),
             Err(WriteError::Contract { .. })
         ));
     }

@@ -12,11 +12,29 @@ use fln_hash::domain::{Digest, Domain, hash};
 use fln_hash::ir_graph::{
     GraphArchiveError, GraphArchiveLimits, GraphClass, GraphKind, GraphNode, GraphSnapshot,
 };
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+
+/// This private index has no observable traversal order. Compare the stored
+/// name hashes first, with the full structural tie-break even on collisions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PartitionName(Name);
+
+impl Ord for PartitionName {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.quick_cmp(&other.0)
+    }
+}
+
+impl PartialOrd for PartitionName {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct CensusPartition {
-    rows: BTreeMap<Name, GraphClass>,
+    rows: BTreeMap<PartitionName, GraphClass>,
     digest: Digest,
 }
 
@@ -105,12 +123,41 @@ fn json_string(text: &str) -> Result<(String, usize), &'static str> {
     Err("unterminated JSON string")
 }
 
-fn parse_key(key: &str, components_left: &mut u64) -> Result<Name, IrArchiveError> {
+/// Adjacent rows often share a namespace. Retain just the previous key's
+/// parent, at a boundary proven by the decoder (slashes can occur in strings).
+#[derive(Default)]
+struct KeyPrefix {
+    encoded: String,
+    name: Name,
+    components: u64,
+}
+
+fn parse_key(
+    key: &str,
+    components_left: &mut u64,
+    prefix: Option<&mut KeyPrefix>,
+) -> Result<Name, IrArchiveError> {
     let mut rest = key
         .strip_prefix('a')
         .ok_or(IrArchiveError::NameKey("expected anonymous key root"))?;
     let mut name = Name::anonymous();
+    let mut depth = 0;
+    if let Some(previous) = prefix.as_deref()
+        && let Some(suffix) = key.strip_prefix(&previous.encoded)
+        // Never reuse a partial numeric component such as /n1 in /n12.
+        && suffix.starts_with('/')
+    {
+        *components_left = components_left
+            .checked_sub(previous.components)
+            .ok_or(GraphArchiveError::Limit("partition name components"))?;
+        rest = suffix;
+        depth = previous.components;
+        name = previous.name.clone();
+    }
+    let mut parent_end = 0;
     while !rest.is_empty() {
+        parent_end = key.len() - rest.len();
+        depth += 1;
         *components_left = components_left
             .checked_sub(1)
             .ok_or(GraphArchiveError::Limit("partition name components"))?;
@@ -129,6 +176,12 @@ fn parse_key(key: &str, components_left: &mut u64) -> Result<Name, IrArchiveErro
             return Err(IrArchiveError::NameKey("unknown name component"));
         }
     }
+    if let Some(previous) = prefix {
+        previous.encoded.clear();
+        previous.encoded.push_str(&key[..parent_end]);
+        previous.name = name.parent();
+        previous.components = depth.saturating_sub(1);
+    }
     Ok(name)
 }
 
@@ -143,7 +196,7 @@ pub fn parse_name_key(
         return Err(GraphArchiveError::Limit("name-key bytes").into());
     }
     let mut remaining = max_components;
-    parse_key(key, &mut remaining)
+    parse_key(key, &mut remaining, None)
 }
 
 impl CensusPartition {
@@ -158,6 +211,7 @@ impl CensusPartition {
         let mut rows = BTreeMap::new();
         let mut declared = None;
         let mut components = limits.max_name_components;
+        let mut prefix = KeyPrefix::default();
         for (index, line) in text.lines().enumerate() {
             let fail = |detail| IrArchiveError::Partition {
                 line: index + 1,
@@ -197,8 +251,8 @@ impl CensusPartition {
                 return Err(fail("missing classification reason"));
             }
             // Other generated columns are metadata; no column can override class.
-            let name = parse_key(&key, &mut components)?;
-            if rows.insert(name, class).is_some() {
+            let name = parse_key(&key, &mut components, Some(&mut prefix))?;
+            if rows.insert(PartitionName(name), class).is_some() {
                 return Err(fail("duplicate census key"));
             }
         }
@@ -224,7 +278,7 @@ impl CensusPartition {
         self.rows.is_empty()
     }
     pub fn get(&self, name: &Name) -> Option<GraphClass> {
-        self.rows.get(name).copied()
+        self.rows.get(&PartitionName(name.clone())).copied()
     }
 }
 
@@ -408,6 +462,103 @@ mod tests {
             assert!(CensusPartition::parse(&text, GraphArchiveLimits::default()).is_err());
         }
     }
+
+    #[test]
+    fn adjacent_partition_names_preserve_boundaries_cost_and_duplicate_detection() {
+        let rows = [
+            (r#"a/n1/s\"A\""#, "library-code"),
+            (r#"a/n1/s\"B\""#, "toolchain-api"),
+            (r#"a/n12/s\"B\""#, "user-facing-data"),
+            (r#"a/n12"#, "library-code"),
+            (r#"a/s\"x/s\"/s\"λ\""#, "toolchain-api"),
+            (r#"a/s\"x/s\"/n3"#, "user-facing-data"),
+            (r#"a/s\"x/s\""#, "library-code"),
+            ("a", "toolchain-api"),
+        ];
+        let mut text = format!("constant_count\t{}\n", rows.len());
+        for (key, class) in rows {
+            text.push_str(&format!("partition\t\"{key}\"\t{class}\ttest\n"));
+        }
+        let mut limits = GraphArchiveLimits {
+            max_name_components: 12,
+            ..GraphArchiveLimits::default()
+        };
+        let partition = CensusPartition::parse(&text, limits).unwrap();
+        assert_eq!(partition.len(), rows.len());
+        assert_eq!(
+            partition.digest(),
+            hash(Domain::IrPartition, text.as_bytes())
+        );
+        let classes = [
+            (r#"a/n1/s"A""#, GraphClass::LibraryCode),
+            (r#"a/n1/s"B""#, GraphClass::ToolchainApi),
+            (r#"a/n12/s"B""#, GraphClass::Data),
+            ("a/n12", GraphClass::LibraryCode),
+            (r#"a/s"x/s"/s"λ""#, GraphClass::ToolchainApi),
+            (r#"a/s"x/s"/n3"#, GraphClass::Data),
+            (r#"a/s"x/s""#, GraphClass::LibraryCode),
+            ("a", GraphClass::ToolchainApi),
+        ];
+        for (key, class) in classes {
+            assert_eq!(
+                partition.get(&parse_name_key(key, 128, 2).unwrap()),
+                Some(class)
+            );
+        }
+        limits.max_name_components -= 1;
+        assert!(
+            CensusPartition::parse(&text, limits)
+                .unwrap_err()
+                .is_resource()
+        );
+        let duplicate = text.replace("a/n12/s", "a/n01/s");
+        assert!(matches!(
+            CensusPartition::parse(&duplicate, GraphArchiveLimits::default()),
+            Err(IrArchiveError::Partition {
+                line: 4,
+                detail: "duplicate census key"
+            })
+        ));
+    }
+
+    #[test]
+    fn materialized_partition_agrees_with_individual_name_decoding() {
+        let Some(path) = std::env::var_os("FLN_BUILTIN_PARTITION") else {
+            eprintln!("SKIP: set FLN_BUILTIN_PARTITION to exercise the full census");
+            return;
+        };
+        let text = std::fs::read_to_string(path).unwrap();
+        let start = std::time::Instant::now();
+        let partition = CensusPartition::parse(&text, GraphArchiveLimits::default()).unwrap();
+        eprintln!(
+            "{} classification rows in {:?}",
+            partition.len(),
+            start.elapsed()
+        );
+        let mut checked = 0;
+        for row in text
+            .lines()
+            .filter_map(|line| line.strip_prefix("partition\t"))
+        {
+            let (key, used) = json_string(row).unwrap();
+            let name = parse_name_key(&key, text.len(), u64::MAX).unwrap();
+            let class = match row[used..].split('\t').nth(1).unwrap() {
+                "toolchain-api" => GraphClass::ToolchainApi,
+                "library-code" => GraphClass::LibraryCode,
+                "user-facing-data" => GraphClass::Data,
+                class => panic!("unexpected classification {class}"),
+            };
+            assert_eq!(partition.get(&name), Some(class), "{key}");
+            checked += 1;
+        }
+        assert!(checked > 0);
+        assert_eq!(checked, partition.len());
+        assert_eq!(
+            partition.digest(),
+            hash(Domain::IrPartition, text.as_bytes())
+        );
+    }
+
     #[test]
     fn partition_limits_do_not_become_malformedness_verdicts() {
         let exact = GraphArchiveLimits {

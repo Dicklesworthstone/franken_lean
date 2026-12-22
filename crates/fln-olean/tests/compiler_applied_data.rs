@@ -430,15 +430,7 @@ fn applied_metadata_matches_the_pin_and_compiles_a_fresh_downstream_consumer() {
         String::from_utf8(hash.stdout).unwrap().trim(),
         format::PIN_COMMIT,
     );
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let directory = std::env::temp_dir().join(format!(
-        "fln-applied-compiler-data-{}-{nonce}",
-        std::process::id(),
-    ));
-    std::fs::create_dir_all(&directory).unwrap();
+    let directory = fln_core::scratch::ScratchRoot::suite("applied-compiler-data").unwrap();
     let source = r#"import Init.Core
 universe u v
 inductive AppliedList (α : Type u) where

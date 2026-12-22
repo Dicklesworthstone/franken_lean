@@ -36,7 +36,9 @@
 #![forbid(unsafe_code)]
 
 pub mod artifact;
+pub mod base_image;
 pub mod decl;
+pub mod export;
 pub mod extension_write;
 pub mod format;
 pub mod ilean;

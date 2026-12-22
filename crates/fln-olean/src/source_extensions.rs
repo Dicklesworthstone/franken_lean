@@ -19,12 +19,12 @@ use std::collections::BTreeSet;
 pub use format::{
     ALIAS_EXTENSION, APP_UNEXPANDER_EXTENSION, AUX_RECURSOR_EXTENSION, BACKWARD_DEFEQ_EXTENSION,
     CLASS_EXTENSION, COE_DECL_EXTENSION, COE_EXTENSION, COMPUTED_FIELD_EXTENSION, CONGR_EXTENSION,
-    DEFAULT_EXTENSION, DEFEQ_EXTENSION, DEPRECATED_EXTENSION, ELAB_AS_ELIM_EXTENSION,
-    EXT_EXTENSION, EXTERN_EXTENSION, GRIND_DONT_CARE, GRIND_EXTENSION,
-    GRIND_GROUND_PATTERN_ANNOTATION, IMPLEMENTED_BY_EXTENSION, INLINE_EXTENSION,
-    INSTANCE_EXTENSION, MATCH_PATTERN_EXTENSION, NEVER_EXTRACT_EXTENSION, NO_CONFUSION_EXTENSION,
-    NONCOMPUTABLE_EXTENSION, PP_ANONYMOUS_CONSTRUCTOR_EXTENSION, PP_NODOT_EXTENSION,
-    PROJECTION_EXTENSION, PROTECTED_EXTENSION, REDUCIBILITY_EXTENSION,
+    CSIMP_EXTENSION, DEFAULT_EXTENSION, DEFEQ_EXTENSION, DEPRECATED_EXTENSION,
+    DEPRECATED_SYNTAX_EXTENSION, ELAB_AS_ELIM_EXTENSION, EXT_EXTENSION, EXTERN_EXTENSION,
+    GRIND_DONT_CARE, GRIND_EXTENSION, GRIND_GROUND_PATTERN_ANNOTATION, IMPLEMENTED_BY_EXTENSION,
+    INLINE_EXTENSION, INSTANCE_EXTENSION, MATCH_PATTERN_EXTENSION, NEVER_EXTRACT_EXTENSION,
+    NO_CONFUSION_EXTENSION, NONCOMPUTABLE_EXTENSION, PP_ANONYMOUS_CONSTRUCTOR_EXTENSION,
+    PP_NODOT_EXTENSION, PROJECTION_EXTENSION, PROTECTED_EXTENSION, REDUCIBILITY_EXTENSION,
     REDUCIBILITY_EXTRA_EXTENSION, SIMP_EXTENSION, STRUCTURE_EXTENSION, SYMM_EXTENSION,
     UNBOX_EXTENSION,
 };
@@ -33,7 +33,7 @@ mod deprecations;
 mod equations;
 mod matchers;
 pub use custom_eliminators::{CUSTOM_ELIMINATOR_EXTENSION, CustomEliminatorEntry};
-pub use deprecations::DeprecationEntry;
+pub use deprecations::{DeprecationEntry, SyntaxDeprecationEntry};
 pub use equations::EQUATION_OPTIONS_EXTENSION;
 pub use matchers::{MATCHER_INFO_EXTENSION, MatcherAltParamInfo, MatcherInfoEntry};
 mod externs;
@@ -58,6 +58,8 @@ pub const NORM_CAST_UP_EXTENSION: &str = "Lean.Meta.NormCast.normCastExt.up";
 pub const NORM_CAST_DOWN_EXTENSION: &str = "Lean.Meta.NormCast.normCastExt.down";
 pub const NORM_CAST_SQUASH_EXTENSION: &str = "Lean.Meta.NormCast.normCastExt.squash";
 pub const PUSH_CAST_EXTENSION: &str = "Lean.Meta.NormCast.pushCastExt";
+pub const BITVEC_TO_NAT_EXTENSION: &str = "Lean.Elab.Tactic.Omega.bitvec_to_nat";
+pub const BOOL_TO_PROP_EXTENSION: &str = "Lean.bool_to_prop";
 
 /// The pin's module-private simp-extension identity. The registration initializer
 /// in `stage0/stdlib/Lean/Meta/MethodSpecs.c` passes its `closed__4` name to
@@ -260,6 +262,16 @@ pub struct ImplementedByEntry {
     pub implementation: Name,
 }
 
+/// The pin's `Lean.Compiler.CSimp.ext` entry (`SimpleScopedEnvExtension Entry State`).
+/// Both endpoints and the equality theorem still require checked validation before use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CSimpEntry {
+    pub scope: Option<Name>,
+    pub from_decl_name: Name,
+    pub to_decl_name: Name,
+    pub thm_name: Name,
+}
+
 /// The pin's `ReducibilityStatus` (vendored `src/Lean/ReducibilityAttrs.lean`):
 /// which transparency modes may unfold a definition. `ImplicitReducible`
 /// unfolds at `instances` transparency and above; instances carry it.
@@ -336,6 +348,10 @@ pub struct SourceExtensions {
     pub norm_cast_squash_simps: Vec<SimpEntry>,
     /// `push_cast` simp attribute rules (`Lean.Meta.NormCast.pushCastExt`).
     pub push_cast_simps: Vec<SimpEntry>,
+    /// `bitvec_to_nat` simp attribute rules (`Lean.Elab.Tactic.Omega.bitvec_to_nat`).
+    pub bitvec_to_nat_simps: Vec<SimpEntry>,
+    /// `bool_to_prop` simp attribute rules (`Lean.bool_to_prop`).
+    pub bool_to_prop_simps: Vec<SimpEntry>,
     pub aliases: Vec<AliasEntry>,
     /// `protected` declarations (the pin's `protectedExt`): each entry names one
     /// declaration its own module tagged. A name tagged twice is refused.
@@ -399,6 +415,8 @@ pub struct SourceExtensions {
     pub externs: Vec<ExternAttribute>,
     /// Executable replacements, separate from the declarations' logical bodies.
     pub implemented_by: Vec<ImplementedByEntry>,
+    /// Compiler simplification theorems (`Lean.Compiler.CSimp.ext`), in journal order.
+    pub csimps: Vec<CSimpEntry>,
     /// Inlining attributes (the pin's `inlineAttrs`), in journal order. A name appears once.
     pub inline: Vec<InlineEntry>,
     /// Ordered initialization journals. A named initializer replaces a stored
@@ -414,6 +432,8 @@ pub struct SourceExtensions {
     pub coercions: Vec<CoeEntry>,
     /// `@[deprecated]` registrations (the pin's `deprecatedAttr`), in journal order.
     pub deprecations: Vec<DeprecationEntry>,
+    /// Ordered syntax linter entries, including repeated kinds.
+    pub syntax_deprecations: Vec<SyntaxDeprecationEntry>,
     /// Sparse, per-declaration options for lazy equation theorem generation.
     pub equation_options: Vec<(Name, fln_core::options::EquationOptions)>,
     /// Matcher structure metadata (`Lean.Meta.Match.Extension.extension`), in journal order.
@@ -888,6 +908,36 @@ impl Reader {
         })
     }
 
+    fn csimp(&mut self, obj: &Obj) -> Result<CSimpEntry, DecodeError> {
+        if obj.is_scalar() {
+            return Err(shape("csimp entry lacks its scope wrapper"));
+        }
+        let (scope, entry) = match obj.obj_tag() as u8 {
+            format::SCOPE_GLOBAL => {
+                constructor(obj, format::SCOPE_GLOBAL, 1)?;
+                (None, field(obj, 0)?)
+            }
+            format::SCOPE_SCOPED => {
+                constructor(obj, format::SCOPE_SCOPED, 2)?;
+                (Some(self.name(&field(obj, 0)?)?), field(obj, 1)?)
+            }
+            _ => return Err(shape("unknown csimp scope tag")),
+        };
+        constructor(&entry, 0, format::CSIMP_POINTERS)?;
+        let from_decl_name = self.name(&field(&entry, format::CSIMP_FROM_DECL_NAME)?)?;
+        let to_decl_name = self.name(&field(&entry, format::CSIMP_TO_DECL_NAME)?)?;
+        let thm_name = self.name(&field(&entry, format::CSIMP_THM_NAME)?)?;
+        if from_decl_name.is_anonymous() || to_decl_name.is_anonymous() || thm_name.is_anonymous() {
+            return Err(shape("anonymous csimp declaration or theorem"));
+        }
+        Ok(CSimpEntry {
+            scope,
+            from_decl_name,
+            to_decl_name,
+            thm_name,
+        })
+    }
+
     fn coercion(&mut self, obj: &Obj) -> Result<CoeEntry, DecodeError> {
         constructor(obj, format::SCOPE_GLOBAL, 1)?;
         let entry = field(obj, 0)?;
@@ -1049,6 +1099,10 @@ fn decode_batch(
         name(NORM_CAST_DOWN_EXTENSION),
         name(NORM_CAST_SQUASH_EXTENSION),
         name(PUSH_CAST_EXTENSION),
+        name(format::DEPRECATED_SYNTAX_EXTENSION),
+        name(format::CSIMP_EXTENSION),
+        name(BITVEC_TO_NAT_EXTENSION),
+        name(BOOL_TO_PROP_EXTENSION),
     ];
     let mut seen = BTreeSet::new();
     let mut bytes_left = limits.max_bytes;
@@ -1359,6 +1413,12 @@ fn decode_batch(
                 46 => out.norm_cast_down_simps.push(reader.simp(&obj)?),
                 47 => out.norm_cast_squash_simps.push(reader.simp(&obj)?),
                 48 => out.push_cast_simps.push(reader.simp(&obj)?),
+                49 => out
+                    .syntax_deprecations
+                    .push(reader.syntax_deprecation(&obj)?),
+                50 => out.csimps.push(reader.csimp(&obj)?),
+                51 => out.bitvec_to_nat_simps.push(reader.simp(&obj)?),
+                52 => out.bool_to_prop_simps.push(reader.simp(&obj)?),
                 _ => unreachable!("unknown selected extension family"),
             }
         }

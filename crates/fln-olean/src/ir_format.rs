@@ -318,6 +318,13 @@ pub const LCNF_PARAM_BORROW_SCALAR: usize = 0;
 pub const LCNF_PARAM_POINTERS: usize = 3;
 pub const LCNF_PARAM_SCALAR_BYTES: usize = 1;
 
+pub const LCNF_LET_DECL_FVAR_ID: usize = 0;
+pub const LCNF_LET_DECL_BINDER_NAME: usize = 1;
+pub const LCNF_LET_DECL_TYPE: usize = 2;
+pub const LCNF_LET_DECL_VALUE: usize = 3;
+pub const LCNF_LET_DECL_POINTERS: usize = 4;
+pub const LCNF_LET_DECL_SCALAR_BYTES: usize = 0;
+
 pub const LCNF_SIGNATURE_NAME: usize = 0;
 pub const LCNF_SIGNATURE_LEVEL_PARAMS: usize = 1;
 pub const LCNF_SIGNATURE_TYPE: usize = 2;
@@ -343,6 +350,63 @@ pub const LCNF_TRIVIAL_STRUCTURE_INFO_NUM_PARAMS: usize = 1;
 pub const LCNF_TRIVIAL_STRUCTURE_INFO_FIELD_IDX: usize = 2;
 pub const LCNF_TRIVIAL_STRUCTURE_INFO_POINTERS: usize = 3;
 pub const LCNF_TRIVIAL_STRUCTURE_INFO_SCALAR_BYTES: usize = 0;
+
+pub const LCNF_CODE_LET: u8 = 0;
+pub const LCNF_CODE_LET_DECL: usize = 0;
+pub const LCNF_CODE_LET_K: usize = 1;
+pub const LCNF_CODE_LET_POINTERS: usize = 2;
+pub const LCNF_CODE_LET_SCALAR_BYTES: usize = 0;
+pub const LCNF_CODE_CASES: u8 = 4;
+pub const LCNF_CODE_CASES_CASES: usize = 0;
+pub const LCNF_CODE_CASES_POINTERS: usize = 1;
+pub const LCNF_CODE_CASES_SCALAR_BYTES: usize = 0;
+pub const LCNF_CODE_RETURN: u8 = 5;
+pub const LCNF_CODE_RETURN_FVAR_ID: usize = 0;
+pub const LCNF_CODE_RETURN_POINTERS: usize = 1;
+pub const LCNF_CODE_RETURN_SCALAR_BYTES: usize = 0;
+
+pub const LCNF_CASES_MK: u8 = 0;
+pub const LCNF_CASES_MK_TYPE_NAME: usize = 0;
+pub const LCNF_CASES_MK_RESULT_TYPE: usize = 1;
+pub const LCNF_CASES_MK_DISCR: usize = 2;
+pub const LCNF_CASES_MK_ALTS: usize = 3;
+pub const LCNF_CASES_MK_POINTERS: usize = 4;
+pub const LCNF_CASES_MK_SCALAR_BYTES: usize = 0;
+
+pub const LCNF_ALT_ALT: u8 = 0;
+pub const LCNF_ALT_ALT_CTOR_NAME: usize = 0;
+pub const LCNF_ALT_ALT_PARAMS: usize = 1;
+pub const LCNF_ALT_ALT_CODE: usize = 2;
+pub const LCNF_ALT_ALT_POINTERS: usize = 3;
+pub const LCNF_ALT_ALT_SCALAR_BYTES: usize = 0;
+
+pub const LCNF_ARG_FVAR: u8 = 1;
+pub const LCNF_ARG_FVAR_FVAR_ID: usize = 0;
+pub const LCNF_ARG_FVAR_POINTERS: usize = 1;
+pub const LCNF_ARG_FVAR_SCALAR_BYTES: usize = 0;
+
+pub const LCNF_LET_VALUE_LIT: u8 = 0;
+pub const LCNF_LET_VALUE_LIT_VALUE: usize = 0;
+pub const LCNF_LET_VALUE_LIT_POINTERS: usize = 1;
+pub const LCNF_LET_VALUE_LIT_SCALAR_BYTES: usize = 0;
+pub const LCNF_LET_VALUE_CONST: u8 = 3;
+pub const LCNF_LET_VALUE_CONST_DECL_NAME: usize = 0;
+pub const LCNF_LET_VALUE_CONST_US: usize = 1;
+pub const LCNF_LET_VALUE_CONST_ARGS: usize = 2;
+pub const LCNF_LET_VALUE_CONST_POINTERS: usize = 3;
+pub const LCNF_LET_VALUE_CONST_SCALAR_BYTES: usize = 0;
+
+pub const LCNF_LIT_VALUE_NAT: u8 = 0;
+pub const LCNF_LIT_VALUE_NAT_VAL: usize = 0;
+pub const LCNF_LIT_VALUE_NAT_POINTERS: usize = 1;
+pub const LCNF_LIT_VALUE_NAT_SCALAR_BYTES: usize = 0;
+pub const LCNF_LIT_VALUE_STR: u8 = 1;
+pub const LCNF_LIT_VALUE_STR_VAL: usize = 0;
+pub const LCNF_LIT_VALUE_STR_POINTERS: usize = 1;
+pub const LCNF_LIT_VALUE_STR_SCALAR_BYTES: usize = 0;
+pub const LCNF_LIT_VALUE_UINT64: u8 = 5;
+pub const LCNF_LIT_VALUE_UINT64_POINTERS: usize = 0;
+pub const LCNF_LIT_VALUE_UINT64_SCALAR_BYTES: usize = 8;
 
 pub const DECL_MAP_EXTENSION: &str = "Lean.IR.declMapExt";
 pub const LCNF_BASE_EXTENSION: &str = "Lean.Compiler.LCNF.baseExt";

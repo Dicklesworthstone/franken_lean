@@ -13,6 +13,40 @@ impl Encoder {
         self.ctor(layout::OPTION_SOME, fields, &[])
     }
 
+    fn optional_text(&mut self, text: Option<&str>) -> WResult<Obj> {
+        let value = text.map(|text| self.string(text)).transpose()?;
+        self.deprecation_option(value)
+    }
+
+    pub(super) fn syntax_deprecation_block(
+        &mut self,
+        rows: &[SyntaxDeprecationEntry],
+    ) -> WResult<Obj> {
+        self.source_array_bound(rows.len())?;
+        let mut entries = Vec::with_capacity(rows.len());
+        for row in rows {
+            if row.kind.is_anonymous() {
+                return Err(WriteError::Contract {
+                    what: "anonymous deprecated syntax kind",
+                });
+            }
+            let mut fields: Vec<_> = std::iter::repeat_with(|| Obj::mk_nat(0))
+                .take(layout::SYNTAX_DEPRECATION_POINTERS)
+                .collect();
+            fields[layout::SYNTAX_DEPRECATION_KIND] = self.name(&row.kind)?;
+            fields[layout::SYNTAX_DEPRECATION_TEXT_OPTION] =
+                self.optional_text(row.text.as_deref())?;
+            fields[layout::SYNTAX_DEPRECATION_SINCE_OPTION] =
+                self.optional_text(row.since.as_deref())?;
+            entries.push(self.ctor(0, fields, &[])?);
+        }
+        let entries = self.array(entries)?;
+        let extension = self.name(&Name::from_components(
+            layout::DEPRECATED_SYNTAX_EXTENSION.split('.'),
+        ))?;
+        self.ctor(0, vec![extension, entries], &[])
+    }
+
     pub(super) fn deprecation_block(&mut self, rows: &[DeprecationEntry]) -> WResult<Obj> {
         self.source_array_bound(rows.len())?;
         let mut sorted: Vec<_> = rows.iter().collect();
@@ -38,18 +72,8 @@ impl Encoder {
                 .map(|name| self.name(name))
                 .transpose()?;
             fields[layout::DEPRECATION_NEW_NAME_OPTION] = self.deprecation_option(new_name)?;
-            let text = row
-                .text
-                .as_ref()
-                .map(|text| self.string(text))
-                .transpose()?;
-            fields[layout::DEPRECATION_TEXT_OPTION] = self.deprecation_option(text)?;
-            let since = row
-                .since
-                .as_ref()
-                .map(|text| self.string(text))
-                .transpose()?;
-            fields[layout::DEPRECATION_SINCE_OPTION] = self.deprecation_option(since)?;
+            fields[layout::DEPRECATION_TEXT_OPTION] = self.optional_text(row.text.as_deref())?;
+            fields[layout::DEPRECATION_SINCE_OPTION] = self.optional_text(row.since.as_deref())?;
             let entry = self.ctor(0, fields, &[])?;
             let mut pair: Vec<_> = std::iter::repeat_with(|| Obj::mk_nat(0))
                 .take(layout::PROD_POINTERS)
@@ -71,6 +95,47 @@ mod tests {
     use super::*;
     use crate::region::{OleanView, WalkBudget};
     use crate::source_extensions::{self, DecodeLimits};
+
+    #[test]
+    fn deprecated_syntax_keeps_order_and_optional_fields_without_claiming_constants() {
+        let kind = Name::from_components(["Parser", "test"]);
+        let mut metadata = SourceMetadata {
+            syntax_deprecations: vec![
+                SyntaxDeprecationEntry {
+                    kind: kind.clone(),
+                    text: Some("use λ instead".into()),
+                    since: None,
+                },
+                SyntaxDeprecationEntry {
+                    kind,
+                    text: None,
+                    since: Some("v2".into()),
+                },
+            ],
+            ..SourceMetadata::default()
+        };
+        let encode = |metadata: &SourceMetadata| {
+            encode_module_with_source_metadata(
+                super::super::tests::input(),
+                metadata,
+                super::super::tests::header(),
+                WriteBudget::default(),
+            )
+        };
+        let encoded = encode(&metadata).unwrap();
+        let blocks = OleanView::parse(&encoded.bytes)
+            .unwrap()
+            .extension_payloads(WalkBudget::default(), 1 << 20)
+            .unwrap();
+        let decoded = source_extensions::decode(&blocks, DecodeLimits::default()).unwrap();
+        assert_eq!(decoded.syntax_deprecations, metadata.syntax_deprecations);
+        assert!(decoded.deprecations.is_empty());
+        metadata.syntax_deprecations[0].kind = Name::anonymous();
+        assert!(matches!(
+            encode(&metadata),
+            Err(WriteError::Contract { .. })
+        ));
+    }
 
     #[test]
     fn deprecation_parameters_roundtrip_without_constants_and_share_writer_budgets() {

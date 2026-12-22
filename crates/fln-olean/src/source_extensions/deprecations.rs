@@ -15,6 +15,15 @@ pub struct DeprecationEntry {
     pub since: Option<String>,
 }
 
+/// A simple persistent extension, unlike the declaration attribute. Preserve
+/// every entry in insertion order, including updates to imported parser kinds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyntaxDeprecationEntry {
+    pub kind: Name,
+    pub text: Option<String>,
+    pub since: Option<String>,
+}
+
 /// An `Option α` field: `none` is the boxed constructor index, `some` a constructor with one
 /// object field.
 fn option(obj: &Obj) -> Result<Option<Obj>, DecodeError> {
@@ -30,6 +39,27 @@ fn option(obj: &Obj) -> Result<Option<Obj>, DecodeError> {
 }
 
 impl Reader {
+    pub(super) fn syntax_deprecation(
+        &mut self,
+        obj: &Obj,
+    ) -> Result<SyntaxDeprecationEntry, DecodeError> {
+        constructor(obj, 0, format::SYNTAX_DEPRECATION_POINTERS)?;
+        let kind = self.name(&field(obj, format::SYNTAX_DEPRECATION_KIND)?)?;
+        if kind.is_anonymous() {
+            return Err(shape("anonymous deprecated syntax kind"));
+        }
+        let optional = |index| {
+            option(&field(obj, index)?)?
+                .map(|text| string(&text))
+                .transpose()
+        };
+        Ok(SyntaxDeprecationEntry {
+            kind,
+            text: optional(format::SYNTAX_DEPRECATION_TEXT_OPTION)?,
+            since: optional(format::SYNTAX_DEPRECATION_SINCE_OPTION)?,
+        })
+    }
+
     pub(super) fn deprecation(&mut self, obj: &Obj) -> Result<DeprecationEntry, DecodeError> {
         constructor(obj, 0, format::PROD_POINTERS)?;
         let declaration = self.name(&field(obj, format::PROD_FST)?)?;

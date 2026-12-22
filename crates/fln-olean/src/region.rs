@@ -1572,12 +1572,14 @@ impl<'a> OleanView<'a> {
     /// Decode the root `ModuleData` object per the generated wire order:
     /// pointer fields `imports, constNames, constants, extraConstNames,
     /// entries`, then the `isModule` scalar byte.
-    pub fn module_data(&self, budget: WalkBudget) -> RResult<ModuleDataView> {
+    fn parse_module_header_and_imports(
+        &self,
+        budget: &mut DecodeBudget,
+    ) -> RResult<(u64, bool, Vec<ModuleImport>)> {
         let module_layout =
             constructor_layout(format::MODULE_DATA_FIELDS).ok_or(RegionError::RootShape {
                 reason: "unsupported ModuleData contract layout",
             })?;
-        let mut budget = DecodeBudget::new(budget);
         budget.visit()?;
         let root = self.root_ptr()?;
         if root & 1 == 1 {
@@ -1637,8 +1639,8 @@ impl<'a> OleanView<'a> {
                 reason: "Import contract lacks isMeta",
             })?;
         let (imp_off, imp_len) =
-            self.decode_array_view(field(0)?, "imports not an array", &mut budget)?;
-        let mut imports = Vec::new();
+            self.decode_array_view(field(0)?, "imports not an array", budget)?;
+        let mut imports = Vec::with_capacity(usize::try_from(imp_len).unwrap_or(0).min(1024));
         for i in 0..imp_len {
             budget.visit()?;
             let p = self.read_u64(self.checked_slot(imp_off, 24, i)?)?;
@@ -1655,7 +1657,7 @@ impl<'a> OleanView<'a> {
             }
             let scalar_base =
                 self.checked_off(io, field_size("base_addr") * (1 + u64::from(iother)))?;
-            let module = self.read_name(self.read_u64(self.checked_off(io, 8)?)?, &mut budget)?;
+            let module = self.read_name(self.read_u64(self.checked_off(io, 8)?)?, budget)?;
             let import_all = self.read_canonical_bool(
                 self.checked_off(scalar_base, import_all_index)?,
                 "noncanonical Import.importAll Bool",
@@ -1675,6 +1677,37 @@ impl<'a> OleanView<'a> {
                 is_meta,
             });
         }
+        Ok((off, is_module, imports))
+    }
+
+    /// Decode ONLY `ModuleData.isModule` and `ModuleData.imports` plus array
+    /// header sanity checks, skipping decoding 50K+ `constNames` strings and
+    /// opaque `entries` during import-closure discovery.
+    pub fn module_imports_only(&self, budget: WalkBudget) -> RResult<(bool, Vec<ModuleImport>)> {
+        let mut budget = DecodeBudget::new(budget);
+        let (off, is_module, imports) = self.parse_module_header_and_imports(&mut budget)?;
+        let field = |i: u64| self.read_u64(self.checked_slot(off, 8, i)?);
+        let (_, cn_len) =
+            self.decode_array_view(field(1)?, "constNames not an array", &mut budget)?;
+        let (_, constants) =
+            self.decode_array_view(field(2)?, "constants not an array", &mut budget)?;
+        let (_, _extra) =
+            self.decode_array_view(field(3)?, "extraConstNames not an array", &mut budget)?;
+        let (_, _en_len) =
+            self.decode_array_view(field(4)?, "entries not an array", &mut budget)?;
+        if cn_len != constants {
+            return Err(RegionError::DecodeShape {
+                offset: off,
+                reason: "constNames/constants length mismatch",
+            });
+        }
+        Ok((is_module, imports))
+    }
+
+    pub fn module_data(&self, budget: WalkBudget) -> RResult<ModuleDataView> {
+        let mut budget = DecodeBudget::new(budget);
+        let (off, is_module, imports) = self.parse_module_header_and_imports(&mut budget)?;
+        let field = |i: u64| self.read_u64(self.checked_slot(off, 8, i)?);
 
         let (cn_off, cn_len) =
             self.decode_array_view(field(1)?, "constNames not an array", &mut budget)?;
@@ -1826,6 +1859,85 @@ impl MappedOlean {
             payload_len: self.payload_len,
             header: self.header.clone(),
         }
+    }
+}
+
+/// Errors returned by [`SealedFileBytes::open_bounded`].
+#[derive(Debug)]
+pub enum SealedFileBytesError {
+    Io(std::io::Error),
+    NotRegularFile,
+    TooLarge { observed: usize, limit: usize },
+    Map(MapError),
+}
+
+/// Read-only, kernel-sealed private file mapping (`PROT_READ`) for zero-copy
+/// `.olean` artifact loading without 150+ MB heap copies or teardown cost.
+pub struct SealedFileBytes {
+    mapping: Option<RegionMapping>,
+}
+
+impl SealedFileBytes {
+    /// Map a regular file privately up to `max_bytes` and seal it read-only.
+    /// Empty regular files return an empty slice without issuing `mmap`.
+    pub fn open_bounded(path: &Path, max_bytes: usize) -> Result<Self, SealedFileBytesError> {
+        let meta = std::fs::metadata(path).map_err(SealedFileBytesError::Io)?;
+        if !meta.is_file() {
+            return Err(SealedFileBytesError::NotRegularFile);
+        }
+        let observed = usize::try_from(meta.len()).unwrap_or(usize::MAX);
+        if observed > max_bytes {
+            return Err(SealedFileBytesError::TooLarge {
+                observed,
+                limit: max_bytes,
+            });
+        }
+        if observed == 0 {
+            return Ok(Self { mapping: None });
+        }
+        let mut mapping =
+            RegionMapping::map_file_private(path).map_err(SealedFileBytesError::Map)?;
+        if mapping.len() > max_bytes {
+            return Err(SealedFileBytesError::TooLarge {
+                observed: mapping.len(),
+                limit: max_bytes,
+            });
+        }
+        mapping.seal().map_err(SealedFileBytesError::Map)?;
+        Ok(Self {
+            mapping: Some(mapping),
+        })
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        self.mapping.as_ref().map_or(&[], RegionMapping::as_slice)
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+}
+
+impl AsRef<[u8]> for SealedFileBytes {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl std::ops::Deref for SealedFileBytes {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
     }
 }
 

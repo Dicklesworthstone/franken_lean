@@ -32,6 +32,8 @@
 //! src/Lean/Parser/Types.lean: sha256 11f805195fb1b87e35903268d4c6fb3bea79a347cfd10f8454a7b1c4caf9444d
 //! src/Lean/Compiler/IR/UnboxResult.lean: sha256 980931c69e6cb07aead773b5c5143960ad6cff6cc4765c050e12062954e01a0a
 //! src/Lean/Meta/Match/MatchPatternAttr.lean: sha256 f36d6e98af39f988cd066ecfdc00d026b1c962102745082055fffb7c164659f9
+//! src/Lean/Meta/Match/MatcherInfo.lean: sha256 5a34c5d4d5d9386c31162d45e3071d06095950bc9624868afa586dff96342631
+//! stage0/stdlib/Lean/Meta/Match/MatcherInfo.c: sha256 f85fa7cb381abb0a07a3f0064aae81da38938f95b0731e40a151f3bca9400437
 //! src/Lean/Meta/Tactic/Symm.lean: sha256 30128dc01015c517702073afcc6fa10054120e2f15b8e3acf10aaeb2e89eb244
 //! src/Lean/Meta/Tactic/Ext.lean: sha256 93beb6ec9041dd274d3b702ed809dde75965b8579735bdb990084b7e54573323
 //! src/Lean/Meta/Tactic/Simp/SimpCongrTheorems.lean: sha256 46852cd6ba7a38bf58188ccce2dcec4dd6b21c072f05d45d3bd6425a5a863b1b
@@ -63,6 +65,8 @@
 //! stage0/stdlib/Lean/OriginalConstKind.c: sha256 3b712782f6be253457842670252f90d554326ca84efcfcb79a6ef04b1acdcb4b
 //! stage0/stdlib/Lean/Environment.c: sha256 ae1ea80d88e6d109f3555dfecb1bbe7d50b2762f59c4a86d61a1cf0d1763c4a3
 //! src/Lean/Data/KVMap.lean: sha256 106da1d5e77d5f423e0bebf79643d3744c54a8285c2e79c38c75ae9e977c5967
+//! src/Lean/Elab/DeprecatedSyntax.lean: sha256 d4e9e5682470586a2f24f5a73dc7a4a199da9f54ce03e430e1332785a25c575e
+//! src/Lean/Compiler/CSimpAttr.lean: sha256 13da54e9d33ca9abf7ec91ac3e7fcf9bc424d3e6944f0c879a7bba9521fcedbc
 #![allow(dead_code)]
 
 pub const CLASS_NAME: usize = 0;
@@ -138,6 +142,12 @@ pub const DEPRECATION_SINCE_OPTION: usize = 2;
 pub const DEPRECATION_POINTERS: usize = 3;
 pub const DEPRECATION_SCALAR_BYTES: usize = 0;
 
+pub const SYNTAX_DEPRECATION_KIND: usize = 0;
+pub const SYNTAX_DEPRECATION_TEXT_OPTION: usize = 1;
+pub const SYNTAX_DEPRECATION_SINCE_OPTION: usize = 2;
+pub const SYNTAX_DEPRECATION_POINTERS: usize = 3;
+pub const SYNTAX_DEPRECATION_SCALAR_BYTES: usize = 0;
+
 pub const COE_FN_NUM_ARGS: usize = 0;
 pub const COE_FN_COERCEE: usize = 1;
 pub const COE_FN_TYPE_SCALAR: usize = 0;
@@ -150,6 +160,32 @@ pub const PROJECTION_I: usize = 2;
 pub const PROJECTION_FROM_CLASS_SCALAR: usize = 0;
 pub const PROJECTION_POINTERS: usize = 3;
 pub const PROJECTION_SCALAR_BYTES: usize = 1;
+
+pub const MATCHER_ENTRY_NAME: usize = 0;
+pub const MATCHER_ENTRY_INFO: usize = 1;
+pub const MATCHER_ENTRY_POINTERS: usize = 2;
+pub const MATCHER_ENTRY_SCALAR_BYTES: usize = 0;
+
+pub const MATCHER_INFO_NUM_PARAMS: usize = 0;
+pub const MATCHER_INFO_NUM_DISCRS: usize = 1;
+pub const MATCHER_INFO_ALT_INFOS: usize = 2;
+pub const MATCHER_INFO_U_ELIM_POS_OPTION: usize = 3;
+pub const MATCHER_INFO_DISCR_INFOS: usize = 4;
+pub const MATCHER_INFO_OVERLAPS: usize = 5;
+pub const MATCHER_INFO_POINTERS: usize = 6;
+pub const MATCHER_INFO_SCALAR_BYTES: usize = 0;
+
+pub const MATCHER_ALT_NUM_FIELDS: usize = 0;
+pub const MATCHER_ALT_NUM_OVERLAPS: usize = 1;
+pub const MATCHER_ALT_HAS_UNIT_THUNK_SCALAR: usize = 0;
+pub const MATCHER_ALT_POINTERS: usize = 2;
+pub const MATCHER_ALT_SCALAR_BYTES: usize = 1;
+
+pub const CSIMP_FROM_DECL_NAME: usize = 0;
+pub const CSIMP_TO_DECL_NAME: usize = 1;
+pub const CSIMP_THM_NAME: usize = 2;
+pub const CSIMP_POINTERS: usize = 3;
+pub const CSIMP_SCALAR_BYTES: usize = 0;
 
 pub const PROJECTION_EXTENSION: &str = "Lean.projectionFnInfoExt";
 pub const SCOPE_GLOBAL: u8 = 0;
@@ -255,6 +291,7 @@ pub const REDUCIBILITY_IMPLICIT_REDUCIBLE: usize = 3;
 pub const REDUCIBILITY_INSTANCE_REDUCIBLE: usize = 4;
 pub const EXTERN_EXTENSION: &str = "Lean.externAttr";
 pub const IMPLEMENTED_BY_EXTENSION: &str = "Lean.Compiler.implementedByAttr";
+pub const CSIMP_EXTENSION: &str = "Lean.Compiler.CSimp.ext";
 pub const INLINE_EXTENSION: &str = "Lean.Compiler.inlineAttrs";
 pub const INLINE_INLINE: usize = 0;
 pub const INLINE_NOINLINE: usize = 1;
@@ -262,6 +299,7 @@ pub const INLINE_MACRO_INLINE: usize = 2;
 pub const INLINE_INLINE_IF_REDUCE: usize = 3;
 pub const INLINE_ALWAYS_INLINE: usize = 4;
 pub const DEPRECATED_EXTENSION: &str = "Lean.Linter.deprecatedAttr";
+pub const DEPRECATED_SYNTAX_EXTENSION: &str = "Lean.Elab.deprecatedSyntaxExt";
 pub const OPTION_NONE: usize = 0;
 pub const OPTION_SOME: u8 = 1;
 pub const OPTION_SOME_VAL: usize = 0;
@@ -516,3 +554,4 @@ pub const ORIGINAL_CONST_KIND_QUOT: usize = 4;
 pub const ORIGINAL_CONST_KIND_INDUCT: usize = 5;
 pub const ORIGINAL_CONST_KIND_CTOR: usize = 6;
 pub const ORIGINAL_CONST_KIND_RECURSOR: usize = 7;
+pub const MATCHER_EMPTY_BUCKETS: usize = 16;

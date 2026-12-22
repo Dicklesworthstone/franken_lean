@@ -12,13 +12,31 @@ use crate::ir_format as ir;
 mod data;
 pub use data::CompilerData;
 
-/// Pure LCNF declaration signature (`baseExt`/`monoExt`) for an exported
-/// opaque compiler target (such as a private `implemented_by` target absent
-/// from the public constant table).
+/// The base phase can still have a dependent result where the mono phase
+/// sees a plain identity. Never publish a specialized body in the base phase.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PureCompilerSignature {
-    pub type_: Expr,
-    pub param_types: Vec<Expr>,
+pub enum PureCompilerSignature {
+    /// A closed opaque declaration needed in both pure phases.
+    Opaque { type_: Expr, param_types: Vec<Expr> },
+    /// A checked single-field constructor erased to its Nat argument.
+    /// Only the mono phase has type `Nat → Nat`.
+    NatIdentity { binder: Name },
+    /// The physical constructor takes only references to the source
+    /// parameters, in the given order (possibly with repetitions).
+    CachedConstructor {
+        family: Name,
+        constructor: Name,
+        param_types: Vec<Expr>,
+        arguments: Vec<usize>,
+    },
+    /// Physical constructors, their closed parameter types and the literal
+    /// or Boolean result for each constructor with no cache.
+    CachedProjection {
+        family: Name,
+        result: Name,
+        slot: usize,
+        branches: Vec<(Name, Vec<Name>, Option<Expr>)>,
+    },
 }
 
 /// A compiled, monomorphic interface. The caller owns its relationship to the
@@ -33,9 +51,7 @@ pub struct CompilerSignature {
     /// Exact extern interface or its generated boxed adapter. Ordinary source
     /// functions keep `None`, which emits an opaque header without their body.
     pub declaration: Option<IrDecl>,
-    /// Optional pure LCNF signature emitted as an opaque `Decl .pure` into
-    /// `Lean.Compiler.LCNF.baseExt` and `monoExt` when downstream Lean LCNF
-    /// compilation must resolve a private target's signature.
+    /// Additional pure phase information for downstream Lean compilation.
     pub pure_signature: Option<PureCompilerSignature>,
 }
 
@@ -134,7 +150,143 @@ fn charge_validation_work(work: &mut u64, amount: usize) -> WResult<()> {
     Ok(())
 }
 
+fn slots(count: usize) -> Vec<Obj> {
+    (0..count).map(|_| Obj::mk_nat(0)).collect()
+}
+
 impl Encoder {
+    fn mono_id(&mut self, id: u64) -> WResult<Obj> {
+        self.name(&Name::num(Name::anonymous(), id))
+    }
+
+    fn mono_param(&mut self, id: u64, binder: &Name, ty: &Expr) -> WResult<Obj> {
+        let mut fields = slots(ir::LCNF_PARAM_POINTERS);
+        fields[ir::LCNF_PARAM_FVAR_ID] = self.mono_id(id)?;
+        fields[ir::LCNF_PARAM_BINDER_NAME] = self.name(binder)?;
+        fields[ir::LCNF_PARAM_TYPE] = self.expression(ty)?;
+        self.ctor(0, fields, &[0; ir::LCNF_PARAM_SCALAR_BYTES])
+    }
+
+    fn mono_return(&mut self, id: u64) -> WResult<Obj> {
+        let mut fields = slots(ir::LCNF_CODE_RETURN_POINTERS);
+        fields[ir::LCNF_CODE_RETURN_FVAR_ID] = self.mono_id(id)?;
+        self.ctor(ir::LCNF_CODE_RETURN, fields, &[])
+    }
+
+    fn mono_constant(&mut self, name: &Name, args: Vec<Obj>) -> WResult<Obj> {
+        let mut fields = slots(ir::LCNF_LET_VALUE_CONST_POINTERS);
+        fields[ir::LCNF_LET_VALUE_CONST_DECL_NAME] = self.name(name)?;
+        fields[ir::LCNF_LET_VALUE_CONST_US] = Obj::mk_nat(0);
+        fields[ir::LCNF_LET_VALUE_CONST_ARGS] = self.array(args)?;
+        self.ctor(ir::LCNF_LET_VALUE_CONST, fields, &[])
+    }
+
+    fn mono_let_return(&mut self, id: u64, ty: &Expr, value: Obj) -> WResult<Obj> {
+        let mut decl = slots(ir::LCNF_LET_DECL_POINTERS);
+        decl[ir::LCNF_LET_DECL_FVAR_ID] = self.mono_id(id)?;
+        decl[ir::LCNF_LET_DECL_BINDER_NAME] = self.name(&Name::from_components(["x"]))?;
+        decl[ir::LCNF_LET_DECL_TYPE] = self.expression(ty)?;
+        decl[ir::LCNF_LET_DECL_VALUE] = value;
+        let mut fields = slots(ir::LCNF_CODE_LET_POINTERS);
+        fields[ir::LCNF_CODE_LET_DECL] = self.ctor(0, decl, &[])?;
+        fields[ir::LCNF_CODE_LET_K] = self.mono_return(id)?;
+        self.ctor(ir::LCNF_CODE_LET, fields, &[])
+    }
+
+    fn mono_default(&mut self, result: &Name, value: &Expr) -> WResult<Obj> {
+        let invalid = WriteError::Contract {
+            what: "computed projection default disagrees with result type",
+        };
+        let literal = match value.node() {
+            ExprNode::Const { name, levels }
+                if levels.is_empty()
+                    && result == &Name::from_components(["Bool"])
+                    && name.parent() == *result
+                    && matches!(name.leaf_view(), LeafView::Str("true" | "false")) =>
+            {
+                return self.mono_constant(name, vec![]);
+            }
+            ExprNode::Lit {
+                literal: Literal::Nat(n),
+            } if result == &Name::from_components(["Nat"]) => {
+                let mut fields = slots(ir::LCNF_LIT_VALUE_NAT_POINTERS);
+                fields[ir::LCNF_LIT_VALUE_NAT_VAL] = self.nat(n)?;
+                self.ctor(ir::LCNF_LIT_VALUE_NAT, fields, &[])?
+            }
+            ExprNode::Lit {
+                literal: Literal::Nat(n),
+            } if result == &Name::from_components(["UInt64"]) => {
+                let bytes: [u8; ir::LCNF_LIT_VALUE_UINT64_SCALAR_BYTES] =
+                    n.to_u64().ok_or(invalid)?.to_le_bytes();
+                self.ctor(ir::LCNF_LIT_VALUE_UINT64, vec![], &bytes)?
+            }
+            ExprNode::Lit {
+                literal: Literal::Str(s),
+            } if result == &Name::from_components(["String"]) => {
+                let mut fields = slots(ir::LCNF_LIT_VALUE_STR_POINTERS);
+                fields[ir::LCNF_LIT_VALUE_STR_VAL] = self.string(s)?;
+                self.ctor(ir::LCNF_LIT_VALUE_STR, fields, &[])?
+            }
+            _ => return Err(invalid),
+        };
+        let mut fields = slots(ir::LCNF_LET_VALUE_LIT_POINTERS);
+        fields[ir::LCNF_LET_VALUE_LIT_VALUE] = literal;
+        self.ctor(ir::LCNF_LET_VALUE_LIT, fields, &[])
+    }
+
+    fn mono_projection(
+        &mut self,
+        family: &Name,
+        result: &Name,
+        slot: usize,
+        branches: &[(Name, Vec<Name>, Option<Expr>)],
+    ) -> WResult<Obj> {
+        self.source_array_bound(branches.len())?;
+        let mut alts = Vec::with_capacity(branches.len());
+        let ty = Expr::const_(result.clone(), vec![]);
+        let binder = Name::from_components(["x"]);
+        // Parameter 1 is the discriminant. Keep IDs unique across all arms.
+        let mut next = 2;
+        for (ctor, types, default) in branches {
+            self.source_array_bound(types.len())?;
+            let mut params = Vec::with_capacity(types.len());
+            let code = match default {
+                Some(value) if types.is_empty() => {
+                    let value = self.mono_default(result, value)?;
+                    next += 1;
+                    self.mono_let_return(next - 1, &ty, value)?
+                }
+                None if types.get(slot) == Some(result) => {
+                    let selected = next + slot as u64;
+                    for field in types {
+                        let field = Expr::const_(field.clone(), vec![]);
+                        params.push(self.mono_param(next, &binder, &field)?);
+                        next += 1;
+                    }
+                    self.mono_return(selected)?
+                }
+                _ => {
+                    return Err(WriteError::Contract {
+                        what: "computed projection does not select a matching cache slot",
+                    });
+                }
+            };
+            let mut alt = slots(ir::LCNF_ALT_ALT_POINTERS);
+            alt[ir::LCNF_ALT_ALT_CTOR_NAME] = self.name(ctor)?;
+            alt[ir::LCNF_ALT_ALT_PARAMS] = self.array(params)?;
+            alt[ir::LCNF_ALT_ALT_CODE] = code;
+            alts.push(self.ctor(ir::LCNF_ALT_ALT, alt, &[])?);
+        }
+        let mut cases = slots(ir::LCNF_CASES_MK_POINTERS);
+        cases[ir::LCNF_CASES_MK_TYPE_NAME] = self.name(&Name::str(family.clone(), "_impl"))?;
+        cases[ir::LCNF_CASES_MK_RESULT_TYPE] = self.expression(&ty)?;
+        cases[ir::LCNF_CASES_MK_DISCR] = self.mono_id(1)?;
+        cases[ir::LCNF_CASES_MK_ALTS] = self.array(alts)?;
+        let mut fields = slots(ir::LCNF_CODE_CASES_POINTERS);
+        fields[ir::LCNF_CODE_CASES_CASES] = self.ctor(ir::LCNF_CASES_MK, cases, &[])?;
+        self.ctor(ir::LCNF_CODE_CASES, fields, &[])
+    }
+
     fn compiler_type(&mut self, ty: &IrType) -> WResult<Obj> {
         let (name, _) = carrier(ty)?;
         let expression = self
@@ -343,7 +495,8 @@ impl Encoder {
             ordered.into_iter().zip(encoded.declarations).collect();
         let mut signatures = Vec::with_capacity(sorted.len());
         let mut headers = Vec::with_capacity(sorted.len());
-        let mut pure_decls = Vec::new();
+        let mut base_decls = Vec::new();
+        let mut mono_decls = Vec::new();
         for row in sorted {
             self.source_array_bound(row.params.len())?;
             let mut ids = HashSet::new();
@@ -383,7 +536,137 @@ impl Encoder {
             }
             let name = self.name(&row.name)?;
             if let Some(pure) = &row.pure_signature {
-                if pure.param_types.len() != row.params.len() {
+                let mono_type;
+                let mono_param;
+                let mut inline = false;
+                let x = Name::from_components(["x"]);
+                if matches!(
+                    pure,
+                    PureCompilerSignature::CachedConstructor { .. }
+                        | PureCompilerSignature::CachedProjection { .. }
+                ) && (row.declaration.is_some()
+                    || meta.contains(&row.name)
+                    || row
+                        .params
+                        .iter()
+                        .enumerate()
+                        .any(|(i, p)| p.x != i as u64 + 1))
+                {
+                    return Err(WriteError::Contract {
+                        what: "computed mono body conflicts with compiler interface",
+                    });
+                }
+                let (type_, param_types, binder, code) = match pure {
+                    PureCompilerSignature::Opaque { type_, param_types } => (
+                        type_,
+                        param_types.as_slice(),
+                        Name::from_components(["x"]),
+                        None,
+                    ),
+                    PureCompilerSignature::NatIdentity { binder } => {
+                        let [param] = row.params.as_slice() else {
+                            return Err(WriteError::Contract {
+                                what: "mono identity requires one parameter",
+                            });
+                        };
+                        if !param.borrow
+                            || param.ty != IrType::TObject
+                            || row.result != IrType::TObject
+                            || row.declaration.is_some()
+                            || meta.contains(&row.name)
+                        {
+                            return Err(WriteError::Contract {
+                                what: "mono identity disagrees with runtime interface",
+                            });
+                        }
+                        mono_param = Expr::const_(Name::from_components(["Nat"]), vec![]);
+                        mono_type = Expr::forall_e(
+                            binder.clone(),
+                            mono_param.clone(),
+                            mono_param.clone(),
+                            fln_core::expr::BinderInfo::Default,
+                        );
+                        (
+                            &mono_type,
+                            std::slice::from_ref(&mono_param),
+                            binder.clone(),
+                            Some(self.mono_return(param.x)?),
+                        )
+                    }
+                    PureCompilerSignature::CachedConstructor {
+                        family,
+                        constructor,
+                        param_types,
+                        arguments,
+                    } => {
+                        self.source_array_bound(arguments.len())?;
+                        if param_types.len() != row.params.len()
+                            || arguments.len() < param_types.len()
+                            || !matches!(row.result, IrType::TObject | IrType::Object)
+                        {
+                            return Err(WriteError::Contract {
+                                what: "computed constructor interface mismatch",
+                            });
+                        }
+                        let mut args = Vec::with_capacity(arguments.len());
+                        for &index in arguments {
+                            let param = row.params.get(index).ok_or(WriteError::Contract {
+                                what: "computed constructor references an absent argument",
+                            })?;
+                            let mut fields = slots(ir::LCNF_ARG_FVAR_POINTERS);
+                            fields[ir::LCNF_ARG_FVAR_FVAR_ID] = self.mono_id(param.x)?;
+                            args.push(self.ctor(ir::LCNF_ARG_FVAR, fields, &[])?);
+                        }
+                        let value = self.mono_constant(constructor, args)?;
+                        let ty = Expr::const_(Name::str(family.clone(), "_impl"), vec![]);
+                        let code = self.mono_let_return(row.params.len() as u64 + 1, &ty, value)?;
+                        mono_type = param_types.iter().rev().fold(
+                            Expr::const_(family.clone(), vec![]),
+                            |body, param| {
+                                Expr::forall_e(
+                                    x.clone(),
+                                    param.clone(),
+                                    body,
+                                    fln_core::expr::BinderInfo::Default,
+                                )
+                            },
+                        );
+                        inline = param_types.is_empty();
+                        (&mono_type, param_types.as_slice(), x, Some(code))
+                    }
+                    PureCompilerSignature::CachedProjection {
+                        family,
+                        result,
+                        slot,
+                        branches,
+                    } => {
+                        if branches.is_empty()
+                            || !matches!(
+                                row.params.as_slice(),
+                                [IrParam {
+                                    borrow: true,
+                                    ty: IrType::TObject | IrType::Object,
+                                    ..
+                                }]
+                            )
+                        {
+                            return Err(WriteError::Contract {
+                                what: "computed projection requires one borrowed parameter",
+                            });
+                        }
+                        let code = self.mono_projection(family, result, *slot, branches)?;
+                        mono_param = Expr::const_(family.clone(), vec![]);
+                        mono_type = Expr::forall_e(
+                            x.clone(),
+                            mono_param.clone(),
+                            Expr::const_(result.clone(), vec![]),
+                            fln_core::expr::BinderInfo::Default,
+                        );
+                        inline = true;
+                        (&mono_type, std::slice::from_ref(&mono_param), x, Some(code))
+                    }
+                };
+                if param_types.len() != row.params.len() {
                     return Err(WriteError::Contract {
                         what: "pure LCNF parameter count differs from compiler signature",
                     });
@@ -395,26 +678,16 @@ impl Encoder {
                         && !expr.has_level_mvar()
                         && !expr.has_level_param()
                 };
-                if !is_closed(&pure.type_) || pure.param_types.iter().any(|ty| !is_closed(ty)) {
+                if !is_closed(type_) || param_types.iter().any(|ty| !is_closed(ty)) {
                     return Err(WriteError::Contract {
                         what: "pure LCNF compiler signature must be closed monomorphic",
                     });
                 }
-                let mut pure_params = Vec::with_capacity(pure.param_types.len());
-                for (param, param_type) in row.params.iter().zip(&pure.param_types) {
-                    let id = self.name(&Name::num(Name::anonymous(), param.x))?;
-                    let binder = self.name(&Name::from_components(["x"]))?;
-                    let type_ = self.expression(param_type)?;
-                    let mut fields = (0..ir::LCNF_PARAM_POINTERS)
-                        .map(|_| Obj::mk_nat(0))
-                        .collect::<Vec<_>>();
-                    fields[ir::LCNF_PARAM_FVAR_ID] = id;
-                    fields[ir::LCNF_PARAM_BINDER_NAME] = binder;
-                    fields[ir::LCNF_PARAM_TYPE] = type_;
-                    let scalars = [0; ir::LCNF_PARAM_SCALAR_BYTES];
-                    pure_params.push(self.ctor(0, fields, &scalars)?);
+                let mut pure_params = Vec::with_capacity(param_types.len());
+                for (param, param_type) in row.params.iter().zip(param_types) {
+                    pure_params.push(self.mono_param(param.x, &binder, param_type)?);
                 }
-                let pure_type = self.expression(&pure.type_)?;
+                let pure_type = self.expression(type_)?;
                 let pure_params = self.array(pure_params)?;
                 let mut sig_fields = (0..ir::LCNF_SIGNATURE_POINTERS)
                     .map(|_| Obj::mk_nat(0))
@@ -426,21 +699,37 @@ impl Encoder {
                 let mut sig_scalars = [0; ir::LCNF_SIGNATURE_SCALAR_BYTES];
                 sig_scalars[ir::LCNF_SIGNATURE_SAFE_SCALAR] = u8::from(row.safe);
                 let pure_sig = self.ctor(0, sig_fields, &sig_scalars)?;
-                let opaque_entries =
-                    self.list(vec![Obj::mk_nat(usize::from(ir::EXTERN_ENTRY_OPAQUE))])?;
-                let mut val_fields = (0..ir::LCNF_DECL_VALUE_EXTERN_POINTERS)
-                    .map(|_| Obj::mk_nat(0))
-                    .collect::<Vec<_>>();
-                val_fields[ir::LCNF_DECL_VALUE_EXTERN_EXTERN_ATTR_DATA] = opaque_entries;
-                let decl_value = self.ctor(ir::LCNF_DECL_VALUE_EXTERN, val_fields, &[])?;
+                let emit_base = code.is_none();
+                let decl_value = if let Some(code) = code {
+                    let mut fields = (0..ir::LCNF_DECL_VALUE_CODE_POINTERS)
+                        .map(|_| Obj::mk_nat(0))
+                        .collect::<Vec<_>>();
+                    fields[ir::LCNF_DECL_VALUE_CODE_CODE] = code;
+                    self.ctor(ir::LCNF_DECL_VALUE_CODE, fields, &[])?
+                } else {
+                    let opaque_entries =
+                        self.list(vec![Obj::mk_nat(usize::from(ir::EXTERN_ENTRY_OPAQUE))])?;
+                    let mut fields = (0..ir::LCNF_DECL_VALUE_EXTERN_POINTERS)
+                        .map(|_| Obj::mk_nat(0))
+                        .collect::<Vec<_>>();
+                    fields[ir::LCNF_DECL_VALUE_EXTERN_EXTERN_ATTR_DATA] = opaque_entries;
+                    self.ctor(ir::LCNF_DECL_VALUE_EXTERN, fields, &[])?
+                };
                 let mut decl_fields = (0..ir::LCNF_DECL_POINTERS)
                     .map(|_| Obj::mk_nat(0))
                     .collect::<Vec<_>>();
                 decl_fields[ir::LCNF_DECL_TO_SIGNATURE] = pure_sig;
                 decl_fields[ir::LCNF_DECL_VALUE] = decl_value;
-                decl_fields[ir::LCNF_DECL_INLINE_ATTR_OPTION] = Obj::mk_nat(0);
+                if inline {
+                    decl_fields[ir::LCNF_DECL_INLINE_ATTR_OPTION] =
+                        self.ctor(1, vec![Obj::mk_nat(layout::INLINE_INLINE)], &[])?;
+                }
                 let decl_scalars = [0; ir::LCNF_DECL_SCALAR_BYTES];
-                pure_decls.push(self.ctor(0, decl_fields, &decl_scalars)?);
+                let decl = self.ctor(0, decl_fields, &decl_scalars)?;
+                if emit_base {
+                    base_decls.push(decl.clone_ref());
+                }
+                mono_decls.push(decl);
             }
             let type_ = self.compiler_type(&row.result)?;
             let params = self.array(params)?;
@@ -473,11 +762,12 @@ impl Encoder {
                 self.list(vec![Obj::mk_nat(usize::from(ir::EXTERN_ENTRY_OPAQUE))])?;
             headers.push(self.ctor(ir::DECL_EXTERN, fields, &[])?);
         }
-        let mut extensions = Vec::with_capacity(if pure_decls.is_empty() { 2 } else { 4 });
-        if !pure_decls.is_empty() {
-            let base_entries = pure_decls.iter().map(Obj::clone_ref).collect();
-            extensions.push(self.compiler_extension(ir::LCNF_BASE_EXTENSION, base_entries)?);
-            extensions.push(self.compiler_extension(ir::LCNF_MONO_EXTENSION, pure_decls)?);
+        let mut extensions = Vec::with_capacity(4);
+        if !base_decls.is_empty() {
+            extensions.push(self.compiler_extension(ir::LCNF_BASE_EXTENSION, base_decls)?);
+        }
+        if !mono_decls.is_empty() {
+            extensions.push(self.compiler_extension(ir::LCNF_MONO_EXTENSION, mono_decls)?);
         }
         extensions.push(self.compiler_extension(ir::LCNF_IMPURE_SIGNATURE_EXTENSION, signatures)?);
         extensions.push(self.compiler_extension(ir::DECL_MAP_EXTENSION, headers)?);

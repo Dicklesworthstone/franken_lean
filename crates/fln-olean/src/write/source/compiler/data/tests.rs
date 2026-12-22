@@ -1129,6 +1129,12 @@ inductive WriterCallbackChoice where
   | call (run : Nat → String)
 structure WriterPolyCallback where
   run : {α : Type} → α → α
+inductive WriterKey where
+  | empty
+  | next (n : Nat) (parent : WriterKey)
+structure WriterKeyMethods where
+  test : WriterKey → Bool
+  change : WriterKey → WriterKey
 class WriterRender (α : Type) where
   render : α → String
 structure WriterDependentCallback where
@@ -1162,6 +1168,7 @@ inductive WriterRecursiveCallback where
         "WriterMixedCallback",
         "WriterCallbackChoice",
         "WriterPolyCallback",
+        "WriterKeyMethods",
         "WriterRender",
     ] {
         let Some(ConstantInfo::Induct(ind)) = find(&name(family)) else {
@@ -1180,6 +1187,19 @@ inductive WriterRecursiveCallback where
         keep.extend(ind.ctors.iter().cloned());
         data.push(row);
     }
+    let key = find(&name("WriterKey"))
+        .and_then(|info| match info {
+            ConstantInfo::Induct(ind) => Some(ind),
+            _ => None,
+        })
+        .expect("missing callback argument family");
+    keep.insert(key.base.name.clone());
+    keep.extend(key.ctors.iter().cloned());
+    data.push(
+        CompilerData::from_inductive_metadata(key, find, |_| Ok::<_, ()>(()))
+            .unwrap()
+            .unwrap(),
+    );
     for family in ["WriterDependentCallback", "WriterRecursiveCallback"] {
         let Some(ConstantInfo::Induct(ind)) = find(&name(family)) else {
             panic!("missing pin control {family}");
@@ -1210,7 +1230,7 @@ inductive WriterRecursiveCallback where
     let expected = maps(&actual, &keep);
     assert_eq!(
         expected.iter().map(BTreeMap::len).collect::<Vec<_>>(),
-        [15, 15, 31, 15, 16]
+        [17, 17, 36, 17, 19]
     );
     assert_eq!(maps(&native, &keep), expected);
 
@@ -1242,6 +1262,8 @@ inductive WriterRecursiveCallback where
   match value with | .mk f => f (37 : Nat)
 @[noinline] def useRender (value : WriterRender Nat) : String :=
   match value with | .mk f => f 9
+@[noinline] def useKey (value : WriterKeyMethods) : Bool :=
+  match value with | .mk test change => test (change .empty)
 
 #eval useNat (.mk (fun n => n + 1))
 #eval useText (.mk (fun s => s ++ "!"))
@@ -1250,6 +1272,7 @@ inductive WriterRecursiveCallback where
 #eval useMixed (.mk true (fun n => n + 5) (fun _ => true) 7)
 #eval usePoly (.mk (fun {_} x => x))
 #eval useRender (.mk (fun n => toString n))
+#eval useKey (.mk (fun | .empty => false | .next _ _ => true) (fun k => .next 42 k))
 "#;
     std::fs::write(directory.join("CallbackConsumer.lean"), consumer).unwrap();
     assert!(
@@ -1273,7 +1296,7 @@ inductive WriterRecursiveCallback where
     );
     assert_eq!(
         String::from_utf8_lossy(&reference.stdout).trim(),
-        "42\n\"callback!\"\n\"7\"\n\"empty\"\n12\n37\n\"9\""
+        "42\n\"callback!\"\n\"7\"\n\"empty\"\n12\n37\n\"9\"\ntrue"
     );
     std::fs::write(
         directory.join("WriterData.olean"),
@@ -1308,6 +1331,74 @@ inductive WriterRecursiveCallback where
 }
 
 #[test]
+fn polymorphic_coercion_methods_match_the_five_pinned_caches() {
+    let Some(root) = std::env::var_os("FLN_REFERENCE_LIB").map(PathBuf::from) else {
+        assert_ne!(std::env::var("FLN_REQUIRE_REFERENCE").as_deref(), Ok("1"));
+        eprintln!("SKIP: coercion metadata comparison requires FLN_REFERENCE_LIB");
+        return;
+    };
+    let prelude = std::fs::read(root.join("Init/Prelude.olean")).unwrap();
+    let bytes = std::fs::read(root.join("Init/Coe.olean")).unwrap();
+    let view = OleanView::parse(&bytes).unwrap();
+    let mut constants =
+        DeclDecoder::new(&OleanView::parse(&prelude).unwrap(), WalkBudget::default())
+            .decode_module_constants()
+            .unwrap();
+    constants.extend(
+        DeclDecoder::new(&view, WalkBudget::default())
+            .decode_module_constants()
+            .unwrap(),
+    );
+    let find = |n: &Name| constants.iter().find(|info| info.name() == n);
+    let mut metadata = SourceMetadata::default();
+    let mut keep = BTreeSet::new();
+    for family in [
+        "Coe", "CoeTC", "CoeOut", "CoeOTC", "CoeHead", "CoeHTC", "CoeTail", "CoeHTCT",
+    ] {
+        let Some(ConstantInfo::Induct(ind)) = find(&name(family)) else {
+            panic!("missing pinned coercion {family}");
+        };
+        assert!(
+            CompilerData::from_inductive(ind, find, |_| Ok::<_, ()>(()))
+                .unwrap()
+                .is_none()
+        );
+        let data = CompilerData::from_inductive_metadata(ind, find, |_| Ok::<_, ()>(()))
+            .unwrap()
+            .unwrap_or_else(|| panic!("no metadata for {family}"));
+        metadata.compiler_data.push(data);
+        keep.insert(ind.base.name.clone());
+        keep.extend(ind.ctors.iter().cloned());
+        if matches!(family, "Coe" | "CoeOut" | "CoeHead" | "CoeTail") {
+            let absent = name("semiOutParam");
+            assert!(
+                CompilerData::from_inductive_metadata(
+                    ind,
+                    |n| find(n).filter(|info| info.name() != &absent),
+                    |_| Ok::<_, ()>(()),
+                )
+                .unwrap()
+                .is_none()
+            );
+        }
+    }
+    let encoded = encode(&metadata, WriteBudget::default()).unwrap();
+    let native = OleanView::parse(&encoded.bytes)
+        .unwrap()
+        .extension_payloads(WalkBudget::default(), 64 << 20)
+        .unwrap();
+    let pin = view
+        .extension_payloads(WalkBudget::default(), 64 << 20)
+        .unwrap();
+    let expected = maps(&pin, &keep);
+    assert_eq!(
+        expected.iter().map(BTreeMap::len).collect::<Vec<_>>(),
+        [8, 8, 16, 8, 8]
+    );
+    assert_eq!(maps(&native, &keep), expected);
+}
+
+#[test]
 fn prelude_metadata_matches_five_real_caches_without_widening_fir() {
     let Some(root) = std::env::var_os("FLN_REFERENCE_LIB").map(PathBuf::from) else {
         assert_ne!(std::env::var("FLN_REQUIRE_REFERENCE").as_deref(), Ok("1"));
@@ -1336,6 +1427,62 @@ fn prelude_metadata_matches_five_real_caches_without_widening_fir() {
         .expect("missing pin optParam");
     opt.value = Expr::const_(name("Bool"), vec![]);
     let forged = ConstantInfo::Defn(opt);
+    let action = Expr::app(
+        Expr::const_(name("Lean.MacroM"), vec![]),
+        Expr::const_(name("Bool"), vec![]),
+    );
+    assert!(CompilerData::is_boxed_reader_state(&action, find, |_| Ok::<_, ()>(())).unwrap());
+    assert_eq!(
+        CompilerData::is_boxed_reader_state(&action, find, |_| Err("budget")).unwrap_err(),
+        "budget"
+    );
+    // Same names and arities cannot stand in for the actual transformers.
+    let transformer = |n: &str| {
+        find(&name(n))
+            .and_then(|info| match info {
+                ConstantInfo::Defn(d) => Some(d),
+                _ => None,
+            })
+            .expect("missing Prelude transformer")
+    };
+    for (changed, other) in [("ReaderT", "EStateM"), ("EStateM", "ReaderT")] {
+        let mut replaced = transformer(changed).clone();
+        replaced.value = transformer(other).value.clone();
+        let replacement = ConstantInfo::Defn(replaced);
+        assert!(
+            !CompilerData::is_boxed_reader_state(
+                &action,
+                |n| if n == replacement.name() {
+                    Some(&replacement)
+                } else {
+                    find(n)
+                },
+                |_| Ok::<_, ()>(()),
+            )
+            .unwrap()
+        );
+    }
+    let Some(ConstantInfo::Induct(syntax)) = find(&name("Lean.Syntax")) else {
+        panic!("missing nested Syntax family");
+    };
+    assert!(nested_tagged_field(syntax, &mut { find }, &mut |_| Ok::<_, ()>(())).unwrap());
+    let Some(ConstantInfo::Defn(methods)) = find(&name("Lean.Macro.MethodsRef")) else {
+        panic!("missing MethodsRef body");
+    };
+    assert!(abstract_field(methods, &mut { find }));
+    let mut replaced = methods.clone();
+    replaced.base = find(&name("Lean.Macro.MethodsRefPointed"))
+        .unwrap()
+        .constant_val()
+        .clone();
+    let transparent = ConstantInfo::Defn(replaced);
+    assert!(!abstract_field(methods, &mut |n| {
+        if n == transparent.name() {
+            Some(&transparent)
+        } else {
+            find(n)
+        }
+    }));
     assert!(
         CompilerData::from_inductive_metadata(
             parser,
@@ -1363,6 +1510,12 @@ fn prelude_metadata_matches_five_real_caches_without_widening_fir() {
         "Fin",
         "ULift",
         "Lean.ParserDescr",
+        "Lean.MacroScopesView",
+        "Lean.Macro.Context",
+        "Lean.Macro.Exception",
+        "Lean.Macro.State",
+        "EStateM.Result",
+        "Lean.Macro.Methods",
         "Bind",
         "Pure",
         "Functor",
@@ -1401,6 +1554,27 @@ fn prelude_metadata_matches_five_real_caches_without_widening_fir() {
         // Remove one dependency at a time, including transitive parents.
         let required: &[&str] = match family {
             "String" => &["ByteArray", "ByteArray.IsValidUTF8"],
+            "Lean.MacroScopesView" => &["Lean.MacroScope", "Lean.Name", "List.cons"],
+            "Lean.Macro.Methods" => &[
+                "Lean.MacroM",
+                "ReaderT",
+                "EStateM",
+                "EStateM.Result.ok",
+                "Lean.Macro.Context",
+                "Lean.Macro.State",
+                "Lean.Macro.Exception",
+                "Lean.Syntax.atom",
+                "Prod.mk",
+                "Lean.Name",
+            ],
+            "Lean.Macro.Context" => &[
+                "Lean.Macro.MethodsRef",
+                "Lean.Macro.MethodsRefPointed",
+                "NonemptyType.type",
+                "Subtype.val",
+                "Lean.Syntax.missing",
+                "Lean.Syntax.atom",
+            ],
             "Monad" => &[
                 "Bind",
                 "Applicative",
@@ -1455,7 +1629,7 @@ fn prelude_metadata_matches_five_real_caches_without_widening_fir() {
     let expected = maps(&pin, &keep);
     assert_eq!(
         expected.iter().map(BTreeMap::len).collect::<Vec<_>>(),
-        [28, 28, 72, 28, 44]
+        [34, 34, 86, 34, 52]
     );
     assert_eq!(maps(&native, &keep), expected);
 }
