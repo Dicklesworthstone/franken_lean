@@ -29,9 +29,9 @@ use std::rc::Rc;
 
 use fln_bignum::interop::{bignat_from_literal, literal_from_bignat};
 use fln_bignum::nat::BigNat;
-use fln_core::expr::{BinderInfo, Expr, ExprNode, FVarId, Literal, NatLit};
+use fln_core::expr::{BinderInfo, Expr, ExprNode, FVarId, Literal};
 use fln_core::level::Level;
-use fln_core::name::{LeafView, Name};
+use fln_core::name::Name;
 use fln_env::constants::{
     ConstantInfo, DefinitionSafety, QuotKind, RecursorVal, ReducibilityHints,
 };
@@ -2903,11 +2903,11 @@ pub(crate) struct TypeChecker<'a> {
     /// Immutable restrictions for a standalone equality query. Admission never
     /// sets this field, and every query owns all of its policy-sensitive caches.
     unfolding: Option<crate::DefEqUnfolding<'a>>,
-    /// Non-authoritative diagnostic unfold histogram for `observe_unfolds`
-    /// (`fln-kernel-unfold-differential-tfvw`). Always `None` in `check`.
+    /// Non-authoritative diagnostic unfold histogram (`observe_unfolds`).
     unfold_counts: Option<std::collections::BTreeMap<Name, u64>>,
-    /// Diagnostic negative-control switch (`observe_unfolds` only): force
-    /// left-first lazy delta unfolding regardless of hint priority.
+    /// Advisory Hindsight witness sink (`check_def_eq_with_witness`).
+    witness_log: Option<fln_core::arena::ConversionWitnessLog>,
+    /// Diagnostic left-first delta switch (`observe_unfolds` only).
     force_left_delta: bool,
 }
 
@@ -2962,6 +2962,7 @@ impl<'a> TypeChecker<'a> {
             eager_reduction: false,
             unfolding: None,
             unfold_counts: None,
+            witness_log: None,
             force_left_delta: false,
         }
     }
@@ -6177,14 +6178,14 @@ impl<'a> TypeChecker<'a> {
             (None, None) => return Ok(ReductionStatus::DefUnknown),
             (Some(_), None) => match self.try_unfold_proj_app(s, depth)? {
                 Some(next) => *s = next,
-                None => match self.unfold_definition(t, depth)? {
+                None => match self.unfold_and_log(t, fln_core::arena::WitnessSide::Left, depth)? {
                     Some(next) => *t = self.whnf_core_for_defeq(&next, depth)?,
                     None => return Ok(ReductionStatus::DefUnknown),
                 },
             },
             (None, Some(_)) => match self.try_unfold_proj_app(t, depth)? {
                 Some(next) => *t = next,
-                None => match self.unfold_definition(s, depth)? {
+                None => match self.unfold_and_log(s, fln_core::arena::WitnessSide::Right, depth)? {
                     Some(next) => *s = self.whnf_core_for_defeq(&next, depth)?,
                     None => return Ok(ReductionStatus::DefUnknown),
                 },
@@ -6194,23 +6195,27 @@ impl<'a> TypeChecker<'a> {
             } else {
                 a.cmp_priority(b)
             } {
-                std::cmp::Ordering::Greater => match self.unfold_definition(t, depth)? {
-                    Some(next) => *t = self.whnf_core_for_defeq(&next, depth)?,
-                    None => return Ok(ReductionStatus::DefUnknown),
-                },
-                std::cmp::Ordering::Less => match self.unfold_definition(s, depth)? {
-                    Some(next) => *s = self.whnf_core_for_defeq(&next, depth)?,
-                    None => return Ok(ReductionStatus::DefUnknown),
-                },
+                std::cmp::Ordering::Greater => {
+                    match self.unfold_and_log(t, fln_core::arena::WitnessSide::Left, depth)? {
+                        Some(next) => *t = self.whnf_core_for_defeq(&next, depth)?,
+                        None => return Ok(ReductionStatus::DefUnknown),
+                    }
+                }
+                std::cmp::Ordering::Less => {
+                    match self.unfold_and_log(s, fln_core::arena::WitnessSide::Right, depth)? {
+                        Some(next) => *s = self.whnf_core_for_defeq(&next, depth)?,
+                        None => return Ok(ReductionStatus::DefUnknown),
+                    }
+                }
                 std::cmp::Ordering::Equal => {
                     if same_regular_app && self.regular_same_head_apps_def_eq(t, s, depth + 1)? {
                         return Ok(ReductionStatus::DefEqual);
                     }
-                    match self.unfold_definition(t, depth)? {
+                    match self.unfold_and_log(t, fln_core::arena::WitnessSide::Left, depth)? {
                         Some(next) => *t = self.whnf_core_for_defeq(&next, depth)?,
                         None => return Ok(ReductionStatus::DefUnknown),
                     }
-                    match self.unfold_definition(s, depth)? {
+                    match self.unfold_and_log(s, fln_core::arena::WitnessSide::Right, depth)? {
                         Some(next) => *s = self.whnf_core_for_defeq(&next, depth)?,
                         None => return Ok(ReductionStatus::DefUnknown),
                     }
@@ -7846,29 +7851,13 @@ impl<'a> TypeChecker<'a> {
     }
 }
 
-/// Bounded level rendering for rejection messages.
-fn brief_level(level: &Level, fuel: usize) -> String {
-    use fln_core::level::LevelView;
-    if fuel == 0 {
-        return "..".to_string();
-    }
-    match level.view() {
-        LevelView::Zero => "0".to_string(),
-        LevelView::Param(name) => name.to_display_string(),
-        LevelView::MVar(_) => "mvar".to_string(),
-        LevelView::Succ(inner) => format!("{}+1", brief_level(inner, fuel - 1)),
-        LevelView::Max(a, b) => format!(
-            "max({},{})",
-            brief_level(a, fuel - 1),
-            brief_level(b, fuel - 1)
-        ),
-        LevelView::IMax(a, b) => format!(
-            "imax({},{})",
-            brief_level(a, fuel - 1),
-            brief_level(b, fuel - 1)
-        ),
-    }
-}
+use crate::terms::{
+    app_spine, app_spine_skipping_mdata, app_spine_skipping_mdata_flag, bool_const_expr,
+    collect_undeclared_param, is_eager_reduce_argument, is_name2, is_nat_zero_expr,
+    nat_lit_to_constructor, nat_op_leaf, nat_succ_peel, peels_to_app, string_lit_to_constructor,
+    substitute_level,
+};
+use fln_core::term_ops::{brief_expr, first_divergence};
 
 /// Crate-facing bounded rendering (lib.rs admission messages).
 pub(crate) fn brief_public(e: &Expr) -> String {
@@ -7878,446 +7867,6 @@ pub(crate) fn brief_public(e: &Expr) -> String {
 /// Crate-facing divergence locator (admit.rs cross-check messages).
 pub(crate) fn first_divergence_public(t: &Expr, s: &Expr) -> Option<String> {
     first_divergence(t, s)
-}
-
-/// Structural first-divergence locator for mismatch DIAGNOSTICS only — never
-/// part of a judgment. Walks both terms in lockstep and reports the path to,
-/// and both sides of, the first place the trees differ, exposing exactly the
-/// differences the bounded renderer elides: metadata wrappers, binder names
-/// and infos, literal values, and level shapes. Equal subtrees prune via
-/// `Expr::eq`, so cost is linear in the shared prefix (bead franken_lean-irm;
-/// the d4x arc's level-aware messages are the precedent).
-fn first_divergence(t: &Expr, s: &Expr) -> Option<String> {
-    fn level_shape(l: &Level) -> String {
-        level_shape_fuel(l, 32)
-    }
-    fn level_shape_fuel(l: &Level, fuel: usize) -> String {
-        use fln_core::level::LevelView;
-        // Peel succ towers in a loop: `check_level` now admits 24-bit-legal
-        // spines, and a recursive `succ(succ(…))` render of one would abort
-        // the rejection that found them (FL-INV-07).
-        let mut current = l;
-        let mut offset = 0usize;
-        while let LevelView::Succ(inner) = current.view() {
-            offset = offset.saturating_add(1);
-            current = inner;
-        }
-        if fuel == 0 {
-            return if offset == 0 {
-                "..".to_string()
-            } else {
-                format!("succ^{offset}(..)")
-            };
-        }
-        let mut rendered = match current.view() {
-            LevelView::Zero => "0".to_string(),
-            LevelView::Param(p) => format!("param:{}", p.to_display_string()),
-            LevelView::MVar(_) => "mvar".to_string(),
-            LevelView::Max(a, b) => format!(
-                "max({},{})",
-                level_shape_fuel(a, fuel - 1),
-                level_shape_fuel(b, fuel - 1)
-            ),
-            LevelView::IMax(a, b) => format!(
-                "imax({},{})",
-                level_shape_fuel(a, fuel - 1),
-                level_shape_fuel(b, fuel - 1)
-            ),
-            LevelView::Succ(_) => unreachable!("succ towers are peeled above"),
-        };
-        for _ in 0..offset {
-            rendered = format!("succ({rendered})");
-        }
-        rendered
-    }
-    fn levels_diff(path: &str, l1: &[Level], l2: &[Level]) -> Option<String> {
-        if l1.len() != l2.len() {
-            return Some(format!("{path}: {} vs {} levels", l1.len(), l2.len()));
-        }
-        for (i, (a, b)) in l1.iter().zip(l2).enumerate() {
-            if a != b {
-                return Some(format!(
-                    "{path}.level[{i}]: {} vs {}",
-                    level_shape(a),
-                    level_shape(b)
-                ));
-            }
-        }
-        None
-    }
-    // Infer already walks app / let / binder spines on the heap. A mismatch
-    // diagnostic that recursed one frame per node would abort the rejection
-    // that found them (FL-INV-07). Descend the first differing child in place;
-    // siblings that the recursive form only visited after `None` are tried
-    // only when the earlier child is equal.
-    let mut current_t = t;
-    let mut current_s = s;
-    let mut path = String::from("root");
-    loop {
-        if current_t == current_s {
-            return None;
-        }
-        match (current_t.node(), current_s.node()) {
-            (ExprNode::BVar { idx: i1 }, ExprNode::BVar { idx: i2 }) => {
-                return Some(format!("{path}: #{i1} vs #{i2}"));
-            }
-            (ExprNode::FVar { id: id1 }, ExprNode::FVar { id: id2 }) => {
-                return Some(format!(
-                    "{path}: fvar {} vs {}",
-                    id1.0.to_display_string(),
-                    id2.0.to_display_string()
-                ));
-            }
-            (ExprNode::Sort { level: l1 }, ExprNode::Sort { level: l2 }) => {
-                return Some(format!(
-                    "{path}: Sort {} vs {}",
-                    level_shape(l1),
-                    level_shape(l2)
-                ));
-            }
-            (
-                ExprNode::Const {
-                    name: n1,
-                    levels: l1,
-                },
-                ExprNode::Const {
-                    name: n2,
-                    levels: l2,
-                },
-            ) => {
-                return if n1 != n2 {
-                    Some(format!(
-                        "{path}: const {} vs {}",
-                        n1.to_display_string(),
-                        n2.to_display_string()
-                    ))
-                } else {
-                    levels_diff(&path, l1, l2)
-                        .or_else(|| Some(format!("{path}: consts differ undetectably")))
-                };
-            }
-            (ExprNode::App { f: f1, a: a1 }, ExprNode::App { f: f2, a: a2 }) => {
-                if f1 != f2 {
-                    current_t = f1;
-                    current_s = f2;
-                    path.push_str(".fn");
-                    continue;
-                }
-                current_t = a1;
-                current_s = a2;
-                path.push_str(".arg");
-            }
-            (
-                ExprNode::Lam {
-                    binder_name: n1,
-                    binder_type: t1,
-                    body: b1,
-                    binder_info: i1,
-                },
-                ExprNode::Lam {
-                    binder_name: n2,
-                    binder_type: t2,
-                    body: b2,
-                    binder_info: i2,
-                },
-            )
-            | (
-                ExprNode::ForallE {
-                    binder_name: n1,
-                    binder_type: t1,
-                    body: b1,
-                    binder_info: i1,
-                },
-                ExprNode::ForallE {
-                    binder_name: n2,
-                    binder_type: t2,
-                    body: b2,
-                    binder_info: i2,
-                },
-            ) => {
-                // Binder names and annotations are not part of kernel
-                // definitional equality (pin: type_checker.cpp:690). Report
-                // a type/body difference first so cosmetic metadata cannot
-                // hide the semantic reason an application was rejected.
-                if t1 != t2 {
-                    current_t = t1;
-                    current_s = t2;
-                    path.push_str(".binder_type");
-                    continue;
-                }
-                if b1 == b2 {
-                    return if i1 != i2 {
-                        Some(format!("{path}: binder info {i1:?} vs {i2:?}"))
-                    } else if n1 != n2 {
-                        Some(format!(
-                            "{path}: binder name {} vs {}",
-                            n1.to_display_string(),
-                            n2.to_display_string()
-                        ))
-                    } else {
-                        Some(format!("{path}: binders differ undetectably"))
-                    };
-                }
-                current_t = b1;
-                current_s = b2;
-                path.push_str(".body");
-            }
-            (
-                ExprNode::LetE {
-                    type_: t1,
-                    value: v1,
-                    body: b1,
-                    ..
-                },
-                ExprNode::LetE {
-                    type_: t2,
-                    value: v2,
-                    body: b2,
-                    ..
-                },
-            ) => {
-                if t1 != t2 {
-                    current_t = t1;
-                    current_s = t2;
-                    path.push_str(".let_type");
-                    continue;
-                }
-                if v1 != v2 {
-                    current_t = v1;
-                    current_s = v2;
-                    path.push_str(".let_value");
-                    continue;
-                }
-                current_t = b1;
-                current_s = b2;
-                path.push_str(".let_body");
-            }
-            (ExprNode::MData { expr: e1, .. }, ExprNode::MData { expr: e2, .. }) => {
-                if e1 == e2 {
-                    return Some(format!("{path}: metadata payloads differ"));
-                }
-                current_t = e1;
-                current_s = e2;
-                path.push_str(".mdata");
-            }
-            (ExprNode::MData { expr, .. }, _) => {
-                if expr == current_s {
-                    return Some(format!("{path}: metadata wrapper on the left only"));
-                }
-                current_t = expr;
-            }
-            (_, ExprNode::MData { expr, .. }) => {
-                if current_t == expr {
-                    return Some(format!("{path}: metadata wrapper on the right only"));
-                }
-                current_s = expr;
-            }
-            (
-                ExprNode::Proj {
-                    struct_name: n1,
-                    idx: i1,
-                    expr: e1,
-                },
-                ExprNode::Proj {
-                    struct_name: n2,
-                    idx: i2,
-                    expr: e2,
-                },
-            ) => {
-                if n1 != n2 || i1 != i2 {
-                    return Some(format!(
-                        "{path}: proj {}.{} vs {}.{}",
-                        n1.to_display_string(),
-                        i1,
-                        n2.to_display_string(),
-                        i2
-                    ));
-                }
-                current_t = e1;
-                current_s = e2;
-                path.push_str(".proj_expr");
-            }
-            (ExprNode::Lit { literal: l1 }, ExprNode::Lit { literal: l2 }) => {
-                return (l1 != l2).then(|| {
-                    format!(
-                        "{path}: literal {} vs {}",
-                        brief_expr(current_t, 1),
-                        brief_expr(current_s, 1)
-                    )
-                });
-            }
-            (t_node, s_node) => {
-                return Some(format!(
-                    "{path}: node kind {} vs {}",
-                    node_kind_name(t_node),
-                    node_kind_name(s_node)
-                ));
-            }
-        }
-    }
-}
-
-fn node_kind_name(node: &ExprNode) -> &'static str {
-    match node {
-        ExprNode::BVar { .. } => "bvar",
-        ExprNode::FVar { .. } => "fvar",
-        ExprNode::MVar { .. } => "mvar",
-        ExprNode::Sort { .. } => "sort",
-        ExprNode::Const { .. } => "const",
-        ExprNode::App { .. } => "app",
-        ExprNode::Lam { .. } => "lambda",
-        ExprNode::ForallE { .. } => "forall",
-        ExprNode::LetE { .. } => "let",
-        ExprNode::MData { .. } => "mdata",
-        ExprNode::Proj { .. } => "proj",
-        ExprNode::Lit { .. } => "literal",
-    }
-}
-
-/// Bounded, allocation-light term rendering for rejection MESSAGES only —
-/// never part of a judgment. Fuel caps both depth and total size so adversarial
-/// terms cannot blow up diagnostics (FL-INV-07 discipline extends to logs).
-fn brief_expr(e: &Expr, fuel: usize) -> String {
-    if fuel == 0 {
-        return "..".to_string();
-    }
-    match e.node() {
-        ExprNode::BVar { idx } => format!("#{idx}"),
-        ExprNode::FVar { id } => format!("fvar:{}", id.0.to_display_string()),
-        ExprNode::MVar { .. } => "mvar".to_string(),
-        ExprNode::Sort { level } => format!("Sort<{}>", brief_level(level, fuel)),
-        ExprNode::Const { name, levels } => {
-            if levels.is_empty() {
-                name.to_display_string()
-            } else {
-                let rendered: Vec<String> = levels.iter().map(|l| brief_level(l, fuel)).collect();
-                format!("{}.{{{}}}", name.to_display_string(), rendered.join(","))
-            }
-        }
-        ExprNode::App { .. } => {
-            let (head, args) = app_spine(e);
-            let mut out = format!("({}", brief_expr(&head, fuel - 1));
-            for arg in &args {
-                out.push(' ');
-                out.push_str(&brief_expr(arg, fuel - 1));
-            }
-            out.push(')');
-            out
-        }
-        ExprNode::Lam { body, .. } => format!("(fun _ => {})", brief_expr(body, fuel - 1)),
-        ExprNode::ForallE {
-            binder_type, body, ..
-        } => format!(
-            "({} -> {})",
-            brief_expr(binder_type, fuel - 1),
-            brief_expr(body, fuel - 1)
-        ),
-        ExprNode::LetE { body, .. } => format!("(let _; {})", brief_expr(body, fuel - 1)),
-        ExprNode::MData { expr, .. } => brief_expr(expr, fuel),
-        ExprNode::Proj {
-            struct_name,
-            idx,
-            expr,
-        } => format!(
-            "({}.{} {})",
-            struct_name.to_display_string(),
-            idx,
-            brief_expr(expr, fuel - 1)
-        ),
-        ExprNode::Lit {
-            literal: Literal::Nat(value),
-        } => {
-            // Small values render exactly (triage needs to SEE 0 vs 2); giants
-            // render by limb count so adversarial literals cannot blow up logs.
-            match value.to_u64() {
-                Some(v) => format!("lit:{v}"),
-                None => format!("lit:<{} limbs>", value.limbs_le().len()),
-            }
-        }
-        ExprNode::Lit {
-            literal: Literal::Str(value),
-        } => {
-            let mut shown: String = value.chars().take(16).collect();
-            if shown.len() < value.len() {
-                shown.push('…');
-            }
-            format!("lit:{shown:?}")
-        }
-    }
-}
-
-/// Split an application spine into `(head, args-left-to-right)`.
-fn app_spine(e: &Expr) -> (Expr, Vec<Expr>) {
-    let mut args: Vec<Expr> = Vec::new();
-    let mut head = e.clone();
-    while let ExprNode::App { f, a } = head.node() {
-        args.push(a.clone());
-        let next = f.clone();
-        head = next;
-    }
-    args.reverse();
-    (head, args)
-}
-
-/// Like [`app_spine`], but KR-111 wrappers in function position are
-/// skipped. They are WHNF-identity and do not change an inferred type;
-/// leaving them in the head re-enters WHNF / infer once per layer.
-fn app_spine_skipping_mdata_flag(e: &Expr) -> (Expr, Vec<Expr>, bool) {
-    let mut args: Vec<Expr> = Vec::new();
-    let mut head = e.clone();
-    let mut skipped_mdata = false;
-    loop {
-        match head.node() {
-            ExprNode::App { f, a } => {
-                args.push(a.clone());
-                head = f.clone();
-            }
-            ExprNode::MData { expr, .. } => {
-                skipped_mdata = true;
-                head = expr.clone();
-            }
-            _ => break,
-        }
-    }
-    args.reverse();
-    (head, args, skipped_mdata)
-}
-
-fn app_spine_skipping_mdata(e: &Expr) -> (Expr, Vec<Expr>) {
-    let (head, args, _) = app_spine_skipping_mdata_flag(e);
-    (head, args)
-}
-
-/// True when stripping KR-111 wrappers leaves an application. Checking-mode
-/// KR-106 trampolines those arguments onto the heap stack instead of
-/// re-entering `infer_core_mode`.
-fn peels_to_app(e: &Expr) -> bool {
-    let mut current = e;
-    while let ExprNode::MData { expr, .. } = current.node() {
-        current = expr;
-    }
-    matches!(current.node(), ExprNode::App { .. })
-}
-
-/// Pin `is_eager_reduce`: exactly an application with head `eagerReduce` and
-/// two explicit arguments (the inferred type and wrapped value).
-fn is_eager_reduce_argument(e: &Expr) -> bool {
-    let mut head = e;
-    let mut arity = 0u8;
-    while let ExprNode::App { f, .. } = head.node() {
-        arity += 1;
-        if arity > 2 {
-            return false;
-        }
-        head = f;
-    }
-    arity == 2
-        && matches!(
-            head.node(),
-            ExprNode::Const { name, .. }
-                if matches!(name.leaf_view(), LeafView::Str(s) if s == "eagerReduce")
-                    && name.parent().is_anonymous()
-        )
 }
 
 /// Prefix of `is_def_eq_core` through the cheap-proj full-WHNF restart.
@@ -8425,91 +7974,6 @@ struct MajorCoercionEntry {
     deps: Vec<LocalDependency>,
 }
 
-/// `nat_lit_to_constructor` (inductive.cpp:1191): `0 ⟶ Nat.zero`,
-/// `n ⟶ Nat.succ (n-1 : literal)` for `n > 0`.
-fn nat_lit_to_constructor(value: &NatLit) -> Expr {
-    let nat = Name::str(Name::anonymous(), "Nat");
-    if value.to_u64() == Some(0) {
-        return Expr::const_(Name::str(nat, "zero"), Vec::new());
-    }
-    Expr::app(
-        Expr::const_(Name::str(nat, "succ"), Vec::new()),
-        Expr::lit(Literal::Nat(nat_lit_pred(value))),
-    )
-}
-
-/// The predecessor of a positive literal — a plain limb borrow walk; value
-/// identity only, no bignum-arithmetic dependency.
-fn nat_lit_pred(value: &NatLit) -> NatLit {
-    let mut limbs = value.limbs_le().to_vec();
-    for limb in limbs.iter_mut() {
-        if *limb > 0 {
-            *limb -= 1;
-            break;
-        }
-        *limb = u64::MAX;
-    }
-    NatLit::from_limbs_le(limbs)
-}
-
-/// `string_lit_to_constructor` (inductive.cpp:1200): `"…"` ⟶
-/// `String.ofList (List.cons.{0} Char (Char.ofNat (c₀ : lit)) … (List.nil.{0}
-/// Char))` over the literal's Unicode code points. The pin's `g_string_mk` is
-/// the constant `String.ofList` at this pin (type_checker.cpp:1213,
-/// inductive.cpp:1226) — a definition, so recursor/projection consumers whnf
-/// the expansion down to the real constructor.
-fn string_lit_to_constructor(value: &str) -> Expr {
-    let char_const = Expr::const_(Name::str(Name::anonymous(), "Char"), Vec::new());
-    let list = Name::str(Name::anonymous(), "List");
-    let cons = Expr::app(
-        Expr::const_(Name::str(list.clone(), "cons"), vec![Level::zero()]),
-        char_const.clone(),
-    );
-    let nil = Expr::app(
-        Expr::const_(Name::str(list, "nil"), vec![Level::zero()]),
-        char_const.clone(),
-    );
-    let char_of_nat = Expr::const_(
-        Name::str(Name::str(Name::anonymous(), "Char"), "ofNat"),
-        Vec::new(),
-    );
-    let mut spine = nil;
-    for c in value.chars().rev() {
-        let code = Expr::lit(Literal::Nat(NatLit::from_u64(u64::from(u32::from(c)))));
-        spine = Expr::app(
-            Expr::app(cons.clone(), Expr::app(char_of_nat.clone(), code)),
-            spine,
-        );
-    }
-    Expr::app(
-        Expr::const_(
-            Name::str(Name::str(Name::anonymous(), "String"), "ofList"),
-            Vec::new(),
-        ),
-        spine,
-    )
-}
-
-/// Is `name` exactly `<root>.<leaf>` at the top level?
-fn is_name2(name: &Name, root: &str, leaf: &str) -> bool {
-    if !matches!(name.leaf_view(), LeafView::Str(s) if s == leaf) {
-        return false;
-    }
-    let parent = name.parent();
-    matches!(parent.leaf_view(), LeafView::Str(s) if s == root) && parent.parent().is_anonymous()
-}
-
-/// `Nat.<op>` recognition for the KR-313 dispatch table.
-fn nat_op_leaf(name: &Name) -> Option<&str> {
-    let LeafView::Str(leaf) = name.leaf_view() else {
-        return None;
-    };
-    let parent = name.parent();
-    let is_nat = matches!(parent.leaf_view(), LeafView::Str(s) if s == "Nat")
-        && parent.parent().is_anonymous();
-    if is_nat { Some(leaf) } else { None }
-}
-
 /// `is_nat_lit_ext` (pin type_checker.cpp:569): a Nat literal, or the bare
 /// constant `Nat.zero` (the pin compares whole expressions, so levels must be
 /// empty), as a bignum value.
@@ -8523,49 +7987,6 @@ fn nat_lit_ext_value(e: &Expr) -> Option<BigNat> {
         }
         _ => None,
     }
-}
-
-/// `is_nat_zero` (pin type_checker.cpp:943): `Nat.zero` or the literal `0`.
-fn is_nat_zero_expr(e: &Expr) -> bool {
-    match e.node() {
-        ExprNode::Lit {
-            literal: Literal::Nat(value),
-        } => value.to_u64() == Some(0),
-        ExprNode::Const { name, levels } => levels.is_empty() && is_name2(name, "Nat", "zero"),
-        _ => false,
-    }
-}
-
-/// `is_nat_succ` (pin type_checker.cpp:947): a positive literal peels to its
-/// predecessor literal; `Nat.succ x` (exactly one argument — the outermost
-/// function must be the bare constant) peels to `x`.
-fn nat_succ_peel(e: &Expr) -> Option<Expr> {
-    if let ExprNode::Lit {
-        literal: Literal::Nat(value),
-    } = e.node()
-    {
-        if value.to_u64() == Some(0) {
-            return None;
-        }
-        return Some(Expr::lit(Literal::Nat(nat_lit_pred(value))));
-    }
-    if let ExprNode::App { f, a } = e.node()
-        && let ExprNode::Const { name, levels } = f.node()
-        && levels.is_empty()
-        && is_name2(name, "Nat", "succ")
-    {
-        return Some(a.clone());
-    }
-    None
-}
-
-/// `Bool.true` / `Bool.false` (pin `mk_bool_true`/`mk_bool_false`).
-fn bool_const_expr(value: bool) -> Expr {
-    let bool_name = Name::str(Name::anonymous(), "Bool");
-    Expr::const_(
-        Name::str(bool_name, if value { "true" } else { "false" }),
-        Vec::new(),
-    )
 }
 
 /// A bignum value back onto the term plane, loss-free.
@@ -8586,109 +8007,33 @@ pub(crate) fn constant_is_unsafe(info: &ConstantInfo) -> bool {
     }
 }
 
-/// Level-parameter substitution (pure, structural).
-///
-/// Iterative post-order: a 24-bit-legal succ / max / imax spine of parameters
-/// is a legal universe, and a recursive walk of one blows a 2 MiB host stack
-/// (FL-INV-07). Subtrees without a parameter are shared unchanged.
-fn substitute_level(level: &Level, params: &[Name], levels: &[Level]) -> Level {
-    use fln_core::level::LevelView;
-    if !level.has_param() {
-        return level.clone();
+impl<'a> TypeChecker<'a> {
+    pub(crate) fn set_witness_log(&mut self, log: fln_core::arena::ConversionWitnessLog) {
+        self.witness_log = Some(log);
     }
-    if let LevelView::Param(name) = level.view() {
-        return params
-            .iter()
-            .position(|p| p == name)
-            .and_then(|i| levels.get(i))
-            .cloned()
-            .unwrap_or_else(|| level.clone());
+    pub(crate) fn take_witness_log(&mut self) -> Option<fln_core::arena::ConversionWitnessLog> {
+        self.witness_log.take()
     }
-    let mut done: KMap<Level, Level> = KMap::default();
-    let mut stack = vec![(level.clone(), false)];
-    while let Some((current, exit)) = stack.pop() {
-        if done.contains_key(&current) {
-            continue;
+    fn unfold_and_log(
+        &mut self,
+        e: &Expr,
+        side: fln_core::arena::WitnessSide,
+        depth: u32,
+    ) -> KResult<Option<Expr>> {
+        let unfolded = self.unfold_definition(e, depth)?;
+        // Avoid a second environment lookup when tracing is disabled. The
+        // name borrows the expression, so resolve it before borrowing the log.
+        if unfolded.is_some()
+            && self.witness_log.is_some()
+            && let Some((name, _)) = self.delta_info(e)
+            && let Some(log) = self.witness_log.as_mut()
+        {
+            log.push(fln_core::arena::ConversionStep::Delta {
+                side,
+                constant: name.to_display_string(),
+            });
         }
-        if !current.has_param() {
-            done.insert(current.clone(), current);
-            continue;
-        }
-        if !exit {
-            stack.push((current.clone(), true));
-            match current.view() {
-                LevelView::Succ(inner) => {
-                    if inner.has_param() && !done.contains_key(inner) {
-                        stack.push((inner.clone(), false));
-                    }
-                }
-                LevelView::Max(a, b) | LevelView::IMax(a, b) => {
-                    if b.has_param() && !done.contains_key(b) {
-                        stack.push((b.clone(), false));
-                    }
-                    if a.has_param() && !done.contains_key(a) {
-                        stack.push((a.clone(), false));
-                    }
-                }
-                _ => {}
-            }
-            continue;
-        }
-        let substituted = match current.view() {
-            LevelView::Zero => Level::zero(),
-            LevelView::Param(name) => params
-                .iter()
-                .position(|p| p == name)
-                .and_then(|i| levels.get(i))
-                .cloned()
-                .unwrap_or_else(|| current.clone()),
-            LevelView::Succ(inner) => done
-                .get(inner)
-                .cloned()
-                .unwrap_or_else(|| inner.clone())
-                .succ()
-                .unwrap_or_else(|_| current.clone()),
-            LevelView::Max(a, b) => Level::try_smart_max(
-                done.get(a).cloned().unwrap_or_else(|| a.clone()),
-                done.get(b).cloned().unwrap_or_else(|| b.clone()),
-            )
-            .unwrap_or_else(|_| current.clone()),
-            LevelView::IMax(a, b) => Level::try_kernel_imax(
-                done.get(a).cloned().unwrap_or_else(|| a.clone()),
-                done.get(b).cloned().unwrap_or_else(|| b.clone()),
-            )
-            .unwrap_or_else(|_| current.clone()),
-            LevelView::MVar(_) => current.clone(),
-        };
-        done.insert(current, substituted);
-    }
-    done.get(level).cloned().unwrap_or_else(|| level.clone())
-}
-
-fn collect_undeclared_param(level: &Level, declared: &[Name], found: &mut Option<Name>) {
-    use fln_core::level::LevelView;
-    if found.is_some() || !level.has_param() {
-        return;
-    }
-    let mut stack = vec![level.clone()];
-    while let Some(current) = stack.pop() {
-        if found.is_some() || !current.has_param() {
-            continue;
-        }
-        match current.view() {
-            LevelView::Param(name) => {
-                if !declared.contains(name) {
-                    *found = Some(name.clone());
-                    return;
-                }
-            }
-            LevelView::Succ(inner) => stack.push(inner.clone()),
-            LevelView::Max(a, b) | LevelView::IMax(a, b) => {
-                stack.push(b.clone());
-                stack.push(a.clone());
-            }
-            _ => {}
-        }
+        Ok(unfolded)
     }
 }
 
@@ -8699,6 +8044,7 @@ mod tests {
     use crate::admit::{compare_recursor_sets, lower_param_expr};
     use crate::capability::{Admitted, Published, admit};
     use crate::council::{Council, CouncilOutcome, convene};
+    use fln_core::expr::NatLit;
     use fln_core::outcome::Outcome;
     use fln_env::environment::{DeclarationBudget, DeclarationCommitted};
     use fln_env::pmap::CollisionBudget;

@@ -32,6 +32,7 @@ pub mod verdict;
 
 mod admit;
 mod tc;
+mod terms;
 
 use fln_core::diag::ResourceReason;
 use fln_core::name::Name;
@@ -709,6 +710,32 @@ pub fn check_type_with_unfolding(
         checker.def_eq_public(&inferred, expected, 0)
     })();
     conversion_query_outcome(outcome, checker.consumption(), budget)
+}
+
+/// Advisory Hindsight witness conversion query (`FLNWIT01`, FL-INV-06).
+pub fn check_def_eq_with_witness(
+    env: &Environment,
+    lparams: &[Name],
+    declaration: &str,
+    t: &fln_core::expr::Expr,
+    s: &fln_core::expr::Expr,
+    budget: Budget,
+    witness_budget: fln_core::arena::WitnessBudget,
+) -> (Outcome<Verdict>, fln_core::arena::ConversionWitnessLog) {
+    let mut log = fln_core::arena::ConversionWitnessLog::new(declaration, witness_budget);
+    if let Some(refusal) = refuse_uncalibrated_budget(budget) {
+        return (refusal, log);
+    }
+    let mut checker = TypeChecker::new_for_def_eq(env, lparams, budget, None);
+    checker.set_witness_log(log);
+    let outcome = checker.def_eq_public(t, s, 0);
+    log = checker
+        .take_witness_log()
+        .unwrap_or_else(|| fln_core::arena::ConversionWitnessLog::new(declaration, witness_budget));
+    (
+        conversion_query_outcome(outcome, checker.consumption(), budget),
+        log,
+    )
 }
 
 fn def_eq_query(

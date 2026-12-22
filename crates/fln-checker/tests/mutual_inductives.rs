@@ -8,7 +8,7 @@ mod safety;
 use fixtures::{Fixture, Mutation, fixture, proposition_fixture, sort_polymorphic_fixture};
 use fln_checker::admit::{
     AdmissionBudget, InductiveRejection, InductiveStop, InductiveSupportLimit, InductiveVerdict,
-    admit_inductive, admit_inductive_with,
+    MAX_NONRECURSIVE_CONSTRUCTORS, MAX_NONRECURSIVE_FIELDS, admit_inductive, admit_inductive_with,
 };
 use fln_checker::defeq::DefEqBudget;
 use fln_checker::environment::{
@@ -820,34 +820,88 @@ fn all_block_members_and_recursor_rules_are_required() {
 fn wide_mutual_blocks_are_admitted_up_to_the_limit() {
     accepts(&fixture(false, false, false, 9, Mutation::None));
     accepts(&fixture(false, false, false, 21, Mutation::None));
+    accepts(&fixture(false, false, false, 64, Mutation::None));
 }
 
+/// The number of families is read before any of their rows, so one row repeated is enough.
 #[test]
 fn wider_mutual_blocks_remain_explicit_support_nonanswers() {
-    assert!(matches!(
-        verdict(&rows(&fixture(false, false, false, 33, Mutation::None))),
-        InductiveVerdict::Deferred(InductiveSupportLimit::MultipleTypes { observed: 33 })
+    let block = rows(&fixture(false, false, false, 2, Mutation::None));
+    let limit = 512;
+    assert!(!matches!(
+        verdict(&vec![block[0].clone(); limit]),
+        InductiveVerdict::Deferred(InductiveSupportLimit::MultipleTypes { .. })
     ));
+    let answer = verdict(&vec![block[0].clone(); limit + 1]);
+    assert!(
+        matches!(
+            answer,
+            InductiveVerdict::Deferred(InductiveSupportLimit::MultipleTypes { observed: 513 })
+        ),
+        "{answer:?}"
+    );
 }
 
 /// `Std.Http.Status` has 64 constructors and `Std.Http.Method` 40.
 #[test]
 fn enumerations_are_admitted_up_to_the_constructor_limit() {
     accepts(&fixtures::enumeration(64));
-    assert!(matches!(
-        verdict(&rows(&fixtures::enumeration(129))),
-        InductiveVerdict::Deferred(_)
-    ));
+    accepts(&fixtures::enumeration(300));
+    // Likewise the constructors the family's own row names.
+    let naming = |count: usize| {
+        let mut enumeration = fixtures::enumeration(1);
+        enumeration.types[0].ctors = (0..count)
+            .map(|i| fixtures::name(&format!("Enum.c{i}")))
+            .collect();
+        verdict(&rows(&enumeration))
+    };
+    let limit = MAX_NONRECURSIVE_CONSTRUCTORS;
+    let answer = naming(limit + 1);
+    assert!(
+        matches!(
+            answer,
+            InductiveVerdict::Deferred(InductiveSupportLimit::ConstructorCount {
+                observed,
+                limit: MAX_NONRECURSIVE_CONSTRUCTORS,
+            }) if observed == limit + 1
+        ),
+        "{answer:?}"
+    );
+    let answer = naming(limit);
+    assert!(
+        !answer.is_admitted() && !matches!(answer, InductiveVerdict::Deferred(_)),
+        "{answer:?}"
+    );
 }
 
 /// `Std.DHashMap.Raw.WF.below` has 144 fields over 15 constructors.
 #[test]
 fn wide_blocks_are_admitted_up_to_the_field_limit() {
     accepts(&fixtures::wide_structure(144));
-    assert!(matches!(
-        verdict(&rows(&fixtures::wide_structure(257))),
-        InductiveVerdict::Deferred(_)
-    ));
+    accepts(&fixtures::wide_structure(300));
+    // The constructor's own row says how many fields it has.
+    let claiming = |count: usize| {
+        let mut structure = fixtures::wide_structure(1);
+        structure.ctors[0].fields = count;
+        verdict(&rows(&structure))
+    };
+    let limit = MAX_NONRECURSIVE_FIELDS;
+    let answer = claiming(limit + 1);
+    assert!(
+        matches!(
+            answer,
+            InductiveVerdict::Deferred(InductiveSupportLimit::FieldCount {
+                observed,
+                limit: MAX_NONRECURSIVE_FIELDS,
+            }) if observed == limit + 1
+        ),
+        "{answer:?}"
+    );
+    let answer = claiming(limit);
+    assert!(
+        !answer.is_admitted() && !matches!(answer, InductiveVerdict::Deferred(_)),
+        "{answer:?}"
+    );
 }
 #[test]
 fn cancellation_and_resource_stops_never_publish_a_prefix_and_allow_recovery() {

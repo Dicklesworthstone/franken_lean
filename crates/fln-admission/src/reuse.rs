@@ -62,7 +62,9 @@
 //! record bytes and the re-proof are defined here and nowhere else, so moving the store
 //! to frankensqlite changes neither the trust semantics nor any key.
 use crate::*;
-use fln_env::environment::{DeclarationCommitted, DeclarationPlan, MeasuredDeclaration};
+use fln_env::environment::{
+    DeclarationCommitted, DeclarationMerkleAccumulator, DeclarationPlan, MeasuredDeclaration,
+};
 use fln_hash::domain::{Digest, Domain, DomainHasher};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -168,6 +170,9 @@ impl ImportPosture {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CheckerIdentity(Digest);
 
+const EXECUTABLE_BUFFER_BYTES: usize = 256 * 1024;
+const PARALLEL_EXECUTABLE_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+
 impl CheckerIdentity {
     /// The identity of this build's admission authority ([`crate::AUTHORITY`]).
     pub fn admission_authority() -> Self {
@@ -188,17 +193,71 @@ impl CheckerIdentity {
         CheckerIdentity(hasher.finalize())
     }
 
-    /// The identity of a binary whose executable bytes are `executable`.
-    pub fn of_executable(executable: &[u8]) -> Self {
+    fn executable_hasher(len: usize) -> DomainHasher {
         let mut hasher = DomainHasher::new(Domain::CacheKey);
         hasher.update(b"fln.checker-identity/1\0");
-        hasher.update(
-            &u64::try_from(executable.len())
-                .unwrap_or(u64::MAX)
-                .to_le_bytes(),
-        );
+        hasher.update(&u64::try_from(len).unwrap_or(u64::MAX).to_le_bytes());
+        hasher
+    }
+
+    /// The identity of a binary whose executable bytes are `executable`.
+    pub fn of_executable(executable: &[u8]) -> Self {
+        let mut hasher = Self::executable_hasher(executable.len());
         hasher.update(executable);
         CheckerIdentity(hasher.finalize())
+    }
+
+    /// Stream the same identity as [`Self::of_executable`] with bounded memory.
+    /// The length precedes the bytes in the digest, so require exactly that
+    /// many bytes followed by EOF before returning an identity.
+    pub fn read_executable(reader: impl std::io::Read, len: usize) -> std::io::Result<Self> {
+        Self::read_executable_with_jobs(reader, len, 1)
+    }
+
+    /// Hash the same byte stream with a caller-supplied worker allowance.
+    /// Only fully read windows are split. The reader stays on this thread.
+    pub fn read_executable_with_jobs(
+        mut reader: impl std::io::Read,
+        len: usize,
+        jobs: usize,
+    ) -> std::io::Result<Self> {
+        use std::io::ErrorKind;
+
+        let mut hasher = Self::executable_hasher(len);
+        let mut buffer = Vec::new();
+        let larger = len.min(PARALLEL_EXECUTABLE_BUFFER_BYTES);
+        let capacity = if jobs > 1
+            && larger > EXECUTABLE_BUFFER_BYTES
+            && buffer.try_reserve_exact(larger).is_ok()
+        {
+            larger
+        } else {
+            let capacity = len.min(EXECUTABLE_BUFFER_BYTES);
+            buffer.try_reserve_exact(capacity)?;
+            capacity
+        };
+        buffer.resize(capacity, 0);
+        let mut remaining = len;
+        while remaining != 0 {
+            let count = remaining.min(buffer.len());
+            let chunk = &mut buffer[..count];
+            reader.read_exact(chunk)?;
+            hasher.update_parallel_with_limit(chunk, jobs);
+            remaining -= count;
+        }
+        loop {
+            match reader.read(&mut [0]) {
+                Ok(0) => return Ok(CheckerIdentity(hasher.finalize())),
+                Ok(_) => {
+                    return Err(std::io::Error::new(
+                        ErrorKind::InvalidData,
+                        "executable grew while being read",
+                    ));
+                }
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            }
+        }
     }
 
     pub fn digest(self) -> Digest {
@@ -221,43 +280,93 @@ impl ImportClosureKey {
         options: &KVMap,
         checker: CheckerIdentity,
     ) -> Self {
-        fn field(hasher: &mut DomainHasher, bytes: &[u8]) {
-            hasher.update(&u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_le_bytes());
-            hasher.update(bytes);
-        }
         let mut hasher = DomainHasher::new(Domain::CacheKey);
-        hasher.update(b"fln.import-closure-key/1\0");
-        hasher.update(&checker.0.0);
-        field(&mut hasher, &options.to_canonical_bytes());
-        hasher.update(&u64::try_from(roots.len()).unwrap_or(u64::MAX).to_le_bytes());
-        for root in roots {
-            field(&mut hasher, &root.to_canonical_bytes());
-        }
+        let options_bytes = options.to_canonical_bytes();
+        let root_bytes: Vec<Vec<u8>> = roots.iter().map(Name::to_canonical_bytes).collect();
         let mut sorted: Vec<(Vec<u8>, &OleanModuleInput<'_>)> = modules
             .iter()
             .map(|module| (module.name.to_canonical_bytes(), module))
             .collect();
         sorted.sort_by(|left, right| left.0.cmp(&right.0));
-        hasher.update(
-            &u64::try_from(sorted.len())
+
+        // Pre-allocate all tiny length headers in one contiguous vec so we can
+        // hand a zero-copy scatter-gather slice list directly to parallel BLAKE3.
+        let mut len_headers: Vec<[u8; 8]> =
+            Vec::with_capacity(3 + root_bytes.len() + sorted.len() * 4);
+        len_headers.push(
+            u64::try_from(options_bytes.len())
                 .unwrap_or(u64::MAX)
                 .to_le_bytes(),
         );
-        for (name, module) in sorted {
-            field(&mut hasher, &name);
-            field(&mut hasher, module.artifact);
+        len_headers.push(
+            u64::try_from(root_bytes.len())
+                .unwrap_or(u64::MAX)
+                .to_le_bytes(),
+        );
+        for r in &root_bytes {
+            len_headers.push(u64::try_from(r.len()).unwrap_or(u64::MAX).to_le_bytes());
+        }
+        len_headers.push(
+            u64::try_from(sorted.len())
+                .unwrap_or(u64::MAX)
+                .to_le_bytes(),
+        );
+        for (name, module) in &sorted {
+            len_headers.push(u64::try_from(name.len()).unwrap_or(u64::MAX).to_le_bytes());
+            len_headers.push(
+                u64::try_from(module.artifact.len())
+                    .unwrap_or(u64::MAX)
+                    .to_le_bytes(),
+            );
+            for bytes in [module.server_artifact, module.private_artifact]
+                .into_iter()
+                .flatten()
+            {
+                len_headers.push(u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_le_bytes());
+            }
+        }
+
+        const PRESENT: &[u8] = &[1];
+        const ABSENT: &[u8] = &[0];
+        let mut slices: Vec<&[u8]> = Vec::with_capacity(len_headers.len() * 2 + 4);
+        let mut lh = 0usize;
+        slices.push(b"fln.import-closure-key/1\0");
+        slices.push(&checker.0.0);
+        slices.push(&len_headers[lh]);
+        lh += 1;
+        slices.push(&options_bytes);
+        slices.push(&len_headers[lh]);
+        lh += 1;
+        for r in &root_bytes {
+            slices.push(&len_headers[lh]);
+            lh += 1;
+            slices.push(r);
+        }
+        slices.push(&len_headers[lh]);
+        lh += 1;
+        for (name, module) in &sorted {
+            slices.push(&len_headers[lh]);
+            lh += 1;
+            slices.push(name);
+            slices.push(&len_headers[lh]);
+            lh += 1;
+            slices.push(module.artifact);
             for part in [module.server_artifact, module.private_artifact] {
                 match part {
                     Some(bytes) => {
-                        hasher.update(&[1]);
-                        field(&mut hasher, bytes);
+                        slices.push(PRESENT);
+                        slices.push(&len_headers[lh]);
+                        lh += 1;
+                        slices.push(bytes);
                     }
                     None => {
-                        hasher.update(&[0]);
+                        slices.push(ABSENT);
                     }
                 }
             }
         }
+        debug_assert_eq!(lh, len_headers.len());
+        hasher.update_slices_parallel(&slices);
         ImportClosureKey(hasher.finalize())
     }
 
@@ -277,6 +386,19 @@ pub trait ImportReuseStore {
     fn load(&self, key: ImportClosureKey) -> std::result::Result<Option<Vec<u8>>, String>;
     /// Store `bytes` under `key`, replacing what was there.
     fn save(&self, key: ImportClosureKey, bytes: &[u8]) -> std::result::Result<(), String>;
+    /// Fixed directory for sealed `<key>.baseimg` files. This is configuration
+    /// only. It must perform no I/O or lookup. A reader may probe this directory
+    /// before metadata preflight, but must verify the seal and limits before
+    /// loading the record. Stores with custom naming should leave this unset.
+    fn base_image_directory(&self) -> Option<&std::path::Path> {
+        None
+    }
+    /// Custom path for a sealed `fln.baseimg/1` image. Only consulted after
+    /// metadata preflight, when no fixed directory is configured. Returning
+    /// `None` for both options disables base images.
+    fn base_image_path(&self, _key: ImportClosureKey) -> Option<std::path::PathBuf> {
+        None
+    }
 }
 
 /// Why a record was not used. Each refusal leaves the caller to re-admit through the
@@ -1979,10 +2101,7 @@ impl Admitted {
                     )));
                 }
                 if !environment.contains(entry.declaration().name()) {
-                    delta.push((
-                        entry.declaration().name().to_canonical_bytes(),
-                        entry.digest(),
-                    ));
+                    delta.push((entry.declaration().name().clone(), entry.digest()));
                 }
                 environment = merge_frontier_entry(environment, entry)?;
             }
@@ -2190,15 +2309,12 @@ impl Admitted {
             });
         }
         let mut environment = self.environment.clone();
-        // Every module's root is the root of the environment after it. The base is
-        // empty and the olean path adds no extension state, so a module's root is
-        // the root over the (name, digest) pairs published by it and every module
-        // before it. Each module's pairs are kept here and the roots are computed
-        // once the closure is in place ([`module_roots`]): finalizing a cumulative
-        // builder per module re-encoded every earlier name for every one of the
-        // closure's modules (601 for `Init`), a sixth of a warm import. The final
-        // root is checked against `Environment::logical_root` below.
-        let mut deltas: Vec<Vec<(Vec<u8>, Digest)>> = Vec::with_capacity(ordered.len());
+        // Every module's root is the incremental `pmap-merkle/2` logical root of the
+        // environment after it. With Merkle-augmented HAMT nodes, `Environment::logical_root`
+        // recomputes only the O(log_32 N) modified spine instead of re-sorting every prior
+        // declaration per module, so each module's root is exact and O(log_32 N) directly.
+        let mut roots: Vec<LogicalRoot> = Vec::with_capacity(ordered.len());
+        let mut current_root = base_logical_root;
         let mut admitted_any = false;
         let mut pending = Vec::with_capacity(ordered.len());
         // Each declaration's digest and preflight read only the declaration, so they
@@ -2219,7 +2335,7 @@ impl Admitted {
                 ));
             };
             let before_env = environment.clone();
-            let mut delta = Vec::new();
+            let mut module_admitted = false;
             for info in &decoded.constants {
                 let Some(measurement) = module_measured.next() else {
                     return Outcome::InternalFault(InternalFault::new(
@@ -2251,7 +2367,7 @@ impl Admitted {
                 };
                 environment = match plan.commit(&environment, cancellation) {
                     Outcome::Complete(DeclarationCommitted::Published(published)) => {
-                        delta.push((info.name().to_canonical_bytes(), published.digest));
+                        module_admitted = true;
                         published.environment
                     }
                     Outcome::Complete(DeclarationCommitted::DuplicateName { .. }) => {
@@ -2269,15 +2385,18 @@ impl Admitted {
             else {
                 return refuse(ImportReuseRefusal::Rows);
             };
-            admitted_any |= !delta.is_empty();
-            deltas.push(delta);
+            if module_admitted {
+                admitted_any = true;
+                current_root = environment.logical_root(options);
+            }
+            // Exact hits compute roots inline. Observe cancellation here just
+            // as the composed path does, even for a repeated or empty module.
+            if cancellation.is_some_and(CancellationProbe::is_cancelled) {
+                return Outcome::Inconclusive(Inconclusive::cancelled("import-reuse/module-roots"));
+            }
+            roots.push(current_root);
             pending.push((name, decoded, policy_decisions));
         }
-        let roots = match module_roots(base_logical_root, &deltas, options, jobs, cancellation) {
-            Outcome::Complete(roots) => roots,
-            Outcome::Inconclusive(reason) => return Outcome::Inconclusive(reason),
-            Outcome::InternalFault(fault) => return Outcome::InternalFault(fault),
-        };
         let mut checked_modules = Vec::with_capacity(pending.len());
         let mut module_base_root = base_logical_root;
         for (((name, decoded, policy_decisions), recorded), root) in
@@ -2485,20 +2604,68 @@ fn rebuild_in_order<T: Send>(
 /// `Environment::measure_declaration` for every declaration in module/table order.
 /// A running declaration's Merkle hash completes before its existing preflight
 /// observes cancellation; no subsequent declaration starts after the stop is seen.
+///
+/// Flattens declarations across modules into deterministic chunks so even a single
+/// large module (e.g. `Init.Prelude` with 2,352 declarations) or a skewed closure
+/// scales across all `jobs.threads` workers without straggler tails (FL-INV-01).
 fn measure_closure(
     ordered: &[(Name, DecodedOlean)],
     jobs: OleanFrontierJobs,
     cancellation: Option<&dyn CancellationProbe>,
 ) -> Outcome<Vec<Vec<Outcome<MeasuredDeclaration>>>> {
-    rebuild_in_order(
-        ordered.len(),
+    const DECLS_PER_CHUNK: usize = 32;
+    let total_decls: usize = ordered.iter().map(|(_, d)| d.constants.len()).sum();
+    if jobs.threads.get() <= 1 || total_decls < DECLS_PER_CHUNK * 2 {
+        return rebuild_in_order(
+            ordered.len(),
+            jobs,
+            cancellation,
+            "import-reuse/measure-declaration",
+            |index, probe| {
+                let decoded = &ordered[index].1;
+                let mut measured = Vec::with_capacity(decoded.constants.len());
+                for info in &decoded.constants {
+                    if probe.is_cancelled() {
+                        return None;
+                    }
+                    let measurement = Environment::measure_declaration(
+                        info.clone(),
+                        DeclarationBudget::UNBOUNDED,
+                        Some(probe),
+                    );
+                    if matches!(&measurement, Outcome::Inconclusive(reason)
+                        if matches!(&reason.cause, fln_core::outcome::InconclusiveCause::Cancelled { .. }))
+                    {
+                        return None;
+                    }
+                    measured.push(measurement);
+                }
+                Some(measured)
+            },
+        );
+    }
+
+    // Build deterministic per-module chunk slices `(mod_idx, start..end)`.
+    let mut chunks: Vec<(usize, usize, usize)> = Vec::new();
+    for (mod_idx, (_, decoded)) in ordered.iter().enumerate() {
+        let len = decoded.constants.len();
+        let mut start = 0usize;
+        while start < len {
+            let end = (start + DECLS_PER_CHUNK).min(len);
+            chunks.push((mod_idx, start, end));
+            start = end;
+        }
+    }
+    let chunk_results = match rebuild_in_order(
+        chunks.len(),
         jobs,
         cancellation,
         "import-reuse/measure-declaration",
-        |index, probe| {
-            let decoded = &ordered[index].1;
-            let mut measured = Vec::with_capacity(decoded.constants.len());
-            for info in &decoded.constants {
+        |chunk_idx, probe| {
+            let (mod_idx, start, end) = chunks[chunk_idx];
+            let slice = &ordered[mod_idx].1.constants[start..end];
+            let mut measured = Vec::with_capacity(slice.len());
+            for info in slice {
                 if probe.is_cancelled() {
                     return None;
                 }
@@ -2516,7 +2683,20 @@ fn measure_closure(
             }
             Some(measured)
         },
-    )
+    ) {
+        Outcome::Complete(res) => res,
+        Outcome::Inconclusive(reason) => return Outcome::Inconclusive(reason),
+        Outcome::InternalFault(fault) => return Outcome::InternalFault(fault),
+    };
+
+    let mut per_module: Vec<Vec<Outcome<MeasuredDeclaration>>> = ordered
+        .iter()
+        .map(|(_, d)| Vec::with_capacity(d.constants.len()))
+        .collect();
+    for ((mod_idx, _, _), measured) in chunks.into_iter().zip(chunk_results) {
+        per_module[mod_idx].extend(measured);
+    }
+    Outcome::Complete(per_module)
 }
 
 /// The logical root after each module of a rebuilt closure: module `k`'s root is the
@@ -2524,16 +2704,18 @@ fn measure_closure(
 /// published anything. Cancellation never exposes a digest of an incomplete stream.
 fn module_roots(
     base: LogicalRoot,
-    deltas: &[Vec<(Vec<u8>, Digest)>],
+    deltas: &[Vec<(Name, Digest)>],
     options: &KVMap,
     jobs: OleanFrontierJobs,
     cancellation: Option<&dyn CancellationProbe>,
 ) -> Outcome<Vec<LogicalRoot>> {
-    // Every published pair once, in canonical name order, tagged by its module.
-    let mut sorted = Vec::new();
-    let mut counts = Vec::with_capacity(deltas.len());
-    let mut published = 0_usize;
-    for (module, delta) in deltas.iter().enumerate() {
+    // Reassembly starts from the empty environment and precedes extension
+    // activation. Independently rebuild its declaration map, snapshotting
+    // each prefix by sharing unchanged branches. The sorted v1 stream used
+    // for record content is not the environment's pmap-merkle/2 root.
+    let mut published = DeclarationMerkleAccumulator::new();
+    let mut prefixes = Vec::with_capacity(deltas.len());
+    for delta in deltas {
         if cancellation.is_some_and(CancellationProbe::is_cancelled) {
             return Outcome::Inconclusive(Inconclusive::cancelled("import-reuse/module-roots"));
         }
@@ -2541,37 +2723,22 @@ fn module_roots(
             if cancellation.is_some_and(CancellationProbe::is_cancelled) {
                 return Outcome::Inconclusive(Inconclusive::cancelled("import-reuse/module-roots"));
             }
-            sorted.push((name.as_slice(), digest, module));
+            published = published.insert(name.clone(), *digest);
         }
-        published += delta.len();
-        counts.push(published);
+        prefixes.push(published.clone());
     }
-    sorted.sort_unstable_by(|left, right| left.0.cmp(right.0));
     rebuild_in_order(
-        deltas.len(),
+        prefixes.len(),
         jobs,
         cancellation,
         "import-reuse/module-roots",
         |module, probe| {
-            if counts[module] == 0 {
+            let prefix = &prefixes[module];
+            if prefix.is_empty() {
                 return Some(base);
             }
-            let mut stopped = false;
-            let root = fln_hash::root::declaration_root(
-                counts[module],
-                sorted
-                    .iter()
-                    // Observe excluded entries too: scanning another module's
-                    // large suffix is still work that must be abandonable.
-                    .take_while(|_| {
-                        stopped = probe.is_cancelled();
-                        !stopped
-                    })
-                    .filter(|(_, _, owner)| *owner <= module)
-                    .map(|(name, digest, _)| (*name, *digest)),
-                Some(options),
-            );
-            (!stopped).then_some(root)
+            let root = prefix.declaration_root(Some(options));
+            (!probe.is_cancelled()).then_some(root)
         },
     )
 }
@@ -2644,9 +2811,105 @@ impl Admitted {
 mod tests {
     use super::*;
     use fln_core::outcome::InconclusiveCause;
-    use fln_hash::root::LogicalRootBuilder;
+    use fln_env::environment::PmapMerkleRootBuilder;
     use std::cell::Cell;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn executable_stream_matches_one_shot_across_hash_and_read_boundaries() {
+        let buffer = EXECUTABLE_BUFFER_BYTES;
+        let bytes: Vec<_> = (0..2 * buffer + 1).map(|i| (i % 251) as u8).collect();
+        let tag = b"fln.checker-identity/1\0";
+        let prefix = tag.len() + 8;
+        for boundary in [
+            1,
+            64 - prefix,
+            1024 - prefix,
+            8192 - prefix,
+            buffer,
+            2 * buffer,
+        ] {
+            for len in boundary - 1..=boundary + 1 {
+                let input = &bytes[..len];
+                let expected = CheckerIdentity::of_executable(input);
+                let mut frame = tag.to_vec();
+                frame.extend_from_slice(&(len as u64).to_le_bytes());
+                frame.extend_from_slice(input);
+                let framed = fln_hash::domain::hash(Domain::CacheKey, &frame);
+                let streamed = CheckerIdentity::read_executable(input, len).unwrap();
+                assert_eq!(expected.digest(), framed, "length {len}");
+                assert_eq!(streamed, expected, "length {len}");
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_executable_identity_preserves_framing_and_end_of_stream() {
+        use std::io::ErrorKind;
+
+        let window = PARALLEL_EXECUTABLE_BUFFER_BYTES;
+        let bytes: Vec<_> = (0..window * 2 + 1).map(|i| (i % 251) as u8).collect();
+        for len in [0, window - 1, window, window + 1, bytes.len()] {
+            let input = &bytes[..len];
+            let expected = CheckerIdentity::of_executable(input);
+            let actual = CheckerIdentity::read_executable_with_jobs(input, len, 2).unwrap();
+            assert_eq!(actual, expected, "length {len}");
+        }
+        for (actual, expected) in [
+            (window - 1, ErrorKind::UnexpectedEof),
+            (window + 1, ErrorKind::InvalidData),
+        ] {
+            let result = CheckerIdentity::read_executable_with_jobs(&bytes[..actual], window, 2);
+            assert_eq!(result.unwrap_err().kind(), expected);
+        }
+    }
+
+    #[test]
+    fn executable_stream_requires_exact_length_and_handles_read_failures() {
+        use std::io::{ErrorKind, Read};
+
+        // Interrupt every read once, including the EOF probe.
+        struct Fragments<'a> {
+            bytes: &'a [u8],
+            interrupt: bool,
+            fail_at_end: bool,
+        }
+        impl Read for Fragments<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                self.interrupt = !self.interrupt;
+                if self.interrupt {
+                    return Err(ErrorKind::Interrupted.into());
+                }
+                if self.bytes.is_empty() && self.fail_at_end {
+                    return Err(ErrorKind::PermissionDenied.into());
+                }
+                let count = buffer.len().min(3);
+                self.bytes.read(&mut buffer[..count])
+            }
+        }
+        let bytes = b"executable";
+        let read = |len, fail_at_end| {
+            CheckerIdentity::read_executable(
+                Fragments {
+                    bytes,
+                    interrupt: false,
+                    fail_at_end,
+                },
+                len,
+            )
+        };
+        let len = bytes.len();
+        let expected = CheckerIdentity::of_executable(bytes);
+        assert_eq!(read(len, false).unwrap(), expected);
+        for (declared, fail, kind) in [
+            (len - 1, false, ErrorKind::InvalidData),
+            (len + 1, false, ErrorKind::UnexpectedEof),
+            (len, true, ErrorKind::PermissionDenied),
+            (len + 1, true, ErrorKind::PermissionDenied),
+        ] {
+            assert_eq!(read(declared, fail).unwrap_err().kind(), kind);
+        }
+    }
 
     #[test]
     fn fresh_reuse_council_compares_the_preplanned_header_with_the_original_bytes() {
@@ -2842,9 +3105,12 @@ mod tests {
                 (Name::str(Name::anonymous(), "b"), Digest([3; 32])),
             ],
         ];
-        let mut builder = LogicalRootBuilder::new();
+        // Recompute each root from scratch, independently of the incremental
+        // path. The base must use the same root version as the live importer.
+        let mut builder = PmapMerkleRootBuilder::new();
         builder.set_options(&options);
-        let base = builder.finalize();
+        let base = Environment::new().logical_root(&options);
+        assert_eq!(builder.finalize(), base);
         let expected: Vec<_> = entries
             .iter()
             .map(|delta| {
@@ -2854,16 +3120,8 @@ mod tests {
                 builder.finalize()
             })
             .collect();
-        let deltas: Vec<Vec<_>> = entries
-            .iter()
-            .map(|delta| {
-                delta
-                    .iter()
-                    .map(|(name, digest)| (name.to_canonical_bytes(), *digest))
-                    .collect()
-            })
-            .collect();
-        for threads in [1, 8] {
+        let deltas = entries;
+        for threads in [1, 8, 32] {
             assert_eq!(
                 module_roots(base, &deltas, &options, jobs(threads), None)
                     .into_complete()

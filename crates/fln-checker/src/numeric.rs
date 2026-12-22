@@ -205,6 +205,7 @@ pub enum NatOutcome<T> {
     InternalFault(NatFault),
 }
 
+#[derive(Debug)]
 enum Halt {
     Refused(NatRefusal),
     Stop(NatStop),
@@ -453,7 +454,35 @@ fn subtract_limbs(
     trim(output, control)
 }
 
+/// Limb threshold above which checker-owned Karatsuba multiplication replaces
+/// quadratic schoolbook multiplication while metering every step and temporary
+/// limb allocation through [`Control`] (bead `fln-rc1218-bridge-program-gtxv.7`).
+const KARATSUBA_THRESHOLD: usize = 32;
+
 fn multiply_limbs(
+    left: &[u64],
+    right: &[u64],
+    control: &mut Control<'_>,
+) -> Result<Vec<u64>, Halt> {
+    let left = trim_slice(left);
+    let right = trim_slice(right);
+    if left.is_empty() || right.is_empty() {
+        return Ok(Vec::new());
+    }
+    if left.len().min(right.len()) < KARATSUBA_THRESHOLD {
+        return multiply_limbs_schoolbook(left, right, control);
+    }
+    multiply_limbs_karatsuba(left, right, control)
+}
+
+fn trim_slice(mut limbs: &[u64]) -> &[u64] {
+    while limbs.last() == Some(&0) {
+        limbs = &limbs[..limbs.len() - 1];
+    }
+    limbs
+}
+
+fn multiply_limbs_schoolbook(
     left: &[u64],
     right: &[u64],
     control: &mut Control<'_>,
@@ -485,6 +514,85 @@ fn multiply_limbs(
         output[left_index + right.len()] = carry as u64;
     }
     trim(output, control)
+}
+
+/// Checker-owned Karatsuba multiplication (`O(n^1.585)`) with every recursive
+/// sub-product and limb addition strictly accounted through [`Control`].
+fn multiply_limbs_karatsuba(
+    left: &[u64],
+    right: &[u64],
+    control: &mut Control<'_>,
+) -> Result<Vec<u64>, Halt> {
+    let left = trim_slice(left);
+    let right = trim_slice(right);
+    if left.is_empty() || right.is_empty() {
+        return Ok(Vec::new());
+    }
+    if left.len().min(right.len()) < KARATSUBA_THRESHOLD {
+        return multiply_limbs_schoolbook(left, right, control);
+    }
+
+    let split = left.len().max(right.len()).div_ceil(2);
+    let (l0, l1) = if split < left.len() {
+        (trim_slice(&left[..split]), trim_slice(&left[split..]))
+    } else {
+        (left, &[][..])
+    };
+    let (r0, r1) = if split < right.len() {
+        (trim_slice(&right[..split]), trim_slice(&right[split..]))
+    } else {
+        (right, &[][..])
+    };
+
+    let z0 = multiply_limbs_karatsuba(l0, r0, control)?;
+    let z2 = multiply_limbs_karatsuba(l1, r1, control)?;
+    let sum_l = add_limbs(l0, l1, control)?;
+    let sum_r = add_limbs(r0, r1, control)?;
+    let z1_full = multiply_limbs_karatsuba(&sum_l, &sum_r, control)?;
+    let z0_plus_z2 = add_limbs(&z0, &z2, control)?;
+    let z1 = subtract_limbs(&z1_full, &z0_plus_z2, control)?;
+
+    let width = left.len().checked_add(right.len()).ok_or({
+        Halt::Stop(NatStop::OutputSizeOverflow {
+            task: control.task,
+            progress: control.progress,
+        })
+    })?;
+    let mut out = zeroed(width, control)?;
+    add_shifted_into(&mut out, &z0, 0, control)?;
+    add_shifted_into(&mut out, &z1, split, control)?;
+    add_shifted_into(&mut out, &z2, split.saturating_mul(2), control)?;
+    trim(out, control)
+}
+
+fn add_shifted_into(
+    acc: &mut [u64],
+    term: &[u64],
+    limb_offset: usize,
+    control: &mut Control<'_>,
+) -> Result<(), Halt> {
+    let mut carry = 0u128;
+    for (i, &limb) in term.iter().enumerate() {
+        control.step()?;
+        let dst = limb_offset + i;
+        let sum = u128::from(acc[dst]) + u128::from(limb) + carry;
+        acc[dst] = sum as u64;
+        carry = sum >> 64;
+    }
+    let mut dst = limb_offset + term.len();
+    while carry != 0 && dst < acc.len() {
+        control.step()?;
+        let sum = u128::from(acc[dst]) + carry;
+        acc[dst] = sum as u64;
+        carry = sum >> 64;
+        dst += 1;
+    }
+    if carry != 0 {
+        return Err(Halt::Fault(NatFault::ArithmeticInvariant {
+            task: control.task,
+        }));
+    }
+    Ok(())
 }
 
 fn bitwise_limbs(
@@ -824,5 +932,54 @@ mod tests {
                 operand: NatOperand::Right,
             })
         );
+    }
+
+    #[test]
+    fn karatsuba_multiplication_matches_schoolbook_across_threshold_boundaries() {
+        for &(a_len, b_len) in &[
+            (1usize, 1usize),
+            (31, 31),
+            (32, 32),
+            (33, 33),
+            (64, 48),
+            (97, 65),
+            (128, 128),
+            (500, 33),
+            (32, 257),
+        ] {
+            let a: Vec<u64> = (0..a_len)
+                .map(|i| {
+                    ((i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xd1b5_4a32_d192_ed03) | 1
+                })
+                .collect();
+            let b: Vec<u64> = (0..b_len)
+                .map(|i| {
+                    ((i as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9) ^ 0x94d0_49bb_1331_11eb) | 1
+                })
+                .collect();
+
+            let largest = (vec![u64::MAX; a_len], vec![u64::MAX; b_len]);
+            for (a, b) in [(a, b), largest] {
+                let mut never = || false;
+                let mut ctrl_k = Control::new(
+                    NatTask::Binary(NatOperation::Multiply),
+                    NatBudget::unlimited(),
+                    &mut never,
+                );
+                let got_k = multiply_limbs(&a, &b, &mut ctrl_k).expect("karatsuba ok");
+
+                let mut never2 = || false;
+                let mut ctrl_s = Control::new(
+                    NatTask::Binary(NatOperation::Multiply),
+                    NatBudget::unlimited(),
+                    &mut never2,
+                );
+                let got_s = multiply_limbs_schoolbook(&a, &b, &mut ctrl_s).expect("schoolbook ok");
+                assert_eq!(
+                    got_k, got_s,
+                    "karatsuba diverged from schoolbook on ({a_len}, {b_len}) limbs"
+                );
+            }
+        }
     }
 }

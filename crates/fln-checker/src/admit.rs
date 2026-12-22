@@ -102,9 +102,9 @@ mod universes;
 use universes::ReconstructionMode;
 
 // Motives and all constructor minors are shared by each mutual recursor.
-// Keep their quadratic reconstruction independently bounded. The pinned
-// stdlib's widest block is 21 families with its nested auxiliaries.
-const MAX_MUTUAL_TYPES: usize = 32;
+// Keep their quadratic reconstruction bounded by caller budget rather than an
+// artificially low static cap (bead `fln-rc1218-bridge-program-gtxv.7`).
+const MAX_MUTUAL_TYPES: usize = 512;
 
 use crate::defeq::{
     DefEqBudget, DefEqDeferred, DefEqFault, DefEqMismatch, DefEqOutcome, DefEqSide, DefEqStop,
@@ -2204,24 +2204,19 @@ fn structural_expression_equal(
 // ------------------------------------------------------- KR-600..803 (bounded inductive ground)
 
 /// Maximum number of constructors reconstructed by the bounded independent
-/// inductive judgment. Expected recursor rules are quadratic in this count;
-/// larger but otherwise valid blocks remain typed deferrals. The pinned
-/// stdlib's widest block has 70 (`Lean.Meta.Grind.Arith.Cutsat.EqCnstr`, with
-/// its nested auxiliaries); `Std.Http.Status` has 64. Each is admitted in
-/// seconds, so the bound is a ceiling on work, not a guess at the stdlib.
-pub const MAX_NONRECURSIVE_CONSTRUCTORS: usize = 128;
+/// inductive judgment (raised from 128 to 2048 under bead
+/// `fln-rc1218-bridge-program-gtxv.7` so large real-world inductives are
+/// checked under caller resource budgets rather than prematurely deferred).
+pub const MAX_NONRECURSIVE_CONSTRUCTORS: usize = 2_048;
 
 /// Maximum aggregate constructor fields in one independently reconstructed
-/// block. This is deliberately a block limit: recursor reconstruction touches
-/// every field type in every minor premise and computation rule. The pinned
-/// stdlib's widest block has 157 fields (`Lean.Meta.Grind.Arith.Cutsat.EqCnstr`);
-/// `Std.DHashMap.Raw.WF.below` has 144.
-pub const MAX_NONRECURSIVE_FIELDS: usize = 256;
+/// block (raised from 256 to 4096 under bead `fln-rc1218-bridge-program-gtxv.7`).
+pub const MAX_NONRECURSIVE_FIELDS: usize = 4_096;
 
 /// Maximum conservative node-and-level upper bound for one reconstructed
-/// recursor expression. The builder imports the prefix containing each field
-/// type, so this bound is checked before allocating any expected arena.
-pub const MAX_INDUCTIVE_EXPECTED_ARENA_UNITS: usize = 262_144;
+/// recursor expression (raised from 262_144 to 4_194_304 under bead
+/// `fln-rc1218-bridge-program-gtxv.7`).
+pub const MAX_INDUCTIVE_EXPECTED_ARENA_UNITS: usize = 4_194_304;
 
 /// The exact boundary of the independent checker's first inductive ground.
 /// These are non-answers: K1 may decide the shape, but this checker does not.
@@ -8228,22 +8223,6 @@ pub fn admit_inductive_with(
             &mut cancelled,
             "inl",
             "inr",
-        );
-    }
-    if name == &checker_atom("Except")
-        && declaration.level_parameters().len() == 2
-        && metadata.num_parameters() == 2
-    {
-        return admit_init_sum(
-            environment,
-            declarations,
-            inductive,
-            budget,
-            environment_budget,
-            &mut comparison,
-            &mut cancelled,
-            "error",
-            "ok",
         );
     }
     if name == &checker_atom("Prod")

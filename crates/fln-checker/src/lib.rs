@@ -61,9 +61,9 @@
 //! * **Universe judgments.** [`fln_core::level::Level::is_equiv`],
 //!   `normalize`, `normalize_fixpoint`, `is_zero`. These are not helpers; they
 //!   *are* judgments of the type theory, and `fln-kernel` returns their result
-//!   directly as its verdict — `tc.rs:5397` answers KR-303 sort definitional
-//!   equality with `lt.is_equiv(ls)`. The checks at `tc.rs:5322`, `tc.rs:6024`,
-//!   `tc.rs:6027` and `tc.rs:7760` decide
+//!   directly as its verdict — `tc.rs:5398` answers KR-303 sort definitional
+//!   equality with `lt.is_equiv(ls)`. The checks at `tc.rs:5323`, `tc.rs:6025`,
+//!   `tc.rs:6028` and `tc.rs:7765` decide
 //!   "is this a Prop?" (the KR-974 theorem check) with
 //!   `level.is_equiv(&Level::zero())`. A checker that calls `is_equiv` does not
 //!   check universe equivalence at all. `imax`/`max` fixpoint normalization is
@@ -73,9 +73,9 @@
 //!   `loose_bvar_range`, `has_fvar`, `has_expr_mvar`, `has_level_mvar`,
 //!   `has_level_param`, `approx_depth`. These are precomputed answers that the
 //!   kernel *skips work* on: `instantiate` returns early when
-//!   `loose_bvar_range() <= k` (`tc.rs:3146`), and the iterative
+//!   `loose_bvar_range() <= k` (`tc.rs:3147`), and the iterative
 //!   `abstract_fvar_set` and `lower_loose_bvars` paths return early when
-//!   `!has_fvar()` (`tc.rs:7257`) or `s1 >= e.loose_bvar_range()` (`tc.rs:7464`). An under-reporting flag makes
+//!   `!has_fvar()` (`tc.rs:7262`) or `s1 >= e.loose_bvar_range()` (`tc.rs:7469`). An under-reporting flag makes
 //!   substitution silently skip a subterm that needed rewriting. Shared, both
 //!   engines skip the same subterm and agree for the same wrong reason.
 //! * **Hashing that feeds a decision.** [`fln_core::lean_hash`] and the
@@ -90,8 +90,8 @@
 //! `gii` requires this crate to bring "its OWN decoder over Grimoire canonical
 //! wire objects". The graph enforces that by prohibiting `fln-olean` — but
 //! `fln-hash` is *permitted*, and `fln-hash::canon` carries
-//! `impl Canonical for Expr` (`canon.rs:1400`) whose trait supplies
-//! `to_canonical_bytes` / `from_canonical_bytes` (`canon.rs:889-918`). A
+//! `impl Canonical for Expr` (`canon.rs:1408`) whose trait supplies
+//! `to_canonical_bytes` / `from_canonical_bytes` (`canon.rs:897-926`). A
 //! checker can therefore read canonical bytes, call `Expr::from_canonical_bytes`,
 //! and share the decode path with the rest of the workspace **while satisfying
 //! every prohibition structure-guard currently enforces**. The "own decoder"
@@ -189,11 +189,11 @@
 //!
 //! * **ENFORCED at item granularity.** `FLN-STRUCT-037` refuses `fln-checker`
 //!   *reaching* a SEMANTIC item across this boundary
-//!   (`tools/structure-guard/src/checks.rs:1126`). It is planted three ways:
-//!   `seeded.rs:1322` proves the baseline clean, `seeded.rs:1332`
+//!   (`tools/structure-guard/src/checks.rs:1140`). It is planted three ways:
+//!   `seeded.rs:1414` proves the baseline clean, `seeded.rs:1424`
 //!   `every_semantic_item_is_refused_inside_fln_checker` plants one violation per
 //!   inventory item and asserts each fires **alone** so an over-broad matcher
-//!   cannot fake green, and `seeded.rs:1367` proves that *naming* a semantic item
+//!   cannot fake green, and `seeded.rs:1459` proves that *naming* a semantic item
 //!   in prose is not a violation — which is why this document may keep citing
 //!   `Level::is_equiv` and `from_canonical_bytes` by name.
 //! * **DECLARED AND NOT WALKED — three items, and the number is bound.** Not every
@@ -403,22 +403,22 @@
 //! that the prose reading the site is sound.
 //!
 //! ```text
-//! cite crates/fln-kernel/src/tc.rs:5397 :: lt.is_equiv(ls)
-//! cite crates/fln-kernel/src/tc.rs:5322 :: level.is_equiv(&Level::zero()) @@ fn major_to_cnstr_when_structure
-//! cite crates/fln-kernel/src/tc.rs:6024 :: return Ok(level.is_equiv(&Level::zero())) @@ fn is_prop
-//! cite crates/fln-kernel/src/tc.rs:6027 :: level.is_equiv(&Level::zero()) @@ fn is_prop
-//! cite crates/fln-kernel/src/tc.rs:7760 :: level.is_equiv(&Level::zero()) @@ fn finish_infer_proj
-//! cite crates/fln-kernel/src/tc.rs:3146 :: e.loose_bvar_range() <= k @@ fn instantiate
-//! cite crates/fln-kernel/src/tc.rs:7257 :: !e.has_fvar() || active == 0
-//! cite crates/fln-kernel/src/tc.rs:7464 :: if s1 >= e.loose_bvar_range() {
-//! cite crates/fln-hash/src/canon.rs:1400 :: impl Canonical for Expr
-//! cite crates/fln-hash/src/canon.rs:889 :: pub trait Canonical: Sized
+//! cite crates/fln-kernel/src/tc.rs:5398 :: lt.is_equiv(ls)
+//! cite crates/fln-kernel/src/tc.rs:5323 :: level.is_equiv(&Level::zero()) @@ fn major_to_cnstr_when_structure
+//! cite crates/fln-kernel/src/tc.rs:6025 :: return Ok(level.is_equiv(&Level::zero())) @@ fn is_prop
+//! cite crates/fln-kernel/src/tc.rs:6028 :: level.is_equiv(&Level::zero()) @@ fn is_prop
+//! cite crates/fln-kernel/src/tc.rs:7765 :: level.is_equiv(&Level::zero()) @@ fn finish_infer_proj
+//! cite crates/fln-kernel/src/tc.rs:3147 :: e.loose_bvar_range() <= k @@ fn instantiate
+//! cite crates/fln-kernel/src/tc.rs:7262 :: !e.has_fvar() || active == 0
+//! cite crates/fln-kernel/src/tc.rs:7469 :: if s1 >= e.loose_bvar_range() {
+//! cite crates/fln-hash/src/canon.rs:1408 :: impl Canonical for Expr
+//! cite crates/fln-hash/src/canon.rs:897 :: pub trait Canonical: Sized
 //! cite crates/fln-core/src/expr.rs:565 :: impl PartialEq for Expr
 //! cite crates/fln-conformance/src/witness.rs:585 :: id: "B3-INDEPENDENT-CHECKER"
-//! cite tools/structure-guard/src/checks.rs:1126 :: code: "FLN-STRUCT-037"
-//! cite tools/structure-guard/tests/seeded.rs:1322 :: fn the_checker_boundary_baseline_is_clean
-//! cite tools/structure-guard/tests/seeded.rs:1332 :: fn every_semantic_item_is_refused_inside_fln_checker
-//! cite tools/structure-guard/tests/seeded.rs:1367 :: fn naming_a_semantic_item_in_prose_is_not_a_violation
+//! cite tools/structure-guard/src/checks.rs:1140 :: code: "FLN-STRUCT-037"
+//! cite tools/structure-guard/tests/seeded.rs:1414 :: fn the_checker_boundary_baseline_is_clean
+//! cite tools/structure-guard/tests/seeded.rs:1424 :: fn every_semantic_item_is_refused_inside_fln_checker
+//! cite tools/structure-guard/tests/seeded.rs:1459 :: fn naming_a_semantic_item_in_prose_is_not_a_violation
 //! ```
 //!
 //! **What this does not earn.** A bound citation proves the line still holds the construct
@@ -466,6 +466,8 @@ pub mod policy;
 pub mod reading;
 pub mod string_reduce;
 pub mod term;
+pub mod tslp_wire;
 pub mod universe;
 pub mod whnf;
 pub mod wire;
+pub mod witness;

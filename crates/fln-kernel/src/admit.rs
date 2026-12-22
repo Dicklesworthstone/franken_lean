@@ -24,9 +24,13 @@
 
 use crate::tc::KMap;
 
+use crate::terms::{
+    app_spine as peel_app, consume_type_annotations, expr_mentions_any, fold_app,
+    name_append_after as append_after, name_strip_prefix as strip_prefix, pin_expr_eq,
+};
 use fln_core::expr::{BinderInfo, Expr, ExprNode, FVarId};
 use fln_core::level::Level;
-use fln_core::name::{LeafView, Name};
+use fln_core::name::Name;
 use fln_core::outcome::Outcome;
 use fln_env::constants::{
     ConstantInfo, ConstructorVal, InductiveVal, QuotKind, QuotVal, RecursorRule, RecursorVal,
@@ -135,252 +139,15 @@ fn subst_loose_bvars(e: &Expr, k: u32, substs: &[Expr], _depth: u32) -> KResult<
     })
 }
 
-/// `has_loose_bvars_in_domain` (pin expr.cpp:370): does `bvar vidx` occur in a
-/// (transitively relevant) Π domain of `b`?
-///
-/// The pin recurses when an implicit domain mentions `vidx` (then searches
-/// the body from 0). A 400-deep implicit telescope of that shape is legal
-/// recursor input and must not stack-fault (FL-INV-07).
-fn has_loose_bvars_in_domain(b: &Expr, vidx: u32, strict: bool) -> bool {
-    let mut stack = vec![(b, vidx)];
-    while let Some((start, start_index)) = stack.pop() {
-        let mut current = start;
-        let mut index = start_index;
-        loop {
-            let ExprNode::ForallE {
-                binder_type,
-                body,
-                binder_info,
-                ..
-            } = current.node()
-            else {
-                if !strict && current.has_loose_bvar(index) {
-                    return true;
-                }
-                break;
-            };
-            if binder_type.has_loose_bvar(index) {
-                if *binder_info == BinderInfo::Default {
-                    return true;
-                }
-                stack.push((body, index.saturating_add(1)));
-                current = body;
-                index = 0;
-                continue;
-            }
-            current = body;
-            index = index.saturating_add(1);
-        }
-    }
-    false
-}
-
-/// Does `e` mention any of `names` as a `Const` head? Iterative: constructor
-/// types and recursor motives can nest past a 2 MiB host stack (FL-INV-07).
-fn expr_mentions_any(e: &Expr, names: &[Name]) -> bool {
-    let mut stack = vec![e];
-    while let Some(current) = stack.pop() {
-        match current.node() {
-            ExprNode::Const { name, .. } => {
-                if names.contains(name) {
-                    return true;
-                }
-            }
-            ExprNode::App { f, a } => {
-                stack.push(a);
-                stack.push(f);
-            }
-            ExprNode::Lam {
-                binder_type, body, ..
-            }
-            | ExprNode::ForallE {
-                binder_type, body, ..
-            } => {
-                stack.push(body);
-                stack.push(binder_type);
-            }
-            ExprNode::LetE {
-                type_, value, body, ..
-            } => {
-                stack.push(body);
-                stack.push(value);
-                stack.push(type_);
-            }
-            ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => stack.push(expr),
-            _ => {}
-        }
-    }
-    false
-}
-
 /// `infer_implicit` (pin expr.cpp:480, strict): mark leading Π binders
 /// implicit when a later domain (transitively) needs them.
 fn infer_implicit_strict(t: &Expr, _depth: u32) -> KResult<Expr> {
-    let mut spine = Vec::new();
-    let mut current = t;
-    while let ExprNode::ForallE {
-        binder_name,
-        binder_type,
-        body,
-        binder_info,
-    } = current.node()
-    {
-        spine.push((binder_name.clone(), binder_type.clone(), *binder_info));
-        current = body;
-    }
-    let mut acc = current.clone();
-    for (binder_name, binder_type, binder_info) in spine.into_iter().rev() {
-        let info = if binder_info != BinderInfo::Default {
-            binder_info
-        } else if has_loose_bvars_in_domain(&acc, 0, true) {
-            BinderInfo::Implicit
-        } else {
-            BinderInfo::Default
-        };
-        acc = Expr::forall_e(binder_name, binder_type, acc, info);
-    }
-    Ok(acc)
+    Ok(crate::terms::infer_implicit_strict(t))
 }
 
 /// `mk_rec_name` (inductive.cpp:22).
 fn mk_rec_name(ind: &Name) -> Name {
     Name::str(ind.clone(), "rec")
-}
-
-/// `consumeTypeAnnotations` (vendor Lean/Expr.lean:1741, applied by the pin's
-/// `mk_local_decl` to every telescope local): strip head applications of the
-/// type-annotation gadgets — `outParam`/`semiOutParam` at arity 1 keep their
-/// argument, `optParam`/`autoParam` at arity 2 keep their FIRST argument.
-/// Nested annotations are not removed, exactly as at the pin.
-fn consume_type_annotations(e: &Expr) -> Expr {
-    fn gadget(e: &Expr) -> Option<Expr> {
-        let mut args: Vec<&Expr> = Vec::new();
-        let mut head = e;
-        while let ExprNode::App { f, a } = head.node() {
-            args.push(a);
-            head = f;
-        }
-        args.reverse();
-        let ExprNode::Const { name, .. } = head.node() else {
-            return None;
-        };
-        if !name.parent().is_anonymous() {
-            return None;
-        }
-        match name.leaf_view() {
-            LeafView::Str(s) if (s == "outParam" || s == "semiOutParam") && args.len() == 1 => {
-                Some(args[0].clone())
-            }
-            LeafView::Str(s) if (s == "optParam" || s == "autoParam") && args.len() == 2 => {
-                Some(args[0].clone())
-            }
-            _ => None,
-        }
-    }
-    let mut current = e.clone();
-    while let Some(inner) = gadget(&current) {
-        current = inner;
-    }
-    current
-}
-
-/// `Name.hasMacroScopes` (vendor Init/Meta/Defs.lean hygiene encoding): the
-/// leaf-side walk skips numeric scope components; the first string component
-/// must be the `_hyg` marker.
-fn has_macro_scopes(n: &Name) -> bool {
-    let mut cur = n.clone();
-    loop {
-        match cur.leaf_view() {
-            LeafView::Num(_) => cur = cur.parent(),
-            LeafView::Str(s) => return s == "_hyg",
-            LeafView::Anonymous => return false,
-        }
-    }
-}
-
-/// `Name.appendAfter` (vendor Init/Meta/Defs.lean:317): macro-scope aware —
-/// the suffix lands on the BASE name (the part before the `_@` scope marker),
-/// and the scope components are re-attached verbatim. On the base: a string
-/// leaf is extended in place; anything else gains a new string component.
-fn append_after(n: &Name, suffix: &str) -> Name {
-    #[derive(Clone)]
-    enum Comp {
-        Str(String),
-        Num(u64),
-    }
-    fn split(n: &Name) -> Vec<Comp> {
-        let mut out = Vec::new();
-        let mut cur = n.clone();
-        loop {
-            match cur.leaf_view() {
-                LeafView::Str(s) => out.push(Comp::Str(s.to_string())),
-                LeafView::Num(v) => out.push(Comp::Num(v)),
-                LeafView::Anonymous => break,
-            }
-            cur = cur.parent();
-        }
-        out.reverse();
-        out
-    }
-    fn rebuild(comps: &[Comp], onto: Name) -> Name {
-        let mut cur = onto;
-        for c in comps {
-            cur = match c {
-                Comp::Str(s) => Name::str(cur, s.clone()),
-                Comp::Num(v) => Name::num(cur, *v),
-            };
-        }
-        cur
-    }
-    fn append_base(n: &Name, suffix: &str) -> Name {
-        match n.leaf_view() {
-            LeafView::Str(s) => Name::str(n.parent(), format!("{s}{suffix}")),
-            _ => Name::str(n.clone(), suffix.to_string()),
-        }
-    }
-    if !has_macro_scopes(n) {
-        return append_base(n, suffix);
-    }
-    let comps = split(n);
-    let Some(marker) = comps
-        .iter()
-        .position(|c| matches!(c, Comp::Str(s) if s == "_@"))
-    else {
-        return append_base(n, suffix);
-    };
-    let base = rebuild(&comps[..marker], Name::anonymous());
-    let appended = append_base(&base, suffix);
-    rebuild(&comps[marker..], appended)
-}
-
-/// `name::replace_prefix(prefix, anonymous)` for the minor-premise names
-/// (inductive.cpp:670): strip `prefix` off the front when it matches.
-fn strip_prefix(n: &Name, prefix: &Name) -> Name {
-    fn components(n: &Name) -> Vec<Name> {
-        let mut out = Vec::new();
-        let mut cur = n.clone();
-        while !cur.is_anonymous() {
-            out.push(cur.clone());
-            cur = cur.parent();
-        }
-        out.reverse();
-        out
-    }
-    let n_parts = components(n);
-    let p_parts = components(prefix);
-    if p_parts.is_empty() || p_parts.len() > n_parts.len() || n_parts[p_parts.len() - 1] != *prefix
-    {
-        return n.clone();
-    }
-    let mut rebuilt = Name::anonymous();
-    for part in &n_parts[p_parts.len()..] {
-        rebuilt = match part.leaf_view() {
-            LeafView::Str(s) => Name::str(rebuilt, s.to_string()),
-            LeafView::Num(v) => Name::num(rebuilt, v),
-            LeafView::Anonymous => rebuilt,
-        };
-    }
-    rebuilt
 }
 
 /// The block-admission engine (pin `add_inductive_fn`). Owns the evolving
@@ -2416,27 +2183,6 @@ impl<'a> Engine<'a> {
     }
 }
 
-/// Split an application spine into `(head, args-left-to-right)`.
-fn peel_app(e: &Expr) -> (Expr, Vec<Expr>) {
-    let mut args: Vec<Expr> = Vec::new();
-    let mut head = e.clone();
-    while let ExprNode::App { f, a } = head.node() {
-        args.push(a.clone());
-        head = f.clone();
-    }
-    args.reverse();
-    (head, args)
-}
-
-/// Left fold of applications.
-fn fold_app(head: Expr, args: impl Iterator<Item = Expr>) -> Expr {
-    let mut out = head;
-    for a in args {
-        out = Expr::app(out, a);
-    }
-    out
-}
-
 /// One auxiliary type minted by the nested translation, with everything the
 /// restore step inverts.
 struct NestedAux {
@@ -2808,88 +2554,6 @@ fn divergence_note(generated: &Expr, decoded: &Expr) -> String {
     match crate::tc::first_divergence_public(generated, decoded) {
         Some(d) => format!(" (first divergence: {d})"),
         None => String::new(),
-    }
-}
-
-/// The pin's expression equality (`expr_eq_fn<false>`, kernel/expr_eq_fn.cpp):
-/// structural, with binder NAMES and binder INFOS ignored. This is the
-/// comparison quot.cpp's `!=` checks actually perform — the decoded `Eq` type
-/// carries hygienic binder names that alpha-vary from the pin's constructed
-/// expected form.
-fn pin_expr_eq(a: &Expr, b: &Expr) -> bool {
-    if a == b {
-        return true;
-    }
-    match (a.node(), b.node()) {
-        (ExprNode::BVar { idx: i1 }, ExprNode::BVar { idx: i2 }) => i1 == i2,
-        (ExprNode::FVar { id: id1 }, ExprNode::FVar { id: id2 }) => id1 == id2,
-        (ExprNode::Sort { level: l1 }, ExprNode::Sort { level: l2 }) => l1 == l2,
-        (
-            ExprNode::Const {
-                name: n1,
-                levels: l1,
-            },
-            ExprNode::Const {
-                name: n2,
-                levels: l2,
-            },
-        ) => n1 == n2 && l1 == l2,
-        (ExprNode::App { f: f1, a: a1 }, ExprNode::App { f: f2, a: a2 }) => {
-            pin_expr_eq(f1, f2) && pin_expr_eq(a1, a2)
-        }
-        (
-            ExprNode::Lam {
-                binder_type: t1,
-                body: b1,
-                ..
-            },
-            ExprNode::Lam {
-                binder_type: t2,
-                body: b2,
-                ..
-            },
-        )
-        | (
-            ExprNode::ForallE {
-                binder_type: t1,
-                body: b1,
-                ..
-            },
-            ExprNode::ForallE {
-                binder_type: t2,
-                body: b2,
-                ..
-            },
-        ) => pin_expr_eq(t1, t2) && pin_expr_eq(b1, b2),
-        (
-            ExprNode::LetE {
-                type_: t1,
-                value: v1,
-                body: b1,
-                ..
-            },
-            ExprNode::LetE {
-                type_: t2,
-                value: v2,
-                body: b2,
-                ..
-            },
-        ) => pin_expr_eq(t1, t2) && pin_expr_eq(v1, v2) && pin_expr_eq(b1, b2),
-        (ExprNode::Lit { literal: l1 }, ExprNode::Lit { literal: l2 }) => l1 == l2,
-        (ExprNode::MData { expr: e1, .. }, ExprNode::MData { expr: e2, .. }) => pin_expr_eq(e1, e2),
-        (
-            ExprNode::Proj {
-                struct_name: n1,
-                idx: i1,
-                expr: e1,
-            },
-            ExprNode::Proj {
-                struct_name: n2,
-                idx: i2,
-                expr: e2,
-            },
-        ) => n1 == n2 && i1 == i2 && pin_expr_eq(e1, e2),
-        _ => false,
     }
 }
 
@@ -3310,6 +2974,7 @@ pub(crate) fn scratch_admit(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::terms::has_loose_bvars_in_domain;
     use fln_env::constants::{AxiomVal, ConstantVal};
 
     fn n(s: &str) -> Name {

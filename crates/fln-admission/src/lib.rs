@@ -36,6 +36,7 @@ mod frontier_memory;
 mod import_closure;
 use import_closure::ImportClosure;
 
+pub mod k2_nbe;
 pub mod olean_imports;
 pub mod provisional;
 pub mod receipt_bridge;
@@ -944,14 +945,10 @@ fn olean_module_header_info(
     }
     let view = OleanView::parse(artifact)?;
     require_pinned_header(artifact, None, limits.header_pin)?;
-    let module = view.module_data(limits.module)?;
+    let (is_module, imports) = view.module_imports_only(limits.module)?;
     Ok((
-        module.is_module,
-        module
-            .imports
-            .iter()
-            .map(|import| import.module.clone())
-            .collect(),
+        is_module,
+        imports.into_iter().map(|import| import.module).collect(),
     ))
 }
 
@@ -5825,12 +5822,11 @@ impl Admitted {
         bound_base: bool,
         options: &KVMap,
         limits: OleanCheckLimits,
-        jobs: OleanFrontierJobs,
+        _jobs: OleanFrontierJobs,
         cancellation: Option<&dyn CancellationProbe>,
     ) -> Result<Outcome<CheckedOleanSet>, OleanCheckError> {
         let invariant = |detail| OleanCheckError::InternalInvariant { detail };
         let base_logical_root = self.logical_root(options);
-        let empty_base = self.environment.is_empty();
         let mut environment = self.environment.clone();
         let mut root = base_logical_root;
         let mut admitted_any = false;
@@ -5843,20 +5839,12 @@ impl Admitted {
                 resource: ".olean checked module records",
                 requested: scheduled.len(),
             })?;
-        // For the empty-base scheduled path, collect every newly added declaration
-        // once with its owner module index so per-module LogicalRoots are computed
-        // via a single O(N log N) sort and parallel slab hashing instead of
-        // re-encoding and re-sorting the entire environment on every module.
+        // With `pmap-merkle/2` incremental Merkle-HAMT roots, computing each module's
+        // `Environment::logical_root` touches only the O(log_32 N) modified spine directly,
+        // eliminating the legacy O(M * N) canonical-name sort and parallel slab re-hashing.
         let keep_per_module = limits.retain_per_module_payloads;
-        let mut added_records: Vec<(Vec<u8>, Digest, u32)> = Vec::new();
-        let mut module_decl_counts: Vec<usize> = if empty_base && keep_per_module {
-            Vec::with_capacity(scheduled.len())
-        } else {
-            Vec::new()
-        };
-        let mut changed_modules: Vec<usize> = Vec::new();
 
-        for (module_index, (name, scheduled)) in names.into_iter().zip(scheduled).enumerate() {
+        for (name, scheduled) in names.into_iter().zip(scheduled) {
             if cancellation.is_some_and(CancellationProbe::is_cancelled) {
                 return Ok(Outcome::Inconclusive(Inconclusive::cancelled(
                     "olean-modules/reassemble",
@@ -5902,7 +5890,6 @@ impl Admitted {
                 declarations
             };
             let mut added = Vec::new();
-            let owner_tag = u32::try_from(module_index).unwrap_or(u32::MAX);
             for entry in &module.admitted {
                 let name = entry.declaration().name();
                 if environment.contains(name) {
@@ -5911,20 +5898,13 @@ impl Admitted {
                     environment = environment
                         .with_entry(entry.clone())
                         .map_err(|_| invariant("an absent admitted constant could not be added"))?;
-                    if empty_base && keep_per_module {
-                        added_records.push((name.to_canonical_bytes(), entry.digest(), owner_tag));
-                    }
                     added.push(name.clone());
                 }
             }
             if !added.is_empty() {
                 admitted_any = true;
                 if keep_per_module {
-                    if empty_base {
-                        changed_modules.push(module_index);
-                    } else {
-                        root = environment.logical_root(options);
-                    }
+                    root = environment.logical_root(options);
                 }
                 if let Some(checker_entries) = checker_entries {
                     if checker_projections_complete {
@@ -5949,9 +5929,6 @@ impl Admitted {
                 checker_projections_complete = false;
                 candidates.clear();
             }
-            if empty_base && keep_per_module {
-                module_decl_counts.push(added_records.len());
-            }
             checked_modules.push(CheckedOleanModule {
                 name,
                 decoded,
@@ -5963,162 +5940,6 @@ impl Admitted {
 
         if !keep_per_module && admitted_any {
             root = environment.logical_root(options);
-        }
-
-        if empty_base && keep_per_module && !changed_modules.is_empty() {
-            added_records.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-            let total_name_bytes: usize = added_records.iter().map(|(n, _, _)| n.len()).sum();
-            let mut name_slab = Vec::new();
-            name_slab.try_reserve_exact(total_name_bytes).map_err(|_| {
-                OleanCheckError::AllocationFailure {
-                    resource: ".olean reassembly canonical name slab",
-                    requested: total_name_bytes,
-                }
-            })?;
-            let mut sorted_meta: Vec<(u64, u32, u32, Digest)> = Vec::new();
-            sorted_meta
-                .try_reserve_exact(added_records.len())
-                .map_err(|_| OleanCheckError::AllocationFailure {
-                    resource: ".olean reassembly sorted declaration metadata",
-                    requested: added_records.len(),
-                })?;
-            for (name_bytes, digest, owner) in added_records {
-                let offset = name_slab.len() as u64;
-                let len = u32::try_from(name_bytes.len())
-                    .map_err(|_| invariant("canonical name length exceeded u32"))?;
-                name_slab.extend_from_slice(&name_bytes);
-                sorted_meta.push((offset, len, owner, digest));
-            }
-            let workers = jobs.threads.get().min(changed_modules.len()).max(1);
-            let next_pos = std::sync::atomic::AtomicUsize::new(0);
-            let stopped = std::sync::atomic::AtomicBool::new(false);
-            let computed: Vec<std::sync::Mutex<Option<LogicalRoot>>> = (0..changed_modules.len())
-                .map(|_| std::sync::Mutex::new(None))
-                .collect();
-            let name_slab_ref = name_slab.as_slice();
-            let sorted_meta_ref = sorted_meta.as_slice();
-            let changed_ref = changed_modules.as_slice();
-            let counts_ref = module_decl_counts.as_slice();
-            let compute_one = |pos: usize| -> bool {
-                if stopped.load(std::sync::atomic::Ordering::Relaxed) {
-                    return false;
-                }
-                let module_index = changed_ref[pos];
-                let owner_limit = u32::try_from(module_index).unwrap_or(u32::MAX);
-                let mut local_stopped = false;
-                let mut seen = 0_usize;
-                let computed_root = fln_hash::root::declaration_root(
-                    counts_ref[module_index],
-                    sorted_meta_ref
-                        .iter()
-                        .take_while(|_| {
-                            seen += 1;
-                            if (seen & 4095) == 0
-                                && stopped.load(std::sync::atomic::Ordering::Relaxed)
-                            {
-                                local_stopped = true;
-                                false
-                            } else {
-                                true
-                            }
-                        })
-                        .filter(|(_, _, owner, _)| *owner <= owner_limit)
-                        .map(|(off, len, _, digest)| {
-                            let start = *off as usize;
-                            (&name_slab_ref[start..start + *len as usize], digest)
-                        }),
-                    Some(options),
-                );
-                if !local_stopped && let Ok(mut slot) = computed[pos].lock() {
-                    *slot = Some(computed_root);
-                    true
-                } else {
-                    false
-                }
-            };
-            if workers == 1 {
-                for pos in 0..changed_ref.len() {
-                    if cancellation.is_some_and(CancellationProbe::is_cancelled) {
-                        stopped.store(true, std::sync::atomic::Ordering::Relaxed);
-                        break;
-                    }
-                    compute_one(pos);
-                    if stopped.load(std::sync::atomic::Ordering::Relaxed) {
-                        break;
-                    }
-                }
-            } else {
-                let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
-                std::thread::scope(|scope| {
-                    for _ in 0..workers {
-                        let tx = done_tx.clone();
-                        let next_pos = &next_pos;
-                        let stopped = &stopped;
-                        let compute_one = &compute_one;
-                        scope.spawn(move || {
-                            loop {
-                                let pos =
-                                    next_pos.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                if pos >= changed_ref.len()
-                                    || stopped.load(std::sync::atomic::Ordering::Relaxed)
-                                {
-                                    break;
-                                }
-                                if !compute_one(pos) {
-                                    stopped.store(true, std::sync::atomic::Ordering::Relaxed);
-                                    break;
-                                }
-                            }
-                            let _ = tx.send(());
-                        });
-                    }
-                    drop(done_tx);
-                    loop {
-                        if cancellation.is_some_and(CancellationProbe::is_cancelled) {
-                            stopped.store(true, std::sync::atomic::Ordering::Relaxed);
-                        }
-                        let wait = if cancellation.is_some() {
-                            done_rx.recv_timeout(std::time::Duration::from_millis(10))
-                        } else {
-                            done_rx
-                                .recv()
-                                .map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected)
-                        };
-                        match wait {
-                            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                        }
-                    }
-                });
-            }
-            if stopped.load(std::sync::atomic::Ordering::Relaxed)
-                || cancellation.is_some_and(CancellationProbe::is_cancelled)
-            {
-                return Ok(Outcome::Inconclusive(Inconclusive::cancelled(
-                    "olean-modules/reassemble-roots",
-                )));
-            }
-            let mut module_roots_by_idx: Vec<Option<LogicalRoot>> =
-                vec![None; checked_modules.len()];
-            for (pos, &module_index) in changed_ref.iter().enumerate() {
-                let Some(computed_root) =
-                    computed[pos].lock().ok().and_then(|mut slot| slot.take())
-                else {
-                    return Err(invariant(
-                        "parallel .olean reassembly omitted a module logical root",
-                    ));
-                };
-                module_roots_by_idx[module_index] = Some(computed_root);
-            }
-            let mut current_root = base_logical_root;
-            for (module_index, checked) in checked_modules.iter_mut().enumerate() {
-                checked.base_logical_root = current_root;
-                if let Some(next_root) = module_roots_by_idx[module_index] {
-                    current_root = next_root;
-                }
-                checked.result_logical_root = current_root;
-            }
-            root = current_root;
         }
 
         // Serially, every admission extends the retained projection with its own
@@ -7075,6 +6896,40 @@ impl Admitted {
         options: &KVMap,
         limits: EngineAdmissionLimits,
     ) -> Result<Outcome<DeclarationAdmission>, EngineAdmissionError> {
+        let admitted = self.admit_source(declaration, options, limits)?;
+        Ok(
+            admitted.map_complete(|(engine, declaration, checker)| DeclarationAdmission {
+                base_logical_root: self.logical_root(options),
+                result_logical_root: engine.environment.logical_root(options),
+                engine,
+                declaration,
+                checker,
+            }),
+        )
+    }
+
+    /// Recheck a source declaration in a new import world. Source replay
+    /// consumes only the successor, so leave the two whole-environment root
+    /// computations to callers that need a transition receipt.
+    pub fn replay_declaration(
+        &self,
+        declaration: Declaration,
+        options: &KVMap,
+        limits: EngineAdmissionLimits,
+    ) -> Result<Outcome<Self>, EngineAdmissionError> {
+        let admitted = self.admit_source(declaration, options, limits)?;
+        Ok(admitted.map_complete(|(engine, _, _)| engine))
+    }
+
+    /// Both source paths require an actual independent checker verdict and
+    /// install the same executable opaque bodies. Artifact admission has
+    /// separate reading and implementation-selection rules.
+    fn admit_source(
+        &self,
+        declaration: Declaration,
+        options: &KVMap,
+        limits: EngineAdmissionLimits,
+    ) -> Result<Outcome<(Self, Declaration, CheckerAgreement)>, EngineAdmissionError> {
         if !matches!(
             limits.policy,
             VerificationPolicy::Release | VerificationPolicy::Paranoid
@@ -7106,16 +6961,11 @@ impl Admitted {
             names.insert(value.base.name.clone());
             admitted.engine.executable_opaques = std::sync::Arc::new(names);
         }
-        // `self` is immutable, so its root is the same before or after the council.
-        let base_logical_root = self.logical_root(options);
-        let result_logical_root = admitted.engine.environment.logical_root(options);
-        Ok(Outcome::Complete(DeclarationAdmission {
-            engine: admitted.engine,
-            declaration: admitted.declaration,
-            base_logical_root,
-            result_logical_root,
+        Ok(Outcome::Complete((
+            admitted.engine,
+            admitted.declaration,
             checker,
-        }))
+        )))
     }
 
     /// [`Self::admit_declaration`] without the two logical roots. Each root is a
@@ -11424,6 +11274,100 @@ mod tests {
             runtime_initializers: std::sync::Arc::default(),
             options: fln_core::options::KVMap::new(),
         }
+    }
+
+    #[test]
+    fn replay_requires_checker_agreement_and_preserves_source_opaque_execution() {
+        use fln_core::options::KVMap;
+        use fln_core::outcome::Outcome;
+        use fln_env::constants::{AxiomVal, ConstantVal, OpaqueVal};
+        use fln_kernel::Declaration;
+
+        let initial = empty_admitted();
+        let limits = super::EngineAdmissionLimits::for_stack_bytes(2 * 1024 * 1024);
+        let options = KVMap::new();
+        let name = |s| Name::from_components([s]);
+        let base = |s, type_| ConstantVal {
+            name: name(s),
+            level_params: Vec::new(),
+            type_,
+        };
+        let axiom = |s, ty| {
+            Declaration::Axiom(AxiomVal {
+                base: base(s, ty),
+                is_unsafe: false,
+            })
+        };
+        let ty = Expr::const_(name("P"), Vec::new());
+        let proposition = axiom("P", Expr::sort(Level::zero()));
+        let hidden = Declaration::Opaque(OpaqueVal {
+            base: base("hidden", ty.clone()),
+            value: Expr::const_(name("witness"), Vec::new()),
+            is_unsafe: false,
+            all: vec![name("hidden")],
+        });
+        assert!(matches!(
+            initial.replay_declaration(proposition.clone(), &options, limits.with_max_steps(0)),
+            Ok(Outcome::Inconclusive(_))
+        ));
+        let mut rooted = empty_admitted();
+        let mut replayed = empty_admitted();
+        for declaration in [proposition.clone(), axiom("witness", ty), hidden] {
+            let before = replayed.logical_root(&options);
+            let receipt = rooted
+                .admit_declaration(declaration.clone(), &options, limits)
+                .unwrap()
+                .into_complete()
+                .unwrap();
+            replayed = replayed
+                .replay_declaration(declaration, &options, limits)
+                .unwrap()
+                .into_complete()
+                .unwrap();
+            assert_eq!(receipt.base_logical_root, before);
+            assert_eq!(receipt.result_logical_root, replayed.logical_root(&options));
+            rooted = receipt.engine;
+            assert_eq!(rooted.executable_opaques, replayed.executable_opaques);
+        }
+        assert!(replayed.executable_opaques.contains(&name("hidden")));
+        assert!(
+            replayed
+                .replay_declaration(proposition, &options, limits)
+                .is_err()
+        );
+        assert!(!initial.environment.contains(&name("P")));
+
+        // Find a real policy skip. The artifact path may return a successor
+        // without a checker seat, but neither source API may publish it.
+        let sampled = limits.with_policy(super::VerificationPolicy::CompatBench);
+        for i in 0..32 {
+            let mut candidate = axiom("sample", Expr::sort(Level::zero()));
+            if let Declaration::Axiom(value) = &mut candidate {
+                value.base.name = Name::num(name("sample"), i);
+            }
+            let raw = initial
+                .admit_declaration_unrooted(
+                    candidate.clone(),
+                    &options,
+                    sampled,
+                    super::ReadingCheck::Unread,
+                )
+                .unwrap()
+                .into_complete()
+                .unwrap();
+            if raw.checker.is_none() {
+                assert!(matches!(
+                    initial.admit_declaration(candidate.clone(), &options, sampled),
+                    Err(super::EngineAdmissionError::CheckerBridge { .. })
+                ));
+                assert!(matches!(
+                    initial.replay_declaration(candidate, &options, sampled),
+                    Err(super::EngineAdmissionError::CheckerBridge { .. })
+                ));
+                return;
+            }
+        }
+        panic!("expected a declaration outside the checker sample");
     }
 
     #[test]
