@@ -1426,6 +1426,18 @@ jobs:
           persist-credentials: false
       - name: Provision the locked suite dependency
         run: bash scripts/ci/checkout_asupersync.sh
+      - name: make the lock's suite path reach these checkouts
+        # SUITE.lock binds each suite checkout by absolute path; structure-guard reads its commit
+        # there. The runner's checkouts sit beside the repository, so the parent folder is linked.
+        run: |
+          suite_parent=$(sed -n 's|^suite .* path=\(/.*/franken_lean-suite\)/[^/ ]*.*|\1|p' SUITE.lock | sort -u)
+          test "$(printf '%s\n' "$suite_parent" | wc -l)" -eq 1
+          test -n "$suite_parent"
+          if [ ! -e "$suite_parent" ]; then
+            sudo mkdir -p "$(dirname "$suite_parent")"
+            sudo ln -s "$(dirname "$GITHUB_WORKSPACE")/franken_lean-suite" "$suite_parent"
+          fi
+          ls -d "$suite_parent"/*/.git
       - name: reclaim runner disk space
         run: |
           df -h /

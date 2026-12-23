@@ -18,7 +18,7 @@ PAYLOAD = Path(__file__).resolve().parent
 CHECKOUT = Path(os.environ["GITHUB_WORKSPACE"]).resolve()
 TEMP = Path(os.environ["RUNNER_TEMP"]).resolve()
 MANIFEST = json.loads((PAYLOAD / "candidate.json").read_text())
-UA = "OpenAI File Downloader, XaiImageApiFetch/1.0"
+UA = "franken_lean-agent (+https://github.com/Dicklesworthstone/franken_lean)"
 ENV = os.environ.copy()
 ENV.update({
     "CARGO_BUILD_JOBS": "1",

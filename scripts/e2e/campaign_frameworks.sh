@@ -5,7 +5,7 @@
 # Real-path, no-mock: the seven named framework suites run as supervised children
 # against their real controlled targets (the committed uagk kill receipts, the
 # kill-ledger NDJSON parser, real OS threads, the committed owner matrix and
-# fault census); the 61-test conservation is validated; then a duplicate adapter
+# fault census); the 63-test conservation is validated; then a duplicate adapter
 # row is planted in the REAL owner matrix and the owner-matrix suite must refuse
 # it with the tamper named, before a byte-exact pristine recovery. Every child
 # runs under the process-identity protocol; scripts/evidence.py independently
@@ -474,7 +474,7 @@ SUITES=(
   no_mock_attestation
   productive_thread_matrix
 )
-EXPECTED_TESTS=61 # 16 + 9 + 7 + 9 + 7 + 6 + 7, conserved in its own step
+EXPECTED_TESTS=63 # 9 + 18 + 7 + 9 + 7 + 6 + 7, conserved in its own step
 
 total_tests=0
 for suite in "${SUITES[@]}"; do

@@ -9369,7 +9369,7 @@ def validate_source_recovery_evidence(
         "cancellation_inconclusive": True,
         "canonical_digest": canonical_digest,
         "case": "source_recovery",
-        "catalog_categories": 35,
+        "catalog_categories": 37,
         "data_grade": "verified",
         "epoch_bound_markers": True,
         "first_epoch_revision": 0,
@@ -14784,16 +14784,16 @@ def validate_environment_state(
                 "expected_order_hash": "8ac9a67f1111de29",
                 "actual_order_hash": "8ac9a67f1111de29",
                 "expected_root": (
-                    "cffbec6eac072caa55a121f4e21f4bc6"
-                    "ac9c13bb324470a8f8ff8ba04ab797f9"
+                    "4d1c7fb32e3f2ad1ee517cd218101bdb"
+                    "7900aef2d71ac4ff7faca070de192548"
                 ),
                 "actual_root": (
-                    "cffbec6eac072caa55a121f4e21f4bc6"
-                    "ac9c13bb324470a8f8ff8ba04ab797f9"
+                    "4d1c7fb32e3f2ad1ee517cd218101bdb"
+                    "7900aef2d71ac4ff7faca070de192548"
                 ),
                 "snapshot_root": (
-                    "8f1976245ae9dce33f3eb0d3febd2bc"
-                    "32e2b5f1f88710c7aa579b80b0c1705ab"
+                    "5213b6f149e3afee7c61fb7af39ad135"
+                    "c2b3abe0aa93cb4f6532736d06ec1736"
                 ),
             },
         ),
@@ -14812,20 +14812,20 @@ def validate_environment_state(
                     "7dc7357cbd2bec7985fff5770b753972"
                 ),
                 "base_root": (
-                    "8f1976245ae9dce33f3eb0d3febd2bc"
-                    "32e2b5f1f88710c7aa579b80b0c1705ab"
+                    "5213b6f149e3afee7c61fb7af39ad135"
+                    "c2b3abe0aa93cb4f6532736d06ec1736"
                 ),
                 "checkpoint_base_root": (
                     "a9c5fd7d6f4e70ce4c0a6cd3f90c9355"
                     "46bcc9c5ff573f4f9d93997677d632ee"
                 ),
                 "expected_root": (
-                    "cffbec6eac072caa55a121f4e21f4bc6"
-                    "ac9c13bb324470a8f8ff8ba04ab797f9"
+                    "4d1c7fb32e3f2ad1ee517cd218101bdb"
+                    "7900aef2d71ac4ff7faca070de192548"
                 ),
                 "actual_root": (
-                    "cffbec6eac072caa55a121f4e21f4bc6"
-                    "ac9c13bb324470a8f8ff8ba04ab797f9"
+                    "4d1c7fb32e3f2ad1ee517cd218101bdb"
+                    "7900aef2d71ac4ff7faca070de192548"
                 ),
                 "base_entries": 64,
                 "checkpoint_entries": 5,
@@ -14854,12 +14854,12 @@ def validate_environment_state(
                 "base_root": None,
                 "checkpoint_base_root": None,
                 "expected_root": (
-                    "0af8c87b8a15bb34bc78108eadf4f6b0"
-                    "640051ba9678536bd17645d11263c131"
+                    "0c6077bc5b9bdec387e66945351b5842"
+                    "7374fa7b8087580f48afa12c6a111709"
                 ),
                 "actual_root": (
-                    "0af8c87b8a15bb34bc78108eadf4f6b0"
-                    "640051ba9678536bd17645d11263c131"
+                    "0c6077bc5b9bdec387e66945351b5842"
+                    "7374fa7b8087580f48afa12c6a111709"
                 ),
                 "base_entries": 0,
                 "checkpoint_entries": 37,
@@ -14889,20 +14889,20 @@ def validate_environment_state(
                     "7dc7357cbd2bec7985fff5770b753972"
                 ),
                 "base_root_before": (
-                    "525e3fa4730a11ab0cbc6c56d10282c3"
-                    "80cd0b043751888bb15174fd17df5bbc"
+                    "333809425a8da641c068a0de4794f20c"
+                    "49918ea3e0f7f55cb02b1295fd77f355"
                 ),
                 "base_root_after": (
-                    "525e3fa4730a11ab0cbc6c56d10282c3"
-                    "80cd0b043751888bb15174fd17df5bbc"
+                    "333809425a8da641c068a0de4794f20c"
+                    "49918ea3e0f7f55cb02b1295fd77f355"
                 ),
                 "expected_root": (
-                    "cffbec6eac072caa55a121f4e21f4bc6"
-                    "ac9c13bb324470a8f8ff8ba04ab797f9"
+                    "4d1c7fb32e3f2ad1ee517cd218101bdb"
+                    "7900aef2d71ac4ff7faca070de192548"
                 ),
                 "actual_root": (
-                    "cffbec6eac072caa55a121f4e21f4bc6"
-                    "ac9c13bb324470a8f8ff8ba04ab797f9"
+                    "4d1c7fb32e3f2ad1ee517cd218101bdb"
+                    "7900aef2d71ac4ff7faca070de192548"
                 ),
                 "base_entries": 64,
                 "checkpoint_entries": 5,
@@ -25135,6 +25135,7 @@ def cmd_self_test(args: argparse.Namespace) -> int:
             positive_beads,
             expected_adoption_authority_hash=verification_authority_hash,
             receipt_registry_path=positive_manifest,
+            expected_legacy_authority_hash=None,
         )
     except EvidenceError as error:
         require(
@@ -29409,16 +29410,16 @@ def cmd_self_test(args: argparse.Namespace) -> int:
             "expected_order_hash": "8ac9a67f1111de29",
             "actual_order_hash": "8ac9a67f1111de29",
             "expected_root": (
-                "cffbec6eac072caa55a121f4e21f4bc6"
-                "ac9c13bb324470a8f8ff8ba04ab797f9"
+                "4d1c7fb32e3f2ad1ee517cd218101bdb"
+                "7900aef2d71ac4ff7faca070de192548"
             ),
             "actual_root": (
-                "cffbec6eac072caa55a121f4e21f4bc6"
-                "ac9c13bb324470a8f8ff8ba04ab797f9"
+                "4d1c7fb32e3f2ad1ee517cd218101bdb"
+                "7900aef2d71ac4ff7faca070de192548"
             ),
             "snapshot_root": (
-                "8f1976245ae9dce33f3eb0d3febd2bc"
-                "32e2b5f1f88710c7aa579b80b0c1705ab"
+                "5213b6f149e3afee7c61fb7af39ad135"
+                "c2b3abe0aa93cb4f6532736d06ec1736"
             ),
             "elapsed_us": 1,
             "final_state": "verified",
@@ -29441,20 +29442,20 @@ def cmd_self_test(args: argparse.Namespace) -> int:
                 "7dc7357cbd2bec7985fff5770b753972"
             ),
             "base_root": (
-                "8f1976245ae9dce33f3eb0d3febd2bc"
-                "32e2b5f1f88710c7aa579b80b0c1705ab"
+                "5213b6f149e3afee7c61fb7af39ad135"
+                "c2b3abe0aa93cb4f6532736d06ec1736"
             ),
             "checkpoint_base_root": (
                 "a9c5fd7d6f4e70ce4c0a6cd3f90c9355"
                 "46bcc9c5ff573f4f9d93997677d632ee"
             ),
             "expected_root": (
-                "cffbec6eac072caa55a121f4e21f4bc6"
-                "ac9c13bb324470a8f8ff8ba04ab797f9"
+                "4d1c7fb32e3f2ad1ee517cd218101bdb"
+                "7900aef2d71ac4ff7faca070de192548"
             ),
             "actual_root": (
-                "cffbec6eac072caa55a121f4e21f4bc6"
-                "ac9c13bb324470a8f8ff8ba04ab797f9"
+                "4d1c7fb32e3f2ad1ee517cd218101bdb"
+                "7900aef2d71ac4ff7faca070de192548"
             ),
             "base_entries": 64,
             "checkpoint_entries": 5,
@@ -29487,12 +29488,12 @@ def cmd_self_test(args: argparse.Namespace) -> int:
             "base_root": None,
             "checkpoint_base_root": None,
             "expected_root": (
-                "0af8c87b8a15bb34bc78108eadf4f6b0"
-                "640051ba9678536bd17645d11263c131"
+                "0c6077bc5b9bdec387e66945351b5842"
+                "7374fa7b8087580f48afa12c6a111709"
             ),
             "actual_root": (
-                "0af8c87b8a15bb34bc78108eadf4f6b0"
-                "640051ba9678536bd17645d11263c131"
+                "0c6077bc5b9bdec387e66945351b5842"
+                "7374fa7b8087580f48afa12c6a111709"
             ),
             "base_entries": 0,
             "checkpoint_entries": 37,
@@ -29526,20 +29527,20 @@ def cmd_self_test(args: argparse.Namespace) -> int:
                 "7dc7357cbd2bec7985fff5770b753972"
             ),
             "base_root_before": (
-                "525e3fa4730a11ab0cbc6c56d10282c3"
-                "80cd0b043751888bb15174fd17df5bbc"
+                "333809425a8da641c068a0de4794f20c"
+                "49918ea3e0f7f55cb02b1295fd77f355"
             ),
             "base_root_after": (
-                "525e3fa4730a11ab0cbc6c56d10282c3"
-                "80cd0b043751888bb15174fd17df5bbc"
+                "333809425a8da641c068a0de4794f20c"
+                "49918ea3e0f7f55cb02b1295fd77f355"
             ),
             "expected_root": (
-                "cffbec6eac072caa55a121f4e21f4bc6"
-                "ac9c13bb324470a8f8ff8ba04ab797f9"
+                "4d1c7fb32e3f2ad1ee517cd218101bdb"
+                "7900aef2d71ac4ff7faca070de192548"
             ),
             "actual_root": (
-                "cffbec6eac072caa55a121f4e21f4bc6"
-                "ac9c13bb324470a8f8ff8ba04ab797f9"
+                "4d1c7fb32e3f2ad1ee517cd218101bdb"
+                "7900aef2d71ac4ff7faca070de192548"
             ),
             "base_entries": 64,
             "checkpoint_entries": 5,

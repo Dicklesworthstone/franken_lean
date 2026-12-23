@@ -50,8 +50,8 @@ PIN_TAG="$(
     }
   }' SUITE.lock
 )"
-[ "$PIN_TAG" = "v4.32.0" ] || {
-  printf '[hygiene_no_mock_e2e] setup failure: unexpected Reference pin %s\n' \
+[[ "$PIN_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+  printf '[hygiene_no_mock_e2e] setup failure: SUITE.lock names no Reference tag: %s\n' \
     "$PIN_TAG" >&2
   exit 2
 }
@@ -246,6 +246,7 @@ import sys
 
 artifact = pathlib.Path(sys.argv[1]).resolve()
 run_id = sys.argv[2]
+pin_version = sys.argv[3].removeprefix("v")
 semantic_path = artifact / "semantic.ndjson"
 telemetry_path = artifact / "telemetry.ndjson"
 reference_path = artifact / "reference_scope_oracle.out"
@@ -359,7 +360,7 @@ if reference_scope != expected_scope:
     raise SystemExit("pinned Reference scope oracle diverged")
 if positive["scope_overlap"] != reference_scope:
     raise SystemExit("production scope overlap diverged from Reference")
-if "version 4.32.0" not in version_path.read_text(encoding="utf-8"):
+if f"version {pin_version}," not in version_path.read_text(encoding="utf-8"):
     raise SystemExit("Reference binary version is not the pinned epoch")
 
 result = {
@@ -396,7 +397,7 @@ run_step reference_version "$REFERENCE_LEAN" --version
 run_step reference_scope_oracle "$REFERENCE_LEAN" --run \
   "$ART_DIR/reference_scope.lean"
 run_step semantic_validation "${PYTHON[@]}" \
-  "$ART_DIR/validate_semantic.py" "$ART_DIR" "$RUN_ID"
+  "$ART_DIR/validate_semantic.py" "$ART_DIR" "$RUN_ID" "$PIN_TAG"
 
 cp "$ART_DIR/semantic_validation.out" "$ART_DIR/semantic.validation.json"
 SEMANTIC_ROOT="$(

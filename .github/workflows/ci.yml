@@ -123,11 +123,26 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-          fetch-depth: 2
+          # golden_vellum resolves commit anchors against the whole of main.
+          fetch-depth: 0
 
       - name: provision locked FrankenSuite dependencies
         shell: bash
         run: bash scripts/ci/checkout_asupersync.sh
+
+      - name: make the lock's suite path reach these checkouts
+        # SUITE.lock binds each suite checkout by absolute path; structure-guard reads its commit
+        # there. The runner's checkouts sit beside the repository, so the parent folder is linked.
+        shell: bash
+        run: |
+          suite_parent=$(sed -n 's|^suite .* path=\(/.*/franken_lean-suite\)/[^/ ]*.*|\1|p' SUITE.lock | sort -u)
+          test "$(printf '%s\n' "$suite_parent" | wc -l)" -eq 1
+          test -n "$suite_parent"
+          if [ ! -e "$suite_parent" ]; then
+            sudo mkdir -p "$(dirname "$suite_parent")"
+            sudo ln -s "$(dirname "$GITHUB_WORKSPACE")/franken_lean-suite" "$suite_parent"
+          fi
+          ls -d "$suite_parent"/*/.git
 
       - name: refuse skip-ci directives on main/PR commits
         if: github.event_name == 'push' || github.event_name == 'pull_request'
@@ -848,6 +863,43 @@ jobs:
             exit "$capture_rc"
           fi
           exit "$command_rc"
+
+      - name: install and verify the SUITE.lock Reference for the parser lanes
+        id: reference
+        if: ${{ !cancelled() && steps.evidence_attempt.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tool_root="$RUNNER_TEMP/ci-elan-bin"
+          archive="$RUNNER_TEMP/ci-elan.tar.gz"
+          mkdir "$tool_root"
+          curl --user-agent 'franken_lean-agent (+https://github.com/Dicklesworthstone/franken_lean)' \
+            --fail --location --retry 3 --output "$archive" \
+            https://github.com/leanprover/elan/releases/download/v4.2.1/elan-x86_64-unknown-linux-gnu.tar.gz
+          printf '%s  %s\n' \
+            4e717523217af592fa2d7b9c479410a31816c065d66ccbf0c2149337cfec0f5c \
+            "$archive" | sha256sum --check
+          tar -xzf "$archive" -C "$tool_root"
+          export ELAN_HOME="$HOME/.elan"
+          "$tool_root/elan-init" -y --no-modify-path --default-toolchain none
+          export PATH="$ELAN_HOME/bin:$PATH"
+          mapfile -t reference_rows < <(grep -E '^reference ' SUITE.lock)
+          test "${#reference_rows[@]}" -eq 1
+          pin_tag="$(sed -nE 's/.* tag=([^ ]+).*/\1/p' <<<"${reference_rows[0]}")"
+          pin_commit="$(sed -nE 's/.* commit=([0-9a-f]{40}).*/\1/p' <<<"${reference_rows[0]}")"
+          [[ "$pin_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]]
+          test -n "$pin_commit"
+          elan toolchain install "leanprover/lean4:$pin_tag"
+          elan default "leanprover/lean4:$pin_tag"
+          toolchain_root="$ELAN_HOME/toolchains/leanprover--lean4---$pin_tag"
+          test "$("$toolchain_root/bin/lean" --githash)" = "$pin_commit"
+          for suffix in olean olean.server olean.private; do
+            test -s "$toolchain_root/lib/lean/Init/Prelude.$suffix"
+            test -s "$toolchain_root/lib/lean/Init/Data/Repr.$suffix"
+          done
+          printf 'ELAN_HOME=%s\nFLN_REFERENCE_LIB=%s/lib/lean\nFLN_REFERENCE_LEAN=%s/bin/lean\nFLN_REQUIRE_REFERENCE=1\n' \
+            "$ELAN_HOME" "$toolchain_root" "$toolchain_root" >> "$GITHUB_ENV"
+          printf '%s\n' "$ELAN_HOME/bin" >> "$GITHUB_PATH"
 
       - name: e2e smoke — Vellum lexer real-file contract
         id: lexer_no_mock_e2e

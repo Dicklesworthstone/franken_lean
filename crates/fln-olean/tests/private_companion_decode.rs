@@ -15,11 +15,13 @@
 //! over a real module-system chain at all, so a decoder that silently returned
 //! the exported array again would reintroduce the whole bead unnoticed.
 //!
-//! EVERY NUMBER BELOW IS MEASURED against the pinned Reference stdlib
-//! (leanprover/lean4 v4.32.0, commit 8c9756b28d64dab099da31a4c09229a9e6a2ef35),
-//! not assumed. The exported-part counts are asserted alongside the chain counts
+//! EVERY NAME AND NUMBER BELOW IS MEASURED against the pinned Reference stdlib, not
+//! assumed. The exported-part counts are asserted alongside the chain counts
 //! so a change that made the exported part already complete would fail here
-//! rather than turn these assertions vacuous.
+//! rather than turn these assertions vacuous. The named constants are examples:
+//! `every_init_module_decodes_to_the_constants_the_pin_reads` compares the whole
+//! list with what the pinned `lean` reads from the same files, so a pin that
+//! moves an auxiliary needs no new example here.
 //!
 //! SCOPE. This suite pins `fln-olean`'s chain-decode capability: given the three
 //! parts, the private region decodes to the superset. Which array a downstream
@@ -95,7 +97,7 @@ macro_rules! lib_or_skip {
             None => {
                 eprintln!(
                     "SKIP {}: pinned Reference stdlib absent (set FLN_REFERENCE_LIB \
-                     or install leanprover--lean4---v4.32.0)",
+                     or install the SUITE.lock toolchain)",
                     $what
                 );
                 return;
@@ -147,6 +149,118 @@ fn exported_and_private_names(chain: &ChainBytes) -> (Vec<String>, Vec<String>) 
         .expect("private ModuleData decodes");
 
     (exported.const_names, private.const_names)
+}
+
+/// The pinned `lean` beside a library directory, or the one the environment names.
+fn reference_lean(lib: &Path) -> Option<PathBuf> {
+    let named = std::env::var_os("FLN_REFERENCE_LEAN").map(PathBuf::from);
+    let beside = || Some(lib.parent()?.parent()?.join("bin/lean"));
+    named.or_else(beside).filter(|lean| lean.is_file())
+}
+
+/// Every module below `lib/Init`, as a path without its extension.
+fn init_modules(lib: &Path) -> Vec<String> {
+    let mut modules = Vec::new();
+    let mut pending = vec![lib.join("Init")];
+    while let Some(dir) = pending.pop() {
+        let entries = std::fs::read_dir(&dir)
+            .unwrap_or_else(|error| panic!("list {}: {error}", dir.display()));
+        for entry in entries {
+            let path = entry.expect("directory entry").path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path
+                .extension()
+                .is_some_and(|extension| extension == "olean")
+            {
+                let module = path.with_extension("");
+                let module = module.strip_prefix(lib).expect("a file below the library");
+                modules.push(module.to_str().expect("a UTF-8 module path").to_owned());
+            }
+        }
+    }
+    modules.sort();
+    modules
+}
+
+/// The private part of every `Init` module decodes to exactly the constants the pinned `lean`
+/// reads from it: each name, each kind, in stored order.
+#[test]
+fn every_init_module_decodes_to_the_constants_the_pin_reads() {
+    let lib = lib_or_skip!("every_init_module_decodes_to_the_constants_the_pin_reads");
+    let Some(lean) = reference_lean(&lib) else {
+        assert!(
+            std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
+            "FLN_REQUIRE_REFERENCE is set, but no pinned lean stands beside {}",
+            lib.display()
+        );
+        eprintln!("SKIP every_init_module_decodes_to_the_constants_the_pin_reads: no pinned lean");
+        return;
+    };
+    let modules = init_modules(&lib);
+    assert!(
+        modules.len() > 500,
+        "a sweep of {} modules is a broken scan",
+        modules.len()
+    );
+    let output = std::process::Command::new(lean)
+        .arg("--run")
+        .arg(fln_core::checked_workspace_root!().join("scripts/tribunal/constants_dump.lean"))
+        .arg(&lib)
+        .args(&modules)
+        .output()
+        .expect("the pinned lean starts");
+    assert!(
+        output.status.success(),
+        "the pinned lean cannot list the constants: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let listing = String::from_utf8(output.stdout).expect("the pin prints UTF-8");
+    let mut listed = std::collections::BTreeMap::new();
+    for section in listing.split_terminator("#module ").skip(1) {
+        let mut lines: Vec<&str> = section.lines().collect();
+        let count = lines.pop().and_then(|line| line.strip_prefix("#end "));
+        let module = lines.remove(0);
+        assert_eq!(
+            count,
+            Some(lines.len().to_string().as_str()),
+            "{module}: the pin's own count"
+        );
+        listed.insert(module, lines);
+    }
+    assert_eq!(listed.len(), modules.len(), "one listing per module");
+
+    let mut constants = 0;
+    for module in &modules {
+        let chain = chain_bytes(&lib, module);
+        let view =
+            OleanView::parse_with_dependencies(&chain.private, &[&chain.exported, &chain.server])
+                .unwrap_or_else(|error| panic!("{module}: {error}"));
+        let decoded = DeclDecoder::new(&view, WalkBudget::default())
+            .decode_module_constants()
+            .unwrap_or_else(|error| panic!("{module}: {error}"));
+        let ours: Vec<String> = decoded
+            .iter()
+            .map(|info| format!("{} {}", info.kind_name(), info.name().to_display_string()))
+            .collect();
+        let theirs = &listed[module.as_str()];
+        let differs = ours
+            .iter()
+            .zip(theirs)
+            .position(|(ours, theirs)| ours != theirs);
+        assert!(
+            differs.is_none() && ours.len() == theirs.len(),
+            "{module}: {} constants decoded, the pin reads {}; first difference: {:?}",
+            ours.len(),
+            theirs.len(),
+            differs.map(|at| (&ours[at], theirs[at]))
+        );
+        constants += ours.len();
+    }
+    assert!(
+        constants > 40_000,
+        "only {constants} constants were compared"
+    );
 }
 
 /// The exact constant `franken_lean-timy` names as never decoded.
@@ -250,26 +364,6 @@ const LIST_MEM_TO_ARRAY_SIMP_1_1_MODULE: &str = "Init/Data/Array/Basic";
 const LIST_TO_ARRAY_AUX_BASIC_EQ_2: &str = "_private.Init.Data.Array.Basic.0.List.toArrayAux.eq_2";
 /// The census stores this theorem in Array/Basic's private companion.
 const LIST_TO_ARRAY_AUX_BASIC_EQ_2_MODULE: &str = "Init/Data/Array/Basic";
-/// The private defining equation theorem for `List.toArrayAux` in Array/Basic.
-const LIST_TO_ARRAY_AUX_BASIC_EQ_DEF: &str =
-    "_private.Init.Data.Array.Basic.0.List.toArrayAux.eq_def";
-/// The census stores this theorem in Array/Basic's private companion.
-const LIST_TO_ARRAY_AUX_BASIC_EQ_DEF_MODULE: &str = "Init/Data/Array/Basic";
-/// The private match equation theorem for `List.toArrayAux` in Array/Basic.
-const LIST_TO_ARRAY_AUX_BASIC_MATCH_1_EQ_1: &str =
-    "_private.Init.Data.Array.Basic.0.List.toArrayAux.match_1.eq_1";
-/// The census stores this theorem in Array/Basic's private companion.
-const LIST_TO_ARRAY_AUX_BASIC_MATCH_1_EQ_1_MODULE: &str = "Init/Data/Array/Basic";
-/// The second private match equation theorem for `List.toArrayAux` in Array/Basic.
-const LIST_TO_ARRAY_AUX_BASIC_MATCH_1_EQ_2: &str =
-    "_private.Init.Data.Array.Basic.0.List.toArrayAux.match_1.eq_2";
-/// The census stores this theorem in Array/Basic's private companion.
-const LIST_TO_ARRAY_AUX_BASIC_MATCH_1_EQ_2_MODULE: &str = "Init/Data/Array/Basic";
-/// The private match splitter definition for `List.toArrayAux` in Array/Basic.
-const LIST_TO_ARRAY_AUX_BASIC_MATCH_1_SPLITTER: &str =
-    "_private.Init.Data.Array.Basic.0.List.toArrayAux.match_1.splitter";
-/// The census stores this definition in Array/Basic's private companion.
-const LIST_TO_ARRAY_AUX_BASIC_MATCH_1_SPLITTER_MODULE: &str = "Init/Data/Array/Basic";
 const ARRAY_MAP_M_GO_UNARY_PROOF_1: &str =
     "_private.Init.Data.Array.BasicAux.0.Array.mapM'.go._unary._proof_1";
 const ARRAY_MAP_M_GO_UNARY_PROOF_1_MODULE: &str = "Init/Data/Array/BasicAux";
@@ -302,9 +396,6 @@ const ARRAY_MAP_M_GO_UNSAFE_REC: &str =
 const ARRAY_MAP_M_GO_UNSAFE_REC_MODULE: &str = "Init/Data/Array/BasicAux";
 const ARRAY_MAP_M_GO_EQ_DEF: &str = "_private.Init.Data.Array.BasicAux.0.Array.mapM'.go.eq_def";
 const ARRAY_MAP_M_GO_EQ_DEF_MODULE: &str = "Init/Data/Array/BasicAux";
-const LIST_OF_TO_ARRAY_AUX_EQ_TO_ARRAY_AUX_MATCH_1_6: &str =
-    "_private.Init.Data.Array.BasicAux.0.List.of_toArrayAux_eq_toArrayAux.match_1_6";
-const LIST_OF_TO_ARRAY_AUX_EQ_TO_ARRAY_AUX_MATCH_1_6_MODULE: &str = "Init/Data/Array/BasicAux";
 const ARRAY_MAP_M_GO_PROOF_1: &str = "_private.Init.Data.Array.BasicAux.0.Array.mapM'.go._proof_1";
 const ARRAY_MAP_M_GO_PROOF_1_MODULE: &str = "Init/Data/Array/BasicAux";
 const ARRAY_MAP_M_GO_PROOF_2: &str = "_private.Init.Data.Array.BasicAux.0.Array.mapM'.go._proof_2";
@@ -316,18 +407,6 @@ const MAP_MONO_M_IMP_GO_MODULE: &str = "Init/Data/Array/BasicAux";
 const LIST_TO_ARRAY_AUX_BASIC_AUX_EQ_2: &str =
     "_private.Init.Data.Array.BasicAux.0.List.toArrayAux.eq_2";
 const LIST_TO_ARRAY_AUX_BASIC_AUX_EQ_2_MODULE: &str = "Init/Data/Array/BasicAux";
-const LIST_TO_ARRAY_AUX_BASIC_AUX_EQ_DEF: &str =
-    "_private.Init.Data.Array.BasicAux.0.List.toArrayAux.eq_def";
-const LIST_TO_ARRAY_AUX_BASIC_AUX_EQ_DEF_MODULE: &str = "Init/Data/Array/BasicAux";
-const LIST_TO_ARRAY_AUX_BASIC_AUX_MATCH_1_EQ_1: &str =
-    "_private.Init.Data.Array.BasicAux.0.List.toArrayAux.match_1.eq_1";
-const LIST_TO_ARRAY_AUX_BASIC_AUX_MATCH_1_EQ_1_MODULE: &str = "Init/Data/Array/BasicAux";
-const LIST_TO_ARRAY_AUX_BASIC_AUX_MATCH_1_EQ_2: &str =
-    "_private.Init.Data.Array.BasicAux.0.List.toArrayAux.match_1.eq_2";
-const LIST_TO_ARRAY_AUX_BASIC_AUX_MATCH_1_EQ_2_MODULE: &str = "Init/Data/Array/BasicAux";
-const LIST_TO_ARRAY_AUX_BASIC_AUX_MATCH_1_SPLITTER: &str =
-    "_private.Init.Data.Array.BasicAux.0.List.toArrayAux.match_1.splitter";
-const LIST_TO_ARRAY_AUX_BASIC_AUX_MATCH_1_SPLITTER_MODULE: &str = "Init/Data/Array/BasicAux";
 const PSIGMA_CASES_ON_ARG_PUSHER_BASIC_AUX: &str =
     "_private.Init.Data.Array.BasicAux.0.PSigma.casesOn._arg_pusher";
 const PSIGMA_CASES_ON_ARG_PUSHER_BASIC_AUX_MODULE: &str = "Init/Data/Array/BasicAux";
@@ -382,11 +461,6 @@ const BYTE_ARRAY_UTF8_DECODE_GO_MATCH_1_EQ_1: &str =
     "_private.Init.Data.String.Basic.0.ByteArray.utf8Decode?.go.match_1.eq_1";
 /// The pin's private string companion stores this theorem in the Basic module.
 const BYTE_ARRAY_UTF8_DECODE_GO_MATCH_1_EQ_1_MODULE: &str = "Init/Data/String/Basic";
-/// The first generated equation theorem for `String.Pos.Raw.get?.match_1`.
-const STRING_POS_RAW_GET_MATCH_1_EQ_1: &str =
-    "_private.Init.Data.String.Basic.0.String.Pos.Raw.get?.match_1.eq_1";
-/// The pin's private string companion stores this theorem in the Basic module.
-const STRING_POS_RAW_GET_MATCH_1_EQ_1_MODULE: &str = "Init/Data/String/Basic";
 /// The private match implementation for the UTF-8 singleton append theorem.
 const BYTE_ARRAY_IS_VALID_UTF8_SINGLETON_APPEND_MATCH_1_1: &str = "_private.Init.Data.String.Basic.0.ByteArray.isValidUTF8_utf8Encode_singleton_append_iff.match_1_1";
 /// The pin's private string companion stores this definition in the Basic module.
@@ -409,14 +483,6 @@ const NAT_ADD_ASSOC_MATCH_1_1_MODULE: &str = "Init/Data/Nat/Basic";
 const NAT_MUL_ASSOC_MATCH_1_1: &str = "_private.Init.Data.Nat.Basic.0.Nat.mul_assoc.match_1_1";
 /// The pin's private natural-number companion stores this definition in Basic.
 const NAT_MUL_ASSOC_MATCH_1_1_MODULE: &str = "Init/Data/Nat/Basic";
-/// The first private equation theorem for `Nat.beq.match_1`.
-const NAT_BEQ_MATCH_1_EQ_1: &str = "_private.Init.Data.Nat.Basic.0.Nat.beq.match_1.eq_1";
-/// The pin's private natural-number companion stores this theorem in Basic.
-const NAT_BEQ_MATCH_1_EQ_1_MODULE: &str = "Init/Data/Nat/Basic";
-/// The first private equation theorem for `Nat.repeat.match_1`.
-const NAT_REPEAT_MATCH_1_EQ_1: &str = "_private.Init.Data.Nat.Basic.0.Nat.repeat.match_1.eq_1";
-/// The pin's private natural-number companion stores this theorem in Basic.
-const NAT_REPEAT_MATCH_1_EQ_1_MODULE: &str = "Init/Data/Nat/Basic";
 /// The private match implementation for `Int.zero_ne_one`.
 const INT_ZERO_NE_ONE_MATCH_1_1: &str = "_private.Init.Data.Int.Basic.0.Int.zero_ne_one.match_1_1";
 /// The pin's private integer companion stores this definition in Basic.
@@ -455,10 +521,6 @@ const UINT16_AND_LE_LEFT_SIMP_1_1: &str =
     "_private.Init.Data.UInt.Bitwise.0.UInt16.and_le_left._simp_1_1";
 /// The pin's private unsigned-integer companion stores this theorem in Bitwise.
 const UINT16_AND_LE_LEFT_SIMP_1_1_MODULE: &str = "Init/Data/UInt/Bitwise";
-/// The private proof theorem for `Float.ofBits`.
-const FLOAT_OF_BITS_PROOF_1: &str = "_private.Init.Data.Float.0.Float.ofBits._proof_1";
-/// The pin's private floating-point companion stores this theorem in its module.
-const FLOAT_OF_BITS_PROOF_1_MODULE: &str = "Init/Data/Float";
 /// The private simp theorem for `Rat.mul`.
 const RAT_MUL_SIMP_1: &str = "_private.Init.Data.Rat.Basic.0.Rat.mul._simp_1";
 /// The pin's private rational companion stores this theorem in Basic.
@@ -501,21 +563,6 @@ const OPTION_IS_NONE_FILTER_MATCH_1_1: &str =
     "_private.Init.Data.Option.Lemmas.0.Option.isNone_filter.match_1_1";
 /// The pin's private option companion stores this definition in Lemmas.
 const OPTION_IS_NONE_FILTER_MATCH_1_1_MODULE: &str = "Init/Data/Option/Lemmas";
-/// The private first equation for `Option.isSome`.
-const OPTION_IS_SOME_MATCH_1_EQ_1: &str =
-    "_private.Init.Data.Option.Lemmas.0.Option.isSome.match_1.eq_1";
-/// The pin's private option companion stores this theorem in Lemmas.
-const OPTION_IS_SOME_MATCH_1_EQ_1_MODULE: &str = "Init/Data/Option/Lemmas";
-/// The private second equation for `Option.isSome`.
-const OPTION_IS_SOME_MATCH_1_EQ_2: &str =
-    "_private.Init.Data.Option.Lemmas.0.Option.isSome.match_1.eq_2";
-/// The pin's private option companion stores this theorem in Lemmas.
-const OPTION_IS_SOME_MATCH_1_EQ_2_MODULE: &str = "Init/Data/Option/Lemmas";
-/// The private splitter for the `Option.isSome` match.
-const OPTION_LEMMAS_IS_SOME_MATCH_1_SPLITTER: &str =
-    "_private.Init.Data.Option.Lemmas.0.Option.isSome.match_1.splitter";
-/// The pin's private option companion stores this definition in Lemmas.
-const OPTION_LEMMAS_IS_SOME_MATCH_1_SPLITTER_MODULE: &str = "Init/Data/Option/Lemmas";
 /// The private match implementation for `Option.join_eq_none_iff`.
 const OPTION_JOIN_EQ_NONE_IFF_MATCH_1_1: &str =
     "_private.Init.Data.Option.Lemmas.0.Option.join_eq_none_iff.match_1_1";
@@ -576,21 +623,6 @@ const OPTION_ATTACH_PFILTER_SIMP_2: &str =
     "_private.Init.Data.Option.Attach.0.Option.attach_pfilter._simp_2";
 /// The pin's private option companion stores this theorem in Attach.
 const OPTION_ATTACH_PFILTER_SIMP_2_MODULE: &str = "Init/Data/Option/Attach";
-/// The private first equation for `Option.instDecidableEq`.
-const OPTION_DECIDABLE_EQ_MATCH_1_EQ_1: &str =
-    "_private.Init.Data.Option.Attach.0.Option.instDecidableEq.match_1.eq_1";
-/// The pin's private option companion stores this theorem in Attach.
-const OPTION_DECIDABLE_EQ_MATCH_1_EQ_1_MODULE: &str = "Init/Data/Option/Attach";
-/// The private second equation for `Option.instDecidableEq`.
-const OPTION_DECIDABLE_EQ_MATCH_1_EQ_2: &str =
-    "_private.Init.Data.Option.Attach.0.Option.instDecidableEq.match_1.eq_2";
-/// The pin's private option companion stores this theorem in Attach.
-const OPTION_DECIDABLE_EQ_MATCH_1_EQ_2_MODULE: &str = "Init/Data/Option/Attach";
-/// The private splitter for the `Option.instDecidableEq` match.
-const OPTION_ATTACH_DECIDABLE_EQ_MATCH_1_SPLITTER: &str =
-    "_private.Init.Data.Option.Attach.0.Option.instDecidableEq.match_1.splitter";
-/// The pin's private option companion stores this definition in Attach.
-const OPTION_ATTACH_DECIDABLE_EQ_MATCH_1_SPLITTER_MODULE: &str = "Init/Data/Option/Attach";
 /// The private simplifier theorem for `Option.instLawfulMonadAttach`.
 const OPTION_LAWFUL_MONAD_ATTACH_SIMP_1: &str =
     "_private.Init.Data.Option.Attach.0.Option.instLawfulMonadAttach._simp_1";
@@ -646,34 +678,6 @@ const OPTION_JOIN_NE_NONE_SIMP_1_2: &str =
     "_private.Init.Data.Option.Lemmas.0.Option.join_ne_none._simp_1_2";
 /// The pin's private option companion stores this theorem in Lemmas.
 const OPTION_JOIN_NE_NONE_SIMP_1_2_MODULE: &str = "Init/Data/Option/Lemmas";
-/// The private first equation for `Option.le`.
-const OPTION_LE_MATCH_1_EQ_1: &str = "_private.Init.Data.Option.Lemmas.0.Option.le.match_1.eq_1";
-/// The pin's private option companion stores this theorem in Lemmas.
-const OPTION_LE_MATCH_1_EQ_1_MODULE: &str = "Init/Data/Option/Lemmas";
-/// The private second equation for `Option.le`.
-const OPTION_LE_MATCH_1_EQ_2: &str = "_private.Init.Data.Option.Lemmas.0.Option.le.match_1.eq_2";
-/// The pin's private option companion stores this theorem in Lemmas.
-const OPTION_LE_MATCH_1_EQ_2_MODULE: &str = "Init/Data/Option/Lemmas";
-/// The private splitter for the `Option.le` match.
-const OPTION_LE_MATCH_1_SPLITTER: &str =
-    "_private.Init.Data.Option.Lemmas.0.Option.le.match_1.splitter";
-/// The pin's private option companion stores this definition in Lemmas.
-const OPTION_LE_MATCH_1_SPLITTER_MODULE: &str = "Init/Data/Option/Lemmas";
-/// The private first equation for `Option.pmap`.
-const OPTION_PMAP_MATCH_1_EQ_1: &str =
-    "_private.Init.Data.Option.Lemmas.0.Option.pmap.match_1.eq_1";
-/// The pin's private option companion stores this theorem in Lemmas.
-const OPTION_PMAP_MATCH_1_EQ_1_MODULE: &str = "Init/Data/Option/Lemmas";
-/// The private second equation for `Option.pmap`.
-const OPTION_PMAP_MATCH_1_EQ_2: &str =
-    "_private.Init.Data.Option.Lemmas.0.Option.pmap.match_1.eq_2";
-/// The pin's private option companion stores this theorem in Lemmas.
-const OPTION_PMAP_MATCH_1_EQ_2_MODULE: &str = "Init/Data/Option/Lemmas";
-/// The private splitter for the `Option.pmap` match.
-const OPTION_PMAP_MATCH_1_SPLITTER: &str =
-    "_private.Init.Data.Option.Lemmas.0.Option.pmap.match_1.splitter";
-/// The pin's private option companion stores this definition in Lemmas.
-const OPTION_PMAP_MATCH_1_SPLITTER_MODULE: &str = "Init/Data/Option/Lemmas";
 /// The private simplifier theorem for `Option.pmap_eq_some_iff`.
 const OPTION_PMAP_EQ_SOME_IFF_SIMP_1_4: &str =
     "_private.Init.Data.Option.Lemmas.0.Option.pmap_eq_some_iff._simp_1_4";
@@ -684,21 +688,6 @@ const OPTION_PMAP_EQ_SOME_IFF_SIMP_1_5: &str =
     "_private.Init.Data.Option.Lemmas.0.Option.pmap_eq_some_iff._simp_1_5";
 /// The pin's private option companion stores this theorem in Lemmas.
 const OPTION_PMAP_EQ_SOME_IFF_SIMP_1_5_MODULE: &str = "Init/Data/Option/Lemmas";
-/// The private first equation for `Option.pfilter`.
-const OPTION_PFILTER_MATCH_1_EQ_1: &str =
-    "_private.Init.Data.Option.Lemmas.0.Option.pfilter.match_1.eq_1";
-/// The pin's private option companion stores this theorem in Lemmas.
-const OPTION_PFILTER_MATCH_1_EQ_1_MODULE: &str = "Init/Data/Option/Lemmas";
-/// The private second equation for `Option.pfilter`.
-const OPTION_PFILTER_MATCH_1_EQ_2: &str =
-    "_private.Init.Data.Option.Lemmas.0.Option.pfilter.match_1.eq_2";
-/// The pin's private option companion stores this theorem in Lemmas.
-const OPTION_PFILTER_MATCH_1_EQ_2_MODULE: &str = "Init/Data/Option/Lemmas";
-/// The private splitter for the `Option.pfilter` match.
-const OPTION_PFILTER_MATCH_1_SPLITTER: &str =
-    "_private.Init.Data.Option.Lemmas.0.Option.pfilter.match_1.splitter";
-/// The pin's private option companion stores this definition in Lemmas.
-const OPTION_PFILTER_MATCH_1_SPLITTER_MODULE: &str = "Init/Data/Option/Lemmas";
 /// The private simplifier theorem for `Option.pfilter_eq_some_iff`.
 const OPTION_PFILTER_EQ_SOME_IFF_SIMP_1_1: &str =
     "_private.Init.Data.Option.Lemmas.0.Option.pfilter_eq_some_iff._simp_1_1";
@@ -709,11 +698,6 @@ const OPTION_PFILTER_EQ_SOME_IFF_SIMP_1_2: &str =
     "_private.Init.Data.Option.Lemmas.0.Option.pfilter_eq_some_iff._simp_1_2";
 /// The pin's private option companion stores this theorem in Lemmas.
 const OPTION_PFILTER_EQ_SOME_IFF_SIMP_1_2_MODULE: &str = "Init/Data/Option/Lemmas";
-/// The private simplifier theorem for `Option.pmap_eq_some_iff`.
-const OPTION_PMAP_EQ_SOME_IFF_SIMP_1_6: &str =
-    "_private.Init.Data.Option.Lemmas.0.Option.pmap_eq_some_iff._simp_1_6";
-/// The pin's private option companion stores this theorem in Lemmas.
-const OPTION_PMAP_EQ_SOME_IFF_SIMP_1_6_MODULE: &str = "Init/Data/Option/Lemmas";
 /// The private match implementation for `Option.rel_some_some`.
 const OPTION_REL_SOME_SOME_MATCH_1_1: &str =
     "_private.Init.Data.Option.Lemmas.0.Option.rel_some_some.match_1_1";
@@ -761,22 +745,10 @@ const OPTION_FOR_IN_INFER_MEMBERSHIP_MATCH_1_EQ_2_MODULE: &str = "Init/Data/Opti
 const LIST_HAS_DEC_EQ: &str = "List.hasDecEq";
 /// The census places the implementation in Prelude's private companion.
 const LIST_HAS_DEC_EQ_MODULE: &str = "Init/Prelude";
-/// The third private match helper for `List.hasDecEq`.
-const LIST_HAS_DEC_EQ_MATCH_3: &str = "List.hasDecEq.match_3";
-/// The census places this equation helper in Prelude's private companion.
-const LIST_HAS_DEC_EQ_MATCH_3_MODULE: &str = "Init/Prelude";
-/// The first private match helper for `List.hasDecEq`.
-const LIST_HAS_DEC_EQ_MATCH_1: &str = "List.hasDecEq.match_1";
-/// The census places this equation helper in Prelude's private companion.
-const LIST_HAS_DEC_EQ_MATCH_1_MODULE: &str = "Init/Prelude";
 /// The first private proof helper for `List.hasDecEq`.
 const LIST_HAS_DEC_EQ_PROOF_1: &str = "List.hasDecEq._proof_1";
 /// The census places this theorem in Prelude's private companion.
 const LIST_HAS_DEC_EQ_PROOF_1_MODULE: &str = "Init/Prelude";
-/// The fifth private match helper for `List.hasDecEq`.
-const LIST_HAS_DEC_EQ_MATCH_5: &str = "List.hasDecEq.match_5";
-/// The census places this equation helper in Prelude's private companion.
-const LIST_HAS_DEC_EQ_MATCH_5_MODULE: &str = "Init/Prelude";
 /// A private equation-compiler match helper used by Prelude's name equality.
 const NAME_BEQ_MATCH_1: &str = "_private.Init.Prelude.0.Lean.Name.beq.match_1";
 /// The direct Syntax match helpers required by the public partial functions.
@@ -826,16 +798,14 @@ const INSERT_IDX_LOOP_PROOF_3: &str =
     "_private.Init.Data.Array.Basic.0.Array.insertIdx.loop._proof_3";
 /// The pin's private array stores this theorem in the basic module.
 const INSERT_IDX_LOOP_PROOF_3_MODULE: &str = "Init/Data/Array/Basic";
-/// The exported shell name for `Array.zipWithMAux`'s unary compiler helper.
-const ARRAY_ZIP_WITH_M_AUX_UNARY: &str = "Array.zipWithMAux._unary";
+/// The exported shell name for `Array.eraseIdx`'s unary compiler helper.
+const ARRAY_ERASE_IDX_UNARY: &str = "Array.eraseIdx._unary";
 /// The generated proof theorem for `Array.zipWithMAux._unary`.
-const ARRAY_ZIP_WITH_M_AUX_UNARY_PROOF_1: &str =
-    "_private.Init.Data.Array.Basic.0.Array.zipWithMAux._unary._proof_1";
+const ARRAY_ZIP_WITH_M_AUX_UNARY_PROOF_1: &str = "Array.zipWithMAux._unary._proof_1";
 /// The pin's private array stores this theorem in the basic module.
 const ARRAY_ZIP_WITH_M_AUX_UNARY_PROOF_1_MODULE: &str = "Init/Data/Array/Basic";
 /// The equation theorem for `Array.zipWithMAux._unary`.
-const ARRAY_ZIP_WITH_M_AUX_UNARY_EQ_DEF: &str =
-    "_private.Init.Data.Array.Basic.0.Array.zipWithMAux._unary.eq_def";
+const ARRAY_ZIP_WITH_M_AUX_UNARY_EQ_DEF: &str = "Array.zipWithMAux._unary.eq_def";
 /// The pin's private array stores this theorem in the basic module.
 const ARRAY_ZIP_WITH_M_AUX_UNARY_EQ_DEF_MODULE: &str = "Init/Data/Array/Basic";
 /// The exact private proof generated for the unary wrapper of `Nat.gcd`.
@@ -845,7 +815,7 @@ const ARRAY_ZIP_WITH_M_AUX_UNARY_EQ_DEF_MODULE: &str = "Init/Data/Array/Basic";
 const NAT_GCD_UNARY_PROOF_1: &str = "_private.Init.Data.Nat.Gcd.0.Nat.gcd._unary._proof_1";
 /// A generated theorem whose privacy prefix names `Array.Basic`, while the
 /// pin's private array stores it in the module that generated the simp lemma.
-const ARRAY_OF_FN_GO_CONGR_SIMP: &str = "_private.Init.Data.Array.Basic.0.Array.ofFn.go.congr_simp";
+const ARRAY_OF_FN_GO_CONGR_SIMP: &str = "Array.ofFn.go.congr_simp";
 /// The actual storage module from the pin's private constant array.
 const ARRAY_OF_FN_GO_CONGR_SIMP_MODULE: &str = "Init/Data/Array/Lemmas";
 /// The exact private simp theorem generated by `Array.foldl_attach`.
@@ -930,7 +900,7 @@ const ARRAY_ANY_M_UNSAFE_ANY: &str = "_private.Init.Data.Array.Basic.0.Array.any
 /// The pin's private array stores this implementation in the basic module.
 const ARRAY_ANY_M_UNSAFE_ANY_MODULE: &str = "Init/Data/Array/Basic";
 /// The generated proof theorem for `Array.back`.
-const ARRAY_BACK_PROOF_1: &str = "_private.Init.Data.Array.Basic.0.Array.back._proof_1";
+const ARRAY_BACK_PROOF_1: &str = "Array.back._proof_1";
 /// The pin's private array stores this proof in the basic module.
 const ARRAY_BACK_PROOF_1_MODULE: &str = "Init/Data/Array/Basic";
 /// The generated proof theorem for `Array.erase`.
@@ -1017,19 +987,19 @@ const ARRAY_IDX_OF_AUX_PROOF_1: &str = "_private.Init.Data.Array.Basic.0.Array.i
 /// The pin's private array stores this theorem in the basic module.
 const ARRAY_IDX_OF_AUX_PROOF_1_MODULE: &str = "Init/Data/Array/Basic";
 /// The generated match definition for `Array.isEqvAux`.
-const ARRAY_IS_EQV_AUX_MATCH_1: &str = "_private.Init.Data.Array.Basic.0.Array.isEqvAux.match_1";
+const ARRAY_IS_EQV_AUX_MATCH_1: &str = "Array.isEqvAux.match_1";
 /// The pin's private array stores this helper in the basic module.
 const ARRAY_IS_EQV_AUX_MATCH_1_MODULE: &str = "Init/Data/Array/Basic";
 /// The first generated proof theorem for `Array.isEqvAux`.
-const ARRAY_IS_EQV_AUX_PROOF_1: &str = "_private.Init.Data.Array.Basic.0.Array.isEqvAux._proof_1";
+const ARRAY_IS_EQV_AUX_PROOF_1: &str = "Array.isEqvAux._proof_1";
 /// The pin's private array stores this theorem in the basic module.
 const ARRAY_IS_EQV_AUX_PROOF_1_MODULE: &str = "Init/Data/Array/Basic";
 /// The second generated proof theorem for `Array.isEqvAux`.
-const ARRAY_IS_EQV_AUX_PROOF_2: &str = "_private.Init.Data.Array.Basic.0.Array.isEqvAux._proof_2";
+const ARRAY_IS_EQV_AUX_PROOF_2: &str = "Array.isEqvAux._proof_2";
 /// The pin's private array stores this theorem in the basic module.
 const ARRAY_IS_EQV_AUX_PROOF_2_MODULE: &str = "Init/Data/Array/Basic";
 /// The generated proof theorem for `Array.isEqv`.
-const ARRAY_IS_EQV_PROOF_1: &str = "_private.Init.Data.Array.Basic.0.Array.isEqv._proof_1";
+const ARRAY_IS_EQV_PROOF_1: &str = "Array.isEqv._proof_1";
 /// The pin's private array stores this theorem in the basic module.
 const ARRAY_IS_EQV_PROOF_1_MODULE: &str = "Init/Data/Array/Basic";
 /// The first generated proof theorem for `Array.isPrefixOfAux`.
@@ -1087,20 +1057,19 @@ const ARRAY_ALL_DIFF_AUX_AUX_MATCH_1: &str =
 /// The pin's private array stores this match helper in the basic module.
 const ARRAY_ALL_DIFF_AUX_AUX_MATCH_1_MODULE: &str = "Init/Data/Array/Basic";
 /// The private monadic map implementation helper generated for `Array.mapM`.
-const ARRAY_MAP_M_MAP: &str = "_private.Init.Data.Array.Basic.0.Array.mapM.map";
+const ARRAY_MAP_M_MAP: &str = "Array.mapM.map";
 /// The pin's private array stores this helper in the basic module.
 const ARRAY_MAP_M_MAP_MODULE: &str = "Init/Data/Array/Basic";
 /// The generated unary helper for `Array.mapM.map`.
-const ARRAY_MAP_M_MAP_UNARY: &str = "_private.Init.Data.Array.Basic.0.Array.mapM.map._unary";
+const ARRAY_MAP_M_MAP_UNARY: &str = "Array.mapM.map._unary";
 /// The pin's private array stores this helper in the basic module.
 const ARRAY_MAP_M_MAP_UNARY_MODULE: &str = "Init/Data/Array/Basic";
 /// The generated unsafe recursion helper for `Array.mapM.map`.
-const ARRAY_MAP_M_MAP_UNSAFE_REC: &str =
-    "_private.Init.Data.Array.Basic.0.Array.mapM.map._unsafe_rec";
+const ARRAY_MAP_M_MAP_UNSAFE_REC: &str = "Array.mapM.map._unsafe_rec";
 /// The pin's private array stores this helper in the basic module.
 const ARRAY_MAP_M_MAP_UNSAFE_REC_MODULE: &str = "Init/Data/Array/Basic";
 /// The generated induction theorem for `Array.mapM.map`.
-const ARRAY_MAP_M_MAP_INDUCT: &str = "_private.Init.Data.Array.Basic.0.Array.mapM.map.induct";
+const ARRAY_MAP_M_MAP_INDUCT: &str = "Array.mapM.map.induct";
 /// The pin stores this induction theorem in the internal order lemmas module.
 const ARRAY_MAP_M_MAP_INDUCT_MODULE: &str = "Init/Internal/Order/Lemmas";
 /// The private recursion helper generated for `Array.takeWhile`.
@@ -1148,24 +1117,23 @@ const ARRAY_MODIFY_M_UNSAFE_PROOF_1: &str =
 /// The pin's private array stores this definition in the basic module.
 const ARRAY_MODIFY_M_UNSAFE_PROOF_1_MODULE: &str = "Init/Data/Array/Basic";
 /// The generated recursion helper for `Array.ofFn.go`.
-const ARRAY_OF_FN_GO_F: &str = "_private.Init.Data.Array.Basic.0.Array.ofFn.go._f";
+const ARRAY_OF_FN_GO_F: &str = "Array.ofFn.go._f";
 /// The pin's private array stores this helper in the basic module.
 const ARRAY_OF_FN_GO_F_MODULE: &str = "Init/Data/Array/Basic";
 /// The generated unfolding helper for `Array.ofFn.go`.
-const ARRAY_OF_FN_GO_SUNFOLD: &str = "_private.Init.Data.Array.Basic.0.Array.ofFn.go._sunfold";
+const ARRAY_OF_FN_GO_SUNFOLD: &str = "Array.ofFn.go._sunfold";
 /// The pin's private array stores this helper in the basic module.
 const ARRAY_OF_FN_GO_SUNFOLD_MODULE: &str = "Init/Data/Array/Basic";
 /// The generated unsafe recursion helper for `Array.ofFn.go`.
-const ARRAY_OF_FN_GO_UNSAFE_REC: &str =
-    "_private.Init.Data.Array.Basic.0.Array.ofFn.go._unsafe_rec";
+const ARRAY_OF_FN_GO_UNSAFE_REC: &str = "Array.ofFn.go._unsafe_rec";
 /// The pin's private array stores this helper in the basic module.
 const ARRAY_OF_FN_GO_UNSAFE_REC_MODULE: &str = "Init/Data/Array/Basic";
 /// The generated proof theorem for `Array.ofFn.go`.
-const ARRAY_OF_FN_GO_PROOF_1: &str = "_private.Init.Data.Array.Basic.0.Array.ofFn.go._proof_1";
+const ARRAY_OF_FN_GO_PROOF_1: &str = "Array.ofFn.go._proof_1";
 /// The pin's private array stores this theorem in the basic module.
 const ARRAY_OF_FN_GO_PROOF_1_MODULE: &str = "Init/Data/Array/Basic";
 /// The generated match definition for `Array.ofFn.go`.
-const ARRAY_OF_FN_GO_MATCH_1: &str = "_private.Init.Data.Array.Basic.0.Array.ofFn.go.match_1";
+const ARRAY_OF_FN_GO_MATCH_1: &str = "Array.ofFn.go.match_1";
 /// The pin's private array stores this match helper in the basic module.
 const ARRAY_OF_FN_GO_MATCH_1_MODULE: &str = "Init/Data/Array/Basic";
 /// The first generated proof theorem for `Array.popWhile`.
@@ -1906,122 +1874,6 @@ fn list_to_array_aux_second_equation_is_decoded_from_its_private_storage_module(
 }
 
 #[test]
-fn list_to_array_aux_defining_equation_is_decoded_from_its_private_storage_module() {
-    let lib = lib_or_skip!(
-        "list_to_array_aux_defining_equation_is_decoded_from_its_private_storage_module"
-    );
-    let chain = chain_bytes(&lib, LIST_TO_ARRAY_AUX_BASIC_EQ_DEF_MODULE);
-    let (_, private_names) = exported_and_private_names(&chain);
-
-    assert!(
-        private_names.contains(&LIST_TO_ARRAY_AUX_BASIC_EQ_DEF.to_owned()),
-        "the private companion of {LIST_TO_ARRAY_AUX_BASIC_EQ_DEF_MODULE} must retain \\
-         {LIST_TO_ARRAY_AUX_BASIC_EQ_DEF}"
-    );
-
-    let private_view =
-        OleanView::parse_with_dependencies(&chain.private, &[&chain.exported, &chain.server])
-            .expect("private part parses against its companion address spaces");
-    let recovered = DeclDecoder::new(&private_view, WalkBudget::default())
-        .decode_module_constants()
-        .expect("private constants decode")
-        .into_iter()
-        .find(|info| info.name().to_display_string() == LIST_TO_ARRAY_AUX_BASIC_EQ_DEF)
-        .unwrap_or_else(|| panic!("private decoder lost {LIST_TO_ARRAY_AUX_BASIC_EQ_DEF}"));
-    assert!(
-        matches!(recovered, ConstantInfo::Thm(_)),
-        "private companion decoded {LIST_TO_ARRAY_AUX_BASIC_EQ_DEF} as {} instead of Thm",
-        recovered.kind_name()
-    );
-}
-
-#[test]
-fn list_to_array_aux_match_is_decoded_from_its_private_storage_module() {
-    let lib = lib_or_skip!("list_to_array_aux_match_is_decoded_from_its_private_storage_module");
-    let chain = chain_bytes(&lib, LIST_TO_ARRAY_AUX_BASIC_MATCH_1_EQ_1_MODULE);
-    let (_, private_names) = exported_and_private_names(&chain);
-
-    assert!(
-        private_names.contains(&LIST_TO_ARRAY_AUX_BASIC_MATCH_1_EQ_1.to_owned()),
-        "the private companion of {LIST_TO_ARRAY_AUX_BASIC_MATCH_1_EQ_1_MODULE} must retain \\
-         {LIST_TO_ARRAY_AUX_BASIC_MATCH_1_EQ_1}"
-    );
-
-    let private_view =
-        OleanView::parse_with_dependencies(&chain.private, &[&chain.exported, &chain.server])
-            .expect("private part parses against its companion address spaces");
-    let recovered = DeclDecoder::new(&private_view, WalkBudget::default())
-        .decode_module_constants()
-        .expect("private constants decode")
-        .into_iter()
-        .find(|info| info.name().to_display_string() == LIST_TO_ARRAY_AUX_BASIC_MATCH_1_EQ_1)
-        .unwrap_or_else(|| panic!("private decoder lost {LIST_TO_ARRAY_AUX_BASIC_MATCH_1_EQ_1}"));
-    assert!(
-        matches!(recovered, ConstantInfo::Thm(_)),
-        "private companion decoded {LIST_TO_ARRAY_AUX_BASIC_MATCH_1_EQ_1} as {} instead of Thm",
-        recovered.kind_name()
-    );
-}
-
-#[test]
-fn list_to_array_aux_second_match_is_decoded_from_its_private_storage_module() {
-    let lib =
-        lib_or_skip!("list_to_array_aux_second_match_is_decoded_from_its_private_storage_module");
-    let chain = chain_bytes(&lib, LIST_TO_ARRAY_AUX_BASIC_MATCH_1_EQ_2_MODULE);
-    let (_, private_names) = exported_and_private_names(&chain);
-
-    assert!(
-        private_names.contains(&LIST_TO_ARRAY_AUX_BASIC_MATCH_1_EQ_2.to_owned()),
-        "the private companion of {LIST_TO_ARRAY_AUX_BASIC_MATCH_1_EQ_2_MODULE} must retain \\
-         {LIST_TO_ARRAY_AUX_BASIC_MATCH_1_EQ_2}"
-    );
-
-    let private_view =
-        OleanView::parse_with_dependencies(&chain.private, &[&chain.exported, &chain.server])
-            .expect("private part parses against its companion address spaces");
-    let recovered = DeclDecoder::new(&private_view, WalkBudget::default())
-        .decode_module_constants()
-        .expect("private constants decode")
-        .into_iter()
-        .find(|info| info.name().to_display_string() == LIST_TO_ARRAY_AUX_BASIC_MATCH_1_EQ_2)
-        .unwrap_or_else(|| panic!("private decoder lost {LIST_TO_ARRAY_AUX_BASIC_MATCH_1_EQ_2}"));
-    assert!(
-        matches!(recovered, ConstantInfo::Thm(_)),
-        "private companion decoded {LIST_TO_ARRAY_AUX_BASIC_MATCH_1_EQ_2} as {} instead of Thm",
-        recovered.kind_name()
-    );
-}
-
-#[test]
-fn list_to_array_aux_match_splitter_is_decoded_from_its_private_storage_module() {
-    let lib =
-        lib_or_skip!("list_to_array_aux_match_splitter_is_decoded_from_its_private_storage_module");
-    let chain = chain_bytes(&lib, LIST_TO_ARRAY_AUX_BASIC_MATCH_1_SPLITTER_MODULE);
-    let (_, private_names) = exported_and_private_names(&chain);
-    assert!(
-        private_names.contains(&LIST_TO_ARRAY_AUX_BASIC_MATCH_1_SPLITTER.to_owned()),
-        "the private companion of {LIST_TO_ARRAY_AUX_BASIC_MATCH_1_SPLITTER_MODULE} must retain \\
-         {LIST_TO_ARRAY_AUX_BASIC_MATCH_1_SPLITTER}"
-    );
-    let private_view =
-        OleanView::parse_with_dependencies(&chain.private, &[&chain.exported, &chain.server])
-            .expect("private part parses against its companion address spaces");
-    let recovered = DeclDecoder::new(&private_view, WalkBudget::default())
-        .decode_module_constants()
-        .expect("private constants decode")
-        .into_iter()
-        .find(|info| info.name().to_display_string() == LIST_TO_ARRAY_AUX_BASIC_MATCH_1_SPLITTER)
-        .unwrap_or_else(|| {
-            panic!("private decoder lost {LIST_TO_ARRAY_AUX_BASIC_MATCH_1_SPLITTER}")
-        });
-    assert!(
-        matches!(recovered, ConstantInfo::Defn(_)),
-        "private companion decoded {LIST_TO_ARRAY_AUX_BASIC_MATCH_1_SPLITTER} as {} instead of Defn",
-        recovered.kind_name()
-    );
-}
-
-#[test]
 fn array_map_m_go_unary_proof_is_decoded_from_its_private_storage_module() {
     let lib = lib_or_skip!("array_map_m_go_unary_proof_is_decoded_from_its_private_storage_module");
     let chain = chain_bytes(&lib, ARRAY_MAP_M_GO_UNARY_PROOF_1_MODULE);
@@ -2237,24 +2089,6 @@ fn array_map_m_go_eq_def_is_decoded_from_its_private_storage_module() {
 }
 
 #[test]
-fn list_of_to_array_aux_match_six_is_decoded_from_its_private_storage_module() {
-    let lib =
-        lib_or_skip!("list_of_to_array_aux_match_six_is_decoded_from_its_private_storage_module");
-    let chain = chain_bytes(&lib, LIST_OF_TO_ARRAY_AUX_EQ_TO_ARRAY_AUX_MATCH_1_6_MODULE);
-    let (_, n) = exported_and_private_names(&chain);
-    assert!(n.contains(&LIST_OF_TO_ARRAY_AUX_EQ_TO_ARRAY_AUX_MATCH_1_6.to_owned()));
-    let v = OleanView::parse_with_dependencies(&chain.private, &[&chain.exported, &chain.server])
-        .unwrap();
-    let r = DeclDecoder::new(&v, WalkBudget::default())
-        .decode_module_constants()
-        .unwrap()
-        .into_iter()
-        .find(|i| i.name().to_display_string() == LIST_OF_TO_ARRAY_AUX_EQ_TO_ARRAY_AUX_MATCH_1_6)
-        .unwrap();
-    assert!(matches!(r, ConstantInfo::Defn(_)));
-}
-
-#[test]
 fn array_map_m_go_proof_is_decoded_from_its_private_storage_module() {
     let lib = lib_or_skip!("array_map_m_go_proof_is_decoded_from_its_private_storage_module");
     let chain = chain_bytes(&lib, ARRAY_MAP_M_GO_PROOF_1_MODULE);
@@ -2340,82 +2174,6 @@ fn list_to_array_aux_basic_aux_second_equation_is_decoded_from_its_private_stora
         .find(|i| i.name().to_display_string() == LIST_TO_ARRAY_AUX_BASIC_AUX_EQ_2)
         .unwrap();
     assert!(matches!(r, ConstantInfo::Thm(_)));
-}
-
-#[test]
-fn list_to_array_aux_basic_aux_defining_equation_is_decoded_from_its_private_storage_module() {
-    let lib = lib_or_skip!(
-        "list_to_array_aux_basic_aux_defining_equation_is_decoded_from_its_private_storage_module"
-    );
-    let chain = chain_bytes(&lib, LIST_TO_ARRAY_AUX_BASIC_AUX_EQ_DEF_MODULE);
-    let (_, n) = exported_and_private_names(&chain);
-    assert!(n.contains(&LIST_TO_ARRAY_AUX_BASIC_AUX_EQ_DEF.to_owned()));
-    let v = OleanView::parse_with_dependencies(&chain.private, &[&chain.exported, &chain.server])
-        .unwrap();
-    let r = DeclDecoder::new(&v, WalkBudget::default())
-        .decode_module_constants()
-        .unwrap()
-        .into_iter()
-        .find(|i| i.name().to_display_string() == LIST_TO_ARRAY_AUX_BASIC_AUX_EQ_DEF)
-        .unwrap();
-    assert!(matches!(r, ConstantInfo::Thm(_)));
-}
-
-#[test]
-fn list_to_array_aux_basic_aux_match_is_decoded_from_its_private_storage_module() {
-    let lib = lib_or_skip!(
-        "list_to_array_aux_basic_aux_match_is_decoded_from_its_private_storage_module"
-    );
-    let chain = chain_bytes(&lib, LIST_TO_ARRAY_AUX_BASIC_AUX_MATCH_1_EQ_1_MODULE);
-    let (_, n) = exported_and_private_names(&chain);
-    assert!(n.contains(&LIST_TO_ARRAY_AUX_BASIC_AUX_MATCH_1_EQ_1.to_owned()));
-    let v = OleanView::parse_with_dependencies(&chain.private, &[&chain.exported, &chain.server])
-        .unwrap();
-    let r = DeclDecoder::new(&v, WalkBudget::default())
-        .decode_module_constants()
-        .unwrap()
-        .into_iter()
-        .find(|i| i.name().to_display_string() == LIST_TO_ARRAY_AUX_BASIC_AUX_MATCH_1_EQ_1)
-        .unwrap();
-    assert!(matches!(r, ConstantInfo::Thm(_)));
-}
-
-#[test]
-fn list_to_array_aux_basic_aux_second_match_is_decoded_from_its_private_storage_module() {
-    let lib = lib_or_skip!(
-        "list_to_array_aux_basic_aux_second_match_is_decoded_from_its_private_storage_module"
-    );
-    let chain = chain_bytes(&lib, LIST_TO_ARRAY_AUX_BASIC_AUX_MATCH_1_EQ_2_MODULE);
-    let (_, n) = exported_and_private_names(&chain);
-    assert!(n.contains(&LIST_TO_ARRAY_AUX_BASIC_AUX_MATCH_1_EQ_2.to_owned()));
-    let v = OleanView::parse_with_dependencies(&chain.private, &[&chain.exported, &chain.server])
-        .unwrap();
-    let r = DeclDecoder::new(&v, WalkBudget::default())
-        .decode_module_constants()
-        .unwrap()
-        .into_iter()
-        .find(|i| i.name().to_display_string() == LIST_TO_ARRAY_AUX_BASIC_AUX_MATCH_1_EQ_2)
-        .unwrap();
-    assert!(matches!(r, ConstantInfo::Thm(_)));
-}
-
-#[test]
-fn list_to_array_aux_basic_aux_match_splitter_is_decoded_from_its_private_storage_module() {
-    let lib = lib_or_skip!(
-        "list_to_array_aux_basic_aux_match_splitter_is_decoded_from_its_private_storage_module"
-    );
-    let chain = chain_bytes(&lib, LIST_TO_ARRAY_AUX_BASIC_AUX_MATCH_1_SPLITTER_MODULE);
-    let (_, n) = exported_and_private_names(&chain);
-    assert!(n.contains(&LIST_TO_ARRAY_AUX_BASIC_AUX_MATCH_1_SPLITTER.to_owned()));
-    let v = OleanView::parse_with_dependencies(&chain.private, &[&chain.exported, &chain.server])
-        .unwrap();
-    let r = DeclDecoder::new(&v, WalkBudget::default())
-        .decode_module_constants()
-        .unwrap()
-        .into_iter()
-        .find(|i| i.name().to_display_string() == LIST_TO_ARRAY_AUX_BASIC_AUX_MATCH_1_SPLITTER)
-        .unwrap();
-    assert!(matches!(r, ConstantInfo::Defn(_)));
 }
 
 #[test]
@@ -2777,36 +2535,6 @@ fn byte_array_utf8_decode_match_equation_is_decoded_from_its_private_storage_mod
 }
 
 #[test]
-fn string_pos_raw_get_match_equation_is_decoded_from_its_private_storage_module() {
-    let lib = lib_or_skip!(
-        "string_pos_raw_get_match_equation_is_decoded_from_its_private_storage_module"
-    );
-    let chain = chain_bytes(&lib, STRING_POS_RAW_GET_MATCH_1_EQ_1_MODULE);
-    let (_, private_names) = exported_and_private_names(&chain);
-
-    assert!(
-        private_names.contains(&STRING_POS_RAW_GET_MATCH_1_EQ_1.to_owned()),
-        "the private companion of {STRING_POS_RAW_GET_MATCH_1_EQ_1_MODULE} must retain \\
-         {STRING_POS_RAW_GET_MATCH_1_EQ_1}"
-    );
-
-    let private_view =
-        OleanView::parse_with_dependencies(&chain.private, &[&chain.exported, &chain.server])
-            .expect("private part parses against its companion address spaces");
-    let recovered = DeclDecoder::new(&private_view, WalkBudget::default())
-        .decode_module_constants()
-        .expect("private constants decode")
-        .into_iter()
-        .find(|info| info.name().to_display_string() == STRING_POS_RAW_GET_MATCH_1_EQ_1)
-        .unwrap_or_else(|| panic!("private decoder lost {STRING_POS_RAW_GET_MATCH_1_EQ_1}"));
-    assert!(
-        matches!(recovered, ConstantInfo::Thm(_)),
-        "private companion decoded {STRING_POS_RAW_GET_MATCH_1_EQ_1} as {} instead of Thm",
-        recovered.kind_name()
-    );
-}
-
-#[test]
 fn byte_array_utf8_singleton_append_match_is_decoded_from_its_private_storage_module() {
     let lib = lib_or_skip!(
         "byte_array_utf8_singleton_append_match_is_decoded_from_its_private_storage_module"
@@ -2961,62 +2689,6 @@ fn nat_mul_assoc_match_is_decoded_from_its_private_storage_module() {
     assert!(
         matches!(recovered, ConstantInfo::Defn(_)),
         "private companion decoded {NAT_MUL_ASSOC_MATCH_1_1} as {} instead of Defn",
-        recovered.kind_name()
-    );
-}
-
-#[test]
-fn nat_beq_match_equation_is_decoded_from_its_private_storage_module() {
-    let lib = lib_or_skip!("nat_beq_match_equation_is_decoded_from_its_private_storage_module");
-    let chain = chain_bytes(&lib, NAT_BEQ_MATCH_1_EQ_1_MODULE);
-    let (_, private_names) = exported_and_private_names(&chain);
-
-    assert!(
-        private_names.contains(&NAT_BEQ_MATCH_1_EQ_1.to_owned()),
-        "the private companion of {NAT_BEQ_MATCH_1_EQ_1_MODULE} must retain \\
-         {NAT_BEQ_MATCH_1_EQ_1}"
-    );
-
-    let private_view =
-        OleanView::parse_with_dependencies(&chain.private, &[&chain.exported, &chain.server])
-            .expect("private part parses against its companion address spaces");
-    let recovered = DeclDecoder::new(&private_view, WalkBudget::default())
-        .decode_module_constants()
-        .expect("private constants decode")
-        .into_iter()
-        .find(|info| info.name().to_display_string() == NAT_BEQ_MATCH_1_EQ_1)
-        .unwrap_or_else(|| panic!("private decoder lost {NAT_BEQ_MATCH_1_EQ_1}"));
-    assert!(
-        matches!(recovered, ConstantInfo::Thm(_)),
-        "private companion decoded {NAT_BEQ_MATCH_1_EQ_1} as {} instead of Thm",
-        recovered.kind_name()
-    );
-}
-
-#[test]
-fn nat_repeat_match_equation_is_decoded_from_its_private_storage_module() {
-    let lib = lib_or_skip!("nat_repeat_match_equation_is_decoded_from_its_private_storage_module");
-    let chain = chain_bytes(&lib, NAT_REPEAT_MATCH_1_EQ_1_MODULE);
-    let (_, private_names) = exported_and_private_names(&chain);
-
-    assert!(
-        private_names.contains(&NAT_REPEAT_MATCH_1_EQ_1.to_owned()),
-        "the private companion of {NAT_REPEAT_MATCH_1_EQ_1_MODULE} must retain \\
-         {NAT_REPEAT_MATCH_1_EQ_1}"
-    );
-
-    let private_view =
-        OleanView::parse_with_dependencies(&chain.private, &[&chain.exported, &chain.server])
-            .expect("private part parses against its companion address spaces");
-    let recovered = DeclDecoder::new(&private_view, WalkBudget::default())
-        .decode_module_constants()
-        .expect("private constants decode")
-        .into_iter()
-        .find(|info| info.name().to_display_string() == NAT_REPEAT_MATCH_1_EQ_1)
-        .unwrap_or_else(|| panic!("private decoder lost {NAT_REPEAT_MATCH_1_EQ_1}"));
-    assert!(
-        matches!(recovered, ConstantInfo::Thm(_)),
-        "private companion decoded {NAT_REPEAT_MATCH_1_EQ_1} as {} instead of Thm",
         recovered.kind_name()
     );
 }
@@ -3272,33 +2944,6 @@ fn uint16_and_le_left_simp_is_decoded_from_its_private_storage_module() {
 }
 
 #[test]
-fn float_of_bits_proof_is_decoded_from_its_private_storage_module() {
-    let lib = lib_or_skip!("float_of_bits_proof_is_decoded_from_its_private_storage_module");
-    let chain = chain_bytes(&lib, FLOAT_OF_BITS_PROOF_1_MODULE);
-    let (_, private_names) = exported_and_private_names(&chain);
-
-    assert!(
-        private_names.contains(&FLOAT_OF_BITS_PROOF_1.to_owned()),
-        "the private companion of {FLOAT_OF_BITS_PROOF_1_MODULE} must retain {FLOAT_OF_BITS_PROOF_1}"
-    );
-
-    let private_view =
-        OleanView::parse_with_dependencies(&chain.private, &[&chain.exported, &chain.server])
-            .expect("private part parses against its companion address spaces");
-    let recovered = DeclDecoder::new(&private_view, WalkBudget::default())
-        .decode_module_constants()
-        .expect("private constants decode")
-        .into_iter()
-        .find(|info| info.name().to_display_string() == FLOAT_OF_BITS_PROOF_1)
-        .unwrap_or_else(|| panic!("private decoder lost {FLOAT_OF_BITS_PROOF_1}"));
-    assert!(
-        matches!(recovered, ConstantInfo::Thm(_)),
-        "private companion decoded {FLOAT_OF_BITS_PROOF_1} as {} instead of Thm",
-        recovered.kind_name()
-    );
-}
-
-#[test]
 fn rat_mul_simp_is_decoded_from_its_private_storage_module() {
     let lib = lib_or_skip!("rat_mul_simp_is_decoded_from_its_private_storage_module");
     let chain = chain_bytes(&lib, RAT_MUL_SIMP_1_MODULE);
@@ -3548,93 +3193,6 @@ fn option_is_none_filter_match_is_decoded_from_its_private_storage_module() {
     assert!(
         matches!(recovered, ConstantInfo::Defn(_)),
         "private companion decoded {OPTION_IS_NONE_FILTER_MATCH_1_1} as {} instead of Defn",
-        recovered.kind_name()
-    );
-}
-
-#[test]
-fn option_is_some_match_is_decoded_from_its_private_storage_module() {
-    let lib = lib_or_skip!("option_is_some_match_is_decoded_from_its_private_storage_module");
-    let chain = chain_bytes(&lib, OPTION_IS_SOME_MATCH_1_EQ_1_MODULE);
-    let (_, private_names) = exported_and_private_names(&chain);
-
-    assert!(
-        private_names.contains(&OPTION_IS_SOME_MATCH_1_EQ_1.to_owned()),
-        "the private companion of {OPTION_IS_SOME_MATCH_1_EQ_1_MODULE} must retain \\
-         {OPTION_IS_SOME_MATCH_1_EQ_1}"
-    );
-
-    let private_view =
-        OleanView::parse_with_dependencies(&chain.private, &[&chain.exported, &chain.server])
-            .expect("private part parses against its companion address spaces");
-    let recovered = DeclDecoder::new(&private_view, WalkBudget::default())
-        .decode_module_constants()
-        .expect("private constants decode")
-        .into_iter()
-        .find(|info| info.name().to_display_string() == OPTION_IS_SOME_MATCH_1_EQ_1)
-        .unwrap_or_else(|| panic!("private decoder lost {OPTION_IS_SOME_MATCH_1_EQ_1}"));
-    assert!(
-        matches!(recovered, ConstantInfo::Thm(_)),
-        "private companion decoded {OPTION_IS_SOME_MATCH_1_EQ_1} as {} instead of Thm",
-        recovered.kind_name()
-    );
-}
-
-#[test]
-fn option_is_some_second_match_is_decoded_from_its_private_storage_module() {
-    let lib =
-        lib_or_skip!("option_is_some_second_match_is_decoded_from_its_private_storage_module");
-    let chain = chain_bytes(&lib, OPTION_IS_SOME_MATCH_1_EQ_2_MODULE);
-    let (_, private_names) = exported_and_private_names(&chain);
-
-    assert!(
-        private_names.contains(&OPTION_IS_SOME_MATCH_1_EQ_2.to_owned()),
-        "the private companion of {OPTION_IS_SOME_MATCH_1_EQ_2_MODULE} must retain \\
-         {OPTION_IS_SOME_MATCH_1_EQ_2}"
-    );
-
-    let private_view =
-        OleanView::parse_with_dependencies(&chain.private, &[&chain.exported, &chain.server])
-            .expect("private part parses against its companion address spaces");
-    let recovered = DeclDecoder::new(&private_view, WalkBudget::default())
-        .decode_module_constants()
-        .expect("private constants decode")
-        .into_iter()
-        .find(|info| info.name().to_display_string() == OPTION_IS_SOME_MATCH_1_EQ_2)
-        .unwrap_or_else(|| panic!("private decoder lost {OPTION_IS_SOME_MATCH_1_EQ_2}"));
-    assert!(
-        matches!(recovered, ConstantInfo::Thm(_)),
-        "private companion decoded {OPTION_IS_SOME_MATCH_1_EQ_2} as {} instead of Thm",
-        recovered.kind_name()
-    );
-}
-
-#[test]
-fn option_lemmas_is_some_match_splitter_is_decoded_from_its_private_storage_module() {
-    let lib = lib_or_skip!(
-        "option_lemmas_is_some_match_splitter_is_decoded_from_its_private_storage_module"
-    );
-    let chain = chain_bytes(&lib, OPTION_LEMMAS_IS_SOME_MATCH_1_SPLITTER_MODULE);
-    let (_, private_names) = exported_and_private_names(&chain);
-
-    assert!(
-        private_names.contains(&OPTION_LEMMAS_IS_SOME_MATCH_1_SPLITTER.to_owned()),
-        "the private companion of {OPTION_LEMMAS_IS_SOME_MATCH_1_SPLITTER_MODULE} must retain \\
-         {OPTION_LEMMAS_IS_SOME_MATCH_1_SPLITTER}"
-    );
-
-    let private_view =
-        OleanView::parse_with_dependencies(&chain.private, &[&chain.exported, &chain.server])
-            .expect("private part parses against its companion address spaces");
-    let recovered = DeclDecoder::new(&private_view, WalkBudget::default())
-        .decode_module_constants()
-        .expect("private constants decode")
-        .into_iter()
-        .find(|info| info.name().to_display_string() == OPTION_LEMMAS_IS_SOME_MATCH_1_SPLITTER)
-        .unwrap_or_else(|| panic!("private decoder lost {OPTION_LEMMAS_IS_SOME_MATCH_1_SPLITTER}"));
-    assert!(
-        matches!(recovered, ConstantInfo::Defn(_)),
-        "private companion decoded {OPTION_LEMMAS_IS_SOME_MATCH_1_SPLITTER} as {} instead of Defn",
         recovered.kind_name()
     );
 }
@@ -3980,96 +3538,6 @@ fn option_attach_pfilter_simp_is_decoded_from_its_private_storage_module() {
 }
 
 #[test]
-fn option_decidable_eq_first_match_is_decoded_from_its_private_storage_module() {
-    let lib =
-        lib_or_skip!("option_decidable_eq_first_match_is_decoded_from_its_private_storage_module");
-    let chain = chain_bytes(&lib, OPTION_DECIDABLE_EQ_MATCH_1_EQ_1_MODULE);
-    let (_, private_names) = exported_and_private_names(&chain);
-
-    assert!(
-        private_names.contains(&OPTION_DECIDABLE_EQ_MATCH_1_EQ_1.to_owned()),
-        "the private companion of {OPTION_DECIDABLE_EQ_MATCH_1_EQ_1_MODULE} must retain \\
-         {OPTION_DECIDABLE_EQ_MATCH_1_EQ_1}"
-    );
-
-    let private_view =
-        OleanView::parse_with_dependencies(&chain.private, &[&chain.exported, &chain.server])
-            .expect("private part parses against its companion address spaces");
-    let recovered = DeclDecoder::new(&private_view, WalkBudget::default())
-        .decode_module_constants()
-        .expect("private constants decode")
-        .into_iter()
-        .find(|info| info.name().to_display_string() == OPTION_DECIDABLE_EQ_MATCH_1_EQ_1)
-        .unwrap_or_else(|| panic!("private decoder lost {OPTION_DECIDABLE_EQ_MATCH_1_EQ_1}"));
-    assert!(
-        matches!(recovered, ConstantInfo::Thm(_)),
-        "private companion decoded {OPTION_DECIDABLE_EQ_MATCH_1_EQ_1} as {} instead of Thm",
-        recovered.kind_name()
-    );
-}
-
-#[test]
-fn option_decidable_eq_second_match_is_decoded_from_its_private_storage_module() {
-    let lib =
-        lib_or_skip!("option_decidable_eq_second_match_is_decoded_from_its_private_storage_module");
-    let chain = chain_bytes(&lib, OPTION_DECIDABLE_EQ_MATCH_1_EQ_2_MODULE);
-    let (_, private_names) = exported_and_private_names(&chain);
-
-    assert!(
-        private_names.contains(&OPTION_DECIDABLE_EQ_MATCH_1_EQ_2.to_owned()),
-        "the private companion of {OPTION_DECIDABLE_EQ_MATCH_1_EQ_2_MODULE} must retain \\
-         {OPTION_DECIDABLE_EQ_MATCH_1_EQ_2}"
-    );
-
-    let private_view =
-        OleanView::parse_with_dependencies(&chain.private, &[&chain.exported, &chain.server])
-            .expect("private part parses against its companion address spaces");
-    let recovered = DeclDecoder::new(&private_view, WalkBudget::default())
-        .decode_module_constants()
-        .expect("private constants decode")
-        .into_iter()
-        .find(|info| info.name().to_display_string() == OPTION_DECIDABLE_EQ_MATCH_1_EQ_2)
-        .unwrap_or_else(|| panic!("private decoder lost {OPTION_DECIDABLE_EQ_MATCH_1_EQ_2}"));
-    assert!(
-        matches!(recovered, ConstantInfo::Thm(_)),
-        "private companion decoded {OPTION_DECIDABLE_EQ_MATCH_1_EQ_2} as {} instead of Thm",
-        recovered.kind_name()
-    );
-}
-
-#[test]
-fn option_decidable_eq_match_splitter_is_decoded_from_its_private_storage_module() {
-    let lib = lib_or_skip!(
-        "option_decidable_eq_match_splitter_is_decoded_from_its_private_storage_module"
-    );
-    let chain = chain_bytes(&lib, OPTION_ATTACH_DECIDABLE_EQ_MATCH_1_SPLITTER_MODULE);
-    let (_, private_names) = exported_and_private_names(&chain);
-
-    assert!(
-        private_names.contains(&OPTION_ATTACH_DECIDABLE_EQ_MATCH_1_SPLITTER.to_owned()),
-        "the private companion of {OPTION_ATTACH_DECIDABLE_EQ_MATCH_1_SPLITTER_MODULE} must retain \\
-         {OPTION_ATTACH_DECIDABLE_EQ_MATCH_1_SPLITTER}"
-    );
-
-    let private_view =
-        OleanView::parse_with_dependencies(&chain.private, &[&chain.exported, &chain.server])
-            .expect("private part parses against its companion address spaces");
-    let recovered = DeclDecoder::new(&private_view, WalkBudget::default())
-        .decode_module_constants()
-        .expect("private constants decode")
-        .into_iter()
-        .find(|info| info.name().to_display_string() == OPTION_ATTACH_DECIDABLE_EQ_MATCH_1_SPLITTER)
-        .unwrap_or_else(|| {
-            panic!("private decoder lost {OPTION_ATTACH_DECIDABLE_EQ_MATCH_1_SPLITTER}")
-        });
-    assert!(
-        matches!(recovered, ConstantInfo::Defn(_)),
-        "private companion decoded {OPTION_ATTACH_DECIDABLE_EQ_MATCH_1_SPLITTER} as {} instead of Defn",
-        recovered.kind_name()
-    );
-}
-
-#[test]
 fn option_lawful_monad_attach_simp_is_decoded_from_its_private_storage_module() {
     let lib =
         lib_or_skip!("option_lawful_monad_attach_simp_is_decoded_from_its_private_storage_module");
@@ -4392,174 +3860,6 @@ fn option_join_ne_none_second_simp_is_decoded_from_its_private_storage_module() 
 }
 
 #[test]
-fn option_le_first_match_is_decoded_from_its_private_storage_module() {
-    let lib = lib_or_skip!("option_le_first_match_is_decoded_from_its_private_storage_module");
-    let chain = chain_bytes(&lib, OPTION_LE_MATCH_1_EQ_1_MODULE);
-    let (_, private_names) = exported_and_private_names(&chain);
-
-    assert!(
-        private_names.contains(&OPTION_LE_MATCH_1_EQ_1.to_owned()),
-        "the private companion of {OPTION_LE_MATCH_1_EQ_1_MODULE} must retain \\
-         {OPTION_LE_MATCH_1_EQ_1}"
-    );
-
-    let private_view =
-        OleanView::parse_with_dependencies(&chain.private, &[&chain.exported, &chain.server])
-            .expect("private part parses against its companion address spaces");
-    let recovered = DeclDecoder::new(&private_view, WalkBudget::default())
-        .decode_module_constants()
-        .expect("private constants decode")
-        .into_iter()
-        .find(|info| info.name().to_display_string() == OPTION_LE_MATCH_1_EQ_1)
-        .unwrap_or_else(|| panic!("private decoder lost {OPTION_LE_MATCH_1_EQ_1}"));
-    assert!(
-        matches!(recovered, ConstantInfo::Thm(_)),
-        "private companion decoded {OPTION_LE_MATCH_1_EQ_1} as {} instead of Thm",
-        recovered.kind_name()
-    );
-}
-
-#[test]
-fn option_le_second_match_is_decoded_from_its_private_storage_module() {
-    let lib = lib_or_skip!("option_le_second_match_is_decoded_from_its_private_storage_module");
-    let chain = chain_bytes(&lib, OPTION_LE_MATCH_1_EQ_2_MODULE);
-    let (_, private_names) = exported_and_private_names(&chain);
-
-    assert!(
-        private_names.contains(&OPTION_LE_MATCH_1_EQ_2.to_owned()),
-        "the private companion of {OPTION_LE_MATCH_1_EQ_2_MODULE} must retain \\
-         {OPTION_LE_MATCH_1_EQ_2}"
-    );
-
-    let private_view =
-        OleanView::parse_with_dependencies(&chain.private, &[&chain.exported, &chain.server])
-            .expect("private part parses against its companion address spaces");
-    let recovered = DeclDecoder::new(&private_view, WalkBudget::default())
-        .decode_module_constants()
-        .expect("private constants decode")
-        .into_iter()
-        .find(|info| info.name().to_display_string() == OPTION_LE_MATCH_1_EQ_2)
-        .unwrap_or_else(|| panic!("private decoder lost {OPTION_LE_MATCH_1_EQ_2}"));
-    assert!(
-        matches!(recovered, ConstantInfo::Thm(_)),
-        "private companion decoded {OPTION_LE_MATCH_1_EQ_2} as {} instead of Thm",
-        recovered.kind_name()
-    );
-}
-
-#[test]
-fn option_le_match_splitter_is_decoded_from_its_private_storage_module() {
-    let lib = lib_or_skip!("option_le_match_splitter_is_decoded_from_its_private_storage_module");
-    let chain = chain_bytes(&lib, OPTION_LE_MATCH_1_SPLITTER_MODULE);
-    let (_, private_names) = exported_and_private_names(&chain);
-
-    assert!(
-        private_names.contains(&OPTION_LE_MATCH_1_SPLITTER.to_owned()),
-        "the private companion of {OPTION_LE_MATCH_1_SPLITTER_MODULE} must retain \\
-         {OPTION_LE_MATCH_1_SPLITTER}"
-    );
-
-    let private_view =
-        OleanView::parse_with_dependencies(&chain.private, &[&chain.exported, &chain.server])
-            .expect("private part parses against its companion address spaces");
-    let recovered = DeclDecoder::new(&private_view, WalkBudget::default())
-        .decode_module_constants()
-        .expect("private constants decode")
-        .into_iter()
-        .find(|info| info.name().to_display_string() == OPTION_LE_MATCH_1_SPLITTER)
-        .unwrap_or_else(|| panic!("private decoder lost {OPTION_LE_MATCH_1_SPLITTER}"));
-    assert!(
-        matches!(recovered, ConstantInfo::Defn(_)),
-        "private companion decoded {OPTION_LE_MATCH_1_SPLITTER} as {} instead of Defn",
-        recovered.kind_name()
-    );
-}
-
-#[test]
-fn option_pmap_first_match_is_decoded_from_its_private_storage_module() {
-    let lib = lib_or_skip!("option_pmap_first_match_is_decoded_from_its_private_storage_module");
-    let chain = chain_bytes(&lib, OPTION_PMAP_MATCH_1_EQ_1_MODULE);
-    let (_, private_names) = exported_and_private_names(&chain);
-
-    assert!(
-        private_names.contains(&OPTION_PMAP_MATCH_1_EQ_1.to_owned()),
-        "the private companion of {OPTION_PMAP_MATCH_1_EQ_1_MODULE} must retain \\
-         {OPTION_PMAP_MATCH_1_EQ_1}"
-    );
-
-    let private_view =
-        OleanView::parse_with_dependencies(&chain.private, &[&chain.exported, &chain.server])
-            .expect("private part parses against its companion address spaces");
-    let recovered = DeclDecoder::new(&private_view, WalkBudget::default())
-        .decode_module_constants()
-        .expect("private constants decode")
-        .into_iter()
-        .find(|info| info.name().to_display_string() == OPTION_PMAP_MATCH_1_EQ_1)
-        .unwrap_or_else(|| panic!("private decoder lost {OPTION_PMAP_MATCH_1_EQ_1}"));
-    assert!(
-        matches!(recovered, ConstantInfo::Thm(_)),
-        "private companion decoded {OPTION_PMAP_MATCH_1_EQ_1} as {} instead of Thm",
-        recovered.kind_name()
-    );
-}
-
-#[test]
-fn option_pmap_second_match_is_decoded_from_its_private_storage_module() {
-    let lib = lib_or_skip!("option_pmap_second_match_is_decoded_from_its_private_storage_module");
-    let chain = chain_bytes(&lib, OPTION_PMAP_MATCH_1_EQ_2_MODULE);
-    let (_, private_names) = exported_and_private_names(&chain);
-
-    assert!(
-        private_names.contains(&OPTION_PMAP_MATCH_1_EQ_2.to_owned()),
-        "the private companion of {OPTION_PMAP_MATCH_1_EQ_2_MODULE} must retain \\
-         {OPTION_PMAP_MATCH_1_EQ_2}"
-    );
-
-    let private_view =
-        OleanView::parse_with_dependencies(&chain.private, &[&chain.exported, &chain.server])
-            .expect("private part parses against its companion address spaces");
-    let recovered = DeclDecoder::new(&private_view, WalkBudget::default())
-        .decode_module_constants()
-        .expect("private constants decode")
-        .into_iter()
-        .find(|info| info.name().to_display_string() == OPTION_PMAP_MATCH_1_EQ_2)
-        .unwrap_or_else(|| panic!("private decoder lost {OPTION_PMAP_MATCH_1_EQ_2}"));
-    assert!(
-        matches!(recovered, ConstantInfo::Thm(_)),
-        "private companion decoded {OPTION_PMAP_MATCH_1_EQ_2} as {} instead of Thm",
-        recovered.kind_name()
-    );
-}
-
-#[test]
-fn option_pmap_match_splitter_is_decoded_from_its_private_storage_module() {
-    let lib = lib_or_skip!("option_pmap_match_splitter_is_decoded_from_its_private_storage_module");
-    let chain = chain_bytes(&lib, OPTION_PMAP_MATCH_1_SPLITTER_MODULE);
-    let (_, private_names) = exported_and_private_names(&chain);
-
-    assert!(
-        private_names.contains(&OPTION_PMAP_MATCH_1_SPLITTER.to_owned()),
-        "the private companion of {OPTION_PMAP_MATCH_1_SPLITTER_MODULE} must retain \\
-         {OPTION_PMAP_MATCH_1_SPLITTER}"
-    );
-
-    let private_view =
-        OleanView::parse_with_dependencies(&chain.private, &[&chain.exported, &chain.server])
-            .expect("private part parses against its companion address spaces");
-    let recovered = DeclDecoder::new(&private_view, WalkBudget::default())
-        .decode_module_constants()
-        .expect("private constants decode")
-        .into_iter()
-        .find(|info| info.name().to_display_string() == OPTION_PMAP_MATCH_1_SPLITTER)
-        .unwrap_or_else(|| panic!("private decoder lost {OPTION_PMAP_MATCH_1_SPLITTER}"));
-    assert!(
-        matches!(recovered, ConstantInfo::Defn(_)),
-        "private companion decoded {OPTION_PMAP_MATCH_1_SPLITTER} as {} instead of Defn",
-        recovered.kind_name()
-    );
-}
-
-#[test]
 fn option_pmap_eq_some_simp_is_decoded_from_its_private_storage_module() {
     let lib = lib_or_skip!("option_pmap_eq_some_simp_is_decoded_from_its_private_storage_module");
     let chain = chain_bytes(&lib, OPTION_PMAP_EQ_SOME_IFF_SIMP_1_4_MODULE);
@@ -4612,92 +3912,6 @@ fn option_pmap_eq_some_second_simp_is_decoded_from_its_private_storage_module() 
     assert!(
         matches!(recovered, ConstantInfo::Thm(_)),
         "private companion decoded {OPTION_PMAP_EQ_SOME_IFF_SIMP_1_5} as {} instead of Thm",
-        recovered.kind_name()
-    );
-}
-
-#[test]
-fn option_pfilter_first_match_is_decoded_from_its_private_storage_module() {
-    let lib = lib_or_skip!("option_pfilter_first_match_is_decoded_from_its_private_storage_module");
-    let chain = chain_bytes(&lib, OPTION_PFILTER_MATCH_1_EQ_1_MODULE);
-    let (_, private_names) = exported_and_private_names(&chain);
-
-    assert!(
-        private_names.contains(&OPTION_PFILTER_MATCH_1_EQ_1.to_owned()),
-        "the private companion of {OPTION_PFILTER_MATCH_1_EQ_1_MODULE} must retain \\
-         {OPTION_PFILTER_MATCH_1_EQ_1}"
-    );
-
-    let private_view =
-        OleanView::parse_with_dependencies(&chain.private, &[&chain.exported, &chain.server])
-            .expect("private part parses against its companion address spaces");
-    let recovered = DeclDecoder::new(&private_view, WalkBudget::default())
-        .decode_module_constants()
-        .expect("private constants decode")
-        .into_iter()
-        .find(|info| info.name().to_display_string() == OPTION_PFILTER_MATCH_1_EQ_1)
-        .unwrap_or_else(|| panic!("private decoder lost {OPTION_PFILTER_MATCH_1_EQ_1}"));
-    assert!(
-        matches!(recovered, ConstantInfo::Thm(_)),
-        "private companion decoded {OPTION_PFILTER_MATCH_1_EQ_1} as {} instead of Thm",
-        recovered.kind_name()
-    );
-}
-
-#[test]
-fn option_pfilter_second_match_is_decoded_from_its_private_storage_module() {
-    let lib =
-        lib_or_skip!("option_pfilter_second_match_is_decoded_from_its_private_storage_module");
-    let chain = chain_bytes(&lib, OPTION_PFILTER_MATCH_1_EQ_2_MODULE);
-    let (_, private_names) = exported_and_private_names(&chain);
-
-    assert!(
-        private_names.contains(&OPTION_PFILTER_MATCH_1_EQ_2.to_owned()),
-        "the private companion of {OPTION_PFILTER_MATCH_1_EQ_2_MODULE} must retain \\
-         {OPTION_PFILTER_MATCH_1_EQ_2}"
-    );
-
-    let private_view =
-        OleanView::parse_with_dependencies(&chain.private, &[&chain.exported, &chain.server])
-            .expect("private part parses against its companion address spaces");
-    let recovered = DeclDecoder::new(&private_view, WalkBudget::default())
-        .decode_module_constants()
-        .expect("private constants decode")
-        .into_iter()
-        .find(|info| info.name().to_display_string() == OPTION_PFILTER_MATCH_1_EQ_2)
-        .unwrap_or_else(|| panic!("private decoder lost {OPTION_PFILTER_MATCH_1_EQ_2}"));
-    assert!(
-        matches!(recovered, ConstantInfo::Thm(_)),
-        "private companion decoded {OPTION_PFILTER_MATCH_1_EQ_2} as {} instead of Thm",
-        recovered.kind_name()
-    );
-}
-
-#[test]
-fn option_pfilter_match_splitter_is_decoded_from_its_private_storage_module() {
-    let lib =
-        lib_or_skip!("option_pfilter_match_splitter_is_decoded_from_its_private_storage_module");
-    let chain = chain_bytes(&lib, OPTION_PFILTER_MATCH_1_SPLITTER_MODULE);
-    let (_, private_names) = exported_and_private_names(&chain);
-
-    assert!(
-        private_names.contains(&OPTION_PFILTER_MATCH_1_SPLITTER.to_owned()),
-        "the private companion of {OPTION_PFILTER_MATCH_1_SPLITTER_MODULE} must retain \\
-         {OPTION_PFILTER_MATCH_1_SPLITTER}"
-    );
-
-    let private_view =
-        OleanView::parse_with_dependencies(&chain.private, &[&chain.exported, &chain.server])
-            .expect("private part parses against its companion address spaces");
-    let recovered = DeclDecoder::new(&private_view, WalkBudget::default())
-        .decode_module_constants()
-        .expect("private constants decode")
-        .into_iter()
-        .find(|info| info.name().to_display_string() == OPTION_PFILTER_MATCH_1_SPLITTER)
-        .unwrap_or_else(|| panic!("private decoder lost {OPTION_PFILTER_MATCH_1_SPLITTER}"));
-    assert!(
-        matches!(recovered, ConstantInfo::Defn(_)),
-        "private companion decoded {OPTION_PFILTER_MATCH_1_SPLITTER} as {} instead of Defn",
         recovered.kind_name()
     );
 }
@@ -4757,35 +3971,6 @@ fn option_pfilter_eq_some_second_simp_is_decoded_from_its_private_storage_module
     assert!(
         matches!(recovered, ConstantInfo::Thm(_)),
         "private companion decoded {OPTION_PFILTER_EQ_SOME_IFF_SIMP_1_2} as {} instead of Thm",
-        recovered.kind_name()
-    );
-}
-
-#[test]
-fn option_pmap_eq_some_third_simp_is_decoded_from_its_private_storage_module() {
-    let lib =
-        lib_or_skip!("option_pmap_eq_some_third_simp_is_decoded_from_its_private_storage_module");
-    let chain = chain_bytes(&lib, OPTION_PMAP_EQ_SOME_IFF_SIMP_1_6_MODULE);
-    let (_, private_names) = exported_and_private_names(&chain);
-
-    assert!(
-        private_names.contains(&OPTION_PMAP_EQ_SOME_IFF_SIMP_1_6.to_owned()),
-        "the private companion of {OPTION_PMAP_EQ_SOME_IFF_SIMP_1_6_MODULE} must retain \\
-         {OPTION_PMAP_EQ_SOME_IFF_SIMP_1_6}"
-    );
-
-    let private_view =
-        OleanView::parse_with_dependencies(&chain.private, &[&chain.exported, &chain.server])
-            .expect("private part parses against its companion address spaces");
-    let recovered = DeclDecoder::new(&private_view, WalkBudget::default())
-        .decode_module_constants()
-        .expect("private constants decode")
-        .into_iter()
-        .find(|info| info.name().to_display_string() == OPTION_PMAP_EQ_SOME_IFF_SIMP_1_6)
-        .unwrap_or_else(|| panic!("private decoder lost {OPTION_PMAP_EQ_SOME_IFF_SIMP_1_6}"));
-    assert!(
-        matches!(recovered, ConstantInfo::Thm(_)),
-        "private companion decoded {OPTION_PMAP_EQ_SOME_IFF_SIMP_1_6} as {} instead of Thm",
         recovered.kind_name()
     );
 }
@@ -5081,64 +4266,6 @@ fn list_has_dec_eq_is_decoded_from_its_private_storage_module() {
 }
 
 #[test]
-fn list_has_dec_eq_third_match_is_decoded_from_its_private_storage_module() {
-    let lib =
-        lib_or_skip!("list_has_dec_eq_third_match_is_decoded_from_its_private_storage_module");
-    let chain = chain_bytes(&lib, LIST_HAS_DEC_EQ_MATCH_3_MODULE);
-    let (_, private_names) = exported_and_private_names(&chain);
-
-    assert!(
-        private_names.contains(&LIST_HAS_DEC_EQ_MATCH_3.to_owned()),
-        "the private companion of {LIST_HAS_DEC_EQ_MATCH_3_MODULE} must retain \\
-         {LIST_HAS_DEC_EQ_MATCH_3}"
-    );
-
-    let private_view =
-        OleanView::parse_with_dependencies(&chain.private, &[&chain.exported, &chain.server])
-            .expect("private part parses against its companion address spaces");
-    let recovered = DeclDecoder::new(&private_view, WalkBudget::default())
-        .decode_module_constants()
-        .expect("private constants decode")
-        .into_iter()
-        .find(|info| info.name().to_display_string() == LIST_HAS_DEC_EQ_MATCH_3)
-        .unwrap_or_else(|| panic!("private decoder lost {LIST_HAS_DEC_EQ_MATCH_3}"));
-    assert!(
-        matches!(recovered, ConstantInfo::Defn(_)),
-        "private companion decoded {LIST_HAS_DEC_EQ_MATCH_3} as {} instead of Defn",
-        recovered.kind_name()
-    );
-}
-
-#[test]
-fn list_has_dec_eq_first_match_is_decoded_from_its_private_storage_module() {
-    let lib =
-        lib_or_skip!("list_has_dec_eq_first_match_is_decoded_from_its_private_storage_module");
-    let chain = chain_bytes(&lib, LIST_HAS_DEC_EQ_MATCH_1_MODULE);
-    let (_, private_names) = exported_and_private_names(&chain);
-
-    assert!(
-        private_names.contains(&LIST_HAS_DEC_EQ_MATCH_1.to_owned()),
-        "the private companion of {LIST_HAS_DEC_EQ_MATCH_1_MODULE} must retain \\
-         {LIST_HAS_DEC_EQ_MATCH_1}"
-    );
-
-    let private_view =
-        OleanView::parse_with_dependencies(&chain.private, &[&chain.exported, &chain.server])
-            .expect("private part parses against its companion address spaces");
-    let recovered = DeclDecoder::new(&private_view, WalkBudget::default())
-        .decode_module_constants()
-        .expect("private constants decode")
-        .into_iter()
-        .find(|info| info.name().to_display_string() == LIST_HAS_DEC_EQ_MATCH_1)
-        .unwrap_or_else(|| panic!("private decoder lost {LIST_HAS_DEC_EQ_MATCH_1}"));
-    assert!(
-        matches!(recovered, ConstantInfo::Defn(_)),
-        "private companion decoded {LIST_HAS_DEC_EQ_MATCH_1} as {} instead of Defn",
-        recovered.kind_name()
-    );
-}
-
-#[test]
 fn list_has_dec_eq_first_proof_is_decoded_from_its_private_storage_module() {
     let lib =
         lib_or_skip!("list_has_dec_eq_first_proof_is_decoded_from_its_private_storage_module");
@@ -5163,35 +4290,6 @@ fn list_has_dec_eq_first_proof_is_decoded_from_its_private_storage_module() {
     assert!(
         matches!(recovered, ConstantInfo::Thm(_)),
         "private companion decoded {LIST_HAS_DEC_EQ_PROOF_1} as {} instead of Thm",
-        recovered.kind_name()
-    );
-}
-
-#[test]
-fn list_has_dec_eq_fifth_match_is_decoded_from_its_private_storage_module() {
-    let lib =
-        lib_or_skip!("list_has_dec_eq_fifth_match_is_decoded_from_its_private_storage_module");
-    let chain = chain_bytes(&lib, LIST_HAS_DEC_EQ_MATCH_5_MODULE);
-    let (_, private_names) = exported_and_private_names(&chain);
-
-    assert!(
-        private_names.contains(&LIST_HAS_DEC_EQ_MATCH_5.to_owned()),
-        "the private companion of {LIST_HAS_DEC_EQ_MATCH_5_MODULE} must retain \\
-         {LIST_HAS_DEC_EQ_MATCH_5}"
-    );
-
-    let private_view =
-        OleanView::parse_with_dependencies(&chain.private, &[&chain.exported, &chain.server])
-            .expect("private part parses against its companion address spaces");
-    let recovered = DeclDecoder::new(&private_view, WalkBudget::default())
-        .decode_module_constants()
-        .expect("private constants decode")
-        .into_iter()
-        .find(|info| info.name().to_display_string() == LIST_HAS_DEC_EQ_MATCH_5)
-        .unwrap_or_else(|| panic!("private decoder lost {LIST_HAS_DEC_EQ_MATCH_5}"));
-    assert!(
-        matches!(recovered, ConstantInfo::Defn(_)),
-        "private companion decoded {LIST_HAS_DEC_EQ_MATCH_5} as {} instead of Defn",
         recovered.kind_name()
     );
 }
@@ -5585,15 +4683,14 @@ fn array_insert_idx_loop_third_proof_is_decoded_from_its_private_storage_module(
 }
 
 #[test]
-fn array_zip_with_m_aux_unary_requires_the_companion_and_keeps_its_real_kind() {
-    let lib =
-        lib_or_skip!("array_zip_with_m_aux_unary_requires_the_companion_and_keeps_its_real_kind");
+fn array_erase_idx_unary_requires_the_companion_and_keeps_its_real_kind() {
+    let lib = lib_or_skip!("array_erase_idx_unary_requires_the_companion_and_keeps_its_real_kind");
     let chain = chain_bytes(&lib, INSERT_IDX_LOOP_UNARY_MODULE);
     let (exported_names, _) = exported_and_private_names(&chain);
 
     assert!(
-        exported_names.contains(&ARRAY_ZIP_WITH_M_AUX_UNARY.to_owned()),
-        "the exported part of {INSERT_IDX_LOOP_UNARY_MODULE} must retain the shell {ARRAY_ZIP_WITH_M_AUX_UNARY}"
+        exported_names.contains(&ARRAY_ERASE_IDX_UNARY.to_owned()),
+        "the exported part of {INSERT_IDX_LOOP_UNARY_MODULE} must retain the shell {ARRAY_ERASE_IDX_UNARY}"
     );
 
     let exported_view = OleanView::parse(&chain.exported).expect("exported part parses");
@@ -5601,11 +4698,11 @@ fn array_zip_with_m_aux_unary_requires_the_companion_and_keeps_its_real_kind() {
         .decode_module_constants()
         .expect("exported constants decode")
         .into_iter()
-        .find(|info| info.name().to_display_string() == ARRAY_ZIP_WITH_M_AUX_UNARY)
-        .unwrap_or_else(|| panic!("exported decoder lost {ARRAY_ZIP_WITH_M_AUX_UNARY}"));
+        .find(|info| info.name().to_display_string() == ARRAY_ERASE_IDX_UNARY)
+        .unwrap_or_else(|| panic!("exported decoder lost {ARRAY_ERASE_IDX_UNARY}"));
     assert!(
         matches!(exported, ConstantInfo::Axiom(_)),
-        "the exported shell {ARRAY_ZIP_WITH_M_AUX_UNARY} must remain an axiom at the pin"
+        "the exported shell {ARRAY_ERASE_IDX_UNARY} must remain an axiom at the pin"
     );
 
     let private_view =
@@ -5615,11 +4712,11 @@ fn array_zip_with_m_aux_unary_requires_the_companion_and_keeps_its_real_kind() {
         .decode_module_constants()
         .expect("private constants decode")
         .into_iter()
-        .find(|info| info.name().to_display_string() == ARRAY_ZIP_WITH_M_AUX_UNARY)
-        .unwrap_or_else(|| panic!("private decoder lost {ARRAY_ZIP_WITH_M_AUX_UNARY}"));
+        .find(|info| info.name().to_display_string() == ARRAY_ERASE_IDX_UNARY)
+        .unwrap_or_else(|| panic!("private decoder lost {ARRAY_ERASE_IDX_UNARY}"));
     assert!(
         is_concrete_recovery(&recovered),
-        "chain decode of {ARRAY_ZIP_WITH_M_AUX_UNARY} produced only {} instead of a concrete declaration",
+        "chain decode of {ARRAY_ERASE_IDX_UNARY} produced only {} instead of a concrete declaration",
         recovered.kind_name()
     );
 }
@@ -8100,8 +7197,8 @@ fn private_part_is_a_superset_across_the_modules_the_bead_names() {
     // franken_lean-timy named these modules as sources of missing auxiliaries.
     let expected = [
         ("Init/Data/List/ToArrayImpl", 5_usize, 6_usize),
-        ("Init/Prelude", 2204, 2314),
-        ("Init/Data/Array/BasicAux", 8, 37),
+        ("Init/Prelude", 2239, 2352),
+        ("Init/Data/Array/BasicAux", 7, 33),
         ("Init/Control/MonadAttach", 29, 30),
     ];
 
@@ -8346,7 +7443,7 @@ fn every_named_auxiliary_family_decodes_across_the_whole_init_corpus() {
     let modules = init_chain_modules(&lib);
     assert_eq!(
         modules.len(),
-        600,
+        667,
         "every Init module at the pin carries a complete companion chain"
     );
 
@@ -8382,13 +7479,13 @@ fn every_named_auxiliary_family_decodes_across_the_whole_init_corpus() {
         }
     }
 
-    assert_eq!(exported_total, 51_506, "exported corpus total moved");
-    assert_eq!(private_total, 65_404, "private corpus total moved");
-    assert_eq!(match_n, 2_592, "match_N decode coverage moved");
-    assert_eq!(proof_n, 3_480, "_proof_N decode coverage moved");
-    assert_eq!(eq_n, 3_449, "eq_N decode coverage moved");
-    assert_eq!(eq_def, 507, "eq_def decode coverage moved");
-    assert_eq!(loop_, 686, "`.loop` decode coverage moved");
+    assert_eq!(exported_total, 52_191, "exported corpus total moved");
+    assert_eq!(private_total, 66_272, "private corpus total moved");
+    assert_eq!(match_n, 2_666, "match_N decode coverage moved");
+    assert_eq!(proof_n, 3_655, "_proof_N decode coverage moved");
+    assert_eq!(eq_n, 3_084, "eq_N decode coverage moved");
+    assert_eq!(eq_def, 355, "eq_def decode coverage moved");
+    assert_eq!(loop_, 620, "`.loop` decode coverage moved");
 }
 
 #[test]
@@ -9647,7 +8744,7 @@ fn extra_const_names_contents_decode_and_agree_with_the_reported_count() {
     let expected = [
         ("Init/Data/List/ToArrayImpl", 1_usize, 2_usize),
         ("Init/Control/MonadAttach", 2, 7),
-        ("Init/Prelude", 424, 713),
+        ("Init/Prelude", 422, 757),
     ];
 
     for (relative, exported_count, chain_count) in expected {
@@ -9753,9 +8850,9 @@ fn chain_decode_reports_origin_as_a_fact_not_as_a_name_prefix() {
     // (module, exported, private, private-only) — measured at the pin.
     let expected = [
         ("Init/Data/List/ToArrayImpl", 5_usize, 6_usize, 1_usize),
-        ("Init/Data/Array/BasicAux", 8, 37, 29),
+        ("Init/Data/Array/BasicAux", 7, 33, 26),
         ("Init/Control/MonadAttach", 29, 30, 1),
-        ("Init/Prelude", 2204, 2314, 110),
+        ("Init/Prelude", 2239, 2352, 113),
     ];
 
     for (relative, exported_count, private_count, private_only_count) in expected {
@@ -9879,8 +8976,8 @@ fn the_parts_door_agrees_with_the_view_door_and_classifies_the_prelude_witnesses
 
     assert_eq!(from_parts.constants.len(), from_views.constants.len());
     assert_eq!(from_parts.origins, from_views.origins);
-    assert_eq!(from_parts.constants.len(), 2314, "Init.Prelude at the pin");
-    assert_eq!(from_parts.private_only().count(), 110);
+    assert_eq!(from_parts.constants.len(), 2352, "Init.Prelude at the pin");
+    assert_eq!(from_parts.private_only().count(), 113);
 
     // The two declarations WAVE 12 named. Both are `_private.`-prefixed AND
     // `.loop.`-bearing AND exported, so a prefix test calls them
@@ -9968,7 +9065,7 @@ fn the_underscore_eq_n_shape_is_absent_from_the_pin() {
     }
 
     assert_eq!(
-        eq_n_seen, 3_449,
+        eq_n_seen, 3_084,
         "the `.eq_<digits>` family is the live neighbour; if this moved, the \
          negative below is measuring a different corpus than it claims"
     );

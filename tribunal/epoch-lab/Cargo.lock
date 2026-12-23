@@ -593,6 +593,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "fln-bench"
+version = "0.0.0"
+dependencies = [
+ "fln-core",
+ "fln-hash",
+ "franken-decision",
+ "franken-evidence",
+ "franken-kernel",
+]
+
+[[package]]
 name = "fln-bignum"
 version = "0.0.0"
 dependencies = [
@@ -624,11 +635,16 @@ dependencies = [
  "fln-lake",
  "fln-ledger",
  "fln-mcp",
+ "fln-olean",
  "fln-parse",
  "fln-server",
  "fln-syntax",
  "fln-trace",
  "fln-tui",
+ "fln-unsafe-jit",
+ "franken-decision",
+ "franken-evidence",
+ "franken-kernel",
 ]
 
 [[package]]
@@ -644,6 +660,9 @@ name = "fln-conformance"
 version = "0.0.0"
 dependencies = [
  "fln",
+ "fln-anvil",
+ "fln-bench",
+ "fln-checker",
  "fln-cli",
  "fln-core",
  "fln-env",
@@ -735,6 +754,9 @@ version = "0.0.0"
 dependencies = [
  "fln-core",
  "fln-hash",
+ "franken-decision",
+ "franken-evidence",
+ "franken-kernel",
 ]
 
 [[package]]
@@ -811,6 +833,14 @@ version = "0.0.0"
 dependencies = [
  "fln-bignum",
  "fln-libm",
+]
+
+[[package]]
+name = "fln-unsafe-jit"
+version = "0.0.0"
+dependencies = [
+ "fln-comp",
+ "fln-core",
 ]
 
 [[package]]

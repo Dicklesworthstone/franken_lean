@@ -3,7 +3,7 @@
 
 #![allow(clippy::too_many_lines)]
 
-pub const CONTRACT_ROOT: &str = "fnv1a64:35848414c653aa02";
+pub const CONTRACT_ROOT: &str = "fnv1a64:f678ca96ed6560f6";
 pub const REFERENCE_TAG: &str = "v4.36.0";
 pub const REFERENCE_COMMIT: &str = "611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9";
 pub const REFERENCE_TREE: &str = "0110413ada2cdec045b398b219cf2916dbcb8831";
@@ -38,10 +38,10 @@ pub const DOMAINS: &[GeneratedDomain] = &[
         schema: "fln-lsp-wire-inventory/1",
         platform: "portable-schema+linux-x86_64-oracle",
         row_count: 59,
-        input_root: "fnv1a64:c071fe0aa494aadc",
-        raw_root: "fnv1a64:f43c55ffa5fa07b8",
+        input_root: "fnv1a64:e6be5dd00a791bf6",
+        raw_root: "fnv1a64:5f8b0b64105d2c7f",
         policy_root: "fnv1a64:85170c7de27b0f02",
-        fixture_root: "fnv1a64:b84f5a91f11f2835",
+        fixture_root: "fnv1a64:97a01cae001a6500",
     },
     GeneratedDomain {
         name: "option",
@@ -1171,14 +1171,14 @@ pub const FIXTURES: &[GeneratedFixture] = &[
     GeneratedFixture { domain: "cli-lake", key: "leanc:unknown-option", fixture_root: "fnv1a64:6fa791a9487af60c" },
     GeneratedFixture { domain: "cli-lake", key: "leanc:unknown-option-alt", fixture_root: "fnv1a64:3a0cd7f03bd53de0" },
     GeneratedFixture { domain: "cli-lake", key: "leanc:version", fixture_root: "fnv1a64:f52464379705eac2" },
-    GeneratedFixture { domain: "lsp", key: "cancellation.lean", fixture_root: "fnv1a64:9288f6c6f780019a" },
-    GeneratedFixture { domain: "lsp", key: "inlayHints.lean", fixture_root: "fnv1a64:dc83c4425b120704" },
-    GeneratedFixture { domain: "lsp", key: "interactiveDiagnostics.lean", fixture_root: "fnv1a64:7bf239cdcb392db2" },
-    GeneratedFixture { domain: "lsp", key: "moduleHierarchyImports.lean", fixture_root: "fnv1a64:8f1d70ed61ac395b" },
-    GeneratedFixture { domain: "lsp", key: "plainGoal.lean", fixture_root: "fnv1a64:f8307dbf38dcfcc2" },
-    GeneratedFixture { domain: "lsp", key: "plainTermGoal.lean", fixture_root: "fnv1a64:446d0fcfdaf27949" },
-    GeneratedFixture { domain: "lsp", key: "semanticTokens.lean", fixture_root: "fnv1a64:2230708f40604a83" },
-    GeneratedFixture { domain: "lsp", key: "userWidget.lean", fixture_root: "fnv1a64:bb3cecb30dbd1fd7" },
+    GeneratedFixture { domain: "lsp", key: "cancellation.lean", fixture_root: "fnv1a64:0bf8ea79763ddd7f" },
+    GeneratedFixture { domain: "lsp", key: "inlayHints.lean", fixture_root: "fnv1a64:5f5d7fb7682057e9" },
+    GeneratedFixture { domain: "lsp", key: "interactiveDiagnostics.lean", fixture_root: "fnv1a64:a88e6b503d5d4977" },
+    GeneratedFixture { domain: "lsp", key: "moduleHierarchyImports.lean", fixture_root: "fnv1a64:a04ddd16f8ae1246" },
+    GeneratedFixture { domain: "lsp", key: "plainGoal.lean", fixture_root: "fnv1a64:df59ddae7b8154e7" },
+    GeneratedFixture { domain: "lsp", key: "plainTermGoal.lean", fixture_root: "fnv1a64:556e01be8dff0154" },
+    GeneratedFixture { domain: "lsp", key: "semanticTokens.lean", fixture_root: "fnv1a64:da597beb6ba8696e" },
+    GeneratedFixture { domain: "lsp", key: "userWidget.lean", fixture_root: "fnv1a64:7402fea29dc005ba" },
     GeneratedFixture { domain: "option", key: "dump", fixture_root: "fnv1a64:15755c80aad54e82" },
     GeneratedFixture { domain: "option", key: "malformed-bool", fixture_root: "fnv1a64:c8d1fa9e117aff84" },
     GeneratedFixture { domain: "option", key: "malformed-nat", fixture_root: "fnv1a64:0477939de2e55ffc" },

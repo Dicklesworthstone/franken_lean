@@ -2211,7 +2211,7 @@ fn witness_is_exact(witness: &SourceWitness) -> bool {
         && witness.boundary_reparsed == 1
         && witness.boundary_reused_prefix == 1
         && witness.cancellation_inconclusive
-        && witness.catalog_categories == 35
+        && witness.catalog_categories == 37
         && witness.epoch_bound_markers
         && witness.first_epoch_revision == 0
         && witness.incremental_equals_full
