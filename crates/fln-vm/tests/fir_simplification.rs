@@ -423,6 +423,65 @@ fn unread_calls_and_intrinsics_still_run() -> Result<(), String> {
     Ok(())
 }
 
+/// A program whose optimized form is too large for a later step runs as it was written.
+#[test]
+fn a_program_that_only_fits_unoptimized_still_lowers() -> Result<(), String> {
+    let nat = ValueType::Nat;
+    // A helper of 24 additions, called eight times: standing in its caller it is 200 values.
+    let mut helper: Vec<Binding> = vec![bind(1, nat, intrinsic(ADD, &[0, 0]))];
+    helper.extend((2..25).map(|id| bind(id, nat, intrinsic(ADD, &[id - 1, 0]))));
+    let mut entry = vec![bind(0, nat, Operation::Nat(1))];
+    entry.extend((1..9).map(|id| bind(id, nat, call(1, &[id - 1]))));
+    let written = program(vec![
+        function(0, Vec::new(), vec![block(0, entry, returning(8))]),
+        function(1, vec![nat], vec![block(0, helper, returning(24))]),
+    ]);
+    let limited = |cells| flbc::OwnershipLimits {
+        max_validation_cells: cells,
+        ..flbc::OwnershipLimits::default()
+    };
+    let fits = |program: &ValidatedProgram, cells| {
+        fir::lower_to_flbc_with_ownership(program, limited(cells)).is_ok()
+    };
+    // The fewest cells that are enough for a program.
+    let needs = |program: &ValidatedProgram| {
+        let (mut short, mut enough) = (0, flbc::OwnershipLimits::default().max_validation_cells);
+        while enough - short > 1 {
+            let middle = short + (enough - short) / 2;
+            if fits(program, middle) {
+                enough = middle;
+            } else {
+                short = middle;
+            }
+        }
+        enough
+    };
+    let (plain, large) = (needs(&written), needs(&optimized(&written)));
+    assert!(plain < large, "{plain} cells written, {large} optimized");
+    let lower = |cells| {
+        fir::lower_optimized_with_ownership(&written, ValidationLimits::default(), limited(cells))
+    };
+    let run = |cells| {
+        let lowered = lower(cells).map_err(|error| error.to_string())?;
+        let bytes = flbc::encode_canonical(lowered.program(), CodecLimits::default()).unwrap();
+        let decoded = flbc::decode_canonical(&bytes, CodecLimits::default()).unwrap();
+        match interpreter::execute(&decoded, ExecutionLimits::default(), None) {
+            Outcome::Complete(exit) => returned_nat(&exit),
+            other => Err(format!("execution stopped: {other:?}")),
+        }
+    };
+    let (value, fast, _) = run(large)?;
+    assert_eq!(value, 25usize.pow(8));
+    // With less room it is the program as written, down to the last cell that one needs.
+    for cells in [large - 1, plain] {
+        let (same, steps, _) = run(cells)?;
+        assert_eq!(same, value);
+        assert!(steps > fast, "{steps} steps, {fast} optimized");
+    }
+    assert!(lower(plain - 1).is_err_and(|error| error.is_resource_exhaustion()));
+    Ok(())
+}
+
 /// A function that takes ownership of an argument is rewritten like any other. What it consumes
 /// was a copy made for it, so its body may stand in the caller and read the caller's value.
 /// (`fir_loop_passes` checks on generated programs that every operand still consumed afterwards

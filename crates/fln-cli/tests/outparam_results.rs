@@ -11,6 +11,7 @@
 //! when present. The delayed-field proof and refusal control also run without imports, so
 //! native coverage does not depend on cold import admission.
 #![forbid(unsafe_code)]
+use fln_core::scratch::ScratchRoot;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -145,17 +146,8 @@ fn pinned_lib() -> Option<PathBuf> {
     lib
 }
 
-fn workspace() -> PathBuf {
-    let path = std::env::temp_dir().join(format!(
-        "fln-outparam-results-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos(),
-    ));
-    std::fs::create_dir(&path).unwrap();
-    path
+fn workspace() -> ScratchRoot {
+    ScratchRoot::suite("outparam-results").unwrap()
 }
 
 /// This crate's `lean` on `HEADER` + `program`, and the pinned `lean` when it is present.

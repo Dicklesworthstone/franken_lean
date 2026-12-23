@@ -9559,16 +9559,13 @@ impl Engine {
             computed_family: _,
             computed_bindings: _,
         } = prepared;
-        // Optimization may change cost, never whether the program lowers.
-        let lowered = fln_comp::fir::optimize(&fir, limits.ingress.fir)
-            .ok()
-            .and_then(|optimized| fln_comp::fir::lower_to_flbc(&optimized).ok())
-            .map_or_else(|| fln_comp::fir::lower_to_flbc(&fir), Ok)
-            .map_err(EngineExecutionError::Lowering)?;
-        let lowered = fln_comp::flbc::insert_ownership(&lowered, limits.ownership)
-            .map_err(LoweringError::OwnershipInsertion)
-            .map_err(EngineExecutionError::Lowering)?
-            .into_program();
+        let lowered = fln_comp::fir::lower_optimized_with_ownership(
+            &fir,
+            limits.ingress.fir,
+            limits.ownership,
+        )
+        .map_err(EngineExecutionError::Lowering)?
+        .into_program();
         let flbc_artifact = fln_comp::flbc::encode_canonical(&lowered, limits.flbc_codec)
             .map_err(EngineExecutionError::Codec)?;
         let executable = fln_comp::flbc::decode_canonical(&flbc_artifact, limits.flbc_codec)

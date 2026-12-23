@@ -3851,6 +3851,20 @@ pub fn lower_to_flbc_with_ownership(
     flbc::insert_ownership(&lowered, limits).map_err(LoweringError::OwnershipInsertion)
 }
 
+/// Optimize a program and lower it with its drops. Optimization may change what a program
+/// costs, never whether it runs: where the optimized program does not fit the limits of a
+/// later step, the program is lowered as it was written.
+pub fn lower_optimized_with_ownership(
+    program: &ValidatedProgram,
+    limits: ValidationLimits,
+    ownership: flbc::OwnershipLimits,
+) -> Result<flbc::OwnershipProgram, LoweringError> {
+    optimize(program, limits)
+        .ok()
+        .and_then(|optimized| lower_to_flbc_with_ownership(&optimized, ownership).ok())
+        .map_or_else(|| lower_to_flbc_with_ownership(program, ownership), Ok)
+}
+
 fn lower_function(
     program: &Program,
     function: &Function,
