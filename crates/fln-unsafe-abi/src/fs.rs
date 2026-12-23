@@ -5,10 +5,10 @@
 //! `io.cpp:1002-1055` non-Windows arm (`realpath`), and `io.cpp:1409-1417`
 //! (`current_dir`) at the pin.
 //!
-//! The uv-decoded members — whose observable error shape is libuv's
-//! (negative codes, `uv_strerror` details) — run through the MEASURED
-//! decoder below: `remove_file`/`hard_link` (slice 6b) and the temp family
-//! (slice 6c). Deliberately NOT here, named rather than implied:
+//! Both error decoders live here too. At the pin they are one function over
+//! libuv's codes and texts; the table is measured (`uv_error_contract.txt`).
+//! `remove_file`/`hard_link` (slice 6b) and the temp family (slice 6c) decode
+//! a libuv code, the others an `errno`. Deliberately NOT here, named rather than implied:
 //! `metadata`/`symlink_metadata` (the uv_stat shapes, a later slice) and
 //! `app_path`/`getenv`, the env/misc family.
 //!
@@ -28,7 +28,14 @@ use core::ffi::{c_char, c_int, c_void};
 
 use crate::layout::LeanObject;
 use crate::stdio::{
-    ERR_NO_FILE_OR_DIRECTORY, decode_io_error, err_code_details, err_file_code_details,
+    E2BIG, EACCES, EADDRINUSE, EADDRNOTAVAIL, EAFNOSUPPORT, EAGAIN, EBADF, EBADMSG, EBUSY, ECHILD,
+    ECONNABORTED, ECONNREFUSED, ECONNRESET, EDEADLK, EDESTADDRREQ, EDOM, EEXIST, EFAULT, EFBIG,
+    EHOSTUNREACH, EIDRM, EILSEQ, EINPROGRESS, EINTR, EINVAL, EIO, EISCONN, EISDIR, ELOOP, EMFILE,
+    EMLINK, EMSGSIZE, ENAMETOOLONG, ENETDOWN, ENETRESET, ENETUNREACH, ENFILE, ENOBUFS, ENODATA,
+    ENODEV, ENOENT, ENOEXEC, ENOLCK, ENOLINK, ENOMEM, ENOMSG, ENOPROTOOPT, ENOSPC, ENOSR, ENOSTR,
+    ENOSYS, ENOTCONN, ENOTDIR, ENOTEMPTY, ENOTSOCK, ENOTTY, ENXIO, EOPNOTSUPP, EPERM, EPIPE,
+    EPROTO, EPROTONOSUPPORT, EPROTOTYPE, ERANGE, EROFS, ERR_NO_FILE_OR_DIRECTORY, ESPIPE, ESRCH,
+    ETIME, ETIMEDOUT, ETXTBSY, EXDEV, err_code_details, err_file_code_details,
     err_optfile_code_details, errno, io_result_mk_error, io_result_mk_ok, mk_embedded_nul_error,
     mk_string, opt_of_borrowed,
 };
@@ -310,143 +317,210 @@ pub(crate) unsafe fn prim_read_dir(dirname: *mut LeanObject) -> *mut LeanObject 
     }
 }
 
-// ------------------------------------------------- the uv-decoded members
-// (The regenerated table below carries measured NUMERIC errnos, so the old
-// named-constant import is gone with the named population it mirrored.)
+// ------------------------------------------------------- the error decoders
 
-// GENERATED from `tribunal/fixtures/c4/uv_error_contract.txt` — measured by
-// `uv_error_extract.c` from the Reference's own exported
-// `lean_decode_uv_error` at the pin (D5/D9: mined, never hand-transcribed;
-// population widened to a 1..=200 numeric sweep by franken_lean-83r's
-// decode-export differential, which caught the original named-errno scope
-// under-derived by NINE libuv-mapped codes). The table carries exactly the
-// contract rows whose details differ from the "Unknown system error N"
-// shape; the fallback arm below IS that shape, and the contract's
-// Unknown-class rows (134 of 200) pin it byte-for-byte.
-// Regenerate with the extractor; never hand-edit a row.
+// GENERATED from `tribunal/fixtures/c4/uv_error_contract.txt`, which
+// `uv_error_extract.c` measures from the Reference's own exported decoders
+// (D5/D9: mined, never hand-transcribed). These are the codes libuv names;
+// every other code has the fallback text in `decode_uv_error_impl`. The test
+// `the_error_decoders_match_the_measured_contract` compares every contract row.
 // (errno, IO.Error variant tag, libuv uv_strerror details.)
 #[rustfmt::skip]
 const UV_ERROR_ROWS: &[(c_int, u8, &str)] = &[
-    (1, 13, "operation not permitted"),
-    (2, 11, "no such file or directory"),
-    (3, 16, "no such process"),
-    (4, 10, "interrupted system call"),
-    (5, 5, "i/o error"),
-    (6, 16, "no such device or address"),
-    (7, 14, "argument list too long"),
-    (9, 12, "bad file descriptor"),
-    (11, 14, "resource temporarily unavailable"),
-    (12, 14, "not enough memory"),
-    (13, 13, "permission denied"),
-    (14, 1, "bad address in system call argument"),
-    (16, 2, "resource busy or locked"),
-    (17, 0, "file already exists"),
-    (18, 4, "cross-device link not permitted"),
-    (19, 4, "no such device"),
-    (20, 15, "not a directory"),
-    (21, 15, "illegal operation on a directory"),
-    (22, 12, "invalid argument"),
-    (23, 14, "file table overflow"),
-    (24, 14, "too many open files"),
-    (25, 7, "inappropriate ioctl for device"),
-    (26, 2, "text file is busy"),
-    (27, 13, "file too large"),
-    (28, 14, "no space left on device"),
-    (29, 4, "invalid seek"),
-    (30, 13, "read-only file system"),
-    (31, 14, "too many links"),
-    (32, 3, "broken pipe"),
-    (34, 4, "result too large"),
-    (36, 12, "name too long"),
-    (38, 4, "function not implemented"),
-    (39, 6, "directory not empty"),
-    (40, 12, "too many symbolic links encountered"),
+    (EPERM, 13, "operation not permitted"),
+    (ENOENT, 11, "no such file or directory"),
+    (ESRCH, 16, "no such process"),
+    (EINTR, 10, "interrupted system call"),
+    (EIO, 5, "i/o error"),
+    (ENXIO, 16, "no such device or address"),
+    (E2BIG, 14, "argument list too long"),
+    (ENOEXEC, 12, "Unknown system error -8"),
+    (EBADF, 12, "bad file descriptor"),
+    (EAGAIN, 14, "resource temporarily unavailable"),
+    (ENOMEM, 14, "not enough memory"),
+    (EACCES, 13, "permission denied"),
+    (EFAULT, 1, "bad address in system call argument"),
+    (EBUSY, 2, "resource busy or locked"),
+    (EEXIST, 0, "file already exists"),
+    (EXDEV, 4, "cross-device link not permitted"),
+    (ENODEV, 4, "no such device"),
+    (ENOTDIR, 15, "not a directory"),
+    (EISDIR, 15, "illegal operation on a directory"),
+    (EINVAL, 12, "invalid argument"),
+    (ENFILE, 14, "file table overflow"),
+    (EMFILE, 14, "too many open files"),
+    (ENOTTY, 7, "inappropriate ioctl for device"),
+    (ETXTBSY, 2, "text file is busy"),
+    (EFBIG, 13, "file too large"),
+    (ENOSPC, 14, "no space left on device"),
+    (ESPIPE, 4, "invalid seek"),
+    (EROFS, 13, "read-only file system"),
+    (EMLINK, 14, "too many links"),
+    (EPIPE, 3, "broken pipe"),
+    (ERANGE, 4, "result too large"),
+    (ENAMETOOLONG, 12, "name too long"),
+    (ENOSYS, 4, "function not implemented"),
+    (ENOTEMPTY, 6, "directory not empty"),
+    (ELOOP, 12, "too many symbolic links encountered"),
+    (ENODATA, 16, "no data available"),
+    (EPROTO, 8, "protocol error"),
+    (EILSEQ, 12, "illegal byte sequence"),
+    (ENOTSOCK, 12, "socket operation on non-socket"),
+    (EDESTADDRREQ, 12, "destination address required"),
+    (EMSGSIZE, 14, "message too long"),
+    (EPROTOTYPE, 8, "protocol wrong type for socket"),
+    (ENOPROTOOPT, 4, "protocol not available"),
+    (EPROTONOSUPPORT, 8, "protocol not supported"),
+    (EOPNOTSUPP, 4, "operation not supported on socket"),
+    (EAFNOSUPPORT, 4, "address family not supported"),
+    (EADDRINUSE, 2, "address already in use"),
+    (EADDRNOTAVAIL, 4, "address not available"),
+    (ENETDOWN, 3, "network is down"),
+    (ENETUNREACH, 16, "network is unreachable"),
+    (ECONNABORTED, 13, "software caused connection abort"),
+    (ECONNRESET, 3, "connection reset by peer"),
+    (ENOBUFS, 14, "no buffer space available"),
+    (EISCONN, 0, "socket is already connected"),
+    (ENOTCONN, 12, "socket is not connected"),
+    (ETIMEDOUT, 9, "connection timed out"),
+    (ECONNREFUSED, 16, "connection refused"),
+    (EHOSTUNREACH, 16, "host is unreachable"),
+    // libuv's own codes, the same on every platform.
+    (3000, 1, "address family not supported"),
+    (3001, 1, "temporary failure"),
+    (3002, 1, "bad ai_flags value"),
+    (3003, 1, "request canceled"),
+    (3004, 1, "permanent failure"),
+    (3005, 1, "ai_family not supported"),
+    (3006, 1, "out of memory"),
+    (3007, 1, "no address"),
+    (3008, 1, "unknown node or service"),
+    (3009, 1, "argument buffer overflow"),
+    (3010, 1, "service not available for socket type"),
+    (3011, 1, "socket type not supported"),
+    (3013, 1, "invalid value for hints"),
+    (3014, 1, "resolved protocol is unknown"),
+    (4028, 1, "inappropriate file type or format"),
+    (4080, 1, "invalid Unicode character"),
+    (4094, 1, "unknown error"),
+    (4095, 1, "end of file"),
+];
+
+/// Codes libuv names on Linux whose numbers were measured only there.
+#[cfg(target_os = "linux")]
+#[rustfmt::skip]
+const UV_ERROR_PLATFORM_ROWS: &[(c_int, u8, &str)] = &[
     (49, 1, "protocol driver not attached"),
-    (61, 16, "no data available"),
     (64, 1, "machine is not on the network"),
-    (71, 8, "protocol error"),
     (75, 1, "value too large for defined data type"),
-    (84, 12, "illegal byte sequence"),
-    (88, 12, "socket operation on non-socket"),
-    (89, 12, "destination address required"),
-    (90, 14, "message too long"),
-    (91, 8, "protocol wrong type for socket"),
-    (92, 4, "protocol not available"),
-    (93, 8, "protocol not supported"),
     (94, 1, "socket type not supported"),
-    (95, 4, "operation not supported on socket"),
-    (97, 4, "address family not supported"),
-    (98, 2, "address already in use"),
-    (99, 4, "address not available"),
-    (100, 3, "network is down"),
-    (101, 16, "network is unreachable"),
-    (103, 13, "software caused connection abort"),
-    (104, 3, "connection reset by peer"),
-    (105, 14, "no buffer space available"),
-    (106, 0, "socket is already connected"),
-    (107, 12, "socket is not connected"),
     (108, 1, "cannot send after transport endpoint shutdown"),
-    (110, 9, "connection timed out"),
-    (111, 16, "connection refused"),
     (112, 1, "host is down"),
-    (113, 16, "host is unreachable"),
     (114, 1, "connection already in progress"),
     (121, 1, "remote I/O error"),
     (125, 1, "operation canceled"),
 ];
+#[cfg(not(target_os = "linux"))]
+const UV_ERROR_PLATFORM_ROWS: &[(c_int, u8, &str)] = &[];
 
-/// The `lean_decode_uv_error` twin (`io.cpp:258-363`) for the fs members
-/// the pin routes through libuv: the input is libuv's NEGATED errno (what
-/// `uv_fs_unlink`/`uv_fs_link` return on POSIX), the stored osCode is that
-/// negative value wrapped into u32 exactly as the pin's int-to-uint32
-/// conversion, and the details are libuv's `uv_strerror` strings — measured
-/// per errno in the generated table above, with libuv's own
-/// "Unknown system error N" shape for every code its map lacks.
+/// `uv_strerror` formats an unknown code into a 32-byte buffer.
+const UV_UNKNOWN_TEXT_MAX: usize = 31;
+
+/// `lean_crt_to_uv_err` (`io.cpp:166-252`): the libuv code for an `errno`. On
+/// POSIX that is the negated `errno`, except for the values libuv cannot
+/// represent, where the pin picks the closest one it can.
+fn crt_to_uv_err(errnum: c_int) -> c_int {
+    let representable = match errnum {
+        EBADMSG => EPROTO,
+        ECHILD => ESRCH,
+        EDEADLK => EBUSY,
+        EDOM => EINVAL,
+        EIDRM => EPIPE,
+        EINPROGRESS => EISCONN,
+        ENETRESET => ECONNRESET,
+        ENOLCK => EAGAIN,
+        ENOLINK => ECONNRESET,
+        ENOMSG => ENODATA,
+        ENOSR => ENOBUFS,
+        ENOSTR => EINVAL,
+        ETIME => ETIMEDOUT,
+        other => other,
+    };
+    representable.wrapping_neg()
+}
+
+/// `decode_uv_error_impl` (`io.cpp:256-368`): `uv` is the libuv code that picks
+/// the variant and the text, `posix` the `errno`-style value the error stores.
+/// `interrupted` and `noFileOrDirectory` hold `""` when there is no filename.
 ///
 /// # Safety
-/// `fname` is borrowed and live; caller owns the result.
-// UNSAFE-LEDGER: FLN-UL-0361
+/// `fname` is null, or borrowed and live; caller owns the result.
+// UNSAFE-LEDGER: FLN-UL-0735
 #[allow(unsafe_code)]
-pub(crate) unsafe fn decode_uv_error(neg: c_int, fname: *mut LeanObject) -> *mut LeanObject {
-    let (tag, details_text) = neg
-        .checked_neg()
-        .and_then(|e| UV_ERROR_ROWS.iter().find(|&&(row_e, _, _)| row_e == e))
-        .map_or_else(
-            || (1u8, format!("Unknown system error {neg}")),
-            |&(_, t, d)| (t, d.to_string()),
-        );
-    let code = neg as u32;
-    // SAFETY: every builder consumes its freshly built arguments; the
-    // ctor families are exactly the errno decoder's (the pin keeps the two
-    // switches in sync and the measured tags confirm it).
+unsafe fn decode_uv_error_impl(uv: c_int, posix: c_int, fname: *mut LeanObject) -> *mut LeanObject {
+    let named = uv.checked_neg().and_then(|errnum| {
+        UV_ERROR_ROWS
+            .iter()
+            .chain(UV_ERROR_PLATFORM_ROWS)
+            .find(|row| row.0 == errnum)
+    });
+    let code = posix as u32;
+    // SAFETY: every builder consumes its freshly built arguments; a borrowed
+    // filename is retained once, in the arm that stores it.
     unsafe {
-        let details = mk_string(&details_text);
+        let (tag, details) = if let Some(&(_, tag, text)) = named {
+            (tag, mk_string(text))
+        } else {
+            let mut text = format!("Unknown system error {uv}");
+            text.truncate(UV_UNKNOWN_TEXT_MAX);
+            (1, mk_string(&text))
+        };
         match tag {
-            // (filename : String) families — interrupted, noFileOrDirectory.
-            // The pin lean_asserts fname non-null here (io.cpp:262/278); a
-            // null in release is the pin's own UB, refused typed instead.
+            // (filename : String) variants: interrupted, noFileOrDirectory.
             10 | 11 => {
-                if fname.is_null() {
-                    crate::export::internal_panic_impl(
-                        "decode_uv_error: bare-String variant with no filename",
-                    );
-                }
-                rc::inc_ref_n(fname, 1);
-                err_file_code_details(tag, fname, code, details)
+                let file = if fname.is_null() {
+                    mk_string("")
+                } else {
+                    rc::inc_ref_n(fname, 1);
+                    fname
+                };
+                err_file_code_details(tag, file, code, details)
             }
-            // (filename : Option String) families.
-            0 | 12 | 13 | 14 | 15 | 16 => {
-                err_optfile_code_details(tag, opt_of_borrowed(fname), code, details)
-            }
-            // (osCode, details) families and the default arm.
+            // (filename : Option String) variants.
+            0 | 12..=16 => err_optfile_code_details(tag, opt_of_borrowed(fname), code, details),
+            // (osCode, details) variants and the default arm.
             _ => err_code_details(tag, code, details),
         }
     }
 }
 
+/// `lean_decode_io_error` (`io.cpp:370-372`): an `errno` and an optional
+/// filename to the pin's `IO.Error`.
+///
+/// # Safety
+/// `fname` is null, or borrowed and live; caller owns the result.
+// UNSAFE-LEDGER: FLN-UL-0280
+#[allow(unsafe_code)]
+pub(crate) unsafe fn decode_io_error(errnum: c_int, fname: *mut LeanObject) -> *mut LeanObject {
+    // SAFETY: the same contract.
+    unsafe { decode_uv_error_impl(crt_to_uv_err(errnum), errnum, fname) }
+}
+
+/// `lean_decode_uv_error` (`io.cpp:374-378`): a libuv code, which on POSIX is a
+/// negated `errno`, and an optional filename. The error stores the `errno`.
+///
+/// # Safety
+/// `fname` is null, or borrowed and live; caller owns the result.
+// UNSAFE-LEDGER: FLN-UL-0361
+#[allow(unsafe_code)]
+pub(crate) unsafe fn decode_uv_error(uv: c_int, fname: *mut LeanObject) -> *mut LeanObject {
+    // SAFETY: the same contract.
+    unsafe { decode_uv_error_impl(uv, uv.wrapping_neg(), fname) }
+}
+
 /// `lean_io_remove_file` (`io.cpp:1339-1350`, the non-Windows arm): the
 /// pin calls `uv_fs_unlink`, which on POSIX is unlink(2) answering the
-/// NEGATED errno; failure decodes through the uv decoder with the filename.
+/// negated errno; failure decodes through the uv decoder with the filename.
 ///
 /// # Safety
 /// `filename` is borrowed and live; caller owns the io_result.

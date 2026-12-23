@@ -314,7 +314,7 @@ fn metadata_saved_actions_replay_live_observations_and_keep_errors_catchable() {
             (
                 missing.to_str().unwrap().to_owned(),
                 11,
-                (-2_i32) as u32,
+                2,
                 "no such file or directory",
             ),
             ("bad\0path".to_owned(), 12, 22, "string contains NUL bytes"),
@@ -360,7 +360,7 @@ fn metadata_saved_actions_replay_live_observations_and_keep_errors_catchable() {
     assert_error(
         &evaluation(&followed).exit,
         11,
-        (-2_i32) as u32,
+        2,
         Some(dangling.to_str().unwrap()),
         "no such file or directory",
     );

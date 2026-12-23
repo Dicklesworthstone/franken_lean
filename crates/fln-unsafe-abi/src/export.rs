@@ -1891,7 +1891,8 @@ pub(crate) extern "C" fn export_lean_nat_big_shiftr(
 }
 
 /// `lean_nat_pow` (`object.cpp:1577-1586`): the exponent must be a scalar
-/// `<= UINT_MAX` or the pin's INTERNAL PANIC fires; result normalized.
+/// `<= UINT_MAX` or the pin's INTERNAL PANIC fires, except for the bases 0 and
+/// 1, whose powers it knows; result normalized.
 // UNSAFE-LEDGER: FLN-UL-0147
 #[allow(unsafe_code)]
 #[unsafe(export_name = "lean_nat_pow")]
@@ -1902,6 +1903,9 @@ pub(crate) extern "C" fn export_lean_nat_pow(
     // SAFETY: borrowed live Nat operands.
     unsafe {
         if !is_scalar(a2) || crate::tagged::unbox(a2) > u32::MAX as usize {
+            if is_scalar(a1) && crate::tagged::unbox(a1) <= 1 {
+                return a1;
+            }
             internal_panic_impl("Nat.pow exponent is too big");
         }
         let r = with_nat_view(a1, |n| n.pow(crate::tagged::unbox(a2) as u32));
@@ -2684,20 +2688,21 @@ pub(crate) extern "C" fn export_lean_string_from_utf8_unchecked(
 }
 
 /// `lean_string_to_utf8` (`object.cpp`; extern census `String.toByteArray` /
-/// `String.toUTF8`): borrowed string to a fresh byte array of its `m_size-1`
-/// content bytes.
+/// `String.toUTF8`): a string to a fresh byte array of its `m_size-1` content
+/// bytes. The pin takes the string over (v4.32.0 borrowed it).
 // UNSAFE-LEDGER: FLN-UL-0111
 #[allow(unsafe_code)]
 #[unsafe(export_name = "lean_string_to_utf8")]
 pub(crate) extern "C" fn export_lean_string_to_utf8(s: *mut LeanObject) -> *mut LeanObject {
-    // SAFETY: s is a live (borrowed) string; the new sarray's data bytes are
-    // fully initialized by the copy before return.
+    // SAFETY: s is a live owned string, released after its bytes are copied; the
+    // new sarray's data bytes are fully initialized before return.
     unsafe {
         let (size, data) = string_size_and_data(s);
         let sz = size.saturating_sub(1);
         let r = object::alloc_sarray(1, sz, sz);
         let (_, _, _, dst) = object::sarray_fields(r);
         core::ptr::copy_nonoverlapping(data, dst, sz);
+        rc::dec_ref(s);
         r
     }
 }
@@ -3871,7 +3876,7 @@ pub(crate) extern "C" fn export_lean_io_read_dir(dirname: *mut LeanObject) -> *m
 /// `lean_io_remove_file` (`io.cpp:1339-1350`; extern census
 /// `IO.FS.removeFile`): unlink through the uv-error decoder — the pin
 /// routes this member through libuv, so its failure carries libuv's
-/// NEGATED code and uv_strerror details, measured in
+/// uv_strerror details, measured in
 /// `tribunal/fixtures/c4/uv_error_contract.txt`.
 // UNSAFE-LEDGER: FLN-UL-0364
 #[allow(unsafe_code)]
@@ -4381,11 +4386,10 @@ pub(crate) extern "C" fn export_lean_io_result_show_error(r: *mut LeanObject) {
     }
 }
 
-/// `lean_decode_io_error` (`io.cpp:161-260`; census row `franken_lean-83r`):
+/// `lean_decode_io_error` (`io.cpp:370-372`; census row `franken_lean-83r`):
 /// the errno decoder every fs/handle prim shares, exported under the pin's
 /// name — errnum plus a BORROWED, possibly-null filename to the exact
-/// `IO.Error` arm. The EINTR/ENOENT arms require a filename exactly as the
-/// pin's `lean_inc(fname)` does.
+/// `IO.Error` arm.
 // UNSAFE-LEDGER: FLN-UL-0428
 #[allow(unsafe_code)]
 #[unsafe(export_name = "lean_decode_io_error")]
@@ -4397,10 +4401,10 @@ pub(crate) extern "C" fn export_lean_decode_io_error(
     unsafe { crate::stdio::decode_io_error(errnum, fname) }
 }
 
-/// `lean_decode_uv_error` (`io.cpp:258` onward): the uv decoder over the
-/// MEASURED contract table — a 200-errno sweep (`tribunal/fixtures/c4/uv_error_contract.txt`,
-/// fln-3gv slice 6b), exported under the pin's name — the NEGATIVE uv code
-/// plus a borrowed, possibly-null filename.
+/// `lean_decode_uv_error` (`io.cpp:374-378`): the same decoder for a libuv
+/// code, exported under the pin's name. On POSIX the code is a negated errno,
+/// and the error stores the errno. `tribunal/fixtures/c4/uv_error_contract.txt`
+/// is the measured contract of both.
 // UNSAFE-LEDGER: FLN-UL-0429
 #[allow(unsafe_code)]
 #[unsafe(export_name = "lean_decode_uv_error")]
@@ -5969,9 +5973,9 @@ fn is_utf8_first_byte(c: u8) -> bool {
     (c & 0x80) == 0 || (c & 0xe0) == 0xc0 || (c & 0xf0) == 0xe0 || (c & 0xf8) == 0xf0
 }
 
-/// `lean_string_utf8_extract` (`object.cpp:2373-2395`): the pin RETURNS THE
-/// BORROWED `s` VERBATIM for a non-scalar index — mirrored exactly; a bad
-/// start yields empty; a bad end clamps to the size.
+/// `lean_string_utf8_extract` (`object.cpp`): a bad start yields empty; a bad
+/// end clamps to the size. An index too large for a word is past every end, so
+/// the result is always a fresh string (v4.32.0 returned the borrowed `s`).
 // UNSAFE-LEDGER: FLN-UL-0507
 #[allow(unsafe_code)]
 #[unsafe(export_name = "lean_string_utf8_extract")]
@@ -5980,14 +5984,18 @@ pub(crate) extern "C" fn export_lean_string_utf8_extract(
     b0: *mut LeanObject,
     e0: *mut LeanObject,
 ) -> *mut LeanObject {
-    if !crate::tagged::is_scalar(b0) || !crate::tagged::is_scalar(e0) {
-        return s;
-    }
+    let index = |o: *mut LeanObject| {
+        if crate::tagged::is_scalar(o) {
+            crate::tagged::unbox(o)
+        } else {
+            usize::MAX
+        }
+    };
     // SAFETY: borrowed live string; the window stays inside the salient
     // prefix after the pin's own clamps.
     unsafe {
-        let b = crate::tagged::unbox(b0);
-        let mut e = crate::tagged::unbox(e0);
+        let b = index(b0);
+        let mut e = index(e0);
         let (n, _, _, bytes) = object::string_fields(s);
         let sz = n - 1;
         if b >= e || b >= sz || !is_utf8_first_byte(bytes[b]) {

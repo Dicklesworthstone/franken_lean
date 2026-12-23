@@ -75,15 +75,14 @@ unsafe extern "C" fn counting_foreach(_data: *mut c_void, _fn: *mut LeanObject) 
 pub struct Obj(*mut LeanObject);
 
 /// Bounded stdout callback failures. Invalid inputs are rejected before the
-/// write. The other variants describe a completed write attempt: their byte
-/// count is exactly what fwrite reported, not an OS-flush or rollback promise.
+/// write. A malformed result follows a completed write attempt: its byte count
+/// is exactly what fwrite reported, not an OS-flush or rollback promise.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StdioPutStrError {
     InvalidCallback,
     InvalidString,
     InvalidWorld,
     Capture(stdout_capture::StdoutCaptureError),
-    UnrepresentableWrite { errno: i32, bytes_written: usize },
     MalformedResult { bytes_written: usize },
 }
 
@@ -183,6 +182,7 @@ fn sarray_allocation_fits(element_size: u8, capacity: usize) -> bool {
 #[allow(unsafe_code)]
 impl Obj {
     /// Box a small `Nat` as an odd tagged pointer (`(n << 1) | 1`).
+    #[inline]
     pub fn mk_nat(n: usize) -> Obj {
         assert!(n <= tagged::MAX_SMALL_NAT);
         Obj(tagged::boxi(n))
@@ -867,26 +867,10 @@ impl Obj {
     /// `lean_string_append` ABI, reusing exclusive capacity in-place. Returns
     /// `None` without mutating if either operand is not a canonical `String`.
     pub fn try_string_append(self, other: &Obj) -> Option<Obj> {
-        if self.is_scalar()
-            || other.is_scalar()
-            || self.obj_tag() != usize::from(crate::contract::TAG_STRING)
-            || other.obj_tag() != usize::from(crate::contract::TAG_STRING)
-        {
-            return None;
-        }
-        // SAFETY: both tags verified `TAG_STRING`; check non-empty NUL-terminated
-        // salient size before crossing into `export_lean_string_append`.
-        let (s1_ok, s2_ok) = unsafe {
-            let (n1, c1, _, b1) = object::string_fields(self.0);
-            let (n2, c2, _, b2) = object::string_fields(other.0);
-            (
-                n1 >= 1 && n1 <= c1 && b1.get(n1 - 1) == Some(&0),
-                n2 >= 1 && n2 <= c2 && b2.get(n2 - 1) == Some(&0),
-            )
-        };
-        if !s1_ok || !s2_ok {
-            return None;
-        }
+        // Category, header and terminator, read in place: a growing string is
+        // appended to many times, so nothing here may cost its length.
+        self.try_borrow_string_view()?;
+        other.try_borrow_string_view()?;
         Some(Obj(export::export_lean_string_append(
             self.into_raw(),
             other.0,
@@ -896,15 +880,8 @@ impl Obj {
     /// Compute Lean's MurmurHash64A string hash through Marrow's exported
     /// `lean_string_hash` ABI. Returns `None` if `self` is not a canonical `String`.
     pub fn try_string_hash(&self) -> Option<u64> {
-        if self.is_scalar() || self.obj_tag() != usize::from(crate::contract::TAG_STRING) {
-            return None;
-        }
-        // SAFETY: tag verified `TAG_STRING`; check non-empty NUL-terminated size.
-        let ok = unsafe {
-            let (n, cap, _, bytes) = object::string_fields(self.0);
-            n >= 1 && n <= cap && bytes.get(n - 1) == Some(&0)
-        };
-        ok.then(|| export::export_lean_string_hash(self.0))
+        self.try_borrow_string_view()?;
+        Some(export::export_lean_string_hash(self.0))
     }
 
     /// `IO.Ref` cell; consumes the value.
@@ -989,16 +966,19 @@ impl Obj {
 
     // ---- observers -----------------------------------------------------
 
+    #[inline]
     pub fn is_scalar(&self) -> bool {
         tagged::is_scalar(self.0)
     }
 
+    #[inline]
     pub fn unbox(&self) -> usize {
         assert!(self.is_scalar());
         tagged::unbox(self.0)
     }
 
     /// Loaded header of a heap object.
+    #[inline]
     pub fn header(&self) -> Header {
         assert!(!self.is_scalar());
         // SAFETY: invariant — live membrane object.
@@ -1006,6 +986,7 @@ impl Obj {
     }
 
     /// `lean_obj_tag` (`lean.h:597-599`).
+    #[inline]
     pub fn obj_tag(&self) -> usize {
         if self.is_scalar() {
             self.unbox()
@@ -1044,6 +1025,7 @@ impl Obj {
 
     /// Fallible ctor child verifying exact tag, object-slot count, and
     /// allocation bounds in a single header load before retaining the child.
+    #[inline]
     pub fn ctor_checked_field(
         &self,
         expected_tag: u8,
@@ -1282,6 +1264,7 @@ impl Obj {
     /// this; [`array_view`] still asserts. Empty arrays (`m_size == 0`)
     /// are well-formed. Inflating both fields past the minted allocation
     /// remains outside this check (same residual as [`try_string_view`]).
+    #[inline]
     pub fn try_array_view(&self) -> Option<(usize, usize)> {
         if self.is_scalar() || self.obj_tag() != usize::from(crate::contract::TAG_ARRAY) {
             return None;
@@ -1490,6 +1473,7 @@ impl Obj {
     }
 
     /// Array element as a fresh owned reference.
+    #[inline]
     pub fn array_child(&self, i: usize) -> Obj {
         let (size, _) = self.array_view();
         assert!(i < size);
@@ -1700,12 +1684,7 @@ impl Obj {
         // SAFETY: the observer checks the native callback and Handle before
         // the primitive; canonical_stdio_string established the String law.
         // The returned native result carries exactly one owned reference.
-        let native = unsafe { crate::stdio::checked_stream_put_str(self.0, text.0) }.map_err(
-            |(errno, bytes_written)| StdioPutStrError::UnrepresentableWrite {
-                errno,
-                bytes_written,
-            },
-        )?;
+        let native = unsafe { crate::stdio::checked_stream_put_str(self.0, text.0) };
         let (result, bytes_written) = native.ok_or(StdioPutStrError::InvalidCallback)?;
         let result = Obj(result);
         stdio_result_transport(&result).ok_or(StdioPutStrError::MalformedResult { bytes_written })
@@ -1933,6 +1912,7 @@ impl Obj {
     }
 
     /// Add one reference and return a second owned handle.
+    #[inline]
     pub fn clone_ref(&self) -> Obj {
         if !self.is_scalar() {
             // SAFETY: invariant — live object; adds the reference the new
@@ -2163,6 +2143,7 @@ pub(crate) fn stdio_result_transport(result: &Obj) -> Option<Obj> {
 // UNSAFE-LEDGER: FLN-UL-0050
 #[allow(unsafe_code)]
 impl Drop for Obj {
+    #[inline]
     fn drop(&mut self) {
         if !tagged::is_scalar(self.0) {
             // SAFETY: invariant — this handle owns exactly one reference and

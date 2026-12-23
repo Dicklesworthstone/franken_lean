@@ -554,7 +554,7 @@ fn counted_read_errors_and_resource_limits_remain_distinct() {
         12,
         9,
         None,
-        "Bad file descriptor",
+        "bad file descriptor",
     );
     let zero = format!(
         "#eval (show IO ByteArray from do\n  let h ← IO.FS.Handle.mk {path} IO.FS.Mode.append\n  h.read 0)"

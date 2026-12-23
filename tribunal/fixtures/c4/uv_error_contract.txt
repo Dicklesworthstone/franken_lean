@@ -1,200 +1,874 @@
-uvrow E1 -1 13 4294967295 operation not permitted
-uvrow E2 -2 11 4294967294 no such file or directory
-uvrow E3 -3 16 4294967293 no such process
-uvrow E4 -4 10 4294967292 interrupted system call
-uvrow E5 -5 5 4294967291 i/o error
-uvrow E6 -6 16 4294967290 no such device or address
-uvrow E7 -7 14 4294967289 argument list too long
-uvrow E8 -8 1 4294967288 Unknown system error -8
-uvrow E9 -9 12 4294967287 bad file descriptor
-uvrow E10 -10 1 4294967286 Unknown system error -10
-uvrow E11 -11 14 4294967285 resource temporarily unavailable
-uvrow E12 -12 14 4294967284 not enough memory
-uvrow E13 -13 13 4294967283 permission denied
-uvrow E14 -14 1 4294967282 bad address in system call argument
-uvrow E15 -15 1 4294967281 Unknown system error -15
-uvrow E16 -16 2 4294967280 resource busy or locked
-uvrow E17 -17 0 4294967279 file already exists
-uvrow E18 -18 4 4294967278 cross-device link not permitted
-uvrow E19 -19 4 4294967277 no such device
-uvrow E20 -20 15 4294967276 not a directory
-uvrow E21 -21 15 4294967275 illegal operation on a directory
-uvrow E22 -22 12 4294967274 invalid argument
-uvrow E23 -23 14 4294967273 file table overflow
-uvrow E24 -24 14 4294967272 too many open files
-uvrow E25 -25 7 4294967271 inappropriate ioctl for device
-uvrow E26 -26 2 4294967270 text file is busy
-uvrow E27 -27 13 4294967269 file too large
-uvrow E28 -28 14 4294967268 no space left on device
-uvrow E29 -29 4 4294967267 invalid seek
-uvrow E30 -30 13 4294967266 read-only file system
-uvrow E31 -31 14 4294967265 too many links
-uvrow E32 -32 3 4294967264 broken pipe
-uvrow E33 -33 1 4294967263 Unknown system error -33
-uvrow E34 -34 4 4294967262 result too large
-uvrow E35 -35 1 4294967261 Unknown system error -35
-uvrow E36 -36 12 4294967260 name too long
-uvrow E37 -37 1 4294967259 Unknown system error -37
-uvrow E38 -38 4 4294967258 function not implemented
-uvrow E39 -39 6 4294967257 directory not empty
-uvrow E40 -40 12 4294967256 too many symbolic links encountered
-uvrow E41 -41 1 4294967255 Unknown system error -41
-uvrow E42 -42 1 4294967254 Unknown system error -42
-uvrow E43 -43 1 4294967253 Unknown system error -43
-uvrow E44 -44 1 4294967252 Unknown system error -44
-uvrow E45 -45 1 4294967251 Unknown system error -45
-uvrow E46 -46 1 4294967250 Unknown system error -46
-uvrow E47 -47 1 4294967249 Unknown system error -47
-uvrow E48 -48 1 4294967248 Unknown system error -48
-uvrow E49 -49 1 4294967247 protocol driver not attached
-uvrow E50 -50 1 4294967246 Unknown system error -50
-uvrow E51 -51 1 4294967245 Unknown system error -51
-uvrow E52 -52 1 4294967244 Unknown system error -52
-uvrow E53 -53 1 4294967243 Unknown system error -53
-uvrow E54 -54 1 4294967242 Unknown system error -54
-uvrow E55 -55 1 4294967241 Unknown system error -55
-uvrow E56 -56 1 4294967240 Unknown system error -56
-uvrow E57 -57 1 4294967239 Unknown system error -57
-uvrow E58 -58 1 4294967238 Unknown system error -58
-uvrow E59 -59 1 4294967237 Unknown system error -59
-uvrow E60 -60 1 4294967236 Unknown system error -60
-uvrow E61 -61 16 4294967235 no data available
-uvrow E62 -62 1 4294967234 Unknown system error -62
-uvrow E63 -63 1 4294967233 Unknown system error -63
-uvrow E64 -64 1 4294967232 machine is not on the network
-uvrow E65 -65 1 4294967231 Unknown system error -65
-uvrow E66 -66 1 4294967230 Unknown system error -66
-uvrow E67 -67 1 4294967229 Unknown system error -67
-uvrow E68 -68 1 4294967228 Unknown system error -68
-uvrow E69 -69 1 4294967227 Unknown system error -69
-uvrow E70 -70 1 4294967226 Unknown system error -70
-uvrow E71 -71 8 4294967225 protocol error
-uvrow E72 -72 1 4294967224 Unknown system error -72
-uvrow E73 -73 1 4294967223 Unknown system error -73
-uvrow E74 -74 1 4294967222 Unknown system error -74
-uvrow E75 -75 1 4294967221 value too large for defined data type
-uvrow E76 -76 1 4294967220 Unknown system error -76
-uvrow E77 -77 1 4294967219 Unknown system error -77
-uvrow E78 -78 1 4294967218 Unknown system error -78
-uvrow E79 -79 1 4294967217 Unknown system error -79
-uvrow E80 -80 1 4294967216 Unknown system error -80
-uvrow E81 -81 1 4294967215 Unknown system error -81
-uvrow E82 -82 1 4294967214 Unknown system error -82
-uvrow E83 -83 1 4294967213 Unknown system error -83
-uvrow E84 -84 12 4294967212 illegal byte sequence
-uvrow E85 -85 1 4294967211 Unknown system error -85
-uvrow E86 -86 1 4294967210 Unknown system error -86
-uvrow E87 -87 1 4294967209 Unknown system error -87
-uvrow E88 -88 12 4294967208 socket operation on non-socket
-uvrow E89 -89 12 4294967207 destination address required
-uvrow E90 -90 14 4294967206 message too long
-uvrow E91 -91 8 4294967205 protocol wrong type for socket
-uvrow E92 -92 4 4294967204 protocol not available
-uvrow E93 -93 8 4294967203 protocol not supported
-uvrow E94 -94 1 4294967202 socket type not supported
-uvrow E95 -95 4 4294967201 operation not supported on socket
-uvrow E96 -96 1 4294967200 Unknown system error -96
-uvrow E97 -97 4 4294967199 address family not supported
-uvrow E98 -98 2 4294967198 address already in use
-uvrow E99 -99 4 4294967197 address not available
-uvrow E100 -100 3 4294967196 network is down
-uvrow E101 -101 16 4294967195 network is unreachable
-uvrow E102 -102 1 4294967194 Unknown system error -102
-uvrow E103 -103 13 4294967193 software caused connection abort
-uvrow E104 -104 3 4294967192 connection reset by peer
-uvrow E105 -105 14 4294967191 no buffer space available
-uvrow E106 -106 0 4294967190 socket is already connected
-uvrow E107 -107 12 4294967189 socket is not connected
-uvrow E108 -108 1 4294967188 cannot send after transport endpoint shutdown
-uvrow E109 -109 1 4294967187 Unknown system error -109
-uvrow E110 -110 9 4294967186 connection timed out
-uvrow E111 -111 16 4294967185 connection refused
-uvrow E112 -112 1 4294967184 host is down
-uvrow E113 -113 16 4294967183 host is unreachable
-uvrow E114 -114 1 4294967182 connection already in progress
-uvrow E115 -115 1 4294967181 Unknown system error -115
-uvrow E116 -116 1 4294967180 Unknown system error -116
-uvrow E117 -117 1 4294967179 Unknown system error -117
-uvrow E118 -118 1 4294967178 Unknown system error -118
-uvrow E119 -119 1 4294967177 Unknown system error -119
-uvrow E120 -120 1 4294967176 Unknown system error -120
-uvrow E121 -121 1 4294967175 remote I/O error
-uvrow E122 -122 1 4294967174 Unknown system error -122
-uvrow E123 -123 1 4294967173 Unknown system error -123
-uvrow E124 -124 1 4294967172 Unknown system error -124
-uvrow E125 -125 1 4294967171 operation canceled
-uvrow E126 -126 1 4294967170 Unknown system error -126
-uvrow E127 -127 1 4294967169 Unknown system error -127
-uvrow E128 -128 1 4294967168 Unknown system error -128
-uvrow E129 -129 1 4294967167 Unknown system error -129
-uvrow E130 -130 1 4294967166 Unknown system error -130
-uvrow E131 -131 1 4294967165 Unknown system error -131
-uvrow E132 -132 1 4294967164 Unknown system error -132
-uvrow E133 -133 1 4294967163 Unknown system error -133
-uvrow E134 -134 1 4294967162 Unknown system error -134
-uvrow E135 -135 1 4294967161 Unknown system error -135
-uvrow E136 -136 1 4294967160 Unknown system error -136
-uvrow E137 -137 1 4294967159 Unknown system error -137
-uvrow E138 -138 1 4294967158 Unknown system error -138
-uvrow E139 -139 1 4294967157 Unknown system error -139
-uvrow E140 -140 1 4294967156 Unknown system error -140
-uvrow E141 -141 1 4294967155 Unknown system error -141
-uvrow E142 -142 1 4294967154 Unknown system error -142
-uvrow E143 -143 1 4294967153 Unknown system error -143
-uvrow E144 -144 1 4294967152 Unknown system error -144
-uvrow E145 -145 1 4294967151 Unknown system error -145
-uvrow E146 -146 1 4294967150 Unknown system error -146
-uvrow E147 -147 1 4294967149 Unknown system error -147
-uvrow E148 -148 1 4294967148 Unknown system error -148
-uvrow E149 -149 1 4294967147 Unknown system error -149
-uvrow E150 -150 1 4294967146 Unknown system error -150
-uvrow E151 -151 1 4294967145 Unknown system error -151
-uvrow E152 -152 1 4294967144 Unknown system error -152
-uvrow E153 -153 1 4294967143 Unknown system error -153
-uvrow E154 -154 1 4294967142 Unknown system error -154
-uvrow E155 -155 1 4294967141 Unknown system error -155
-uvrow E156 -156 1 4294967140 Unknown system error -156
-uvrow E157 -157 1 4294967139 Unknown system error -157
-uvrow E158 -158 1 4294967138 Unknown system error -158
-uvrow E159 -159 1 4294967137 Unknown system error -159
-uvrow E160 -160 1 4294967136 Unknown system error -160
-uvrow E161 -161 1 4294967135 Unknown system error -161
-uvrow E162 -162 1 4294967134 Unknown system error -162
-uvrow E163 -163 1 4294967133 Unknown system error -163
-uvrow E164 -164 1 4294967132 Unknown system error -164
-uvrow E165 -165 1 4294967131 Unknown system error -165
-uvrow E166 -166 1 4294967130 Unknown system error -166
-uvrow E167 -167 1 4294967129 Unknown system error -167
-uvrow E168 -168 1 4294967128 Unknown system error -168
-uvrow E169 -169 1 4294967127 Unknown system error -169
-uvrow E170 -170 1 4294967126 Unknown system error -170
-uvrow E171 -171 1 4294967125 Unknown system error -171
-uvrow E172 -172 1 4294967124 Unknown system error -172
-uvrow E173 -173 1 4294967123 Unknown system error -173
-uvrow E174 -174 1 4294967122 Unknown system error -174
-uvrow E175 -175 1 4294967121 Unknown system error -175
-uvrow E176 -176 1 4294967120 Unknown system error -176
-uvrow E177 -177 1 4294967119 Unknown system error -177
-uvrow E178 -178 1 4294967118 Unknown system error -178
-uvrow E179 -179 1 4294967117 Unknown system error -179
-uvrow E180 -180 1 4294967116 Unknown system error -180
-uvrow E181 -181 1 4294967115 Unknown system error -181
-uvrow E182 -182 1 4294967114 Unknown system error -182
-uvrow E183 -183 1 4294967113 Unknown system error -183
-uvrow E184 -184 1 4294967112 Unknown system error -184
-uvrow E185 -185 1 4294967111 Unknown system error -185
-uvrow E186 -186 1 4294967110 Unknown system error -186
-uvrow E187 -187 1 4294967109 Unknown system error -187
-uvrow E188 -188 1 4294967108 Unknown system error -188
-uvrow E189 -189 1 4294967107 Unknown system error -189
-uvrow E190 -190 1 4294967106 Unknown system error -190
-uvrow E191 -191 1 4294967105 Unknown system error -191
-uvrow E192 -192 1 4294967104 Unknown system error -192
-uvrow E193 -193 1 4294967103 Unknown system error -193
-uvrow E194 -194 1 4294967102 Unknown system error -194
-uvrow E195 -195 1 4294967101 Unknown system error -195
-uvrow E196 -196 1 4294967100 Unknown system error -196
-uvrow E197 -197 1 4294967099 Unknown system error -197
-uvrow E198 -198 1 4294967098 Unknown system error -198
-uvrow E199 -199 1 4294967097 Unknown system error -199
-uvrow E200 -200 1 4294967096 Unknown system error -200
+pin 4.36.0
+swept 200 5000
+uv named 1 13 1 some operation not permitted
+uv named 2 11 2 path no such file or directory
+uv named 3 16 3 some no such process
+uv named 4 10 4 path interrupted system call
+uv named 5 5 5 - i/o error
+uv named 6 16 6 some no such device or address
+uv named 7 14 7 some argument list too long
+uv named 8 12 8 some Unknown system error -8
+uv named 9 12 9 some bad file descriptor
+uv named 10 1 10 - Unknown system error -10
+uv named 11 14 11 some resource temporarily unavailable
+uv named 12 14 12 some not enough memory
+uv named 13 13 13 some permission denied
+uv named 14 1 14 - bad address in system call argument
+uv named 15 1 15 - Unknown system error -15
+uv named 16 2 16 - resource busy or locked
+uv named 17 0 17 some file already exists
+uv named 18 4 18 - cross-device link not permitted
+uv named 19 4 19 - no such device
+uv named 20 15 20 some not a directory
+uv named 21 15 21 some illegal operation on a directory
+uv named 22 12 22 some invalid argument
+uv named 23 14 23 some file table overflow
+uv named 24 14 24 some too many open files
+uv named 25 7 25 - inappropriate ioctl for device
+uv named 26 2 26 - text file is busy
+uv named 27 13 27 some file too large
+uv named 28 14 28 some no space left on device
+uv named 29 4 29 - invalid seek
+uv named 30 13 30 some read-only file system
+uv named 31 14 31 some too many links
+uv named 32 3 32 - broken pipe
+uv named 33 1 33 - Unknown system error -33
+uv named 34 4 34 - result too large
+uv named 35 1 35 - Unknown system error -35
+uv named 36 12 36 some name too long
+uv named 37 1 37 - Unknown system error -37
+uv named 38 4 38 - function not implemented
+uv named 39 6 39 - directory not empty
+uv named 40 12 40 some too many symbolic links encountered
+uv named 41 1 41 - Unknown system error -41
+uv named 42 1 42 - Unknown system error -42
+uv named 43 1 43 - Unknown system error -43
+uv named 44 1 44 - Unknown system error -44
+uv named 45 1 45 - Unknown system error -45
+uv named 46 1 46 - Unknown system error -46
+uv named 47 1 47 - Unknown system error -47
+uv named 48 1 48 - Unknown system error -48
+uv named 49 1 49 - protocol driver not attached
+uv named 50 1 50 - Unknown system error -50
+uv named 51 1 51 - Unknown system error -51
+uv named 52 1 52 - Unknown system error -52
+uv named 53 1 53 - Unknown system error -53
+uv named 54 1 54 - Unknown system error -54
+uv named 55 1 55 - Unknown system error -55
+uv named 56 1 56 - Unknown system error -56
+uv named 57 1 57 - Unknown system error -57
+uv named 58 1 58 - Unknown system error -58
+uv named 59 1 59 - Unknown system error -59
+uv named 60 1 60 - Unknown system error -60
+uv named 61 16 61 some no data available
+uv named 62 1 62 - Unknown system error -62
+uv named 63 1 63 - Unknown system error -63
+uv named 64 1 64 - machine is not on the network
+uv named 65 1 65 - Unknown system error -65
+uv named 66 1 66 - Unknown system error -66
+uv named 67 1 67 - Unknown system error -67
+uv named 68 1 68 - Unknown system error -68
+uv named 69 1 69 - Unknown system error -69
+uv named 70 1 70 - Unknown system error -70
+uv named 71 8 71 - protocol error
+uv named 72 1 72 - Unknown system error -72
+uv named 73 1 73 - Unknown system error -73
+uv named 74 1 74 - Unknown system error -74
+uv named 75 1 75 - value too large for defined data type
+uv named 76 1 76 - Unknown system error -76
+uv named 77 1 77 - Unknown system error -77
+uv named 78 1 78 - Unknown system error -78
+uv named 79 1 79 - Unknown system error -79
+uv named 80 1 80 - Unknown system error -80
+uv named 81 1 81 - Unknown system error -81
+uv named 82 1 82 - Unknown system error -82
+uv named 83 1 83 - Unknown system error -83
+uv named 84 12 84 some illegal byte sequence
+uv named 85 1 85 - Unknown system error -85
+uv named 86 1 86 - Unknown system error -86
+uv named 87 1 87 - Unknown system error -87
+uv named 88 12 88 some socket operation on non-socket
+uv named 89 12 89 some destination address required
+uv named 90 14 90 some message too long
+uv named 91 8 91 - protocol wrong type for socket
+uv named 92 4 92 - protocol not available
+uv named 93 8 93 - protocol not supported
+uv named 94 1 94 - socket type not supported
+uv named 95 4 95 - operation not supported on socket
+uv named 96 1 96 - Unknown system error -96
+uv named 97 4 97 - address family not supported
+uv named 98 2 98 - address already in use
+uv named 99 4 99 - address not available
+uv named 100 3 100 - network is down
+uv named 101 16 101 some network is unreachable
+uv named 102 1 102 - Unknown system error -102
+uv named 103 13 103 some software caused connection abort
+uv named 104 3 104 - connection reset by peer
+uv named 105 14 105 some no buffer space available
+uv named 106 0 106 some socket is already connected
+uv named 107 12 107 some socket is not connected
+uv named 108 1 108 - cannot send after transport endpoint shutdown
+uv named 109 1 109 - Unknown system error -109
+uv named 110 9 110 - connection timed out
+uv named 111 16 111 some connection refused
+uv named 112 1 112 - host is down
+uv named 113 16 113 some host is unreachable
+uv named 114 1 114 - connection already in progress
+uv named 115 1 115 - Unknown system error -115
+uv named 116 1 116 - Unknown system error -116
+uv named 117 1 117 - Unknown system error -117
+uv named 118 1 118 - Unknown system error -118
+uv named 119 1 119 - Unknown system error -119
+uv named 120 1 120 - Unknown system error -120
+uv named 121 1 121 - remote I/O error
+uv named 122 1 122 - Unknown system error -122
+uv named 123 1 123 - Unknown system error -123
+uv named 124 1 124 - Unknown system error -124
+uv named 125 1 125 - operation canceled
+uv named 126 1 126 - Unknown system error -126
+uv named 127 1 127 - Unknown system error -127
+uv named 128 1 128 - Unknown system error -128
+uv named 129 1 129 - Unknown system error -129
+uv named 130 1 130 - Unknown system error -130
+uv named 131 1 131 - Unknown system error -131
+uv named 132 1 132 - Unknown system error -132
+uv named 133 1 133 - Unknown system error -133
+uv named 134 1 134 - Unknown system error -134
+uv named 135 1 135 - Unknown system error -135
+uv named 136 1 136 - Unknown system error -136
+uv named 137 1 137 - Unknown system error -137
+uv named 138 1 138 - Unknown system error -138
+uv named 139 1 139 - Unknown system error -139
+uv named 140 1 140 - Unknown system error -140
+uv named 141 1 141 - Unknown system error -141
+uv named 142 1 142 - Unknown system error -142
+uv named 143 1 143 - Unknown system error -143
+uv named 144 1 144 - Unknown system error -144
+uv named 145 1 145 - Unknown system error -145
+uv named 146 1 146 - Unknown system error -146
+uv named 147 1 147 - Unknown system error -147
+uv named 148 1 148 - Unknown system error -148
+uv named 149 1 149 - Unknown system error -149
+uv named 150 1 150 - Unknown system error -150
+uv named 151 1 151 - Unknown system error -151
+uv named 152 1 152 - Unknown system error -152
+uv named 153 1 153 - Unknown system error -153
+uv named 154 1 154 - Unknown system error -154
+uv named 155 1 155 - Unknown system error -155
+uv named 156 1 156 - Unknown system error -156
+uv named 157 1 157 - Unknown system error -157
+uv named 158 1 158 - Unknown system error -158
+uv named 159 1 159 - Unknown system error -159
+uv named 160 1 160 - Unknown system error -160
+uv named 161 1 161 - Unknown system error -161
+uv named 162 1 162 - Unknown system error -162
+uv named 163 1 163 - Unknown system error -163
+uv named 164 1 164 - Unknown system error -164
+uv named 165 1 165 - Unknown system error -165
+uv named 166 1 166 - Unknown system error -166
+uv named 167 1 167 - Unknown system error -167
+uv named 168 1 168 - Unknown system error -168
+uv named 169 1 169 - Unknown system error -169
+uv named 170 1 170 - Unknown system error -170
+uv named 171 1 171 - Unknown system error -171
+uv named 172 1 172 - Unknown system error -172
+uv named 173 1 173 - Unknown system error -173
+uv named 174 1 174 - Unknown system error -174
+uv named 175 1 175 - Unknown system error -175
+uv named 176 1 176 - Unknown system error -176
+uv named 177 1 177 - Unknown system error -177
+uv named 178 1 178 - Unknown system error -178
+uv named 179 1 179 - Unknown system error -179
+uv named 180 1 180 - Unknown system error -180
+uv named 181 1 181 - Unknown system error -181
+uv named 182 1 182 - Unknown system error -182
+uv named 183 1 183 - Unknown system error -183
+uv named 184 1 184 - Unknown system error -184
+uv named 185 1 185 - Unknown system error -185
+uv named 186 1 186 - Unknown system error -186
+uv named 187 1 187 - Unknown system error -187
+uv named 188 1 188 - Unknown system error -188
+uv named 189 1 189 - Unknown system error -189
+uv named 190 1 190 - Unknown system error -190
+uv named 191 1 191 - Unknown system error -191
+uv named 192 1 192 - Unknown system error -192
+uv named 193 1 193 - Unknown system error -193
+uv named 194 1 194 - Unknown system error -194
+uv named 195 1 195 - Unknown system error -195
+uv named 196 1 196 - Unknown system error -196
+uv named 197 1 197 - Unknown system error -197
+uv named 198 1 198 - Unknown system error -198
+uv named 199 1 199 - Unknown system error -199
+uv named 200 1 200 - Unknown system error -200
+uv named 3000 1 3000 - address family not supported
+uv named 3001 1 3001 - temporary failure
+uv named 3002 1 3002 - bad ai_flags value
+uv named 3003 1 3003 - request canceled
+uv named 3004 1 3004 - permanent failure
+uv named 3005 1 3005 - ai_family not supported
+uv named 3006 1 3006 - out of memory
+uv named 3007 1 3007 - no address
+uv named 3008 1 3008 - unknown node or service
+uv named 3009 1 3009 - argument buffer overflow
+uv named 3010 1 3010 - service not available for socket type
+uv named 3011 1 3011 - socket type not supported
+uv named 3013 1 3013 - invalid value for hints
+uv named 3014 1 3014 - resolved protocol is unknown
+uv named 4028 1 4028 - inappropriate file type or format
+uv named 4080 1 4080 - invalid Unicode character
+uv named 4094 1 4094 - unknown error
+uv named 4095 1 4095 - end of file
+io named 1 13 1 some operation not permitted
+io named 2 11 2 path no such file or directory
+io named 3 16 3 some no such process
+io named 4 10 4 path interrupted system call
+io named 5 5 5 - i/o error
+io named 6 16 6 some no such device or address
+io named 7 14 7 some argument list too long
+io named 8 12 8 some Unknown system error -8
+io named 9 12 9 some bad file descriptor
+io named 10 16 10 some no such process
+io named 11 14 11 some resource temporarily unavailable
+io named 12 14 12 some not enough memory
+io named 13 13 13 some permission denied
+io named 14 1 14 - bad address in system call argument
+io named 15 1 15 - Unknown system error -15
+io named 16 2 16 - resource busy or locked
+io named 17 0 17 some file already exists
+io named 18 4 18 - cross-device link not permitted
+io named 19 4 19 - no such device
+io named 20 15 20 some not a directory
+io named 21 15 21 some illegal operation on a directory
+io named 22 12 22 some invalid argument
+io named 23 14 23 some file table overflow
+io named 24 14 24 some too many open files
+io named 25 7 25 - inappropriate ioctl for device
+io named 26 2 26 - text file is busy
+io named 27 13 27 some file too large
+io named 28 14 28 some no space left on device
+io named 29 4 29 - invalid seek
+io named 30 13 30 some read-only file system
+io named 31 14 31 some too many links
+io named 32 3 32 - broken pipe
+io named 33 12 33 some invalid argument
+io named 34 4 34 - result too large
+io named 35 2 35 - resource busy or locked
+io named 36 12 36 some name too long
+io named 37 14 37 some resource temporarily unavailable
+io named 38 4 38 - function not implemented
+io named 39 6 39 - directory not empty
+io named 40 12 40 some too many symbolic links encountered
+io named 41 1 41 - Unknown system error -41
+io named 42 16 42 some no data available
+io named 43 3 43 - broken pipe
+io named 44 1 44 - Unknown system error -44
+io named 45 1 45 - Unknown system error -45
+io named 46 1 46 - Unknown system error -46
+io named 47 1 47 - Unknown system error -47
+io named 48 1 48 - Unknown system error -48
+io named 49 1 49 - protocol driver not attached
+io named 50 1 50 - Unknown system error -50
+io named 51 1 51 - Unknown system error -51
+io named 52 1 52 - Unknown system error -52
+io named 53 1 53 - Unknown system error -53
+io named 54 1 54 - Unknown system error -54
+io named 55 1 55 - Unknown system error -55
+io named 56 1 56 - Unknown system error -56
+io named 57 1 57 - Unknown system error -57
+io named 58 1 58 - Unknown system error -58
+io named 59 1 59 - Unknown system error -59
+io named 60 12 60 some invalid argument
+io named 61 16 61 some no data available
+io named 62 9 62 - connection timed out
+io named 63 14 63 some no buffer space available
+io named 64 1 64 - machine is not on the network
+io named 65 1 65 - Unknown system error -65
+io named 66 1 66 - Unknown system error -66
+io named 67 3 67 - connection reset by peer
+io named 68 1 68 - Unknown system error -68
+io named 69 1 69 - Unknown system error -69
+io named 70 1 70 - Unknown system error -70
+io named 71 8 71 - protocol error
+io named 72 1 72 - Unknown system error -72
+io named 73 1 73 - Unknown system error -73
+io named 74 8 74 - protocol error
+io named 75 1 75 - value too large for defined data type
+io named 76 1 76 - Unknown system error -76
+io named 77 1 77 - Unknown system error -77
+io named 78 1 78 - Unknown system error -78
+io named 79 1 79 - Unknown system error -79
+io named 80 1 80 - Unknown system error -80
+io named 81 1 81 - Unknown system error -81
+io named 82 1 82 - Unknown system error -82
+io named 83 1 83 - Unknown system error -83
+io named 84 12 84 some illegal byte sequence
+io named 85 1 85 - Unknown system error -85
+io named 86 1 86 - Unknown system error -86
+io named 87 1 87 - Unknown system error -87
+io named 88 12 88 some socket operation on non-socket
+io named 89 12 89 some destination address required
+io named 90 14 90 some message too long
+io named 91 8 91 - protocol wrong type for socket
+io named 92 4 92 - protocol not available
+io named 93 8 93 - protocol not supported
+io named 94 1 94 - socket type not supported
+io named 95 4 95 - operation not supported on socket
+io named 96 1 96 - Unknown system error -96
+io named 97 4 97 - address family not supported
+io named 98 2 98 - address already in use
+io named 99 4 99 - address not available
+io named 100 3 100 - network is down
+io named 101 16 101 some network is unreachable
+io named 102 3 102 - connection reset by peer
+io named 103 13 103 some software caused connection abort
+io named 104 3 104 - connection reset by peer
+io named 105 14 105 some no buffer space available
+io named 106 0 106 some socket is already connected
+io named 107 12 107 some socket is not connected
+io named 108 1 108 - cannot send after transport endpoint shutdown
+io named 109 1 109 - Unknown system error -109
+io named 110 9 110 - connection timed out
+io named 111 16 111 some connection refused
+io named 112 1 112 - host is down
+io named 113 16 113 some host is unreachable
+io named 114 1 114 - connection already in progress
+io named 115 0 115 some socket is already connected
+io named 116 1 116 - Unknown system error -116
+io named 117 1 117 - Unknown system error -117
+io named 118 1 118 - Unknown system error -118
+io named 119 1 119 - Unknown system error -119
+io named 120 1 120 - Unknown system error -120
+io named 121 1 121 - remote I/O error
+io named 122 1 122 - Unknown system error -122
+io named 123 1 123 - Unknown system error -123
+io named 124 1 124 - Unknown system error -124
+io named 125 1 125 - operation canceled
+io named 126 1 126 - Unknown system error -126
+io named 127 1 127 - Unknown system error -127
+io named 128 1 128 - Unknown system error -128
+io named 129 1 129 - Unknown system error -129
+io named 130 1 130 - Unknown system error -130
+io named 131 1 131 - Unknown system error -131
+io named 132 1 132 - Unknown system error -132
+io named 133 1 133 - Unknown system error -133
+io named 134 1 134 - Unknown system error -134
+io named 135 1 135 - Unknown system error -135
+io named 136 1 136 - Unknown system error -136
+io named 137 1 137 - Unknown system error -137
+io named 138 1 138 - Unknown system error -138
+io named 139 1 139 - Unknown system error -139
+io named 140 1 140 - Unknown system error -140
+io named 141 1 141 - Unknown system error -141
+io named 142 1 142 - Unknown system error -142
+io named 143 1 143 - Unknown system error -143
+io named 144 1 144 - Unknown system error -144
+io named 145 1 145 - Unknown system error -145
+io named 146 1 146 - Unknown system error -146
+io named 147 1 147 - Unknown system error -147
+io named 148 1 148 - Unknown system error -148
+io named 149 1 149 - Unknown system error -149
+io named 150 1 150 - Unknown system error -150
+io named 151 1 151 - Unknown system error -151
+io named 152 1 152 - Unknown system error -152
+io named 153 1 153 - Unknown system error -153
+io named 154 1 154 - Unknown system error -154
+io named 155 1 155 - Unknown system error -155
+io named 156 1 156 - Unknown system error -156
+io named 157 1 157 - Unknown system error -157
+io named 158 1 158 - Unknown system error -158
+io named 159 1 159 - Unknown system error -159
+io named 160 1 160 - Unknown system error -160
+io named 161 1 161 - Unknown system error -161
+io named 162 1 162 - Unknown system error -162
+io named 163 1 163 - Unknown system error -163
+io named 164 1 164 - Unknown system error -164
+io named 165 1 165 - Unknown system error -165
+io named 166 1 166 - Unknown system error -166
+io named 167 1 167 - Unknown system error -167
+io named 168 1 168 - Unknown system error -168
+io named 169 1 169 - Unknown system error -169
+io named 170 1 170 - Unknown system error -170
+io named 171 1 171 - Unknown system error -171
+io named 172 1 172 - Unknown system error -172
+io named 173 1 173 - Unknown system error -173
+io named 174 1 174 - Unknown system error -174
+io named 175 1 175 - Unknown system error -175
+io named 176 1 176 - Unknown system error -176
+io named 177 1 177 - Unknown system error -177
+io named 178 1 178 - Unknown system error -178
+io named 179 1 179 - Unknown system error -179
+io named 180 1 180 - Unknown system error -180
+io named 181 1 181 - Unknown system error -181
+io named 182 1 182 - Unknown system error -182
+io named 183 1 183 - Unknown system error -183
+io named 184 1 184 - Unknown system error -184
+io named 185 1 185 - Unknown system error -185
+io named 186 1 186 - Unknown system error -186
+io named 187 1 187 - Unknown system error -187
+io named 188 1 188 - Unknown system error -188
+io named 189 1 189 - Unknown system error -189
+io named 190 1 190 - Unknown system error -190
+io named 191 1 191 - Unknown system error -191
+io named 192 1 192 - Unknown system error -192
+io named 193 1 193 - Unknown system error -193
+io named 194 1 194 - Unknown system error -194
+io named 195 1 195 - Unknown system error -195
+io named 196 1 196 - Unknown system error -196
+io named 197 1 197 - Unknown system error -197
+io named 198 1 198 - Unknown system error -198
+io named 199 1 199 - Unknown system error -199
+io named 200 1 200 - Unknown system error -200
+io named 3000 1 3000 - address family not supported
+io named 3001 1 3001 - temporary failure
+io named 3002 1 3002 - bad ai_flags value
+io named 3003 1 3003 - request canceled
+io named 3004 1 3004 - permanent failure
+io named 3005 1 3005 - ai_family not supported
+io named 3006 1 3006 - out of memory
+io named 3007 1 3007 - no address
+io named 3008 1 3008 - unknown node or service
+io named 3009 1 3009 - argument buffer overflow
+io named 3010 1 3010 - service not available for socket type
+io named 3011 1 3011 - socket type not supported
+io named 3013 1 3013 - invalid value for hints
+io named 3014 1 3014 - resolved protocol is unknown
+io named 4028 1 4028 - inappropriate file type or format
+io named 4080 1 4080 - invalid Unicode character
+io named 4094 1 4094 - unknown error
+io named 4095 1 4095 - end of file
+uv bare 1 13 1 none operation not permitted
+uv bare 2 11 2 empty no such file or directory
+uv bare 3 16 3 none no such process
+uv bare 4 10 4 empty interrupted system call
+uv bare 5 5 5 - i/o error
+uv bare 6 16 6 none no such device or address
+uv bare 7 14 7 none argument list too long
+uv bare 8 12 8 none Unknown system error -8
+uv bare 9 12 9 none bad file descriptor
+uv bare 10 1 10 - Unknown system error -10
+uv bare 11 14 11 none resource temporarily unavailable
+uv bare 12 14 12 none not enough memory
+uv bare 13 13 13 none permission denied
+uv bare 14 1 14 - bad address in system call argument
+uv bare 15 1 15 - Unknown system error -15
+uv bare 16 2 16 - resource busy or locked
+uv bare 17 0 17 none file already exists
+uv bare 18 4 18 - cross-device link not permitted
+uv bare 19 4 19 - no such device
+uv bare 20 15 20 none not a directory
+uv bare 21 15 21 none illegal operation on a directory
+uv bare 22 12 22 none invalid argument
+uv bare 23 14 23 none file table overflow
+uv bare 24 14 24 none too many open files
+uv bare 25 7 25 - inappropriate ioctl for device
+uv bare 26 2 26 - text file is busy
+uv bare 27 13 27 none file too large
+uv bare 28 14 28 none no space left on device
+uv bare 29 4 29 - invalid seek
+uv bare 30 13 30 none read-only file system
+uv bare 31 14 31 none too many links
+uv bare 32 3 32 - broken pipe
+uv bare 33 1 33 - Unknown system error -33
+uv bare 34 4 34 - result too large
+uv bare 35 1 35 - Unknown system error -35
+uv bare 36 12 36 none name too long
+uv bare 37 1 37 - Unknown system error -37
+uv bare 38 4 38 - function not implemented
+uv bare 39 6 39 - directory not empty
+uv bare 40 12 40 none too many symbolic links encountered
+uv bare 41 1 41 - Unknown system error -41
+uv bare 42 1 42 - Unknown system error -42
+uv bare 43 1 43 - Unknown system error -43
+uv bare 44 1 44 - Unknown system error -44
+uv bare 45 1 45 - Unknown system error -45
+uv bare 46 1 46 - Unknown system error -46
+uv bare 47 1 47 - Unknown system error -47
+uv bare 48 1 48 - Unknown system error -48
+uv bare 49 1 49 - protocol driver not attached
+uv bare 50 1 50 - Unknown system error -50
+uv bare 51 1 51 - Unknown system error -51
+uv bare 52 1 52 - Unknown system error -52
+uv bare 53 1 53 - Unknown system error -53
+uv bare 54 1 54 - Unknown system error -54
+uv bare 55 1 55 - Unknown system error -55
+uv bare 56 1 56 - Unknown system error -56
+uv bare 57 1 57 - Unknown system error -57
+uv bare 58 1 58 - Unknown system error -58
+uv bare 59 1 59 - Unknown system error -59
+uv bare 60 1 60 - Unknown system error -60
+uv bare 61 16 61 none no data available
+uv bare 62 1 62 - Unknown system error -62
+uv bare 63 1 63 - Unknown system error -63
+uv bare 64 1 64 - machine is not on the network
+uv bare 65 1 65 - Unknown system error -65
+uv bare 66 1 66 - Unknown system error -66
+uv bare 67 1 67 - Unknown system error -67
+uv bare 68 1 68 - Unknown system error -68
+uv bare 69 1 69 - Unknown system error -69
+uv bare 70 1 70 - Unknown system error -70
+uv bare 71 8 71 - protocol error
+uv bare 72 1 72 - Unknown system error -72
+uv bare 73 1 73 - Unknown system error -73
+uv bare 74 1 74 - Unknown system error -74
+uv bare 75 1 75 - value too large for defined data type
+uv bare 76 1 76 - Unknown system error -76
+uv bare 77 1 77 - Unknown system error -77
+uv bare 78 1 78 - Unknown system error -78
+uv bare 79 1 79 - Unknown system error -79
+uv bare 80 1 80 - Unknown system error -80
+uv bare 81 1 81 - Unknown system error -81
+uv bare 82 1 82 - Unknown system error -82
+uv bare 83 1 83 - Unknown system error -83
+uv bare 84 12 84 none illegal byte sequence
+uv bare 85 1 85 - Unknown system error -85
+uv bare 86 1 86 - Unknown system error -86
+uv bare 87 1 87 - Unknown system error -87
+uv bare 88 12 88 none socket operation on non-socket
+uv bare 89 12 89 none destination address required
+uv bare 90 14 90 none message too long
+uv bare 91 8 91 - protocol wrong type for socket
+uv bare 92 4 92 - protocol not available
+uv bare 93 8 93 - protocol not supported
+uv bare 94 1 94 - socket type not supported
+uv bare 95 4 95 - operation not supported on socket
+uv bare 96 1 96 - Unknown system error -96
+uv bare 97 4 97 - address family not supported
+uv bare 98 2 98 - address already in use
+uv bare 99 4 99 - address not available
+uv bare 100 3 100 - network is down
+uv bare 101 16 101 none network is unreachable
+uv bare 102 1 102 - Unknown system error -102
+uv bare 103 13 103 none software caused connection abort
+uv bare 104 3 104 - connection reset by peer
+uv bare 105 14 105 none no buffer space available
+uv bare 106 0 106 none socket is already connected
+uv bare 107 12 107 none socket is not connected
+uv bare 108 1 108 - cannot send after transport endpoint shutdown
+uv bare 109 1 109 - Unknown system error -109
+uv bare 110 9 110 - connection timed out
+uv bare 111 16 111 none connection refused
+uv bare 112 1 112 - host is down
+uv bare 113 16 113 none host is unreachable
+uv bare 114 1 114 - connection already in progress
+uv bare 115 1 115 - Unknown system error -115
+uv bare 116 1 116 - Unknown system error -116
+uv bare 117 1 117 - Unknown system error -117
+uv bare 118 1 118 - Unknown system error -118
+uv bare 119 1 119 - Unknown system error -119
+uv bare 120 1 120 - Unknown system error -120
+uv bare 121 1 121 - remote I/O error
+uv bare 122 1 122 - Unknown system error -122
+uv bare 123 1 123 - Unknown system error -123
+uv bare 124 1 124 - Unknown system error -124
+uv bare 125 1 125 - operation canceled
+uv bare 126 1 126 - Unknown system error -126
+uv bare 127 1 127 - Unknown system error -127
+uv bare 128 1 128 - Unknown system error -128
+uv bare 129 1 129 - Unknown system error -129
+uv bare 130 1 130 - Unknown system error -130
+uv bare 131 1 131 - Unknown system error -131
+uv bare 132 1 132 - Unknown system error -132
+uv bare 133 1 133 - Unknown system error -133
+uv bare 134 1 134 - Unknown system error -134
+uv bare 135 1 135 - Unknown system error -135
+uv bare 136 1 136 - Unknown system error -136
+uv bare 137 1 137 - Unknown system error -137
+uv bare 138 1 138 - Unknown system error -138
+uv bare 139 1 139 - Unknown system error -139
+uv bare 140 1 140 - Unknown system error -140
+uv bare 141 1 141 - Unknown system error -141
+uv bare 142 1 142 - Unknown system error -142
+uv bare 143 1 143 - Unknown system error -143
+uv bare 144 1 144 - Unknown system error -144
+uv bare 145 1 145 - Unknown system error -145
+uv bare 146 1 146 - Unknown system error -146
+uv bare 147 1 147 - Unknown system error -147
+uv bare 148 1 148 - Unknown system error -148
+uv bare 149 1 149 - Unknown system error -149
+uv bare 150 1 150 - Unknown system error -150
+uv bare 151 1 151 - Unknown system error -151
+uv bare 152 1 152 - Unknown system error -152
+uv bare 153 1 153 - Unknown system error -153
+uv bare 154 1 154 - Unknown system error -154
+uv bare 155 1 155 - Unknown system error -155
+uv bare 156 1 156 - Unknown system error -156
+uv bare 157 1 157 - Unknown system error -157
+uv bare 158 1 158 - Unknown system error -158
+uv bare 159 1 159 - Unknown system error -159
+uv bare 160 1 160 - Unknown system error -160
+uv bare 161 1 161 - Unknown system error -161
+uv bare 162 1 162 - Unknown system error -162
+uv bare 163 1 163 - Unknown system error -163
+uv bare 164 1 164 - Unknown system error -164
+uv bare 165 1 165 - Unknown system error -165
+uv bare 166 1 166 - Unknown system error -166
+uv bare 167 1 167 - Unknown system error -167
+uv bare 168 1 168 - Unknown system error -168
+uv bare 169 1 169 - Unknown system error -169
+uv bare 170 1 170 - Unknown system error -170
+uv bare 171 1 171 - Unknown system error -171
+uv bare 172 1 172 - Unknown system error -172
+uv bare 173 1 173 - Unknown system error -173
+uv bare 174 1 174 - Unknown system error -174
+uv bare 175 1 175 - Unknown system error -175
+uv bare 176 1 176 - Unknown system error -176
+uv bare 177 1 177 - Unknown system error -177
+uv bare 178 1 178 - Unknown system error -178
+uv bare 179 1 179 - Unknown system error -179
+uv bare 180 1 180 - Unknown system error -180
+uv bare 181 1 181 - Unknown system error -181
+uv bare 182 1 182 - Unknown system error -182
+uv bare 183 1 183 - Unknown system error -183
+uv bare 184 1 184 - Unknown system error -184
+uv bare 185 1 185 - Unknown system error -185
+uv bare 186 1 186 - Unknown system error -186
+uv bare 187 1 187 - Unknown system error -187
+uv bare 188 1 188 - Unknown system error -188
+uv bare 189 1 189 - Unknown system error -189
+uv bare 190 1 190 - Unknown system error -190
+uv bare 191 1 191 - Unknown system error -191
+uv bare 192 1 192 - Unknown system error -192
+uv bare 193 1 193 - Unknown system error -193
+uv bare 194 1 194 - Unknown system error -194
+uv bare 195 1 195 - Unknown system error -195
+uv bare 196 1 196 - Unknown system error -196
+uv bare 197 1 197 - Unknown system error -197
+uv bare 198 1 198 - Unknown system error -198
+uv bare 199 1 199 - Unknown system error -199
+uv bare 200 1 200 - Unknown system error -200
+uv bare 3000 1 3000 - address family not supported
+uv bare 3001 1 3001 - temporary failure
+uv bare 3002 1 3002 - bad ai_flags value
+uv bare 3003 1 3003 - request canceled
+uv bare 3004 1 3004 - permanent failure
+uv bare 3005 1 3005 - ai_family not supported
+uv bare 3006 1 3006 - out of memory
+uv bare 3007 1 3007 - no address
+uv bare 3008 1 3008 - unknown node or service
+uv bare 3009 1 3009 - argument buffer overflow
+uv bare 3010 1 3010 - service not available for socket type
+uv bare 3011 1 3011 - socket type not supported
+uv bare 3013 1 3013 - invalid value for hints
+uv bare 3014 1 3014 - resolved protocol is unknown
+uv bare 4028 1 4028 - inappropriate file type or format
+uv bare 4080 1 4080 - invalid Unicode character
+uv bare 4094 1 4094 - unknown error
+uv bare 4095 1 4095 - end of file
+io bare 1 13 1 none operation not permitted
+io bare 2 11 2 empty no such file or directory
+io bare 3 16 3 none no such process
+io bare 4 10 4 empty interrupted system call
+io bare 5 5 5 - i/o error
+io bare 6 16 6 none no such device or address
+io bare 7 14 7 none argument list too long
+io bare 8 12 8 none Unknown system error -8
+io bare 9 12 9 none bad file descriptor
+io bare 10 16 10 none no such process
+io bare 11 14 11 none resource temporarily unavailable
+io bare 12 14 12 none not enough memory
+io bare 13 13 13 none permission denied
+io bare 14 1 14 - bad address in system call argument
+io bare 15 1 15 - Unknown system error -15
+io bare 16 2 16 - resource busy or locked
+io bare 17 0 17 none file already exists
+io bare 18 4 18 - cross-device link not permitted
+io bare 19 4 19 - no such device
+io bare 20 15 20 none not a directory
+io bare 21 15 21 none illegal operation on a directory
+io bare 22 12 22 none invalid argument
+io bare 23 14 23 none file table overflow
+io bare 24 14 24 none too many open files
+io bare 25 7 25 - inappropriate ioctl for device
+io bare 26 2 26 - text file is busy
+io bare 27 13 27 none file too large
+io bare 28 14 28 none no space left on device
+io bare 29 4 29 - invalid seek
+io bare 30 13 30 none read-only file system
+io bare 31 14 31 none too many links
+io bare 32 3 32 - broken pipe
+io bare 33 12 33 none invalid argument
+io bare 34 4 34 - result too large
+io bare 35 2 35 - resource busy or locked
+io bare 36 12 36 none name too long
+io bare 37 14 37 none resource temporarily unavailable
+io bare 38 4 38 - function not implemented
+io bare 39 6 39 - directory not empty
+io bare 40 12 40 none too many symbolic links encountered
+io bare 41 1 41 - Unknown system error -41
+io bare 42 16 42 none no data available
+io bare 43 3 43 - broken pipe
+io bare 44 1 44 - Unknown system error -44
+io bare 45 1 45 - Unknown system error -45
+io bare 46 1 46 - Unknown system error -46
+io bare 47 1 47 - Unknown system error -47
+io bare 48 1 48 - Unknown system error -48
+io bare 49 1 49 - protocol driver not attached
+io bare 50 1 50 - Unknown system error -50
+io bare 51 1 51 - Unknown system error -51
+io bare 52 1 52 - Unknown system error -52
+io bare 53 1 53 - Unknown system error -53
+io bare 54 1 54 - Unknown system error -54
+io bare 55 1 55 - Unknown system error -55
+io bare 56 1 56 - Unknown system error -56
+io bare 57 1 57 - Unknown system error -57
+io bare 58 1 58 - Unknown system error -58
+io bare 59 1 59 - Unknown system error -59
+io bare 60 12 60 none invalid argument
+io bare 61 16 61 none no data available
+io bare 62 9 62 - connection timed out
+io bare 63 14 63 none no buffer space available
+io bare 64 1 64 - machine is not on the network
+io bare 65 1 65 - Unknown system error -65
+io bare 66 1 66 - Unknown system error -66
+io bare 67 3 67 - connection reset by peer
+io bare 68 1 68 - Unknown system error -68
+io bare 69 1 69 - Unknown system error -69
+io bare 70 1 70 - Unknown system error -70
+io bare 71 8 71 - protocol error
+io bare 72 1 72 - Unknown system error -72
+io bare 73 1 73 - Unknown system error -73
+io bare 74 8 74 - protocol error
+io bare 75 1 75 - value too large for defined data type
+io bare 76 1 76 - Unknown system error -76
+io bare 77 1 77 - Unknown system error -77
+io bare 78 1 78 - Unknown system error -78
+io bare 79 1 79 - Unknown system error -79
+io bare 80 1 80 - Unknown system error -80
+io bare 81 1 81 - Unknown system error -81
+io bare 82 1 82 - Unknown system error -82
+io bare 83 1 83 - Unknown system error -83
+io bare 84 12 84 none illegal byte sequence
+io bare 85 1 85 - Unknown system error -85
+io bare 86 1 86 - Unknown system error -86
+io bare 87 1 87 - Unknown system error -87
+io bare 88 12 88 none socket operation on non-socket
+io bare 89 12 89 none destination address required
+io bare 90 14 90 none message too long
+io bare 91 8 91 - protocol wrong type for socket
+io bare 92 4 92 - protocol not available
+io bare 93 8 93 - protocol not supported
+io bare 94 1 94 - socket type not supported
+io bare 95 4 95 - operation not supported on socket
+io bare 96 1 96 - Unknown system error -96
+io bare 97 4 97 - address family not supported
+io bare 98 2 98 - address already in use
+io bare 99 4 99 - address not available
+io bare 100 3 100 - network is down
+io bare 101 16 101 none network is unreachable
+io bare 102 3 102 - connection reset by peer
+io bare 103 13 103 none software caused connection abort
+io bare 104 3 104 - connection reset by peer
+io bare 105 14 105 none no buffer space available
+io bare 106 0 106 none socket is already connected
+io bare 107 12 107 none socket is not connected
+io bare 108 1 108 - cannot send after transport endpoint shutdown
+io bare 109 1 109 - Unknown system error -109
+io bare 110 9 110 - connection timed out
+io bare 111 16 111 none connection refused
+io bare 112 1 112 - host is down
+io bare 113 16 113 none host is unreachable
+io bare 114 1 114 - connection already in progress
+io bare 115 0 115 none socket is already connected
+io bare 116 1 116 - Unknown system error -116
+io bare 117 1 117 - Unknown system error -117
+io bare 118 1 118 - Unknown system error -118
+io bare 119 1 119 - Unknown system error -119
+io bare 120 1 120 - Unknown system error -120
+io bare 121 1 121 - remote I/O error
+io bare 122 1 122 - Unknown system error -122
+io bare 123 1 123 - Unknown system error -123
+io bare 124 1 124 - Unknown system error -124
+io bare 125 1 125 - operation canceled
+io bare 126 1 126 - Unknown system error -126
+io bare 127 1 127 - Unknown system error -127
+io bare 128 1 128 - Unknown system error -128
+io bare 129 1 129 - Unknown system error -129
+io bare 130 1 130 - Unknown system error -130
+io bare 131 1 131 - Unknown system error -131
+io bare 132 1 132 - Unknown system error -132
+io bare 133 1 133 - Unknown system error -133
+io bare 134 1 134 - Unknown system error -134
+io bare 135 1 135 - Unknown system error -135
+io bare 136 1 136 - Unknown system error -136
+io bare 137 1 137 - Unknown system error -137
+io bare 138 1 138 - Unknown system error -138
+io bare 139 1 139 - Unknown system error -139
+io bare 140 1 140 - Unknown system error -140
+io bare 141 1 141 - Unknown system error -141
+io bare 142 1 142 - Unknown system error -142
+io bare 143 1 143 - Unknown system error -143
+io bare 144 1 144 - Unknown system error -144
+io bare 145 1 145 - Unknown system error -145
+io bare 146 1 146 - Unknown system error -146
+io bare 147 1 147 - Unknown system error -147
+io bare 148 1 148 - Unknown system error -148
+io bare 149 1 149 - Unknown system error -149
+io bare 150 1 150 - Unknown system error -150
+io bare 151 1 151 - Unknown system error -151
+io bare 152 1 152 - Unknown system error -152
+io bare 153 1 153 - Unknown system error -153
+io bare 154 1 154 - Unknown system error -154
+io bare 155 1 155 - Unknown system error -155
+io bare 156 1 156 - Unknown system error -156
+io bare 157 1 157 - Unknown system error -157
+io bare 158 1 158 - Unknown system error -158
+io bare 159 1 159 - Unknown system error -159
+io bare 160 1 160 - Unknown system error -160
+io bare 161 1 161 - Unknown system error -161
+io bare 162 1 162 - Unknown system error -162
+io bare 163 1 163 - Unknown system error -163
+io bare 164 1 164 - Unknown system error -164
+io bare 165 1 165 - Unknown system error -165
+io bare 166 1 166 - Unknown system error -166
+io bare 167 1 167 - Unknown system error -167
+io bare 168 1 168 - Unknown system error -168
+io bare 169 1 169 - Unknown system error -169
+io bare 170 1 170 - Unknown system error -170
+io bare 171 1 171 - Unknown system error -171
+io bare 172 1 172 - Unknown system error -172
+io bare 173 1 173 - Unknown system error -173
+io bare 174 1 174 - Unknown system error -174
+io bare 175 1 175 - Unknown system error -175
+io bare 176 1 176 - Unknown system error -176
+io bare 177 1 177 - Unknown system error -177
+io bare 178 1 178 - Unknown system error -178
+io bare 179 1 179 - Unknown system error -179
+io bare 180 1 180 - Unknown system error -180
+io bare 181 1 181 - Unknown system error -181
+io bare 182 1 182 - Unknown system error -182
+io bare 183 1 183 - Unknown system error -183
+io bare 184 1 184 - Unknown system error -184
+io bare 185 1 185 - Unknown system error -185
+io bare 186 1 186 - Unknown system error -186
+io bare 187 1 187 - Unknown system error -187
+io bare 188 1 188 - Unknown system error -188
+io bare 189 1 189 - Unknown system error -189
+io bare 190 1 190 - Unknown system error -190
+io bare 191 1 191 - Unknown system error -191
+io bare 192 1 192 - Unknown system error -192
+io bare 193 1 193 - Unknown system error -193
+io bare 194 1 194 - Unknown system error -194
+io bare 195 1 195 - Unknown system error -195
+io bare 196 1 196 - Unknown system error -196
+io bare 197 1 197 - Unknown system error -197
+io bare 198 1 198 - Unknown system error -198
+io bare 199 1 199 - Unknown system error -199
+io bare 200 1 200 - Unknown system error -200
+io bare 3000 1 3000 - address family not supported
+io bare 3001 1 3001 - temporary failure
+io bare 3002 1 3002 - bad ai_flags value
+io bare 3003 1 3003 - request canceled
+io bare 3004 1 3004 - permanent failure
+io bare 3005 1 3005 - ai_family not supported
+io bare 3006 1 3006 - out of memory
+io bare 3007 1 3007 - no address
+io bare 3008 1 3008 - unknown node or service
+io bare 3009 1 3009 - argument buffer overflow
+io bare 3010 1 3010 - service not available for socket type
+io bare 3011 1 3011 - socket type not supported
+io bare 3013 1 3013 - invalid value for hints
+io bare 3014 1 3014 - resolved protocol is unknown
+io bare 4028 1 4028 - inappropriate file type or format
+io bare 4080 1 4080 - invalid Unicode character
+io bare 4094 1 4094 - unknown error
+io bare 4095 1 4095 - end of file

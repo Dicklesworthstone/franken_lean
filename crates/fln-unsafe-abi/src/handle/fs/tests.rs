@@ -543,19 +543,20 @@ fn file_flush_reports_real_buffered_write_failure() {
 }
 
 #[test]
-fn file_flush_refuses_errors_requiring_an_unavailable_filename() {
+fn file_flush_decodes_every_errno_without_a_filename() {
     let _guard = lock();
     shadow::enable();
-    for code in [crate::stdio::EINTR, crate::stdio::ENOENT] {
-        assert_eq!(crate::stdio::checked_flush_result(Err(code)), Err(code));
-    }
-    {
-        let native = Obj(crate::stdio::checked_flush_result(Err(crate::stdio::EPIPE)).unwrap());
+    for (code, constructor) in [
+        (crate::stdio::EPIPE, 3),   // resourceVanished
+        (crate::stdio::EINTR, 10),  // interrupted, with an empty filename
+        (crate::stdio::ENOENT, 11), // noFileOrDirectory, likewise
+    ] {
+        let native = Obj(crate::stdio::checked_flush_result(Err(code)));
         let result = file_result_transport(&native, false).unwrap();
         assert_eq!(field(&result, 1).unbox(), 0);
-        assert_eq!(field(&result, 2).unbox(), 3); // resourceVanished.
-        assert_eq!(field(&result, 3).unbox(), crate::stdio::EPIPE as usize);
-        assert_eq!(field(&result, 4).unbox(), 0);
+        assert_eq!(field(&result, 2).unbox(), constructor);
+        assert_eq!(field(&result, 3).unbox(), code as usize);
+        assert!(text(&field(&result, 5)).is_empty());
         assert!(!text(&field(&result, 6)).is_empty());
     }
     no_leaks();

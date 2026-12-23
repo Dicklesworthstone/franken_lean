@@ -205,11 +205,13 @@ fn bounded_get_line_exact_recovery_matches_pinned_raw_constructor_with_expansion
 }
 
 #[test]
-fn bounded_get_line_preserves_unrepresentable_errno_counts_and_rejects_fake_string_results() {
+fn bounded_get_line_decodes_every_errno_and_rejects_fake_string_results() {
     let _guard = lock();
-    for code in [2, 4] {
-        assert!(matches!(crate::stdio::checked_get_line_error(code, 7),
-            Err(crate::stdio::FileReadFailure::Unrepresentable { errno, bytes_consumed: 7 }) if errno == code));
+    for (code, constructor) in [(crate::stdio::EINTR, 10), (crate::stdio::ENOENT, 11)] {
+        let native = Obj(crate::stdio::checked_read_error(code));
+        let result = super::super::string_result_transport(&native).unwrap();
+        assert_eq!(result.ctor_child(2).unbox(), constructor);
+        assert_eq!(result.ctor_child(3).unbox(), code as usize);
     }
     let wrong = Obj::mk_ctor(0, vec![Obj::mk_nat(0)], &[]);
     assert!(super::super::string_result_transport(&wrong).is_none());

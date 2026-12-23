@@ -153,10 +153,13 @@ pub(crate) fn on_free(addr: usize, category: u8, op: &'static str) -> FreeVerdic
 
 /// Check an RC operation's target. Returns `false` when the operation must be
 /// skipped (foreign or quarantined pointer — quarantine, never corruption).
+#[inline]
 pub(crate) fn check_rc_target(addr: usize, op: &'static str) -> bool {
-    if !enabled() {
-        return true;
-    }
+    !enabled() || check_shadowed_rc_target(addr, op)
+}
+
+#[cold]
+fn check_shadowed_rc_target(addr: usize, op: &'static str) -> bool {
     with_state(|st| {
         if st.live.contains_key(&addr) {
             true

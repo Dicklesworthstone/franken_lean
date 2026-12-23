@@ -158,12 +158,9 @@ fn metadata_errors_preserve_native_code_filename_and_symlink_behavior() {
     let dangling = root.join("dangling");
     symlink(&missing, &dangling).unwrap();
     for row in [METADATA, SYMLINK] {
-        // The pin's stat/lstat leaves use libuv's negative errno, stored in
-        // UInt32. Embedded NUL is the separate positive-errno input error.
-        for (path, tag, code) in [
-            (missing.as_path(), 11, (-2_i32) as u32 as usize),
-            (Path::new("bad\0path"), 12, 22),
-        ] {
+        // `decode_uv_error` negates libuv's code, so the packet carries `errno` itself
+        // (`src/runtime/io.cpp:374-378`), as the embedded-NUL input error does.
+        for (path, tag, code) in [(missing.as_path(), 11, 2), (Path::new("bad\0path"), 12, 22)] {
             let packet = returned(&replay(program(row, Some(path), false)));
             assert_eq!(child(&packet, 0).unbox(), 0);
             assert_eq!(child(&packet, 1).unbox(), 0);

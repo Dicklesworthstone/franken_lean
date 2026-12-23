@@ -47,7 +47,6 @@ impl Obj {
         // UNSAFE-LEDGER: FLN-UL-0673
         #[allow(unsafe_code)]
         let result = unsafe { crate::stdio::checked_handle_control(self.0, operation) }
-            .map_err(|errno| FileIoError::UnrepresentableControl { errno })?
             .ok_or(FileIoError::InvalidHandle)?;
         let result = Obj(result);
         control_result_transport(&result, matches!(operation, HandleControl::TryLock(_)))

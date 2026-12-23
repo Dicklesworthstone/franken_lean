@@ -406,7 +406,10 @@ const LANE_CITED_ROWS: usize = 1;
 /// 239 -> 275 in the 4.36 merge: 0699 through 0734, that is the Nat, sarray and string exports,
 /// the `IO.Process` primitives and exports, and the four W^X sites of the JIT. 0710 and 0729
 /// cited the wildcard `v436_process_*`, which names no function; they now name both tests.
-const SYMBOL_RESOLVED_ROWS: usize = 275;
+/// 275 -> 280 in the v4.36 error-decoder landing (bead fln-zq5l4): 0280 and 0361 leave prose for
+/// `the_error_decoders_match_the_measured_contract`, which the new rows 0735 and 0736 cite too; new
+/// row 0737 cites `export_string_extract_owns_its_result_for_huge_indices`.
+const SYMBOL_RESOLVED_ROWS: usize = 280;
 
 /// Every citation token, across all rows, that resolves to a boundary-crate function.
 ///
@@ -494,7 +497,9 @@ const SYMBOL_RESOLVED_ROWS: usize = 275;
 /// small-alloc suite" is now `export_small_heap_prefix_roundtrip`, the test that calls both.
 /// Audited row by row across the whole span: every gained name is one `#[test]` function in the
 /// boundary crates that reaches the row's site, and no row lost a resolving citation.
-const RESOLVING_CITATION_TOKENS: usize = 370;
+/// 370 -> 375 in the v4.36 error-decoder landing: one token each on 0280, 0361, 0735, 0736 and
+/// 0737. Rows 0366, 0624, 0644, 0662 and 0672 follow tests renamed there, one name for one name.
+const RESOLVING_CITATION_TOKENS: usize = 375;
 
 /// Rows whose evidence is prose — the permanent, named remainder.
 ///
@@ -542,13 +547,14 @@ const RESOLVING_CITATION_TOKENS: usize = 370;
 /// Out: the six rows named on the symbol-row history above, and FLN-UL-0473 through 0476,
 /// whose unsafe sites `a550a8c63` removed. The 4.36 merge leaves the count at 447: 0710 and
 /// 0729 would have been prose on their wildcard citation and now name real tests.
-const PROSE_EVIDENCE_ROWS: usize = 447;
+/// 447 -> 445 in the v4.36 error-decoder landing: 0280 and 0361 now name the test that measures them.
+const PROSE_EVIDENCE_ROWS: usize = 445;
 
 /// Why prose stays prose, and what that costs.
 const EVIDENCE_REMAINDER_REASON: &str = "\
 Decided 2026-07-26 (option (b) on the parked question in \
-franken_lean-d3-safety-note-unenforced-cdbg). 723 rows: 1 cites an e2e lane, 275 carry \
-symbol-resolved evidence, and 447 remain prose; 370 individual tokens resolve. The exact \
+franken_lean-d3-safety-note-unenforced-cdbg). 726 rows: 1 cites an e2e lane, 280 carry \
+symbol-resolved evidence, and 445 remain prose; 375 individual tokens resolve. The exact \
 counts live in the constants above and move only with a named, commit-anchored cause. The \
 resolvable ones are ratcheted; the prose is a \
 declared, COUNTED remainder rather than a rewrite.\n\

@@ -346,30 +346,19 @@ fn stdio_from_tag(tag: u8) -> std::process::Stdio {
     }
 }
 
-/// Decode a POSIX errno into a Lean `IO.Error` without ever passing a null
-/// `fname` to `EINTR`/`ENOENT` (which upstream and `stdio::decode_io_error`
-/// require to carry a borrowed `String`).
+/// The owned `EIO` result for a POSIX errno of a process operation. The pin
+/// passes no filename here (`process.cpp:323-397`, `586`).
+///
+/// # Safety
+/// Caller owns the returned object.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 // UNSAFE-LEDGER: FLN-UL-0730
 #[allow(unsafe_code)]
-unsafe fn decode_process_io_error(
-    code: core::ffi::c_int,
-    context: &[u8],
-) -> *mut crate::layout::LeanObject {
-    // SAFETY: `mk_string_from_bytes_impl` reads `context` bytes; `decode_io_error`
-    // borrows `fname` (retaining a ref if needed) and we release our temporary ref.
+unsafe fn process_error_result(code: core::ffi::c_int) -> *mut crate::layout::LeanObject {
+    // SAFETY: the decoder accepts a null filename for every errno and returns
+    // one owned error, which the result takes over.
     unsafe {
-        if !context.is_empty() || code == crate::stdio::ENOENT || code == crate::stdio::EINTR {
-            let fname = crate::export::mk_string_from_bytes_impl(
-                context.as_ptr().cast::<core::ffi::c_char>(),
-                context.len(),
-            );
-            let err = crate::stdio::decode_io_error(code, fname);
-            crate::rc::dec_ref(fname);
-            err
-        } else {
-            crate::stdio::decode_io_error(code, core::ptr::null_mut())
-        }
+        crate::stdio::io_result_mk_error(crate::stdio::decode_io_error(code, core::ptr::null_mut()))
     }
 }
 
@@ -392,10 +381,7 @@ pub(crate) unsafe fn prim_process_get_current_dir() -> *mut crate::layout::LeanO
             )
             .is_null()
             {
-                crate::stdio::io_result_mk_error(decode_process_io_error(
-                    crate::stdio::errno(),
-                    b"",
-                ))
+                process_error_result(crate::stdio::errno())
             } else {
                 let n = buf.iter().position(|&b| b == 0).unwrap_or(PROCESS_PATH_MAX);
                 crate::stdio::io_result_mk_ok(crate::export::mk_string_from_bytes_impl(
@@ -488,10 +474,7 @@ pub(crate) unsafe fn prim_process_child_wait(
             let pid = prim_process_child_pid(_cfg, child) as i32;
             let mut status: core::ffi::c_int = 0;
             if waitpid(pid, &mut status, 0) == -1 {
-                crate::stdio::io_result_mk_error(decode_process_io_error(
-                    crate::stdio::errno(),
-                    b"",
-                ))
+                process_error_result(crate::stdio::errno())
             } else {
                 let code = decode_wait_status(status);
                 crate::stdio::io_result_mk_ok(crate::tagged::boxi(code as usize))
@@ -529,10 +512,7 @@ pub(crate) unsafe fn prim_process_child_try_wait(
             let mut status: core::ffi::c_int = 0;
             let ret = waitpid(pid, &mut status, WNOHANG);
             if ret == -1 {
-                crate::stdio::io_result_mk_error(decode_process_io_error(
-                    crate::stdio::errno(),
-                    b"",
-                ))
+                process_error_result(crate::stdio::errno())
             } else if ret == 0 {
                 // `Option.none` is scalar `box(0)`.
                 crate::stdio::io_result_mk_ok(crate::tagged::boxi(0))
@@ -587,10 +567,7 @@ pub(crate) unsafe fn prim_process_child_kill(
             };
             let target = if setsid_flag { -pid } else { pid };
             if posix_kill(target, SIGKILL) == -1 {
-                crate::stdio::io_result_mk_error(decode_process_io_error(
-                    crate::stdio::errno(),
-                    b"",
-                ))
+                process_error_result(crate::stdio::errno())
             } else {
                 crate::stdio::io_result_mk_ok(crate::tagged::boxi(0))
             }
@@ -793,9 +770,7 @@ pub(crate) unsafe fn prim_process_spawn(
                 Ok(child) => child,
                 Err(err) => {
                     let code = err.raw_os_error().unwrap_or(crate::stdio::EIO);
-                    return crate::stdio::io_result_mk_error(decode_process_io_error(
-                        code, &cmd_bytes,
-                    ));
+                    return process_error_result(code);
                 }
             };
 
@@ -815,9 +790,7 @@ pub(crate) unsafe fn prim_process_spawn(
                 Some(pipe) => match wrap_pipe(pipe.into_raw_fd(), c"w") {
                     Ok(h) => h,
                     Err(code) => {
-                        return crate::stdio::io_result_mk_error(decode_process_io_error(
-                            code, &cmd_bytes,
-                        ));
+                        return process_error_result(code);
                     }
                 },
                 None => crate::tagged::boxi(0),
@@ -829,9 +802,7 @@ pub(crate) unsafe fn prim_process_spawn(
                         if !crate::tagged::is_scalar(parent_stdin) {
                             crate::rc::dec_ref(parent_stdin);
                         }
-                        return crate::stdio::io_result_mk_error(decode_process_io_error(
-                            code, &cmd_bytes,
-                        ));
+                        return process_error_result(code);
                     }
                 },
                 None => crate::tagged::boxi(0),
@@ -846,9 +817,7 @@ pub(crate) unsafe fn prim_process_spawn(
                         if !crate::tagged::is_scalar(parent_stdout) {
                             crate::rc::dec_ref(parent_stdout);
                         }
-                        return crate::stdio::io_result_mk_error(decode_process_io_error(
-                            code, &cmd_bytes,
-                        ));
+                        return process_error_result(code);
                     }
                 },
                 None => crate::tagged::boxi(0),

@@ -47,6 +47,7 @@ pub struct Header {
 /// boxed scalar.
 // UNSAFE-LEDGER: FLN-UL-0035
 #[allow(unsafe_code)]
+#[inline]
 pub(crate) unsafe fn read_header(o: *mut LeanObject) -> Header {
     debug_assert!(!is_scalar(o));
     // SAFETY: live object per caller contract. `m_rc` goes through the atomic
@@ -172,6 +173,7 @@ const fn is_unshared(rc: i32) -> bool {
 /// `o` live non-scalar object.
 // UNSAFE-LEDGER: FLN-UL-0038
 #[allow(unsafe_code)]
+#[inline]
 pub(crate) unsafe fn inc_ref_n(o: *mut LeanObject, n: usize) {
     if !shadow::check_rc_target(o as usize, "inc_ref_n") {
         return;
@@ -252,6 +254,7 @@ pub(crate) unsafe fn inc_ref_huge_n(o: *mut LeanObject, mut n: usize) {
 /// `o` live non-scalar object; the caller gives up one owned reference.
 // UNSAFE-LEDGER: FLN-UL-0039
 #[allow(unsafe_code)]
+#[inline]
 pub(crate) unsafe fn dec_ref(o: *mut LeanObject) {
     if !shadow::check_rc_target(o as usize, "dec_ref") {
         return;

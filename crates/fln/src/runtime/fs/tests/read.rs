@@ -381,7 +381,7 @@ fn native_read_errors_use_checked_error_packets_and_ordinary_catch() {
         12,
         9,
         None,
-        "Bad file descriptor",
+        "bad file descriptor",
     );
     let caught = format!(
         "#eval do\n  let bad ← IO.FS.Handle.mk {path} IO.FS.Mode.append\n  let good ← IO.FS.Handle.mk {path} IO.FS.Mode.read\n  try bad.getLine catch _ => good.getLine"

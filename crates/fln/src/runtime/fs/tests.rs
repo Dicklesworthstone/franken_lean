@@ -981,7 +981,7 @@ fn native_file_errors_keep_checked_payloads_and_support_ordinary_recovery() {
         0,
         17,
         file.to_str(),
-        "File exists",
+        "file already exists",
     );
     assert_eq!(std::fs::read(&file).unwrap(), b"preserve these bytes");
 
@@ -1006,7 +1006,7 @@ fn native_file_errors_keep_checked_payloads_and_support_ordinary_recovery() {
             "#eval do\n  let h ← IO.FS.Handle.mk (System.FilePath.mk {path}) IO.FS.Mode.read\n  IO.FS.Handle.putStr h \"never written\""
         ),
     );
-    assert_error(&evaluation(&batch).exit, 12, 9, None, "Bad file descriptor");
+    assert_error(&evaluation(&batch).exit, 12, 9, None, "bad file descriptor");
     assert_eq!(std::fs::read(&file).unwrap(), b"preserve these bytes");
 
     let absent = directory.join("missing-parent").join("child.txt");
@@ -1020,7 +1020,7 @@ fn native_file_errors_keep_checked_payloads_and_support_ordinary_recovery() {
         11,
         2,
         absent.to_str(),
-        "No such file or directory",
+        "no such file or directory",
     );
     assert!(!absent.exists());
 

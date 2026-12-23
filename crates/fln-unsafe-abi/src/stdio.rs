@@ -85,7 +85,6 @@ unsafe extern "C" {
     fn ftello(f: *mut c_void) -> i64;
     fn ftruncate(fd: c_int, length: i64) -> c_int;
     fn flock(fd: c_int, operation: c_int) -> c_int;
-    fn strerror(errnum: c_int) -> *const c_char;
     fn signal(signum: c_int, handler: usize) -> usize;
     fn exit(code: c_int) -> !;
     fn backtrace(buf: *mut *mut c_void, size: c_int) -> c_int;
@@ -523,96 +522,7 @@ const ERR_NO_SUCH_THING: u8 = 16;
 // (unexpectedEof is box(17) and userError tag 18; neither is built here —
 // eof belongs to the read prims and userError to mk_io_user_error's slice.)
 
-/// `lean_decode_io_error` (`io.cpp:161-260`), arm-for-arm: errno plus an
-/// optional filename to the pin's exact `IO.Error` variant, with the ctors
-/// built natively (the pin's `lean_mk_io_error_*` helpers are Lean-compiled
-/// and absent from a staticlib link; their generated bodies are the layout
-/// authority cited on each builder above).
-///
-/// # Safety
-/// `fname` is borrowed and may be null exactly where the pin's
-/// `lean_assert`s permit; caller owns the result.
-// UNSAFE-LEDGER: FLN-UL-0280
-#[allow(unsafe_code)]
-pub(crate) unsafe fn decode_io_error(errnum: c_int, fname: *mut LeanObject) -> *mut LeanObject {
-    // SAFETY: strerror returns a static/thread buffer; read before any
-    // other libc call on this thread can clobber it.
-    let details = unsafe {
-        let p = strerror(errnum);
-        let mut n = 0usize;
-        while *p.add(n) != 0 {
-            n += 1;
-        }
-        let bytes = core::slice::from_raw_parts(p.cast::<u8>(), n);
-        mk_string(&String::from_utf8_lossy(bytes))
-    };
-    let code = errnum as u32;
-    // SAFETY: every builder consumes its freshly built arguments.
-    unsafe {
-        match errnum {
-            EINTR => {
-                debug_assert!(!fname.is_null());
-                rc::inc_ref_n(fname, 1);
-                err_file_code_details(ERR_INTERRUPTED, fname, code, details)
-            }
-            ELOOP | ENAMETOOLONG | EDESTADDRREQ | EBADF | EDOM | EINVAL | EILSEQ | ENOEXEC
-            | ENOSTR | ENOTCONN | ENOTSOCK => err_optfile_code_details(
-                ERR_INVALID_ARGUMENT,
-                opt_of_borrowed(fname),
-                code,
-                details,
-            ),
-            ENOENT => {
-                debug_assert!(!fname.is_null());
-                rc::inc_ref_n(fname, 1);
-                err_file_code_details(ERR_NO_FILE_OR_DIRECTORY, fname, code, details)
-            }
-            EACCES | EROFS | ECONNABORTED | EFBIG | EPERM => err_optfile_code_details(
-                ERR_PERMISSION_DENIED,
-                opt_of_borrowed(fname),
-                code,
-                details,
-            ),
-            EMFILE | ENFILE | ENOSPC | E2BIG | EAGAIN | EMLINK | EMSGSIZE | ENOBUFS | ENOLCK
-            | ENOMEM | ENOSR => err_optfile_code_details(
-                ERR_RESOURCE_EXHAUSTED,
-                opt_of_borrowed(fname),
-                code,
-                details,
-            ),
-            EISDIR | EBADMSG | ENOTDIR => err_optfile_code_details(
-                ERR_INAPPROPRIATE_TYPE,
-                opt_of_borrowed(fname),
-                code,
-                details,
-            ),
-            ENXIO | EHOSTUNREACH | ENETUNREACH | ECHILD | ECONNREFUSED | ENODATA | ENOMSG
-            | ESRCH => {
-                err_optfile_code_details(ERR_NO_SUCH_THING, opt_of_borrowed(fname), code, details)
-            }
-            EEXIST | EINPROGRESS | EISCONN => {
-                err_optfile_code_details(ERR_ALREADY_EXISTS, opt_of_borrowed(fname), code, details)
-            }
-            EIO => err_code_details(ERR_HARDWARE_FAULT, code, details),
-            ENOTEMPTY => err_code_details(ERR_UNSATISFIED_CONSTRAINTS, code, details),
-            ENOTTY => err_code_details(ERR_ILLEGAL_OPERATION, code, details),
-            ECONNRESET | EIDRM | ENETDOWN | ENETRESET | ENOLINK | EPIPE => {
-                err_code_details(ERR_RESOURCE_VANISHED, code, details)
-            }
-            EPROTO | EPROTONOSUPPORT | EPROTOTYPE => err_code_details(ERR_PROTOCOL, code, details),
-            ETIME | ETIMEDOUT => err_code_details(ERR_TIME_EXPIRED, code, details),
-            EADDRINUSE | EBUSY | EDEADLK | ETXTBSY => {
-                err_code_details(ERR_RESOURCE_BUSY, code, details)
-            }
-            EADDRNOTAVAIL | EAFNOSUPPORT | ENODEV | ENOPROTOOPT | ENOSYS | EOPNOTSUPP | ERANGE
-            | ESPIPE | EXDEV => err_code_details(ERR_UNSUPPORTED_OPERATION, code, details),
-            // The pin writes `case EFAULT: default:` — one arm, named then
-            // open (io.cpp:258-260).
-            EFAULT => err_code_details(ERR_OTHER, code, details),
-            _ => err_code_details(ERR_OTHER, code, details),
-        }
-    }
-}
+pub(crate) use crate::fs::decode_io_error;
 
 /// `mk_embedded_nul_error` (`io.cpp:366-369`, the global helper `handle_mk`
 /// and the fs family share): a string whose byte size disagrees with its
@@ -1049,14 +959,13 @@ pub(crate) unsafe fn is_native_file_handle(handle: *mut LeanObject) -> bool {
 pub(crate) unsafe fn checked_handle_put_str(
     handle: *mut LeanObject,
     text: *mut LeanObject,
-) -> Result<Option<(*mut LeanObject, usize)>, (c_int, usize)> {
-    // SAFETY: the class check precedes the primitive. Shared completion rejects
-    // filename-dependent decoder arms while preserving the completed count.
+) -> Option<(*mut LeanObject, usize)> {
+    // SAFETY: the class check precedes the primitive.
     unsafe {
         if !is_native_file_handle(handle) {
-            return Ok(None);
+            return None;
         }
-        checked_put_str_result(handle_put_str_status(handle, text)).map(Some)
+        Some(checked_put_str_result(handle_put_str_status(handle, text)))
     }
 }
 
@@ -1237,50 +1146,44 @@ unsafe fn handle_put_str_status(
     }
 }
 
-/// Bounded native stream callback. Ok(None) rejects an unsupported callback
-/// before effects. Err preserves errno and fwrite-reported bytes after a
-/// short write whose error requires an unavailable filename.
+/// Bounded native stream callback. None rejects an unsupported callback
+/// before effects.
 ///
 /// # Safety
 /// `closure` is a scalar or live object; `text` is a canonical live String.
-/// Both are borrowed. Ok(Some((result, written))) carries one owned native
+/// Both are borrowed. Some((result, written)) carries one owned native
 /// IO.Result reference and the byte count reported by fwrite.
 // UNSAFE-LEDGER: FLN-UL-0621
 #[allow(unsafe_code)]
 pub(crate) unsafe fn checked_stream_put_str(
     closure: *mut LeanObject,
     text: *mut LeanObject,
-) -> Result<Option<(*mut LeanObject, usize)>, (c_int, usize)> {
+) -> Option<(*mut LeanObject, usize)> {
     // SAFETY: stream_put_str_handle checks the exact target, arity, capture
     // count, Handle class and nonnull FILE before the shared primitive.
     unsafe {
-        let Some(handle) = stream_put_str_handle(closure) else {
-            return Ok(None);
-        };
-        checked_put_str_result(handle_put_str_status(handle, text)).map(Some)
+        let handle = stream_put_str_handle(closure)?;
+        Some(checked_put_str_result(handle_put_str_status(handle, text)))
     }
 }
 
-/// Complete the bounded write without entering an error-decoder arm that
-/// requires an unavailable filename. Success carries one owned native result.
-/// Failure preserves errno and the byte count reported by the completed write;
-/// it does not assert that no output was emitted or can be rolled back.
+/// Complete the bounded write: one owned native result and the byte count
+/// fwrite reported. A failure does not assert that no output was emitted or
+/// can be rolled back.
 pub(crate) fn checked_put_str_result(
     status: Result<usize, (c_int, usize)>,
-) -> Result<(*mut LeanObject, usize), (c_int, usize)> {
-    // SAFETY: both constructors create fresh owned results. EINTR and ENOENT
-    // are rejected before decode_io_error; every remaining errno permits a
-    // null filename by the pinned decoder's arm preconditions.
+) -> (*mut LeanObject, usize) {
+    // SAFETY: both constructors create fresh owned results; the decoder
+    // accepts a null filename for every errno.
     // UNSAFE-LEDGER: FLN-UL-0624
     #[allow(unsafe_code)]
     unsafe {
         match status {
-            Ok(written) => Ok((io_result_mk_ok(tagged::boxi(0)), written)),
-            Err(failure @ (EINTR | ENOENT, _)) => Err(failure),
-            Err((code, written)) => Ok((
+            Ok(written) => (io_result_mk_ok(tagged::boxi(0)), written),
+            Err((code, written)) => (
                 io_result_mk_error(decode_io_error(code, core::ptr::null_mut())),
                 written,
-            )),
+            ),
         }
     }
 }
@@ -1376,7 +1279,7 @@ unsafe fn handle_write_status(
 }
 
 /// Checked Handle.write with the same byte effect as the raw primitive and
-/// the checked putStr error policy. No filename is invented after a write.
+/// the checked putStr error policy.
 ///
 /// # Safety
 /// Handle is scalar or a live object; buffer is a canonical live ByteArray.
@@ -1386,14 +1289,13 @@ unsafe fn handle_write_status(
 pub(crate) unsafe fn checked_handle_write(
     handle: *mut LeanObject,
     buffer: *mut LeanObject,
-) -> Result<Option<(*mut LeanObject, usize)>, (c_int, usize)> {
-    // SAFETY: the exact native Handle check precedes FILE access; completion
-    // refuses filename-dependent errno arms and retains fwrite's byte count.
+) -> Option<(*mut LeanObject, usize)> {
+    // SAFETY: the exact native Handle check precedes FILE access.
     unsafe {
         if !is_native_file_handle(handle) {
-            return Ok(None);
+            return None;
         }
-        checked_put_str_result(handle_write_status(handle, buffer)).map(Some)
+        Some(checked_put_str_result(handle_write_status(handle, buffer)))
     }
 }
 
@@ -1481,10 +1383,6 @@ pub(crate) enum FileReadFailure {
         requested: usize,
         bytes_consumed: usize,
     },
-    Unrepresentable {
-        errno: c_int,
-        bytes_consumed: usize,
-    },
 }
 
 /// Bounded pinned counted read: one fread, no lookahead or UTF-8 conversion.
@@ -1544,7 +1442,7 @@ pub(crate) unsafe fn checked_handle_read(
         }
         drop(guard);
         rc::dec_ref(buffer);
-        checked_get_line_error(code, 0).map(|result| Some((result, 0)))
+        Ok(Some((checked_read_error(code), 0)))
     }
 }
 
@@ -1565,8 +1463,7 @@ pub(crate) unsafe fn checked_handle_get_line(
     output_limit: usize,
 ) -> Result<Option<(*mut LeanObject, usize)>, FileReadFailure> {
     // SAFETY: exact class checked before FILE access; all getc calls happen
-    // under the RAII lock while the caller retains the Handle. Error decoder
-    // filename preconditions are checked before native error construction.
+    // under the RAII lock while the caller retains the Handle.
     unsafe {
         if !is_native_file_handle(handle) {
             return Ok(None);
@@ -1612,8 +1509,7 @@ pub(crate) unsafe fn checked_handle_get_line(
         }
         drop(guard);
         if failed {
-            return checked_get_line_error(last_errno, consumed)
-                .map(|result| Some((result, consumed)));
+            return Ok(Some((checked_read_error(last_errno), consumed)));
         }
         let string =
             crate::export::bounded_string_from_bytes(&bytes, output_limit).map_err(|error| {
@@ -1637,27 +1533,14 @@ pub(crate) unsafe fn checked_handle_get_line(
     }
 }
 
-/// Decode only error arms whose filename precondition is available. Every
-/// failure here follows a read attempt and retains its consumed-byte count.
-pub(crate) fn checked_get_line_error(
-    code: c_int,
-    consumed: usize,
-) -> Result<*mut LeanObject, FileReadFailure> {
-    if matches!(code, EINTR | ENOENT) {
-        return Err(FileReadFailure::Unrepresentable {
-            errno: code,
-            bytes_consumed: consumed,
-        });
-    }
-    // SAFETY: every remaining errno permits a null filename in the exact
-    // decoder; the returned IO.Result owns the newly built error reference.
+/// The owned native error result of an attempted read.
+pub(crate) fn checked_read_error(code: c_int) -> *mut LeanObject {
+    // SAFETY: the decoder accepts a null filename for every errno; the
+    // returned IO.Result owns the newly built error reference.
     // UNSAFE-LEDGER: FLN-UL-0644
     #[allow(unsafe_code)]
     unsafe {
-        Ok(io_result_mk_error(decode_io_error(
-            code,
-            core::ptr::null_mut(),
-        )))
+        io_result_mk_error(decode_io_error(code, core::ptr::null_mut()))
     }
 }
 
@@ -1669,39 +1552,33 @@ pub(crate) fn checked_get_line_error(
 /// successful Some carries one owned native IO.Result reference.
 // UNSAFE-LEDGER: FLN-UL-0661
 #[allow(unsafe_code)]
-pub(crate) unsafe fn checked_handle_flush(
-    handle: *mut LeanObject,
-) -> Result<Option<*mut LeanObject>, c_int> {
+pub(crate) unsafe fn checked_handle_flush(handle: *mut LeanObject) -> Option<*mut LeanObject> {
     // SAFETY: exact class and nonnull FILE validation precede fflush. The
     // caller retains the owner, and errno is captured immediately on failure.
     unsafe {
         if !is_native_file_handle(handle) {
-            return Ok(None);
+            return None;
         }
         let status = if fflush(io_get_handle(handle)) == 0 {
             Ok(())
         } else {
             Err(errno())
         };
-        checked_flush_result(status).map(Some)
+        Some(checked_flush_result(status))
     }
 }
 
-/// Complete an attempted flush without a filename-dependent decoder arm.
-/// fflush reports no byte count, and failure may follow a visible prefix.
-pub(crate) fn checked_flush_result(status: Result<(), c_int>) -> Result<*mut LeanObject, c_int> {
-    // SAFETY: fresh results own their payloads. EINTR and ENOENT are refused
-    // before the only decoder arms requiring a nonnull filename.
+/// Complete an attempted flush. fflush reports no byte count, and failure may
+/// follow a visible prefix.
+pub(crate) fn checked_flush_result(status: Result<(), c_int>) -> *mut LeanObject {
+    // SAFETY: fresh results own their payloads; the decoder accepts a null
+    // filename for every errno.
     // UNSAFE-LEDGER: FLN-UL-0662
     #[allow(unsafe_code)]
     unsafe {
         match status {
-            Ok(()) => Ok(io_result_mk_ok(tagged::boxi(0))),
-            Err(code @ (EINTR | ENOENT)) => Err(code),
-            Err(code) => Ok(io_result_mk_error(decode_io_error(
-                code,
-                core::ptr::null_mut(),
-            ))),
+            Ok(()) => io_result_mk_ok(tagged::boxi(0)),
+            Err(code) => io_result_mk_error(decode_io_error(code, core::ptr::null_mut())),
         }
     }
 }
@@ -1726,12 +1603,12 @@ pub(crate) enum HandleControl {
 pub(crate) unsafe fn checked_handle_control(
     handle: *mut LeanObject,
     operation: HandleControl,
-) -> Result<Option<*mut LeanObject>, c_int> {
+) -> Option<*mut LeanObject> {
     // SAFETY: the external class and nonnull FILE are checked before any
     // descriptor access; the caller retains its owner throughout the call.
     unsafe {
         if !is_native_file_handle(handle) {
-            return Ok(None);
+            return None;
         }
         let file = io_get_handle(handle);
         let status = match operation {
@@ -1748,15 +1625,13 @@ pub(crate) unsafe fn checked_handle_control(
         };
         if status == 0 {
             let payload = usize::from(matches!(operation, HandleControl::TryLock(_)));
-            return Ok(Some(io_result_mk_ok(tagged::boxi(payload))));
+            return Some(io_result_mk_ok(tagged::boxi(payload)));
         }
         let code = errno();
         if matches!(operation, HandleControl::TryLock(_)) && code == EWOULDBLOCK {
-            return Ok(Some(io_result_mk_ok(tagged::boxi(0))));
+            return Some(io_result_mk_ok(tagged::boxi(0)));
         }
-        // The descriptor operations have no filename. Reuse the checked
-        // decoder which refuses EINTR/ENOENT before their filename arms.
-        checked_flush_result(Err(code)).map(Some)
+        Some(checked_flush_result(Err(code)))
     }
 }
 

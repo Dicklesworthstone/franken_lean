@@ -29,12 +29,7 @@ impl Obj {
         // enters fwrite and the helper returns one owned native result.
         // UNSAFE-LEDGER: FLN-UL-0657
         #[allow(unsafe_code)]
-        let result = unsafe { crate::stdio::checked_handle_write(self.0, buffer.0) }.map_err(
-            |(errno, bytes_written)| FileIoError::UnrepresentableWrite {
-                errno,
-                bytes_written,
-            },
-        )?;
+        let result = unsafe { crate::stdio::checked_handle_write(self.0, buffer.0) };
         let (result, bytes_written) = result.ok_or(FileIoError::InvalidHandle)?;
         let result = Obj(result);
         file_result_transport(&result, false)
@@ -103,13 +98,6 @@ impl Obj {
                     bytes_consumed,
                 } => FileReadError::Allocation {
                     requested,
-                    bytes_consumed,
-                },
-                FileReadFailure::Unrepresentable {
-                    errno,
-                    bytes_consumed,
-                } => FileReadError::Unrepresentable {
-                    errno,
                     bytes_consumed,
                 },
             })?;

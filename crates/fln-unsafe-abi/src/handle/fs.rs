@@ -32,10 +32,6 @@ pub enum FileReadError {
         requested: usize,
         bytes_consumed: usize,
     },
-    Unrepresentable {
-        errno: i32,
-        bytes_consumed: usize,
-    },
     MalformedResult {
         bytes_consumed: usize,
     },
@@ -52,11 +48,8 @@ pub enum FileIoError {
     InvalidByteArray,
     InvalidWorld,
     MalformedOpenResult,
-    UnrepresentableWrite { errno: i32, bytes_written: usize },
     MalformedWriteResult { bytes_written: usize },
-    UnrepresentableFlush { errno: i32 },
     MalformedFlushResult,
-    UnrepresentableControl { errno: i32 },
     MalformedControlResult,
     MalformedDirectoryResult,
     MalformedMetadataResult,
@@ -264,12 +257,7 @@ impl Obj {
         // borrowed. No user-provided function pointer is called.
         // UNSAFE-LEDGER: FLN-UL-0633
         #[allow(unsafe_code)]
-        let result = unsafe { crate::stdio::checked_handle_put_str(self.0, text.0) }.map_err(
-            |(errno, bytes_written)| FileIoError::UnrepresentableWrite {
-                errno,
-                bytes_written,
-            },
-        )?;
+        let result = unsafe { crate::stdio::checked_handle_put_str(self.0, text.0) };
         let (result, bytes_written) = result.ok_or(FileIoError::InvalidHandle)?;
         let result = Obj(result);
         file_result_transport(&result, false)
@@ -295,7 +283,6 @@ impl Obj {
         // UNSAFE-LEDGER: FLN-UL-0660
         #[allow(unsafe_code)]
         let result = unsafe { crate::stdio::checked_handle_flush(self.0) }
-            .map_err(|errno| FileIoError::UnrepresentableFlush { errno })?
             .ok_or(FileIoError::InvalidHandle)?;
         let result = Obj(result);
         file_result_transport(&result, false).ok_or(FileIoError::MalformedFlushResult)

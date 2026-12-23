@@ -430,9 +430,9 @@ fn directory_native_errors_remain_checked_catchable_values() {
             directory.join("missing").to_str().unwrap().to_owned(),
             11,
             2,
-            "No such file or directory",
+            "no such file or directory",
         ),
-        (file.to_str().unwrap().to_owned(), 15, 20, "Not a directory"),
+        (file.to_str().unwrap().to_owned(), 15, 20, "not a directory"),
         ("bad\0path".to_owned(), 12, 22, "string contains NUL bytes"),
     ] {
         let quoted = format!("{path:?}").replace("\\0", "\\x00");

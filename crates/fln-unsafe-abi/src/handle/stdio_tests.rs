@@ -297,28 +297,33 @@ fn bounded_stdout_getter_refuses_golem_foreign_malformed_and_mixed_stream_overri
 }
 
 #[test]
-fn bounded_stdout_refuses_decoder_errors_that_require_an_unavailable_filename() {
+fn bounded_stdout_decodes_every_errno_without_a_filename() {
     let _guard = lock();
     shadow::enable();
     {
         // This tests completion of an already performed write. A positive
         // byte count must survive; no assertion here claims absent output.
-        for failure in [
-            (crate::stdio::EINTR, 0),
-            (crate::stdio::EINTR, 3),
-            (crate::stdio::ENOENT, 2),
+        // `interrupted` and `noFileOrDirectory` have a mandatory filename
+        // field, which the pin fills with the empty string.
+        for ((code, count), constructor) in [
+            ((crate::stdio::EINTR, 0), 10),
+            ((crate::stdio::EINTR, 3), 10),
+            ((crate::stdio::ENOENT, 2), 11),
         ] {
-            assert_eq!(
-                crate::stdio::checked_put_str_result(Err(failure)),
-                Err(failure)
-            );
+            let (raw, written) = crate::stdio::checked_put_str_result(Err((code, count)));
+            assert_eq!(written, count);
+            let error = Obj(raw);
+            let (success, tag, errno, _, filename, details) =
+                packet(&stdio_result_transport(&error).unwrap());
+            assert_eq!((success, tag, errno), (0, constructor, code as usize));
+            assert!(filename.is_empty());
+            assert!(!details.is_empty());
         }
-        let (raw, written) = crate::stdio::checked_put_str_result(Ok(4)).unwrap();
+        let (raw, written) = crate::stdio::checked_put_str_result(Ok(4));
         assert_eq!(written, 4);
         let ok = Obj(raw);
         assert_eq!(packet(&stdio_result_transport(&ok).unwrap()).0, 1);
-        let (raw, written) =
-            crate::stdio::checked_put_str_result(Err((crate::stdio::EBADF, 2))).unwrap();
+        let (raw, written) = crate::stdio::checked_put_str_result(Err((crate::stdio::EBADF, 2)));
         assert_eq!(written, 2);
         let error = Obj(raw);
         let (success, tag, code, has_filename, filename, _) =

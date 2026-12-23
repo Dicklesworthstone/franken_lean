@@ -324,7 +324,7 @@ fn binary_write_native_errors_remain_logical_and_catchable() {
         quoted(&input)
     );
     let batch = run(&engine, &source);
-    assert_error(&evaluation(&batch).exit, 12, 9, None, "Bad file descriptor");
+    assert_error(&evaluation(&batch).exit, 12, 9, None, "bad file descriptor");
     assert_eq!(std::fs::read(&input).unwrap(), b"preserved");
     let source = format!(
         "#eval do\n  let h ← IO.FS.Handle.mk {} IO.FS.Mode.read\n  try\n    h.write ({SOURCE_BYTES})\n  catch _ =>\n    IO.FS.writeBinFile {} ({SOURCE_BYTES})",

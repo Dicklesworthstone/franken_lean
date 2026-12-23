@@ -80,13 +80,6 @@ impl Obj {
                 requested,
                 bytes_consumed,
             },
-            FileReadFailure::Unrepresentable {
-                errno,
-                bytes_consumed,
-            } => FileReadError::Unrepresentable {
-                errno,
-                bytes_consumed,
-            },
         })?;
         let (result, bytes_consumed) = result.ok_or(FileReadError::InvalidHandle)?;
         let result = Obj(result);

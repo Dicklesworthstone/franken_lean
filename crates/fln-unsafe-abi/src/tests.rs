@@ -3046,9 +3046,15 @@ fn export_platform_and_byte_array_roundtrip() {
     // UNSAFE-LEDGER: FLN-UL-0112
     #[allow(unsafe_code)]
     unsafe {
-        // String -> ByteArray (borrowed) -> String (consuming) roundtrip.
+        // String -> ByteArray -> String roundtrip; both conversions consume, so
+        // the caller keeps its string only by holding a reference of its own.
         let s = export_lean_mk_string(c"h\u{e9}llo".as_ptr());
+        crate::rc::inc_ref_n(s, 1);
         let ba = export_lean_string_to_utf8(s);
+        assert!(
+            (&raw const (*s).m_rc).read() == 1,
+            "the conversion released its reference"
+        );
         let (elem, size, _cap, _) = crate::object::sarray_fields(ba);
         assert_eq!((elem, size), (1, 6), "content bytes only, no NUL");
         let s2 = export_lean_string_from_utf8_unchecked(ba);
@@ -3058,6 +3064,64 @@ fn export_platform_and_byte_array_roundtrip() {
         export_lean_dec_ref_cold(s);
         export_lean_dec_ref_cold(s2);
     }
+}
+
+/// An index beyond a machine word is past every end, and the result is owned by
+/// the caller even then: `s` itself is only borrowed.
+#[test]
+fn export_string_extract_owns_its_result_for_huge_indices() {
+    let _g = lock();
+    use crate::export::{
+        export_lean_dec_ref_cold, export_lean_mk_string, export_lean_nat_pow,
+        export_lean_string_utf8_extract,
+    };
+    // SAFETY: every object is minted here and released once; `s` is borrowed by
+    // each call. `lock()` serialises the heap-observing tests.
+    // UNSAFE-LEDGER: FLN-UL-0737
+    #[allow(unsafe_code)]
+    unsafe {
+        let s = export_lean_mk_string(c"h\u{e9}llo".as_ptr());
+        let huge = export_lean_nat_pow(tagged::boxi(2), tagged::boxi(70));
+        assert!(!tagged::is_scalar(huge));
+        for (start, end, expected) in [
+            (tagged::boxi(1), huge, "\u{e9}llo"),
+            (tagged::boxi(0), huge, "h\u{e9}llo"),
+            (huge, huge, ""),
+            (huge, tagged::boxi(3), ""),
+        ] {
+            let part = export_lean_string_utf8_extract(s, start, end);
+            assert_ne!(part, s, "the borrowed string is never handed out");
+            let (size, _, _, bytes) = crate::object::string_fields(part);
+            assert_eq!(&bytes[..size - 1], expected.as_bytes());
+            export_lean_dec_ref_cold(part);
+        }
+        export_lean_dec_ref_cold(huge);
+        export_lean_dec_ref_cold(s);
+    }
+}
+
+/// The pin answers the powers of 0 and 1 at any exponent, where every other
+/// base panics above `UINT_MAX`.
+#[test]
+fn export_nat_pow_answers_bases_zero_and_one_at_any_exponent() {
+    let _g = lock();
+    use crate::export::export_lean_nat_pow;
+    let big = tagged::boxi(u32::MAX as usize + 1);
+    for base in [0, 1] {
+        assert_eq!(
+            export_lean_nat_pow(tagged::boxi(base), big),
+            tagged::boxi(base)
+        );
+        let one = tagged::boxi(1);
+        assert_eq!(
+            export_lean_nat_pow(tagged::boxi(base), tagged::boxi(0)),
+            one
+        );
+    }
+    assert_eq!(
+        export_lean_nat_pow(tagged::boxi(3), tagged::boxi(4)),
+        tagged::boxi(81)
+    );
 }
 
 // ================================================================ slice 2: array/byte-array/string-conversion exports
@@ -5562,14 +5626,13 @@ fn export_stdio_reproduces_the_fs_dir_family_with_error_arms() {
 }
 
 #[test]
-fn export_stdio_reproduces_the_uv_decoded_pair_with_negative_codes() {
+fn export_stdio_reproduces_the_uv_decoded_pair() {
     let _g = lock();
     use crate::export::{export_lean_io_hard_link, export_lean_io_remove_file};
 
     // The uv-decoded pair (fln-3gv slice 6b): the pin routes removeFile and
-    // hardLink through libuv, so a failure carries libuv's observables, not
-    // glibc's — the osCode is the NEGATED errno wrapped to u32, and the
-    // details are uv_strerror's lowercase strings, both measured from the
+    // hardLink through libuv, so a failure carries uv_strerror's lowercase
+    // details, not glibc's. The osCode is the errno. Both are measured from the
     // Reference in tribunal/fixtures/c4/uv_error_contract.txt.
     let base = std::env::temp_dir().join(format!("fln-uv-pair-{}", std::process::id()));
     let base_str = base.to_str().expect("temp path is UTF-8").to_string();
@@ -5620,8 +5683,8 @@ fn export_stdio_reproduces_the_uv_decoded_pair_with_negative_codes() {
         let code = crate::object::ctor_get_scalar::<u32>(err, 2 * size_of::<usize>());
         assert_eq!(
             code,
-            (-(crate::stdio::ENOENT as i64)) as u32,
-            "osCode is the WRAPPED NEGATIVE of ENOENT — libuv's code, not glibc's"
+            crate::stdio::ENOENT as u32,
+            "osCode is the errno, not libuv's negated code"
         );
         let details = crate::object::ctor_get(err, 1);
         let (dsz, _, _, dbytes) = crate::object::string_fields(details);
@@ -6497,16 +6560,16 @@ fn export_error_decoders_and_user_error_serve_the_pins_names() {
             "interrupted system call (error code: 4, interrupted system call)\n  file: cfg.txt"
         );
 
-        // uv decoder: -ENOENT keeps libuv's lowercase details and the
-        // wrapped negative code (slice 6b's measured shape).
+        // uv decoder: libuv's code -ENOENT stores the errno.
         assert_eq!(
             take(export_lean_decode_uv_error(-2, f)),
-            "no such file or directory (error code: 4294967294)\n  file: cfg.txt"
+            "no such file or directory (error code: 2)\n  file: cfg.txt"
         );
         // i32::MIN must never panic/abort on `-neg` across the C ABI boundary.
+        // libuv cuts the text at 31 bytes, so the last digit is missing.
         assert_eq!(
             take(export_lean_decode_uv_error(i32::MIN, core::ptr::null_mut())),
-            "unknown system error -2147483648 (error code: 2147483648)"
+            "unknown system error -214748364 (error code: 2147483648)"
         );
         crate::rc::dec_ref(f);
 
@@ -6522,6 +6585,112 @@ fn export_error_decoders_and_user_error_serve_the_pins_names() {
     let (_events, live) = shadow::disable_and_drain();
     assert_eq!(live, 0, "RC balance across the decoder-export cell");
     crate::membrane::drain_small_bins_for_test();
+}
+
+/// Every row of the contract the pinned runtime produced, for both decoders,
+/// with and without a filename. The contract names the pin it was measured at,
+/// so moving the pin without measuring again fails here.
+#[test]
+fn the_error_decoders_match_the_measured_contract() {
+    // Read when the test runs: a compiled-in copy would lie outside what the
+    // admission authority digests of this crate.
+    let root = fln_core::checked_workspace_root!();
+    let read = |path: &str| std::fs::read_to_string(root.join(path)).expect("a checked-in file");
+    let contract = read("tribunal/fixtures/c4/uv_error_contract.txt");
+    let suite_lock = read("SUITE.lock");
+    const PATH: &str = "/tmp/fln-uv-extract-fixture";
+    let _g = lock();
+    let mut lines = contract.lines();
+    let measured_at = lines
+        .next()
+        .and_then(|line| line.strip_prefix("pin "))
+        .expect("the contract names its pin");
+    assert!(
+        suite_lock.contains(&format!("reference leanprover/lean4 tag=v{measured_at} ")),
+        "uv_error_contract.txt was measured at v{measured_at}, which is not the pin; run \
+         tribunal/fixtures/c4/uv_error_extract.c against the pinned runtime"
+    );
+    let swept: Vec<i32> = lines
+        .next()
+        .and_then(|line| line.strip_prefix("swept "))
+        .expect("the contract names its range")
+        .split(' ')
+        .map(|n| n.parse().expect("range bound"))
+        .collect();
+    let mut rows = std::collections::HashMap::new();
+    for line in lines {
+        let f: Vec<&str> = line.splitn(7, ' ').collect();
+        let key = (f[0] == "uv", f[1] == "named", f[2].parse::<i32>().unwrap());
+        let value = (
+            f[3].parse::<u8>().unwrap(),
+            f[4].parse::<u32>().unwrap(),
+            f[5].to_owned(),
+            f[6].to_owned(),
+        );
+        assert!(rows.insert(key, value).is_none(), "duplicate row {line}");
+    }
+    let mut used = 0;
+
+    shadow::enable();
+    // SAFETY: every object is allocated and settled in this block; the
+    // decoders borrow the filename, which is released at the end.
+    // UNSAFE-LEDGER: FLN-UL-0736
+    #[allow(unsafe_code)]
+    unsafe {
+        let text = |o: *mut crate::layout::LeanObject| {
+            let (size, _, _, bytes) = crate::object::string_fields(o);
+            String::from_utf8(bytes[..size - 1].to_vec()).expect("UTF-8")
+        };
+        let path = crate::object::mk_string_unchecked(PATH.as_bytes(), PATH.len());
+        for uv in [true, false] {
+            for named in [true, false] {
+                for errnum in 1..=swept[1] {
+                    let fname = if named { path } else { core::ptr::null_mut() };
+                    let error = if uv {
+                        crate::fs::decode_uv_error(-errnum, fname)
+                    } else {
+                        crate::fs::decode_io_error(errnum, fname)
+                    };
+                    let tag = (&raw const (*error).m_tag).read();
+                    let fields = usize::from((&raw const (*error).m_other).read());
+                    let file = if fields < 2 {
+                        "-"
+                    } else {
+                        let field = crate::object::ctor_get(error, 0);
+                        if crate::tagged::is_scalar(field) {
+                            "none"
+                        } else if matches!(tag, 10 | 11) {
+                            let stored = text(field);
+                            assert_eq!(stored, if named { PATH } else { "" });
+                            if named { "path" } else { "empty" }
+                        } else {
+                            assert_eq!(text(crate::object::ctor_get(field, 0)), PATH);
+                            "some"
+                        }
+                    };
+                    let ours = (
+                        tag,
+                        crate::object::ctor_get_scalar::<u32>(error, fields * size_of::<usize>()),
+                        file.to_owned(),
+                        text(crate::object::ctor_get(error, fields - 1)),
+                    );
+                    crate::rc::dec_ref(error);
+                    let key = (uv, named, errnum);
+                    let pin = rows.get(&key).cloned().unwrap_or_else(|| {
+                        assert!(errnum > swept[0], "missing contract row {key:?}");
+                        let details = format!("Unknown system error -{errnum}");
+                        (1, errnum as u32, "-".to_owned(), details)
+                    });
+                    used += usize::from(rows.contains_key(&key));
+                    assert_eq!(ours, pin, "(uv, named, errno) = {key:?}");
+                }
+            }
+        }
+        crate::rc::dec_ref(path);
+    }
+    let (_events, live) = shadow::disable_and_drain();
+    assert_eq!(live, 0, "each decoder retains the filename exactly once");
+    assert_eq!(used, rows.len(), "every contract row was compared");
 }
 
 #[test]
