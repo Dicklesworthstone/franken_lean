@@ -295,19 +295,24 @@ fn the_matcher_loop_answers_alike_and_runs_without_closures() -> Result<(), Stri
             assert!(fast_steps < 5 * 1_000 + 20, "{fast_steps}");
         }
     }
-    let body = function_text(&optimized(&matcher_loop(5)), 2);
+    // One loop is left of the six functions, and it calls itself.
+    let body = function_text(&optimized(&matcher_loop(5)), 1);
     assert!(!body.contains("closure"), "{body}");
     assert!(!body.contains("apply"), "{body}");
     assert!(
-        body.contains("call f2"),
+        body.contains("call f1"),
         "the recursion is a direct call: {body}"
     );
+    let whole = optimized(&matcher_loop(5)).canonical_text();
+    assert_eq!(whole.matches("function f").count(), 2, "{whole}");
     Ok(())
 }
 
-/// Mutual recursion stays two calls: absorbing either would unroll the cycle.
+/// Mutual recursion is never unrolled. A function of the cycle with one call site moves there, so
+/// the cycle has one call less per turn and no operation is copied; the call that closes the
+/// cycle stays a call.
 #[test]
-fn recursive_functions_are_called_not_absorbed() -> Result<(), String> {
+fn a_cycle_is_shortened_but_never_unrolled() -> Result<(), String> {
     let nat = ValueType::Nat;
     let parity = |id: u32, base: u64, other: u32| {
         function(
@@ -350,17 +355,18 @@ fn recursive_functions_are_called_not_absorbed() -> Result<(), String> {
             parity(2, 0, 1),
         ]);
         let simplified = optimized(&written);
-        for id in [1, 2] {
-            assert_eq!(
-                function_text(&simplified, id),
-                function_text(&written, id),
-                "f{id} is part of a cycle"
-            );
-        }
-        let (value, _, _) = returned_nat(&run(&written)?)?;
-        let (fast_value, _, _) = returned_nat(&run(&simplified)?)?;
+        // `f1` holds both tests and both predecessors, once each, and calls only itself.
+        let cycle = function_text(&simplified, 1);
+        assert_eq!(cycle.matches("branch_zero").count(), 2, "{cycle}");
+        assert_eq!(cycle.matches("intrinsic i2").count(), 2, "{cycle}");
+        assert_eq!(cycle.matches("call f1").count(), 1, "{cycle}");
+        assert_eq!(cycle.matches("call ").count(), 1, "{cycle}");
+        let (value, steps, _) = returned_nat(&run(&written)?)?;
+        let (fast_value, fast_steps, fast_depth) = returned_nat(&run(&simplified)?)?;
         assert_eq!(value, usize::from(n % 2 == 0));
         assert_eq!(fast_value, value);
+        assert!(fast_steps <= steps, "n = {n}: {fast_steps} vs {steps}");
+        assert_eq!(fast_depth, 1, "n = {n}");
     }
     Ok(())
 }
@@ -398,7 +404,11 @@ fn unread_calls_and_intrinsics_still_run() -> Result<(), String> {
     ]);
     let simplified = optimized(&written);
     let entry = function_text(&simplified, 0);
-    assert_eq!(entry, function_text(&written, 0));
+    // Only the argument that the callee never reads is gone.
+    assert_eq!(
+        entry,
+        function_text(&written, 0).replace("call f1 [v0]", "call f1 []")
+    );
     assert!(entry.contains("call f1"), "{entry}");
     for intrinsic in [ADD, MUL, PRED] {
         let needle = format!("intrinsic i{} ", intrinsic.get());
@@ -413,10 +423,12 @@ fn unread_calls_and_intrinsics_still_run() -> Result<(), String> {
     Ok(())
 }
 
-/// A function that consumes an operand keeps its program as written: one
-/// value may not stand for two once either can be moved.
+/// A function that takes ownership of an argument is rewritten like any other. What it consumes
+/// was a copy made for it, so its body may stand in the caller and read the caller's value.
+/// (`fir_loop_passes` checks on generated programs that every operand still consumed afterwards
+/// is again a copy nothing else reads.)
 #[test]
-fn a_function_that_consumes_an_operand_is_left_as_written() -> Result<(), String> {
+fn a_function_that_consumes_an_operand_is_absorbed() -> Result<(), String> {
     let nat = ValueType::Nat;
     let mut consuming = function(
         1,
@@ -457,8 +469,12 @@ fn a_function_that_consumes_an_operand_is_left_as_written() -> Result<(), String
         ),
     ]);
     let simplified = optimized(&written);
-    assert_eq!(function_text(&simplified, 0), function_text(&written, 0));
-    assert_eq!(function_text(&simplified, 1), function_text(&written, 1));
+    let entry = function_text(&simplified, 0);
+    assert!(entry.contains("intrinsic i0 [v0,v1]"), "{entry}");
+    assert!(
+        !entry.contains("call") && !entry.contains("closure"),
+        "{entry}"
+    );
     let (value, _, _) = returned_nat(&run(&written)?)?;
     let (fast_value, _, _) = returned_nat(&run(&simplified)?)?;
     assert_eq!((value, fast_value), (42, 42));
@@ -484,16 +500,20 @@ fn a_multi_block_tail_callee_keeps_its_internal_edges() -> Result<(), String> {
                     nonzero: b(2),
                 },
             ),
-            block(1, Vec::new(), returning(1)),
+            block(
+                1,
+                vec![bind(2, nat, intrinsic(MUL, &[0, 1]))],
+                Terminator::Jump { target: b(3) },
+            ),
             block(
                 2,
-                vec![bind(2, nat, intrinsic(ADD, &[0, 1]))],
+                vec![bind(3, nat, intrinsic(ADD, &[0, 1]))],
                 Terminator::Jump { target: b(3) },
             ),
             block(3, Vec::new(), returning(0)),
         ],
     );
-    for (condition, expected) in [(0u64, 5usize), (3, 3)] {
+    for (condition, expected) in [(0u64, 0usize), (3, 3)] {
         let written = program(vec![
             function(
                 0,
@@ -501,11 +521,13 @@ fn a_multi_block_tail_callee_keeps_its_internal_edges() -> Result<(), String> {
                 vec![block(
                     0,
                     vec![
-                        bind(0, nat, Operation::Nat(condition)),
-                        bind(1, nat, Operation::Nat(5)),
-                        bind(2, nat, call(1, &[0, 1])),
+                        // Computed, so that no branch is decided before the program runs.
+                        bind(0, nat, Operation::Nat(condition + 1)),
+                        bind(1, nat, intrinsic(PRED, &[0])),
+                        bind(2, nat, Operation::Nat(5)),
+                        bind(3, nat, call(1, &[1, 2])),
                     ],
-                    returning(2),
+                    returning(3),
                 )],
             ),
             branching.clone(),
@@ -513,7 +535,7 @@ fn a_multi_block_tail_callee_keeps_its_internal_edges() -> Result<(), String> {
         let simplified = optimized(&written);
         let entry = function_text(&simplified, 0);
         assert!(!entry.contains("call f1"), "{entry}");
-        assert!(entry.contains("jump b3"), "{entry}");
+        assert_eq!(entry.matches("jump b3").count(), 2, "{entry}");
         let (value, _, _) = returned_nat(&run(&written)?)?;
         let (fast_value, _, fast_depth) = returned_nat(&run(&simplified)?)?;
         assert_eq!((value, fast_value, fast_depth), (expected, expected, 1));

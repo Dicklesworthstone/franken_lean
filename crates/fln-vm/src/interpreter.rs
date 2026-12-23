@@ -68,6 +68,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 mod array_construction;
 mod arrays;
+mod closure_call;
 mod diagnostics;
 mod expr_native;
 mod expr_traversal;
@@ -78,11 +79,14 @@ mod level_native;
 mod macro_native;
 mod name_native;
 mod nat_pow_mod;
+mod native_call;
 mod packed_constructors;
 mod runtime_native;
 mod string_fold;
 mod strings;
 mod tail_calls;
+mod wide_call;
+mod word_lane;
 
 #[cfg(test)]
 mod string_from_bytes_tests;
@@ -1978,10 +1982,6 @@ pub enum VmRefusal {
     NativeStdoutContract {
         reason: &'static str,
     },
-    NativeStdoutWriteError {
-        errno: i32,
-        bytes_written: usize,
-    },
     NativeStdoutResult {
         bytes_written: usize,
     },
@@ -2208,15 +2208,6 @@ impl fmt::Display for VmRefusal {
             Self::NativeStdoutContract { reason } => {
                 write!(f, "native stdout putStr refused: {reason}")
             }
-            Self::NativeStdoutWriteError {
-                errno,
-                bytes_written,
-            } => {
-                write!(
-                    f,
-                    "native stdout write failed with errno {errno} after fwrite reported {bytes_written} bytes; this error requires an unavailable filename"
-                )
-            }
             Self::NativeStdoutResult { bytes_written } => {
                 write!(
                     f,
@@ -2324,6 +2315,11 @@ struct Frame {
 
 enum ReturnTo {
     Store(Register),
+    /// Store the value of a parameterless function, and keep it for its later calls.
+    StoreConstant {
+        destination: Register,
+        index: usize,
+    },
     Apply {
         destination: Register,
         args: Vec<Obj>,
@@ -2915,6 +2911,7 @@ fn run(
                 }
                 fast_loop::FastOutcome::Continue => continue,
                 fast_loop::FastOutcome::Stop(stop) => return Err(stop),
+                fast_loop::FastOutcome::Exit(exit) => return Ok(exit),
                 fast_loop::FastOutcome::FallbackToSlow => {}
             }
         }
@@ -3967,66 +3964,8 @@ fn run(
                             set_register(current_frame_mut(&mut stack)?, dst, value)?;
                             advance(current_frame_mut(&mut stack)?)?;
                         }
-                        Err(IntrinsicFailure::Refused(
-                            refusal @ VmRefusal::NativeStdoutCapture { .. },
-                        )) => {
-                            return stdio_apply_failure(refusal, steps, peak_stack_depth);
-                        }
-                        Err(IntrinsicFailure::Refused(refusal)) => {
-                            return Ok(VmExit::Refused {
-                                refusal,
-                                usage: usage(steps, peak_stack_depth),
-                            });
-                        }
-                        Err(IntrinsicFailure::NatMagnitudeLimit { allowed, observed }) => {
-                            return Err(nat_magnitude_exhausted(
-                                allowed,
-                                observed,
-                                &location.to_string(),
-                            ));
-                        }
-                        Err(IntrinsicFailure::ArrayResource { allowed, observed }) => {
-                            return Err(Stop::Inconclusive(
-                                Inconclusive::resource(ResourceUsage {
-                                    reason: ResourceReason::Memory {
-                                        limit_bytes: allowed,
-                                    },
-                                    allowed,
-                                    observed,
-                                })
-                                .with_progress("native Array.replicate output bytes"),
-                            ));
-                        }
-                        Err(IntrinsicFailure::MirrorResource {
-                            resource,
-                            allowed,
-                            observed,
-                        }) => {
-                            return Err(mirror_resource_exhausted(resource, allowed, observed));
-                        }
-                        Err(IntrinsicFailure::FileReadResource(error)) => {
-                            return Err(file_read_exhausted(error, &location.to_string()));
-                        }
-                        Err(IntrinsicFailure::MacroLookupExhausted {
-                            operation,
-                            resource,
-                        }) => {
-                            return Err(Stop::Inconclusive(
-                                Inconclusive::dependency_unavailable(format!(
-                                    "native macro lookup exhausted {resource}"
-                                ))
-                                .with_progress(operation),
-                            ));
-                        }
-                        Err(IntrinsicFailure::StringResource(error)) => {
-                            return Err(strings::resource_exhausted(error, &location.to_string()));
-                        }
-                        Err(IntrinsicFailure::StringBytesResource { operation, error }) => {
-                            return Err(string_bytes_exhausted(
-                                operation,
-                                error,
-                                &location.to_string(),
-                            ));
+                        Err(failure) => {
+                            return intrinsic_stopped(failure, steps, peak_stack_depth, location);
                         }
                     }
                 }
@@ -4079,6 +4018,19 @@ fn run(
                         usage: usage(steps, peak_stack_depth),
                     });
                 }
+                let constant = if args.is_empty() && !tail {
+                    usize::try_from(function.get())
+                        .ok()
+                        .filter(|index| *index < program.functions().len())
+                } else {
+                    None
+                };
+                if let Some(value) = constant.and_then(|index| fast_state.constant(index)) {
+                    let frame = current_frame_mut(&mut stack)?;
+                    set_register(frame, dst, value)?;
+                    advance(frame)?;
+                    continue;
+                }
                 if args.len() <= 8 {
                     let mut inline_args: [Option<Obj>; 8] = [const { None }; 8];
                     let count = transfer_arguments_inline(
@@ -4104,7 +4056,13 @@ fn run(
                         &mut register_pool,
                         function,
                         &mut inline_args[..count],
-                        ReturnTo::Store(dst),
+                        match constant {
+                            Some(index) => ReturnTo::StoreConstant {
+                                destination: dst,
+                                index,
+                            },
+                            None => ReturnTo::Store(dst),
+                        },
                         limits.max_stack_depth,
                         location,
                     )?;
@@ -4454,6 +4412,10 @@ fn run(
                         }
                         match return_to {
                             ReturnTo::Store(destination) => {
+                                set_register(current_frame_mut(&mut stack)?, destination, value)?;
+                            }
+                            ReturnTo::StoreConstant { destination, index } => {
+                                fast_state.keep_constant(index, &value);
                                 set_register(current_frame_mut(&mut stack)?, destination, value)?;
                             }
                             ReturnTo::Apply {
@@ -4911,6 +4873,64 @@ fn validate_stdio_apply(
     Ok(())
 }
 
+/// How a run ends when a native operation fails, whichever loop performed it.
+fn intrinsic_stopped(
+    failure: IntrinsicFailure,
+    steps: u64,
+    peak_stack_depth: u64,
+    location: StepLocation,
+) -> Result<VmExit, Stop> {
+    match failure {
+        IntrinsicFailure::Refused(refusal @ VmRefusal::NativeStdoutCapture { .. }) => {
+            stdio_apply_failure(refusal, steps, peak_stack_depth)
+        }
+        IntrinsicFailure::Refused(refusal) => Ok(VmExit::Refused {
+            refusal,
+            usage: usage(steps, peak_stack_depth),
+        }),
+        IntrinsicFailure::NatMagnitudeLimit { allowed, observed } => Err(nat_magnitude_exhausted(
+            allowed,
+            observed,
+            &location.to_string(),
+        )),
+        IntrinsicFailure::ArrayResource { allowed, observed } => Err(Stop::Inconclusive(
+            Inconclusive::resource(ResourceUsage {
+                reason: ResourceReason::Memory {
+                    limit_bytes: allowed,
+                },
+                allowed,
+                observed,
+            })
+            .with_progress("native Array.replicate output bytes"),
+        )),
+        IntrinsicFailure::MirrorResource {
+            resource,
+            allowed,
+            observed,
+        } => Err(mirror_resource_exhausted(resource, allowed, observed)),
+        IntrinsicFailure::FileReadResource(error) => {
+            Err(file_read_exhausted(error, &location.to_string()))
+        }
+        IntrinsicFailure::MacroLookupExhausted {
+            operation,
+            resource,
+        } => Err(Stop::Inconclusive(
+            Inconclusive::dependency_unavailable(format!(
+                "native macro lookup exhausted {resource}"
+            ))
+            .with_progress(operation),
+        )),
+        IntrinsicFailure::StringResource(error) => {
+            Err(strings::resource_exhausted(error, &location.to_string()))
+        }
+        IntrinsicFailure::StringBytesResource { operation, error } => Err(string_bytes_exhausted(
+            operation,
+            error,
+            &location.to_string(),
+        )),
+    }
+}
+
 fn stdio_apply_failure(refusal: VmRefusal, steps: u64, peak: u64) -> Result<VmExit, Stop> {
     if let VmRefusal::NativeFileRead { error } = &refusal
         && matches!(
@@ -5069,7 +5089,7 @@ fn execute_stdio_apply(
     };
     // Validate before the effect, even though well-typed source wrappers have
     // already established these types. FLBC may be presented directly.
-    string_value(text, "native stdout putStr", 0)?;
+    string_text(text, "native stdout putStr", 0)?;
     if !world.is_scalar() || world.unbox() != 0 {
         return Err(type_mismatch(
             "native stdout putStr",
@@ -5090,13 +5110,6 @@ fn execute_stdio_apply(
         StdioPutStrError::InvalidWorld => {
             type_mismatch("native stdout putStr", 1, "world scalar 0", world)
         }
-        StdioPutStrError::UnrepresentableWrite {
-            errno,
-            bytes_written,
-        } => VmRefusal::NativeStdoutWriteError {
-            errno,
-            bytes_written,
-        },
         StdioPutStrError::MalformedResult { bytes_written } => {
             VmRefusal::NativeStdoutResult { bytes_written }
         }
@@ -6187,41 +6200,66 @@ fn finish_intrinsic_result(
     if expected != ResultOwnership::Scalar {
         return Ok(value);
     }
-    let boxed_integer = floats::boxed_integer_result(row)
-        || strings::Intrinsic::for_row(row).is_some_and(strings::Intrinsic::has_wide_result)
-        || float_arrays::Intrinsic::for_row(row)
-            .is_some_and(float_arrays::Intrinsic::has_wide_result)
-        || matches!(
-            row,
-            "extern:Bool.toUInt64"
-                | "extern:Bool.toUSize"
-                | "extern:Bool.toInt64"
-                | "extern:Bool.toISize"
-                | "extern:ByteArray.hash"
-                | "extern:ByteArray.usize"
-                | "extern:Array.usize"
-                | "extern:Lean.Expr.data"
-                | "mirror:Lean.Name.hash._override"
-        );
-    let scalar_kind_matches = if let Some(intrinsic) = floats::Intrinsic::for_row(row) {
-        intrinsic.result_kind_matches(&value)
-    } else if boxed_integer {
-        floats::wide_argument(&value, "wide scalar result", 0).is_ok()
-    } else {
-        value.is_scalar()
-    };
-    if !scalar_kind_matches {
+    let scalar = ScalarResult::of(row);
+    if !scalar.describes(&value) {
         return Err(VmRefusal::IntrinsicResultKind {
             row: row.to_string(),
-            expected: if floats::Intrinsic::for_row(row).is_some() || boxed_integer {
-                "the row's boxed or immediate scalar representation"
-            } else {
-                "tagged scalar"
+            expected: match scalar {
+                ScalarResult::Tagged => "tagged scalar",
+                ScalarResult::Float(_) | ScalarResult::Wide => {
+                    "the row's boxed or immediate scalar representation"
+                }
             },
             actual: value_kind(&value),
         });
     }
     Ok(value)
+}
+
+/// The representation of a row's `Scalar` result.
+#[derive(Clone, Copy, Debug)]
+enum ScalarResult {
+    Float(floats::Intrinsic),
+    /// 64 bits in a box.
+    Wide,
+    Tagged,
+}
+
+impl ScalarResult {
+    fn of(row: &str) -> Self {
+        if let Some(intrinsic) = floats::Intrinsic::for_row(row) {
+            return Self::Float(intrinsic);
+        }
+        let boxed_integer = floats::boxed_integer_result(row)
+            || strings::Intrinsic::for_row(row).is_some_and(strings::Intrinsic::has_wide_result)
+            || float_arrays::Intrinsic::for_row(row)
+                .is_some_and(float_arrays::Intrinsic::has_wide_result)
+            || matches!(
+                row,
+                "extern:Bool.toUInt64"
+                    | "extern:Bool.toUSize"
+                    | "extern:Bool.toInt64"
+                    | "extern:Bool.toISize"
+                    | "extern:ByteArray.hash"
+                    | "extern:ByteArray.usize"
+                    | "extern:Array.usize"
+                    | "extern:Lean.Expr.data"
+                    | "mirror:Lean.Name.hash._override"
+            );
+        if boxed_integer {
+            Self::Wide
+        } else {
+            Self::Tagged
+        }
+    }
+
+    fn describes(self, value: &Obj) -> bool {
+        match self {
+            Self::Float(intrinsic) => intrinsic.result_kind_matches(value),
+            Self::Wide => floats::wide_argument(value, "wide scalar result", 0).is_ok(),
+            Self::Tagged => value.is_scalar(),
+        }
+    }
 }
 
 fn matches_callable_result_ownership(expected: CallableResultOwnership, value: &Obj) -> bool {
@@ -6835,13 +6873,28 @@ fn invoke_intrinsic(
     // mutation boundary.
     if implementation == IntrinsicImplementation::StringAppend {
         expect_arity(row, &args, 2)?;
-        string_bytes(&args[0], "String.append", 0)?;
+        // Only the appended text is scanned: the other operand's bytes were
+        // checked when that string was made, and it may be long.
+        string_data(&args[0], "String.append", 0)?;
         string_bytes(&args[1], "String.append", 1)?;
         let mut args = args.into_iter();
         let lhs = args.next().expect("checked string append arity");
         let rhs = args.next().expect("checked string append arity");
         return lhs
             .try_string_append(&rhs)
+            .map(IntrinsicResult::owned)
+            .ok_or_else(|| VmRefusal::InvalidStringObject.into());
+    }
+    if implementation == IntrinsicImplementation::StringPush {
+        expect_arity(row, &args, 2)?;
+        string_data(&args[0], "String.push", 0)?;
+        let scalar = scalar_code_point(&args[1], "String.push", 1)?;
+        let pushed = char::from_u32(scalar).ok_or(VmRefusal::NatOverflow {
+            operation: "String.push",
+        })?;
+        let base = args.into_iter().next().expect("checked string push arity");
+        return base
+            .try_string_append(&Obj::mk_string(pushed.encode_utf8(&mut [0; 4])))
             .map(IntrinsicResult::owned)
             .ok_or_else(|| VmRefusal::InvalidStringObject.into());
     }
@@ -6965,6 +7018,7 @@ fn dispatch_intrinsic(
         IntrinsicImplementation::ArrayExtra(_)
         | IntrinsicImplementation::FloatArray(_)
         | IntrinsicImplementation::StringAppend
+        | IntrinsicImplementation::StringPush
         | IntrinsicImplementation::ArrayPush
         | IntrinsicImplementation::ByteArrayPush
         | IntrinsicImplementation::ByteArraySet
@@ -8913,7 +8967,7 @@ fn dispatch_intrinsic(
         }
         IntrinsicImplementation::StringAtEnd => {
             expect_arity(row, args, 2)?;
-            let byte_len = string_bytes(&args[0], "String.atEnd", 0)?.len();
+            let byte_len = string_data(&args[0], "String.atEnd", 0)?.len();
             let at_end = match nat_as_usize(&args[1], "String.atEnd", 1)? {
                 Some(index) => index >= byte_len,
                 None => true,
@@ -8922,9 +8976,9 @@ fn dispatch_intrinsic(
         }
         IntrinsicImplementation::StringCompare => {
             expect_arity(row, args, 2)?;
-            let left = string_bytes(&args[0], "String.compare", 0)?;
-            let right = string_bytes(&args[1], "String.compare", 1)?;
-            let ordering = match left.cmp(&right) {
+            let left = string_data(&args[0], "String.compare", 0)?;
+            let right = string_data(&args[1], "String.compare", 1)?;
+            let ordering = match left.cmp(right) {
                 std::cmp::Ordering::Less => 0,
                 std::cmp::Ordering::Equal => 1,
                 std::cmp::Ordering::Greater => 2,
@@ -8933,8 +8987,8 @@ fn dispatch_intrinsic(
         }
         IntrinsicImplementation::StringDecEq => {
             expect_arity(row, args, 2)?;
-            let left = string_value(&args[0], "String.decEq", 0)?;
-            let right = string_value(&args[1], "String.decEq", 1)?;
+            let left = string_data(&args[0], "String.decEq", 0)?;
+            let right = string_data(&args[1], "String.decEq", 1)?;
             Ok(IntrinsicResult::scalar(Obj::mk_nat(if left == right {
                 1
             } else {
@@ -8943,8 +8997,8 @@ fn dispatch_intrinsic(
         }
         IntrinsicImplementation::StringDecLt => {
             expect_arity(row, args, 2)?;
-            let left = string_bytes(&args[0], "String.decidableLT", 0)?;
-            let right = string_bytes(&args[1], "String.decidableLT", 1)?;
+            let left = string_data(&args[0], "String.decidableLT", 0)?;
+            let right = string_data(&args[1], "String.decidableLT", 1)?;
             Ok(IntrinsicResult::scalar(Obj::mk_nat(usize::from(
                 left < right,
             ))))
@@ -8958,12 +9012,9 @@ fn dispatch_intrinsic(
             if value_kind(&args[0]) != ValueKind::String {
                 return Err(type_mismatch("String.length", 0, "String", &args[0]).into());
             }
-            let Some((size, _, length, bytes)) = args[0].try_string_view() else {
+            let Some((_, _, length, _)) = args[0].try_borrow_string_view() else {
                 return Err(VmRefusal::InvalidStringObject.into());
             };
-            if std::str::from_utf8(&bytes[..size - 1]).is_err() {
-                return Err(VmRefusal::InvalidStringObject.into());
-            }
             if length > usize::MAX >> 1 {
                 return Err(VmRefusal::NatOverflow {
                     operation: "String.length",
@@ -8974,7 +9025,7 @@ fn dispatch_intrinsic(
         }
         IntrinsicImplementation::StringUtf8ByteSize => {
             expect_arity(row, args, 1)?;
-            let length = string_bytes(&args[0], "String.utf8ByteSize", 0)?.len();
+            let length = string_data(&args[0], "String.utf8ByteSize", 0)?.len();
             if length > usize::MAX >> 1 {
                 return Err(VmRefusal::NatOverflow {
                     operation: "String.utf8ByteSize",
@@ -8988,23 +9039,23 @@ fn dispatch_intrinsic(
         // refusal — an FL-INV-07 non-answer, never undefined behavior.
         IntrinsicImplementation::StringInternalIsEmpty => {
             expect_arity(row, args, 1)?;
-            let empty = string_bytes(&args[0], "String.isEmpty", 0)?.is_empty();
+            let empty = string_data(&args[0], "String.isEmpty", 0)?.is_empty();
             // The census rule is owned-result: Bool crosses as a boxed
             // constructor object, not a tagged scalar.
             Ok(IntrinsicResult::owned(Obj::mk_nat(usize::from(empty))))
         }
         IntrinsicImplementation::StringInternalIsPrefixOf => {
             expect_arity(row, args, 2)?;
-            let prefix = string_value(&args[0], "String.isPrefixOf", 0)?;
-            let candidate = string_value(&args[1], "String.isPrefixOf", 1)?;
+            let prefix = string_data(&args[0], "String.isPrefixOf", 0)?;
+            let candidate = string_data(&args[1], "String.isPrefixOf", 1)?;
             // UTF-8 is self-synchronizing, so a byte prefix is a character
             // prefix; the pin's `startsWith` agrees byte-for-byte here.
-            let is_prefix = candidate.starts_with(prefix.as_str());
+            let is_prefix = candidate.starts_with(prefix);
             Ok(IntrinsicResult::owned(Obj::mk_nat(usize::from(is_prefix))))
         }
         IntrinsicImplementation::StringContains => {
             expect_arity(row, args, 2)?;
-            let haystack = string_value(&args[0], "String.contains", 0)?;
+            let haystack = string_text(&args[0], "String.contains", 0)?;
             let scalar = scalar_code_point(&args[1], "String.contains", 1)?;
             let needle = char::from_u32(scalar).ok_or(VmRefusal::NatOverflow {
                 operation: "String.contains",
@@ -9012,19 +9063,9 @@ fn dispatch_intrinsic(
             let contains = haystack.contains(needle);
             Ok(IntrinsicResult::owned(Obj::mk_nat(usize::from(contains))))
         }
-        IntrinsicImplementation::StringPush => {
-            expect_arity(row, args, 2)?;
-            let mut base = string_value(&args[0], "String.push", 0)?;
-            let scalar = scalar_code_point(&args[1], "String.push", 1)?;
-            let pushed = char::from_u32(scalar).ok_or(VmRefusal::NatOverflow {
-                operation: "String.push",
-            })?;
-            base.push(pushed);
-            Ok(IntrinsicResult::owned(Obj::mk_string(&base)))
-        }
         IntrinsicImplementation::StringNext => {
             expect_arity(row, args, 2)?;
-            let bytes = string_bytes(&args[0], "String.next", 0)?;
+            let bytes = string_data(&args[0], "String.next", 0)?;
             match nat_as_usize(&args[1], "String.next", 1)? {
                 // The pin adds one at arbitrary precision; positions beyond
                 // the machine word are outside this VM's Nat ceiling.
@@ -9051,7 +9092,7 @@ fn dispatch_intrinsic(
         }
         IntrinsicImplementation::StringPrev => {
             expect_arity(row, args, 2)?;
-            let bytes = string_bytes(&args[0], "String.prev", 0)?;
+            let bytes = string_data(&args[0], "String.prev", 0)?;
             match nat_as_usize(&args[1], "String.prev", 1)? {
                 // The pin subtracts one at arbitrary precision; positions
                 // beyond the machine word are outside this VM's Nat ceiling.
@@ -9065,7 +9106,7 @@ fn dispatch_intrinsic(
                 }
                 Some(mut index) => {
                     index -= 1;
-                    while !is_utf8_first_byte(bytes[index]) {
+                    while index > 0 && !is_utf8_first_byte(bytes[index]) {
                         index -= 1;
                     }
                     Ok(IntrinsicResult::owned(Obj::mk_nat(index)))
@@ -9074,23 +9115,23 @@ fn dispatch_intrinsic(
         }
         IntrinsicImplementation::StringExtract => {
             expect_arity(row, args, 3)?;
-            let bytes = string_bytes(&args[0], "String.extract", 0)?;
+            let bytes = string_data(&args[0], "String.extract", 0)?;
             let begin = nat_as_usize(&args[1], "String.extract", 1)?;
             let end = nat_as_usize(&args[2], "String.extract", 2)?;
             let extracted =
-                extract_utf8(&bytes, begin, end).ok_or(VmRefusal::InvalidStringObject)?;
+                extract_utf8(bytes, begin, end).ok_or(VmRefusal::InvalidStringObject)?;
             Ok(IntrinsicResult::owned(Obj::mk_string(extracted.as_str())))
         }
         IntrinsicImplementation::StringDrop => {
             expect_arity(row, args, 2)?;
-            let base = string_value(&args[0], "String.drop", 0)?;
+            let base = string_text(&args[0], "String.drop", 0)?;
             let count = nat_as_usize(&args[1], "String.drop", 1)?.unwrap_or(usize::MAX);
             let dropped: String = base.chars().skip(count).collect();
             Ok(IntrinsicResult::owned(Obj::mk_string(&dropped)))
         }
         IntrinsicImplementation::StringDropRight => {
             expect_arity(row, args, 2)?;
-            let base = string_value(&args[0], "String.dropRight", 0)?;
+            let base = string_text(&args[0], "String.dropRight", 0)?;
             let count = nat_as_usize(&args[1], "String.dropRight", 1)?.unwrap_or(usize::MAX);
             let keep = base.chars().count().saturating_sub(count);
             let dropped: String = base.chars().take(keep).collect();
@@ -9100,7 +9141,7 @@ fn dispatch_intrinsic(
             expect_arity(row, args, 1)?;
             // `Char.isWhitespace` is exactly these four scalars at the pin.
             const WHITESPACE: [char; 4] = [' ', '\t', '\r', '\n'];
-            let untrimmed = string_value(&args[0], "String.trim", 0)?;
+            let untrimmed = string_text(&args[0], "String.trim", 0)?;
             let trimmed = untrimmed.trim_matches(WHITESPACE);
             Ok(IntrinsicResult::owned(Obj::mk_string(trimmed)))
         }
@@ -10717,26 +10758,39 @@ fn string_value(
     operation: &'static str,
     argument: usize,
 ) -> Result<String, VmRefusal> {
-    String::from_utf8(string_bytes(value, operation, argument)?)
+    string_text(value, operation, argument).map(str::to_owned)
+}
+
+/// A string's text, checked to be UTF-8 and read in place.
+fn string_text<'a>(
+    value: &'a Obj,
+    operation: &'static str,
+    argument: usize,
+) -> Result<&'a str, VmRefusal> {
+    std::str::from_utf8(string_data(value, operation, argument)?)
         .map_err(|_| VmRefusal::InvalidStringObject)
 }
 
-fn string_bytes(
-    value: &Obj,
+/// The bytes of [`string_text`].
+fn string_bytes<'a>(
+    value: &'a Obj,
     operation: &'static str,
     argument: usize,
-) -> Result<Vec<u8>, VmRefusal> {
-    if value_kind(value) != ValueKind::String {
-        return Err(type_mismatch(operation, argument, "String", value));
-    }
-    let Some((size, _, _, mut bytes)) = value.try_string_view() else {
-        return Err(VmRefusal::InvalidStringObject);
-    };
-    if std::str::from_utf8(&bytes[..size - 1]).is_err() {
-        return Err(VmRefusal::InvalidStringObject);
-    }
-    bytes.truncate(size - 1);
-    Ok(bytes)
+) -> Result<&'a [u8], VmRefusal> {
+    string_text(value, operation, argument).map(str::as_bytes)
+}
+
+/// A string's bytes without its terminator, for a question whose answer the
+/// header or a few bytes settle. Every string is checked when it is made, so
+/// asking for a size or a position must not scan the text again: the pin
+/// answers in constant time, and a loop over a string asks at every step.
+fn string_data<'a>(
+    value: &'a Obj,
+    operation: &'static str,
+    argument: usize,
+) -> Result<&'a [u8], VmRefusal> {
+    let buffer = strings::string_buffer(value, operation, argument)?;
+    Ok(&buffer[..buffer.len() - 1])
 }
 
 /// The scalar argument of a string intrinsic, range-checked before any

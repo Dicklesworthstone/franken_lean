@@ -4,14 +4,17 @@
 
 use fln_comp::flbc::{
     self, ArgumentOwnership as A, CallableResultOwnership as C, CodecLimits, Function, FunctionId,
-    Instruction as I, OwnershipLimits, Program, Register, ResultOwnership as R, ValidatedProgram,
+    Instruction as I, OwnershipLimits, Pc, Program, Register, ResultOwnership as R,
+    ValidatedProgram,
 };
 use fln_core::diag::ResourceReason;
 use fln_core::outcome::{Authority, InconclusiveCause, Outcome};
 use fln_rt::obj::{Obj, StdoutCapture, StdoutCaptureError, shadow};
 use fln_vm::extern_row::{ArgumentOwnership as CA, Ownership, ResultOwnership as CR};
 use fln_vm::extern_table_generated::EXTERN_ROWS;
-use fln_vm::interpreter::{ExecutionLimits, VmExit, VmRefusal, execute, execute_function};
+use fln_vm::interpreter::{
+    CancellationProbe, ExecutionLimits, VmExit, VmRefusal, execute, execute_function,
+};
 use std::cell::Cell;
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -819,4 +822,336 @@ fn byte_array_hash_matches_the_exact_reference_pin_with_all_uint64_bits() {
         }
     }
     clean_shadow();
+}
+
+/// Never cancels, but keeps a run in the general loop.
+struct NeverCancelled;
+
+impl CancellationProbe for NeverCancelled {
+    fn is_cancelled(&self) -> bool {
+        false
+    }
+}
+
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, bound: usize) -> usize {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        (self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) as usize % bound
+    }
+
+    fn pick(&mut self, registers: &[u16]) -> u16 {
+        registers[self.below(registers.len())]
+    }
+}
+
+/// An operand to be consumed: a copy of one of `pool`, or the register itself, which is then gone.
+fn given_up(random: &mut Random, code: &mut Vec<I>, next: &mut u16, pool: &mut Vec<u16>) -> u16 {
+    let at = random.below(pool.len());
+    if pool.len() > 1 && random.below(2) == 0 {
+        return pool.remove(at);
+    }
+    code.push(I::Copy {
+        dst: r(*next),
+        src: r(pool[at]),
+    });
+    *next += 1;
+    *next - 1
+}
+
+/// A function of fuel, an array, a text and a number: some operations on them, then a call of
+/// itself with less fuel. Operands are read again later, or not, and arrays hold arrays and texts.
+fn generated_operations(seed: u64) -> ValidatedProgram {
+    let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let (mut arrays, mut texts, mut numbers) = (vec![1u16], vec![2u16], vec![0u16, 3]);
+    let mut code = vec![nat(4, 0)];
+    let mut next = 5u16;
+    for _ in 0..4 + random.below(12) {
+        let dst = next;
+        next += 1;
+        let every = [arrays.as_slice(), &texts, &numbers].concat();
+        // Two consumed operands may not be one register, so an element is a copy.
+        let value = next;
+        next += 1;
+        code.push(I::Copy {
+            dst: r(value),
+            src: r(random.pick(&every)),
+        });
+        let array_at = random.pick(&arrays);
+        let (operation, results) = match random.below(16) {
+            0 => (nat(dst, random.below(6) as u64), &mut numbers),
+            1 => (
+                string(
+                    dst,
+                    ["", "a", "\u{3bb}", "long \u{1f980} text"][random.below(4)],
+                ),
+                &mut texts,
+            ),
+            2 => {
+                let items: Vec<_> = (0..random.below(4)).map(|_| random.pick(&every)).collect();
+                (array(dst, &items), &mut arrays)
+            }
+            3 | 4 => {
+                let array_at = given_up(&mut random, &mut code, &mut next, &mut arrays);
+                (
+                    call(dst, "extern:Array.push", &[array_at, value]),
+                    &mut arrays,
+                )
+            }
+            5 => {
+                let array_at = given_up(&mut random, &mut code, &mut next, &mut arrays);
+                (call(dst, "extern:Array.pop", &[array_at]), &mut arrays)
+            }
+            6 => (call(dst, "extern:Array.size", &[array_at]), &mut numbers),
+            7..=10 => {
+                // An index of the array itself, or now and then one that may lie outside it.
+                // `get!` is spared those: its message creates the process's standard streams.
+                let anywhere = random.below(12) == 0;
+                let index = if anywhere {
+                    random.pick(&numbers)
+                } else {
+                    code.push(call(next + 1, "extern:Array.size", &[array_at]));
+                    let array_at = I::Copy {
+                        dst: r(next + 2),
+                        src: r(array_at),
+                    };
+                    code.push(array_at);
+                    code.push(call(next, "extern:Array.push", &[next + 2, value]));
+                    arrays.push(next);
+                    numbers.push(next + 1);
+                    next += 3;
+                    next - 2
+                };
+                let target = arrays[arrays.len() - 1];
+                let value = next;
+                next += 1;
+                code.push(I::Copy {
+                    dst: r(value),
+                    src: r(random.pick(&every)),
+                });
+                match random.below(if anywhere { 2 } else { 3 }) {
+                    0 => {
+                        let target = if arrays.len() > 1 && random.below(2) == 0 {
+                            arrays.pop().expect("more than one array")
+                        } else {
+                            code.push(I::Copy {
+                                dst: r(next),
+                                src: r(target),
+                            });
+                            next += 1;
+                            next - 1
+                        };
+                        (
+                            call(dst, "extern:Array.set", &[target, index, value]),
+                            &mut arrays,
+                        )
+                    }
+                    1 => {
+                        let read = call(dst, "extern:Array.getInternal", &[target, index]);
+                        let boxed = array(next, &[dst]);
+                        code.push(read);
+                        next += 1;
+                        (boxed, &mut arrays)
+                    }
+                    _ => {
+                        let read = call(dst, "extern:Array.get!Internal", &[4, target, index]);
+                        let boxed = array(next, &[dst]);
+                        code.push(read);
+                        next += 1;
+                        (boxed, &mut arrays)
+                    }
+                }
+            }
+            11 => {
+                let more = random.pick(&texts);
+                code.push(I::Copy {
+                    dst: r(next),
+                    src: r(more),
+                });
+                let more = next;
+                next += 1;
+                let first = given_up(&mut random, &mut code, &mut next, &mut texts);
+                (
+                    call(dst, "extern:String.append", &[first, more]),
+                    &mut texts,
+                )
+            }
+            12 => {
+                let character = next;
+                code.push(nat(character, [97, 0x3bb, 0x1f980][random.below(3)]));
+                next += 1;
+                let first = given_up(&mut random, &mut code, &mut next, &mut texts);
+                (
+                    call(dst, "extern:String.push", &[first, character]),
+                    &mut texts,
+                )
+            }
+            13 => (
+                call(dst, "extern:String.length", &[random.pick(&texts)]),
+                &mut numbers,
+            ),
+            14 => {
+                let other = random.pick(&numbers);
+                (
+                    call(dst, "extern:Nat.add", &[random.pick(&numbers), other]),
+                    &mut numbers,
+                )
+            }
+            _ => (
+                I::Copy {
+                    dst: r(dst),
+                    src: r(array_at),
+                },
+                &mut arrays,
+            ),
+        };
+        let made = match operation {
+            I::Array { dst, .. }
+            | I::Nat { dst, .. }
+            | I::String { dst, .. }
+            | I::Copy { dst, .. } => dst.index(),
+            I::Intrinsic { dst, .. } => dst.index(),
+            _ => unreachable!(),
+        };
+        results.push(made as u16);
+        code.push(operation);
+    }
+    let last = |registers: &[u16]| registers[registers.len() - 1];
+    let number = random.pick(&numbers);
+    for (dst, src) in [(next, last(&arrays)), (next + 1, random.pick(&texts))] {
+        code.push(I::Copy {
+            dst: r(dst),
+            src: r(src),
+        });
+    }
+    let (array_at, text_at) = (next, next + 1);
+    next += 2;
+    let signature = vec![A::Borrowed, A::Owned, A::Owned, A::Borrowed];
+    code.push(call(next, "extern:Nat.pred", &[0]));
+    code.push(I::Call {
+        dst: r(next + 1),
+        function: FunctionId::new(1),
+        args: vec![r(next), r(array_at), r(text_at), r(number)],
+        argument_ownership: signature.clone(),
+        result_ownership: C::Owned,
+    });
+    // What this call made is still there after the call it made.
+    let kept = [arrays.as_slice(), &texts].concat();
+    let items = [next + 1, random.pick(&kept), random.pick(&numbers)];
+    code.push(array(next + 2, &items));
+    code.push(I::Return { src: r(next + 2) });
+    let work = code.len() as u32;
+    let mut body = vec![I::JumpIfZero {
+        cond: r(0),
+        zero: Pc::new(work + 1),
+        nonzero: Pc::new(1),
+    }];
+    body.extend(code);
+    body.extend([array(4, &[1, 2, 3]), I::Return { src: r(4) }]);
+    let program = flbc::validate(Program::new(
+        FunctionId::new(0),
+        vec![
+            Function {
+                id: FunctionId::new(0),
+                arity: 0,
+                parameter_ownership: vec![],
+                result_ownership: C::Owned,
+                register_count: 5,
+                code: vec![
+                    nat(0, 1 + seed % 4),
+                    array(1, &[0]),
+                    string(2, "text"),
+                    nat(3, 2),
+                    I::Call {
+                        dst: r(4),
+                        function: FunctionId::new(1),
+                        args: vec![r(0), r(1), r(2), r(3)],
+                        argument_ownership: signature.clone(),
+                        result_ownership: C::Owned,
+                    },
+                    I::Return { src: r(4) },
+                ],
+            },
+            Function {
+                id: FunctionId::new(1),
+                arity: 4,
+                parameter_ownership: signature,
+                result_ownership: C::Owned,
+                register_count: next + 3,
+                code: body,
+            },
+        ],
+    ))
+    .unwrap();
+    canonical(program, true)
+}
+
+/// A value written out in full, up to a depth that keeps shared arrays from exploding.
+fn written(value: &Obj, depth: usize) -> String {
+    if value.is_scalar() {
+        return value.unbox().to_string();
+    }
+    if value.try_borrow_string_view().is_some() {
+        return format!("{:?}", text(value));
+    }
+    let (size, _) = value.try_array_view().unwrap();
+    if depth == 0 {
+        return format!("[{size} more]");
+    }
+    let items: Vec<_> = (0..size)
+        .map(|index| written(&value.array_child(index), depth - 1))
+        .collect();
+    format!("[{}]", items.join(", "))
+}
+
+#[test]
+fn generated_array_and_string_programs_end_alike_in_both_loops() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let (mut answers, mut refusals) = (0, 0);
+    for seed in 1..=600u64 {
+        let program = generated_operations(seed);
+        let limits = ExecutionLimits::default();
+        let run = |limits, probe: Option<&dyn CancellationProbe>| match execute(
+            &program, limits, probe,
+        ) {
+            Outcome::Complete(VmExit::Returned(done)) => (
+                written(&done.value, 6),
+                Some((done.usage.steps, done.usage.peak_stack_depth)),
+            ),
+            Outcome::Complete(VmExit::Refused { refusal, usage }) => (
+                format!("{refusal:?}"),
+                Some((usage.steps, usage.peak_stack_depth)),
+            ),
+            other => (format!("{other:?}"), None),
+        };
+        shadow::enable();
+        let fast = run(limits, None);
+        clean_shadow();
+        assert_eq!(fast, run(limits, Some(&NeverCancelled)), "program {seed}");
+        if fast.0.starts_with('[') {
+            answers += 1;
+        } else {
+            refusals += 1;
+        }
+        let steps = fast.1.expect("every program ends").0;
+        for max_steps in (0..steps).step_by(1 + steps as usize / 25) {
+            let limits = ExecutionLimits {
+                max_steps,
+                ..limits
+            };
+            shadow::enable();
+            let fast = run(limits, None);
+            clean_shadow();
+            assert_eq!(
+                fast,
+                run(limits, Some(&NeverCancelled)),
+                "program {seed}, {max_steps} steps"
+            );
+        }
+    }
+    assert!(answers > 300, "{answers} programs answer");
+    assert!(refusals > 30, "{refusals} programs are refused");
 }

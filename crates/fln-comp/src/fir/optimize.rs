@@ -19,6 +19,9 @@
 //! - a binding that only allocates and whose value nobody reads is dropped;
 //! - repeated pure recursive calls on the same projected child share a result.
 //!
+//! Between rounds of these, the whole-program rewrites of [`loops`] take library loops apart: known
+//! closure and tuple arguments, continuations of calls, unread parameters.
+//!
 //! Like the pin's LCNF `cse`, the last rewrite avoids duplicating recursion
 //! after specialization. It is confined to closed, effect-free cycles. Other
 //! evaluation counts, including repeated calls to diagnostic code, matter.
@@ -26,18 +29,22 @@
 //! A first call and every checked projection stay in their original order.
 //! With fewer instructions and frames a program can finish under a step or
 //! frame ceiling the unoptimized program exceeds.
-//! Merging two values into one is sound only where no operation consumes a
-//! value, so a function is rewritten only when every operand it passes is
-//! borrowed or scalar, and a callee is absorbed only under the same rule.
-//! The simplified result is validated again. A separate, bounded ownership
-//! rewrite then transfers Array parameters through internal calls and closures.
+//! FIR values are immutable; that an operation consumes an operand is its calling
+//! convention. The input gives each such operand a copy of its own. The rewrites
+//! see through those copies, so one value may stand for two, and every consumed
+//! operand gets a fresh copy again before the result is validated.
+//! A function without parameters is a constant: the VM runs it once and keeps its
+//! value, so work is never absorbed out of one into a place that could repeat it.
+//! A separate, bounded ownership rewrite then transfers arrays, strings and
+//! constructors through internal calls and closures.
 //! Fresh aliases preserve every caller read; FLBC's independent liveness pass
 //! subsequently turns only last-use copies into moves. If that candidate does
 //! not validate, the already-validated simplified program is retained.
 
+use super::loops::{self, CallGraph};
 use super::{
-    Binding, Block, BlockId, EffectClass, Function, FunctionId, Operation, Program, Terminator,
-    ValidatedProgram, ValidationError, ValidationLimits, ValueId, ValueType, validate,
+    Binding, Block, BlockId, ClosureTypeId, EffectClass, Function, FunctionId, Operation, Program,
+    Terminator, ValidatedProgram, ValidationError, ValidationLimits, ValueId, ValueType, validate,
 };
 use crate::flbc::ArgumentOwnership;
 use std::collections::{BTreeMap, BTreeSet};
@@ -45,9 +52,15 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Rewrite rounds per function. Each round exposes the next link of a
 /// closure-passing chain (matcher, then alternative, then recursive call).
 const ROUNDS: usize = 8;
+/// Rounds over the whole program. Each takes one more function out of a loop's cycle or one more
+/// layer off its state.
+const PROGRAM_ROUNDS: usize = 16;
 /// A callee is absorbed only when it is at most this large...
 const INLINE_BINDINGS: usize = 48;
 const INLINE_BLOCKS: usize = 8;
+/// ...or, when this is its only call in the program, this large: the program does not grow...
+const MERGE_BINDINGS: usize = 512;
+const MERGE_BLOCKS: usize = 128;
 /// ...only while the caller stays below this many bindings...
 const CALLER_BINDINGS: usize = 1_024;
 /// ...and at most this many times per function and round, never absorbing a
@@ -55,7 +68,7 @@ const CALLER_BINDINGS: usize = 1_024;
 const ABSORPTIONS_PER_ROUND: usize = 16;
 /// Maximum new SSA aliases in the whole ownership candidate. This pass cannot
 /// grow an operand-heavy program without an independent, explicit bound.
-const ARRAY_OWNERSHIP_ALIASES: usize = 65_536;
+const OWNERSHIP_ALIASES: usize = 65_536;
 
 /// Simplify every function of `program`, then validate the result.
 pub fn optimize(
@@ -63,40 +76,220 @@ pub fn optimize(
     limits: ValidationLimits,
 ) -> Result<ValidatedProgram, ValidationError> {
     let mut work = program.program.clone();
-    // Absorbing copies a body, so it never adds a call-graph edge the original
-    // lacked; the cycles found here are all the cycles there will be.
+    release_operands(&mut work);
+    let size_limit = loops::size_limit(&work);
+    for _ in 0..PROGRAM_ROUNDS {
+        let graph = CallGraph::of(&work);
+        loops::retire_unreached(&mut work, &graph);
+        // Absorbing copies a body, so it never adds a call-graph edge the program
+        // lacked; the cycles found here are all the cycles this round will meet.
+        let recursive = recursive_components(&work);
+        let mut changed = simplify_functions(&mut work, &recursive, &graph);
+        // Absorbing a last caller leaves its callee unreached, still calling others as they were.
+        let graph = CallGraph::of(&work);
+        loops::retire_unreached(&mut work, &graph);
+        changed |= loops::unpack_arguments(&mut work, &graph);
+        changed |= loops::drop_unread_parameters(&mut work, &graph);
+        let recursive = recursive_components(&work);
+        let graph = CallGraph::of(&work);
+        changed |= loops::split_continuations(&mut work, size_limit, &|program, caller, target| {
+            absorbable(program, &recursive, &graph, caller, target).is_some()
+        });
+        if !changed {
+            break;
+        }
+    }
+    loops::remove_unreached(&mut work);
     let recursive = recursive_components(&work);
-    for index in 0..work.functions.len() {
-        if !function_is_plain(&work, &work.functions[index]) {
+    share_recursive_results(&mut work, &recursive);
+    if !protect_operands(&mut work, limits) {
+        return Ok(program.clone());
+    }
+    let simplified = validate(work, limits)?;
+    // A callback handed to an intrinsic keeps its published convention, and then every type in
+    // it has to. Try the widest set of types first.
+    let transferred = TRANSFERRED
+        .iter()
+        .find_map(|types| infer_ownership(&simplified, types, limits));
+    Ok(transferred.unwrap_or(simplified))
+}
+
+/// The types whose parameters may become owned, widest set first.
+const TRANSFERRED: [&[ValueType]; 3] = [
+    &[
+        ValueType::Array,
+        ValueType::String,
+        ValueType::Constructor,
+        ValueType::Abi,
+    ],
+    &[ValueType::Array, ValueType::String],
+    &[ValueType::Array],
+];
+
+/// The positions of the operands that `operation` consumes.
+fn consumed_operands(program: &Program, operation: &Operation) -> Vec<usize> {
+    let ownership: &[ArgumentOwnership] = match operation {
+        Operation::Intrinsic { intrinsic, .. } => intrinsic
+            .index()
+            .and_then(|index| program.intrinsics.get(index))
+            .map_or(&[], |declaration| &declaration.argument_ownership),
+        Operation::Call { function, .. } => {
+            function_at(program, *function).map_or(&[], |callee| &callee.parameter_ownership)
+        }
+        Operation::Closure {
+            capture_ownership, ..
+        } => capture_ownership,
+        Operation::Apply {
+            argument_ownership, ..
+        } => argument_ownership,
+        _ => &[],
+    };
+    (0..ownership.len())
+        .filter(|position| ownership[*position].consumes())
+        .collect()
+}
+
+fn operands_mut(operation: &mut Operation) -> &mut [ValueId] {
+    match operation {
+        Operation::Intrinsic { args, .. }
+        | Operation::Call { args, .. }
+        | Operation::Closure { captures: args, .. }
+        | Operation::Apply { args, .. } => args,
+        _ => &mut [],
+    }
+}
+
+/// Pass each consumed operand itself rather than a copy made only to be consumed.
+fn release_operands(program: &mut Program) {
+    for index in 0..program.functions.len() {
+        let mut function = program.functions[index].clone();
+        let mut uses: BTreeMap<ValueId, usize> = BTreeMap::new();
+        let mut copies = BTreeMap::new();
+        for block in &function.blocks {
+            for binding in &block.bindings {
+                for value in binding.operation.reads() {
+                    *uses.entry(value).or_default() += 1;
+                }
+                if let Operation::Alias(source) = binding.operation {
+                    copies.insert(binding.id, source);
+                }
+            }
+            for value in block.terminator.reads() {
+                *uses.entry(*value).or_default() += 1;
+            }
+        }
+        if copies.is_empty() {
             continue;
         }
+        for binding in function
+            .blocks
+            .iter_mut()
+            .flat_map(|block| &mut block.bindings)
+        {
+            let consumed = consumed_operands(program, &binding.operation);
+            let operands = operands_mut(&mut binding.operation);
+            for position in consumed {
+                if let Some(operand) = operands.get_mut(position)
+                    && uses.get(operand) == Some(&1)
+                    && let Some(source) = copies.get(operand)
+                {
+                    *operand = *source;
+                }
+            }
+        }
+        program.functions[index] = function;
+    }
+}
+
+/// Give each consumed operand a copy of its own. FLBC's ownership pass turns the copy of a value
+/// that is not read again into a move. `false` if the program would exceed its limits.
+fn protect_operands(program: &mut Program, limits: ValidationLimits) -> bool {
+    let limit = OWNERSHIP_ALIASES
+        .min(limits.max_values)
+        .min(limits.max_operations);
+    let mut aliases = 0usize;
+    for index in 0..program.functions.len() {
+        let mut function = program.functions[index].clone();
+        let types = loops::value_types(&function);
+        let mut next = next_value_id(&function);
+        let mut touched = false;
+        for block in &mut function.blocks {
+            let mut bindings = Vec::with_capacity(block.bindings.len());
+            for mut binding in std::mem::take(&mut block.bindings) {
+                for position in consumed_operands(program, &binding.operation) {
+                    let Some(operand) = operands_mut(&mut binding.operation).get_mut(position)
+                    else {
+                        return false;
+                    };
+                    let Some(ty) = types.get(operand) else {
+                        return false;
+                    };
+                    aliases += 1;
+                    if aliases > limit {
+                        return false;
+                    }
+                    let source = std::mem::replace(operand, ValueId::new(next));
+                    bindings.push(Binding {
+                        id: ValueId::new(next),
+                        ty: *ty,
+                        operation: Operation::Alias(source),
+                    });
+                    next = next.saturating_add(1);
+                    touched = true;
+                }
+                bindings.push(binding);
+            }
+            block.bindings = bindings;
+        }
+        if touched {
+            renumber(&mut function);
+            program.functions[index] = function;
+        }
+    }
+    true
+}
+
+/// The function-local rewrites, on every function until none applies.
+fn simplify_functions(
+    work: &mut Program,
+    recursive: &BTreeMap<FunctionId, usize>,
+    graph: &CallGraph,
+) -> bool {
+    let mut any = false;
+    for index in 0..work.functions.len() {
         let mut function = work.functions[index].clone();
+        let mut touched = false;
         for _ in 0..ROUNDS {
-            let mut changed = direct_calls(&work, &mut function);
-            changed |= inline_calls(&work, &recursive, &mut function);
-            changed |= expose_tail_calls(&work, &mut function);
-            changed |= drop_dead(&work, &mut function);
+            let mut changed = direct_calls(work, &mut function);
+            changed |= inline_calls(work, recursive, graph, &mut function);
+            changed |= loops::forward_constructors(work, &mut function);
+            changed |= loops::fold_branches(&mut function);
+            changed |= expose_tail_calls(work, &mut function);
+            changed |= drop_dead(work, &mut function);
+            changed |= loops::sink_allocations(&mut function);
+            touched |= changed;
             if !changed {
                 break;
             }
         }
-        renumber(&mut function);
-        work.functions[index] = function;
+        if touched {
+            renumber(&mut function);
+            work.functions[index] = function;
+            any = true;
+        }
     }
-    share_recursive_results(&mut work, &recursive);
-    let simplified = validate(work, limits)?;
-    Ok(infer_array_ownership(&simplified, limits).unwrap_or(simplified))
+    any
 }
 
-const fn promote_array(ty: ValueType, ownership: ArgumentOwnership) -> bool {
-    matches!(ty, ValueType::Array) && matches!(ownership, ArgumentOwnership::Borrowed)
+fn promoted(types: &[ValueType], ty: ValueType, ownership: ArgumentOwnership) -> bool {
+    types.contains(&ty) && matches!(ownership, ArgumentOwnership::Borrowed)
 }
 
 /// Native callees retain their published ABI, including callback signatures.
 /// Do not change a closure contract visible through an intrinsic, even through
 /// another callable's parameter or result. Internal closure types may share
 /// these ids, so conservatively retain the prior program in that case.
-fn intrinsic_exposes_array_callable(program: &Program) -> bool {
+fn intrinsic_exposes_callable(program: &Program, types: &[ValueType]) -> bool {
     let mut pending: Vec<_> = program
         .intrinsics
         .iter()
@@ -122,7 +315,7 @@ fn intrinsic_exposes_array_callable(program: &Program) -> bool {
             .iter()
             .copied()
             .zip(signature.parameter_ownership.iter().copied())
-            .any(|(ty, mode)| promote_array(ty, mode))
+            .any(|(ty, mode)| promoted(types, ty, mode))
         {
             return true;
         }
@@ -140,42 +333,193 @@ fn intrinsic_exposes_array_callable(program: &Program) -> bool {
     false
 }
 
-/// Infer an internal consuming convention for arrays without promising unique
-/// ownership. Shared values remain shared: each newly consuming operand gets
+/// Closure types, and the functions behind them, whose convention is already published.
+///
+/// A native object can hold callbacks: `IO.getStdout` answers a structure whose
+/// fields are native closures with a fixed convention. Such a callback reaches the
+/// program only by reading a field, so every closure type read that way keeps its
+/// convention once an effectful intrinsic can hand out objects. So does every
+/// function and closure type that shares a contract with one of them. Everything
+/// else, loops above all, still learns to consume its arguments.
+#[derive(Default)]
+struct Published {
+    closures: BTreeSet<ClosureTypeId>,
+    functions: BTreeSet<FunctionId>,
+}
+
+impl Published {
+    fn of(program: &Program) -> Self {
+        let mut published = Self::default();
+        let hands_out_objects = program.intrinsics.iter().any(|intrinsic| {
+            matches!(intrinsic.effect, EffectClass::Io | EffectClass::Task)
+                && matches!(
+                    intrinsic.result,
+                    ValueType::Constructor
+                        | ValueType::Array
+                        | ValueType::Ref
+                        | ValueType::Thunk
+                        | ValueType::Task
+                        | ValueType::Closure(_)
+                        | ValueType::Abi
+                )
+        });
+        if !hands_out_objects {
+            return published;
+        }
+        let bindings = || {
+            program
+                .functions
+                .iter()
+                .flat_map(|function| &function.blocks)
+                .flat_map(|block| &block.bindings)
+        };
+        let mut pending: Vec<ClosureTypeId> = bindings()
+            .filter(|binding| {
+                matches!(
+                    binding.operation,
+                    Operation::Project { .. }
+                        | Operation::ProjectObject { .. }
+                        | Operation::Unbox { .. }
+                        | Operation::Intrinsic { .. }
+                )
+            })
+            .filter_map(|binding| closure_type(binding.ty))
+            .collect();
+        // Which closure types meet in one contract: a partial application and its
+        // remainder, and every closure made from the same function.
+        let mut remainders = Vec::new();
+        let mut targets = Vec::new();
+        for function in &program.functions {
+            let types: BTreeMap<_, _> = function
+                .parameters
+                .iter()
+                .enumerate()
+                .map(|(index, ty)| (ValueId::new(index as u32), *ty))
+                .chain(
+                    function
+                        .blocks
+                        .iter()
+                        .flat_map(|block| &block.bindings)
+                        .map(|binding| (binding.id, binding.ty)),
+                )
+                .collect();
+            for binding in function.blocks.iter().flat_map(|block| &block.bindings) {
+                match &binding.operation {
+                    Operation::Closure {
+                        closure_type,
+                        function,
+                        ..
+                    } => targets.push((*closure_type, *function)),
+                    Operation::Apply { closure, .. } => {
+                        if let Some(rest) = closure_type(binding.ty)
+                            && let Some(whole) = types.get(closure).copied().and_then(closure_type)
+                        {
+                            remainders.push((whole, rest));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        loop {
+            while let Some(id) = pending.pop() {
+                if !published.closures.insert(id) {
+                    continue;
+                }
+                let signature = id
+                    .index()
+                    .and_then(|index| program.closure_types.get(index));
+                pending.extend(signature.into_iter().flat_map(|signature| {
+                    signature
+                        .parameters
+                        .iter()
+                        .chain([&signature.result])
+                        .filter_map(|ty| closure_type(*ty))
+                }));
+            }
+            for (left, right) in &remainders {
+                match (
+                    published.closures.contains(left),
+                    published.closures.contains(right),
+                ) {
+                    (true, false) => pending.push(*right),
+                    (false, true) => pending.push(*left),
+                    _ => {}
+                }
+            }
+            for (id, function) in &targets {
+                if published.closures.contains(id) {
+                    published.functions.insert(*function);
+                } else if published.functions.contains(function) {
+                    pending.push(*id);
+                }
+            }
+            if pending.is_empty() {
+                // A function published in this last pass may be the target of a
+                // closure type listed before it.
+                let missed = targets.iter().any(|(id, function)| {
+                    published.functions.contains(function) && !published.closures.contains(id)
+                });
+                if !missed {
+                    return published;
+                }
+            }
+        }
+    }
+}
+
+const fn closure_type(ty: ValueType) -> Option<ClosureTypeId> {
+    match ty {
+        ValueType::Closure(id) => Some(id),
+        _ => None,
+    }
+}
+
+/// Infer an internal consuming convention for `types` without promising unique
+/// ownership. A borrowed argument is a second reference held by the caller, so
+/// a callee that updates one always copies it; an owned one can be updated in place.
+/// Shared values remain shared: each newly consuming operand gets
 /// its own SSA alias. Only the later independent FLBC ownership pass may
 /// remove a retain, and only after proving the original has no remaining use.
-fn infer_array_ownership(
+fn infer_ownership(
     prior: &ValidatedProgram,
+    types: &[ValueType],
     limits: ValidationLimits,
 ) -> Option<ValidatedProgram> {
-    if intrinsic_exposes_array_callable(&prior.program) {
+    if intrinsic_exposes_callable(&prior.program, types) {
         return None;
     }
-    let promoted: Vec<Vec<bool>> = prior
+    let published = Published::of(&prior.program);
+    let owned: Vec<Vec<bool>> = prior
         .program
         .functions
         .iter()
         .map(|function| {
+            let open = !published.functions.contains(&function.id);
             function
                 .parameters
                 .iter()
                 .copied()
                 .zip(function.parameter_ownership.iter().copied())
-                .map(|(ty, mode)| promote_array(ty, mode))
+                .map(|(ty, mode)| open && promoted(types, ty, mode))
                 .collect()
         })
         .collect();
-    if !promoted.iter().flatten().any(|changed| *changed) {
+    if !owned.iter().flatten().any(|changed| *changed) {
         return None;
     }
     let mut work = prior.program.clone();
-    for signature in &mut work.closure_types {
+    for (index, signature) in work.closure_types.iter_mut().enumerate() {
+        let id = ClosureTypeId::new(u32::try_from(index).ok()?);
+        if published.closures.contains(&id) {
+            continue;
+        }
         for (ty, mode) in signature
             .parameters
             .iter()
             .zip(&mut signature.parameter_ownership)
         {
-            if promote_array(*ty, *mode) {
+            if promoted(types, *ty, *mode) {
                 *mode = ArgumentOwnership::Owned;
             }
         }
@@ -185,11 +529,11 @@ fn infer_array_ownership(
     // Preserve that program rather than changing closure identities or
     // weakening the canonical-table validator in this bounded pass.
     super::validate_closure_types(&work.closure_types).ok()?;
-    let alias_limit = ARRAY_OWNERSHIP_ALIASES
+    let alias_limit = OWNERSHIP_ALIASES
         .min(limits.max_values)
         .min(limits.max_operations);
     let mut aliases = 0usize;
-    for (function, changed_parameters) in work.functions.iter_mut().zip(&promoted) {
+    for (function, changed_parameters) in work.functions.iter_mut().zip(&owned) {
         let value_types: BTreeMap<_, _> = function
             .parameters
             .iter()
@@ -221,11 +565,23 @@ fn infer_array_ownership(
         for block in &mut function.blocks {
             let mut bindings = Vec::new();
             for mut binding in std::mem::take(&mut block.bindings) {
+                let keeps_contract = match &binding.operation {
+                    Operation::Closure { closure_type, .. } => {
+                        published.closures.contains(closure_type)
+                    }
+                    Operation::Apply { closure, .. } => value_types
+                        .get(closure)
+                        .copied()
+                        .and_then(closure_type)
+                        .is_some_and(|id| published.closures.contains(&id)),
+                    _ => false,
+                };
                 let operands: Vec<_> = match &binding.operation {
+                    _ if keeps_contract => Vec::new(),
                     Operation::Call { function, args } => args
                         .iter()
                         .copied()
-                        .zip(promoted.get(function.index()?)?.iter().copied())
+                        .zip(owned.get(function.index()?)?.iter().copied())
                         .enumerate()
                         .filter_map(|(index, (value, changed))| changed.then_some((index, value)))
                         .collect(),
@@ -246,7 +602,7 @@ fn infer_array_ownership(
                         .filter_map(|(index, (value, mode))| {
                             value_types
                                 .get(&value)
-                                .is_some_and(|ty| promote_array(*ty, mode))
+                                .is_some_and(|ty| promoted(types, *ty, mode))
                                 .then_some((index, value))
                         })
                         .collect(),
@@ -261,7 +617,7 @@ fn infer_array_ownership(
                     next = next.checked_add(1)?;
                     bindings.push(Binding {
                         id,
-                        ty: ValueType::Array,
+                        ty: *value_types.get(&source)?,
                         operation: Operation::Alias(source),
                     });
                     match &mut binding.operation {
@@ -298,12 +654,16 @@ const fn plain(ownership: ArgumentOwnership) -> bool {
     !ownership.consumes()
 }
 
-fn function_at(program: &Program, id: FunctionId) -> Option<&Function> {
+pub(super) fn function_at(program: &Program, id: FunctionId) -> Option<&Function> {
     id.index().and_then(|index| program.functions.get(index))
 }
 
-/// No operand of `function`, and no parameter, is ever consumed: every value
-/// stays readable for the whole activation, so one value may stand for two.
+/// No caller hands `function` a reference of its own.
+pub(super) fn borrows_parameters(function: &Function) -> bool {
+    function.parameter_ownership.iter().copied().all(plain)
+}
+
+/// No operand of `function`, and no parameter, is ever consumed.
 fn function_is_plain(program: &Program, function: &Function) -> bool {
     function.parameter_ownership.iter().copied().all(plain)
         && function
@@ -329,7 +689,7 @@ fn function_is_plain(program: &Program, function: &Function) -> bool {
             })
 }
 
-fn binding_count(function: &Function) -> usize {
+pub(super) fn binding_count(function: &Function) -> usize {
     function
         .blocks
         .iter()
@@ -340,12 +700,15 @@ fn binding_count(function: &Function) -> usize {
 /// A closure value whose target and leading arguments are known statically:
 /// a `Closure` binding, a projection carrying one, or a partial application.
 #[derive(Clone)]
-struct KnownCallable {
-    target: FunctionId,
-    prefix: Vec<ValueId>,
+pub(super) struct KnownCallable {
+    pub(super) target: FunctionId,
+    pub(super) prefix: Vec<ValueId>,
 }
 
-fn known_callables(program: &Program, function: &Function) -> BTreeMap<ValueId, KnownCallable> {
+pub(super) fn known_callables(
+    program: &Program,
+    function: &Function,
+) -> BTreeMap<ValueId, KnownCallable> {
     let mut known = BTreeMap::new();
     let bindings = || function.blocks.iter().flat_map(|block| &block.bindings);
     if !bindings().any(|binding| matches!(binding.operation, Operation::Closure { .. })) {
@@ -416,42 +779,81 @@ fn known_callables(program: &Program, function: &Function) -> BTreeMap<ValueId, 
 
 /// A saturated `Apply` of a known callable becomes the direct `Call` it
 /// performs: same target, same arguments, same result contract (FIR validation
-/// binds a closure signature to its target's parameters and result).
+/// binds a closure signature to its target's parameters and result). One with
+/// more arguments than the target takes becomes that call and an `Apply` of the
+/// closure it returns to the rest, which is what the application rule does.
 fn direct_calls(program: &Program, function: &mut Function) -> bool {
     let known = known_callables(program, function);
+    if known.is_empty() {
+        return false;
+    }
+    let mut next = next_value_id(function);
     let mut changed = false;
-    for binding in function
-        .blocks
-        .iter_mut()
-        .flat_map(|block| &mut block.bindings)
-    {
-        let Operation::Apply { closure, args, .. } = &binding.operation else {
-            continue;
-        };
-        let Some(callable) = known.get(closure) else {
-            continue;
-        };
-        let Some(callee) = function_at(program, callable.target) else {
-            continue;
-        };
-        if callable.prefix.len() + args.len() != callee.parameters.len()
-            || !callee.parameter_ownership.iter().copied().all(plain)
-        {
-            continue;
+    for block in &mut function.blocks {
+        let mut position = 0;
+        while position < block.bindings.len() {
+            let binding = &mut block.bindings[position];
+            position += 1;
+            let Operation::Apply {
+                closure,
+                args,
+                argument_ownership,
+                result_ownership,
+            } = &binding.operation
+            else {
+                continue;
+            };
+            let Some(callable) = known.get(closure) else {
+                continue;
+            };
+            let Some(callee) = function_at(program, callable.target) else {
+                continue;
+            };
+            let Some(taken) = callee.parameters.len().checked_sub(callable.prefix.len()) else {
+                continue;
+            };
+            if taken > args.len() {
+                continue;
+            }
+            let call = Operation::Call {
+                function: callable.target,
+                args: callable
+                    .prefix
+                    .iter()
+                    .chain(&args[..taken])
+                    .copied()
+                    .collect(),
+            };
+            if taken == args.len() {
+                binding.operation = call;
+            } else if matches!(callee.result, ValueType::Closure(_)) {
+                let returned = ValueId::new(next);
+                next = next.saturating_add(1);
+                binding.operation = Operation::Apply {
+                    closure: returned,
+                    args: args[taken..].to_vec(),
+                    argument_ownership: argument_ownership[taken..].to_vec(),
+                    result_ownership: *result_ownership,
+                };
+                let first = Binding {
+                    id: returned,
+                    ty: callee.result,
+                    operation: call,
+                };
+                block.bindings.insert(position - 1, first);
+                position += 1;
+            } else {
+                continue;
+            }
+            changed = true;
         }
-        let args = callable.prefix.iter().chain(args).copied().collect();
-        binding.operation = Operation::Call {
-            function: callable.target,
-            args,
-        };
-        changed = true;
     }
     changed
 }
 
 /// The callee body, with parameters replaced by `args` and every binding given
 /// a fresh id from `next_value`. Block ids are left as the callee's own.
-fn instantiate(callee: &Function, args: &[ValueId], next_value: &mut u32) -> Vec<Block> {
+pub(super) fn instantiate(callee: &Function, args: &[ValueId], next_value: &mut u32) -> Vec<Block> {
     let mut map: BTreeMap<ValueId, ValueId> = BTreeMap::new();
     for (index, arg) in args.iter().enumerate() {
         if let Ok(raw) = u32::try_from(index) {
@@ -480,7 +882,7 @@ fn instantiate(callee: &Function, args: &[ValueId], next_value: &mut u32) -> Vec
 
 /// Functions on a cycle of direct calls and closure constructions. Absorbing
 /// one would unroll its recursion into the caller; it is called instead.
-fn recursive_components(program: &Program) -> BTreeMap<FunctionId, usize> {
+pub(super) fn recursive_components(program: &Program) -> BTreeMap<FunctionId, usize> {
     let edges: Vec<Vec<usize>> = program
         .functions
         .iter()
@@ -566,20 +968,53 @@ fn recursive_components(program: &Program) -> BTreeMap<FunctionId, usize> {
 fn absorbable(
     program: &Program,
     recursive: &BTreeMap<FunctionId, usize>,
+    graph: &CallGraph,
     caller: &Function,
     target: FunctionId,
 ) -> Option<Function> {
-    if target == caller.id || recursive.contains_key(&target) {
+    let merging = graph.only_called_from(target, caller.id);
+    if target == caller.id || (merging.is_none() && recursive.contains_key(&target)) {
         return None;
     }
+    let (blocks, bindings) = if merging == Some(1) {
+        (MERGE_BLOCKS, MERGE_BINDINGS)
+    } else {
+        (INLINE_BLOCKS, INLINE_BINDINGS)
+    };
     let callee = function_at(program, target)?;
-    (callee.blocks.len() <= INLINE_BLOCKS
-        && binding_count(callee) <= INLINE_BINDINGS
-        && function_is_plain(program, callee))
+    // The entry runs once, and without loops: a call in it happens at most once.
+    let once = caller.id == program.entry && merging == Some(1);
+    (callee.blocks.len() <= blocks
+        && binding_count(callee) <= bindings
+        && (once || !callee.parameters.is_empty() || repeatable(callee)))
     .then(|| callee.clone())
 }
 
-fn next_value_id(function: &Function) -> u32 {
+/// Whether to build the value of this parameterless function anew at each use. A callable, or a
+/// record of callables such as an instance, is worth more in view of its caller, where calls
+/// through it become direct, than as one shared value.
+fn repeatable(constant: &Function) -> bool {
+    let bindings = || constant.blocks.iter().flat_map(|block| &block.bindings);
+    matches!(constant.result, ValueType::Closure(_))
+        || (bindings().all(|binding| {
+            matches!(
+                binding.operation,
+                Operation::Unit
+                    | Operation::Bool(_)
+                    | Operation::Nat(_)
+                    | Operation::String(_)
+                    | Operation::Alias(_)
+                    | Operation::Box(_)
+                    | Operation::Unbox { .. }
+                    | Operation::Ctor { .. }
+                    | Operation::Closure { .. }
+                    | Operation::Project { .. }
+            )
+        }) && (bindings().count() <= 2
+            || bindings().any(|binding| matches!(binding.operation, Operation::Closure { .. }))))
+}
+
+pub(super) fn next_value_id(function: &Function) -> u32 {
     let parameters = u32::try_from(function.parameters.len()).unwrap_or(u32::MAX);
     function
         .blocks
@@ -604,6 +1039,7 @@ fn targets_entry(blocks: &[Block]) -> bool {
 fn inline_calls(
     program: &Program,
     recursive: &BTreeMap<FunctionId, usize>,
+    graph: &CallGraph,
     function: &mut Function,
 ) -> bool {
     let mut changed = false;
@@ -636,7 +1072,7 @@ fn inline_calls(
                 if absorbed.contains(&(block_index, *target)) {
                     return None;
                 }
-                let callee = absorbable(program, recursive, function, *target)?;
+                let callee = absorbable(program, recursive, graph, function, *target)?;
                 let in_tail = tail == Some(binding.id)
                     && callee.result == function.result
                     && callee.result_ownership == function.result_ownership;
@@ -910,7 +1346,7 @@ fn drop_dead(program: &Program, function: &mut Function) -> bool {
     }
 }
 
-fn rename_operation(operation: &mut Operation, rename: &impl Fn(ValueId) -> ValueId) {
+pub(super) fn rename_operation(operation: &mut Operation, rename: &impl Fn(ValueId) -> ValueId) {
     match operation {
         Operation::Unit
         | Operation::Bool(_)
@@ -959,7 +1395,7 @@ fn rename_operation(operation: &mut Operation, rename: &impl Fn(ValueId) -> Valu
     }
 }
 
-fn rename_terminator(terminator: &mut Terminator, rename: &impl Fn(ValueId) -> ValueId) {
+pub(super) fn rename_terminator(terminator: &mut Terminator, rename: &impl Fn(ValueId) -> ValueId) {
     match terminator {
         Terminator::Jump { .. } => {}
         Terminator::BranchZero { condition, .. } => *condition = rename(*condition),
@@ -969,7 +1405,7 @@ fn rename_terminator(terminator: &mut Terminator, rename: &impl Fn(ValueId) -> V
     }
 }
 
-fn retarget(terminator: &mut Terminator, offset: &impl Fn(BlockId) -> BlockId) {
+pub(super) fn retarget(terminator: &mut Terminator, offset: &impl Fn(BlockId) -> BlockId) {
     match terminator {
         Terminator::Jump { target } => *target = offset(*target),
         Terminator::BranchZero { zero, nonzero, .. } => {
@@ -980,7 +1416,7 @@ fn retarget(terminator: &mut Terminator, offset: &impl Fn(BlockId) -> BlockId) {
     }
 }
 
-fn rename_function(function: &mut Function, rename: &impl Fn(ValueId) -> ValueId) {
+pub(super) fn rename_function(function: &mut Function, rename: &impl Fn(ValueId) -> ValueId) {
     for block in &mut function.blocks {
         for binding in &mut block.bindings {
             rename_operation(&mut binding.operation, rename);
@@ -991,7 +1427,7 @@ fn rename_function(function: &mut Function, rename: &impl Fn(ValueId) -> ValueId
 
 /// Restore canonical numbering: parameters first, then bindings in
 /// block-table order; blocks keep their table positions.
-fn renumber(function: &mut Function) {
+pub(super) fn renumber(function: &mut Function) {
     let mut map: BTreeMap<ValueId, ValueId> = BTreeMap::new();
     let mut next = u32::try_from(function.parameters.len()).unwrap_or(u32::MAX);
     for binding in function
@@ -1178,7 +1614,11 @@ mod tests {
             );
             let limits = ValidationLimits::default();
             let input = validate(program, limits).unwrap();
-            let output = optimize(&input, limits).unwrap();
+            // The whole optimizer would first drop this cycle: nothing the entry runs reaches it.
+            let mut work = input.program.clone();
+            let recursive = recursive_components(&work);
+            share_recursive_results(&mut work, &recursive);
+            let output = validate(work, limits).unwrap();
             let bindings = &output.program.functions[2].blocks[0].bindings;
             assert_eq!(bindings[1].operation, call(1, 3, 1));
             assert_eq!(
@@ -1225,6 +1665,13 @@ mod tests {
             ],
             vec![],
         )
+    }
+
+    fn infer_array_ownership(
+        prior: &ValidatedProgram,
+        limits: ValidationLimits,
+    ) -> Option<ValidatedProgram> {
+        infer_ownership(prior, &[ValueType::Array], limits)
     }
 
     fn with_verified_moves(program: &ValidatedProgram) -> flbc::OwnershipProgram {
@@ -1537,5 +1984,159 @@ mod tests {
         already_owned.functions[1].parameter_ownership[0] = Owned;
         let already_owned = validate(already_owned, ValidationLimits::default()).unwrap();
         assert!(infer_array_ownership(&already_owned, ValidationLimits::default()).is_none());
+    }
+
+    /// `IO.getStdout` answers a structure of native closures. Their convention is
+    /// the native side's, so a closure type read from a field keeps it, and with it
+    /// the functions behind closures of that type. A loop beside them does not.
+    #[test]
+    fn a_callback_read_from_a_native_object_keeps_its_published_contract() {
+        use crate::fir::{ConstructorDecl, ConstructorId, ProjectionDecl, ProjectionId};
+        let callback = ValueType::Closure(closure(0));
+        let program = |effect| {
+            validate(
+                Program::new_with_closures(
+                    FunctionId::new(0),
+                    vec![ConstructorDecl {
+                        id: ConstructorId::new(0),
+                        tag: 0,
+                        fields: vec![callback],
+                        static_scalar_bytes: vec![],
+                    }],
+                    vec![ProjectionDecl {
+                        id: ProjectionId::new(0),
+                        constructor: ConstructorId::new(0),
+                        field: 0,
+                    }],
+                    vec![signature(
+                        0,
+                        vec![ValueType::Array],
+                        vec![Borrowed],
+                        ValueType::Array,
+                    )],
+                    vec![IntrinsicDecl {
+                        id: IntrinsicId::new(0),
+                        row: "extern:IO.getStdout".to_string(),
+                        arguments: vec![ValueType::Nat],
+                        argument_ownership: vec![Scalar],
+                        result: ValueType::Constructor,
+                        result_ownership: flbc::ResultOwnership::Owned,
+                        effect,
+                    }],
+                    vec![
+                        function(
+                            0,
+                            vec![],
+                            vec![],
+                            ValueType::Array,
+                            vec![
+                                binding(0, ValueType::Nat, Operation::Nat(0)),
+                                binding(
+                                    1,
+                                    ValueType::Constructor,
+                                    Operation::Intrinsic {
+                                        intrinsic: IntrinsicId::new(0),
+                                        args: vec![value(0)],
+                                    },
+                                ),
+                                binding(
+                                    2,
+                                    callback,
+                                    Operation::Project {
+                                        projection: ProjectionId::new(0),
+                                        value: value(1),
+                                    },
+                                ),
+                                binding(3, ValueType::Array, Operation::Array { items: vec![] }),
+                                binding(
+                                    4,
+                                    ValueType::Array,
+                                    Operation::Call {
+                                        function: FunctionId::new(1),
+                                        args: vec![value(3)],
+                                    },
+                                ),
+                                binding(
+                                    5,
+                                    callback,
+                                    Operation::Closure {
+                                        closure_type: closure(0),
+                                        function: FunctionId::new(2),
+                                        captures: vec![],
+                                        capture_ownership: vec![],
+                                    },
+                                ),
+                                binding(
+                                    6,
+                                    ValueType::Array,
+                                    Operation::Apply {
+                                        closure: value(2),
+                                        args: vec![value(4)],
+                                        argument_ownership: vec![Borrowed],
+                                        result_ownership: CallableResultOwnership::Owned,
+                                    },
+                                ),
+                                binding(
+                                    7,
+                                    ValueType::Array,
+                                    Operation::Apply {
+                                        closure: value(5),
+                                        args: vec![value(6)],
+                                        argument_ownership: vec![Borrowed],
+                                        result_ownership: CallableResultOwnership::Owned,
+                                    },
+                                ),
+                            ],
+                            7,
+                        ),
+                        function(
+                            1,
+                            vec![ValueType::Array],
+                            vec![Borrowed],
+                            ValueType::Array,
+                            vec![],
+                            0,
+                        ),
+                        function(
+                            2,
+                            vec![ValueType::Array],
+                            vec![Borrowed],
+                            ValueType::Array,
+                            vec![],
+                            0,
+                        ),
+                    ],
+                ),
+                ValidationLimits::default(),
+            )
+            .unwrap()
+        };
+        for (effect, callback_mode) in [(EffectClass::Io, Borrowed), (EffectClass::Pure, Owned)] {
+            let optimized =
+                infer_array_ownership(&program(effect), ValidationLimits::default()).unwrap();
+            assert_eq!(
+                optimized.functions()[1].parameter_ownership,
+                [Owned],
+                "{effect:?}"
+            );
+            assert_eq!(
+                optimized.functions()[2].parameter_ownership,
+                [callback_mode],
+                "{effect:?}"
+            );
+            assert_eq!(
+                optimized.closure_types()[0].parameter_ownership,
+                [callback_mode],
+                "{effect:?}"
+            );
+            for binding in &optimized.functions()[0].blocks[0].bindings {
+                if let Operation::Apply {
+                    argument_ownership, ..
+                } = &binding.operation
+                {
+                    assert_eq!(argument_ownership, &[callback_mode], "{effect:?}");
+                }
+            }
+        }
     }
 }

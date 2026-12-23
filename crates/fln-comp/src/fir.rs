@@ -14,11 +14,12 @@
 
 use crate::flbc;
 use fln_rt::abi;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 
 pub mod aara;
 pub mod fbip;
+mod loops;
 mod optimize;
 pub use optimize::optimize;
 
@@ -3831,8 +3832,9 @@ pub fn lower_to_flbc(program: &ValidatedProgram) -> Result<flbc::ValidatedProgra
             table: "functions",
             requested: program.program.functions.len(),
         })?;
+    let recursive = optimize::recursive_components(&program.program);
     for function in &program.program.functions {
-        functions.push(lower_function(&program.program, function)?);
+        functions.push(lower_function(&program.program, function, &recursive)?);
     }
     let entry = flbc::FunctionId::new(program.program.entry.get());
     flbc::validate(flbc::Program::new(entry, functions)).map_err(LoweringError::FlbcValidation)
@@ -3849,7 +3851,11 @@ pub fn lower_to_flbc_with_ownership(
     flbc::insert_ownership(&lowered, limits).map_err(LoweringError::OwnershipInsertion)
 }
 
-fn lower_function(program: &Program, function: &Function) -> Result<flbc::Function, LoweringError> {
+fn lower_function(
+    program: &Program,
+    function: &Function,
+    recursive: &BTreeMap<FunctionId, usize>,
+) -> Result<flbc::Function, LoweringError> {
     let binding_count = function
         .blocks
         .iter()
@@ -3881,7 +3887,7 @@ fn lower_function(program: &Program, function: &Function) -> Result<flbc::Functi
     let terminator_count = function
         .blocks
         .iter()
-        .filter(|block| !has_tail_call(program, function, block))
+        .filter(|block| !has_tail_call(program, function, block, recursive))
         .count();
     let instruction_count = lowered_binding_count.checked_add(terminator_count).ok_or(
         LoweringError::WidthOverflow {
@@ -3922,7 +3928,7 @@ fn lower_function(program: &Program, function: &Function) -> Result<flbc::Functi
                 },
             )?;
         }
-        if !has_tail_call(program, function, block) {
+        if !has_tail_call(program, function, block, recursive) {
             offset = offset.checked_add(1).ok_or(LoweringError::WidthOverflow {
                 field: "program counter",
                 observed: usize::MAX,
@@ -3937,7 +3943,7 @@ fn lower_function(program: &Program, function: &Function) -> Result<flbc::Functi
             requested: instruction_count,
         })?;
     for block in &function.blocks {
-        let tail = has_tail_call(program, function, block);
+        let tail = has_tail_call(program, function, block, recursive);
         let ordinary_bindings = if tail {
             &block.bindings[..block.bindings.len() - 1]
         } else {
@@ -3973,7 +3979,12 @@ fn lower_function(program: &Program, function: &Function) -> Result<flbc::Functi
 /// caller's result ownership contract. Do this before the ownership pass: that
 /// pass then proves transfers and retirement against the terminal instruction,
 /// including borrowed aliases that must remain live until argument capture.
-fn has_tail_call(program: &Program, function: &Function, block: &Block) -> bool {
+fn has_tail_call(
+    program: &Program,
+    function: &Function,
+    block: &Block,
+    recursive: &BTreeMap<FunctionId, usize>,
+) -> bool {
     let Some(binding) = block.bindings.last() else {
         return false;
     };
@@ -3981,6 +3992,19 @@ fn has_tail_call(program: &Program, function: &Function, block: &Block) -> bool 
         return false;
     }
     let result_ownership = match &binding.operation {
+        // The value of a constant is kept when its call returns, which a tail call never does. A
+        // recursive function whose arguments were optimized away is still a loop, though: the
+        // calls of its cycle must not deepen the stack.
+        Operation::Call {
+            function: target,
+            args,
+        } if args.is_empty()
+            && recursive
+                .get(target)
+                .is_none_or(|cycle| recursive.get(&function.id) != Some(cycle)) =>
+        {
+            None
+        }
         Operation::Call { function, .. } => function
             .index()
             .and_then(|index| program.functions.get(index))
@@ -6204,20 +6228,63 @@ mod tests {
                 .canonical_text()
                 .contains("project-object v3 field=0")
         );
-        for source in [
-            checked.clone(),
-            optimize(&checked, ValidationLimits::default()).expect("rewrite projection operands"),
+        // An object the program did not build itself: no optimization can know its fields.
+        let mut opaque = object_projection_program(0);
+        opaque.intrinsics.push(IntrinsicDecl {
+            id: i(0),
+            row: "mirror:Lean.Name.mkStr1".to_owned(),
+            arguments: vec![ValueType::String],
+            argument_ownership: vec![flbc::ArgumentOwnership::Owned],
+            result: ValueType::Abi,
+            result_ownership: flbc::ResultOwnership::RawObject,
+            effect: EffectClass::Pure,
+        });
+        opaque.functions[0].blocks[0].bindings[2].operation = Operation::Intrinsic {
+            intrinsic: i(0),
+            args: vec![v(0)],
+        };
+        opaque.functions[0].blocks[0].bindings[1].operation = Operation::Ctor {
+            constructor: c(0),
+            fields: vec![v(0)],
+        };
+        let opaque = validate(opaque, ValidationLimits::default()).expect("opaque object program");
+        let optimized = |program: &ValidatedProgram| {
+            optimize(program, ValidationLimits::default()).expect("rewrite projection operands")
+        };
+        for (source, projects) in [
+            (checked.clone(), true),
+            (optimized(&opaque), true),
+            // The field of an object built here is that field, boxed as the projection returns it.
+            (optimized(&checked), false),
         ] {
             let lowered = lower_to_flbc(&source).expect("lower dynamic projection");
-            assert!(
+            assert_eq!(
                 lowered.functions()[0]
                     .code
                     .iter()
                     .any(|instruction| matches!(
                         instruction,
                         flbc::Instruction::CtorFieldDynamic { field: 0, .. }
-                    ))
+                    )),
+                projects
             );
+            if !projects {
+                let block = &source.program.functions[0].blocks[0];
+                let Terminator::Return { value } = block.terminator else {
+                    panic!("the program returns the field");
+                };
+                let binding = |id: ValueId| {
+                    let found = block.bindings.iter().find(|binding| binding.id == id);
+                    &found.expect("a local value").operation
+                };
+                let Operation::Box(field) = binding(value) else {
+                    panic!("the field is returned boxed: {}", source.canonical_text());
+                };
+                assert_eq!(
+                    binding(*field),
+                    &Operation::String("field λ 🦀".to_string())
+                );
+            }
             let bytes = encode_canonical(&lowered, CodecLimits::default()).expect("encode");
             assert_eq!(
                 flbc::decode_canonical(&bytes, CodecLimits::default()).expect("decode"),

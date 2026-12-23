@@ -431,26 +431,35 @@ fn fir_tv_cert_accepts_100_valid_and_kills_3_mutants_pre_prot_exec() {
         let fir_prog = build_valid_fir_program(variant);
         let opt_prog =
             fir::optimize(&fir_prog, ValidationLimits::default()).expect("fir optimize succeeds");
-        let ownership_prog = fir::lower_to_flbc_with_ownership(&opt_prog, own_limits)
-            .expect("flbc ownership insertion + validate_ownership_candidate succeeds");
-        let iron_prog = FirLoweringCertV1::emit_iron_stencils(&ownership_prog, true)
-            .expect("iron stencil emission succeeds");
+        assert_eq!(fir_prog.functions().len(), 2);
+        // The program as written, with every drop and reuse it asks for, and what the optimizer
+        // makes of it, which may have merged the two functions.
+        for (program, written) in [(&fir_prog, true), (&opt_prog, false)] {
+            let ownership_prog = fir::lower_to_flbc_with_ownership(program, own_limits)
+                .expect("flbc ownership insertion + validate_ownership_candidate succeeds");
+            let iron_prog = FirLoweringCertV1::emit_iron_stencils(&ownership_prog, true)
+                .expect("iron stencil emission succeeds");
 
-        let route =
-            admit_or_fallback_to_flbc(&opt_prog, &ownership_prog, &iron_prog, true, tv_limits);
-        match route {
-            ExecutionRoute::IronCertified {
-                cert,
-                prot_exec_authorized,
-            } => {
-                assert!(prot_exec_authorized);
-                assert_eq!(cert.function_count(), 2);
-                total_fbip_reuses_certified += cert.verified_fbip_reuses();
-                total_drops_certified += cert.verified_ownership_drops();
-                valid_certs_ok += 1;
-            }
-            ExecutionRoute::FlbcInterpreterFallback { reason, .. } => {
-                panic!("valid variant {variant} unexpectedly rejected: {reason:?}");
+            let route =
+                admit_or_fallback_to_flbc(program, &ownership_prog, &iron_prog, true, tv_limits);
+            match route {
+                ExecutionRoute::IronCertified {
+                    cert,
+                    prot_exec_authorized,
+                } => {
+                    assert!(prot_exec_authorized);
+                    assert_eq!(cert.function_count(), program.functions().len());
+                    if written {
+                        total_fbip_reuses_certified += cert.verified_fbip_reuses();
+                        total_drops_certified += cert.verified_ownership_drops();
+                        valid_certs_ok += 1;
+                    }
+                }
+                ExecutionRoute::FlbcInterpreterFallback { reason, .. } => {
+                    panic!(
+                        "valid variant {variant} (as written: {written}) unexpectedly rejected: {reason:?}"
+                    );
+                }
             }
         }
     }

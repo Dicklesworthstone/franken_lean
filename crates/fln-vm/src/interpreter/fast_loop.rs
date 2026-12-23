@@ -8,6 +8,10 @@
 //! to the canonical interpreter loop in `super::run` with zero divergence in
 //! `steps`, `system_polls`, `peak_stack_depth`, G0-6 heartbeats, or `VmExit`.
 
+use super::closure_call::{ClosureCall, ClosureMaker};
+use super::native_call::{NativeCall, Unfinished};
+use super::wide_call::{self, WideCall};
+use super::word_lane::{self, WordProgram};
 use super::*;
 use std::collections::HashMap;
 
@@ -37,6 +41,18 @@ pub(super) enum FastNatBinOp {
     UInt32Add,
     UInt32Sub,
     UInt32Mul,
+    UInt32DecEq,
+    UInt32DecLe,
+    UInt32DecLt,
+}
+
+/// Compact unary operation on tagged-scalar `Nat` (e.g., `Nat.pred` emitted
+/// by every `| k + 1 => ...` pattern match in Lean 4!).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub(super) enum FastNatUnOp {
+    Pred,
+    Log2,
 }
 
 /// Pre-decoded [`CallableResultOwnership`] for O(1) return validation.
@@ -76,12 +92,18 @@ impl FastResultKind {
 pub(super) enum FastOp {
     /// `dst = Obj::mk_nat(value)`
     NatSmall { dst: u16, value: u32 },
+    /// `dst = ` the value of the parameterless function with this id (Slow until it has run)
+    Constant { dst: u16, index: u32 },
     /// `dst = clone(src)`
     Copy { dst: u16, src: u16 },
     /// `dst = move(src)` (no-op when `dst == src`)
     Move { dst: u16, src: u16 },
     /// `drop(src)`
     Drop { src: u16 },
+    /// Fused adjacent `Drop { src: a }` + `Drop { src: b }` (charges 2 steps).
+    Drop2 { a: u16, b: u16 },
+    /// Fused `Drop { src }` + `Jump { target }` (charges 2 steps).
+    DropJump { src: u16, target: u32 },
     /// Perceus FBIP `reset`: take `src`, attempt `try_reset_ctor(num_objs, 0)`,
     /// store live exclusive shell (or `None`) into frame-private `slot`.
     ResetCtor { src: u16, slot: u16, num_objs: u8 },
@@ -89,6 +111,33 @@ pub(super) enum FastOp {
     Jump { target: u32 },
     /// Conditional branch on zero vs nonzero tagged scalar (delegates non-scalar to Slow).
     JumpIfZero { cond: u16, zero: u32, nonzero: u32 },
+    /// Fused `ScalarTagTest` + `JumpIfZero` (writes `dst`, branches directly, charges 2 steps).
+    BranchScalarTagEq {
+        expected_tag: u8,
+        dst: u16,
+        src: u16,
+        zero: u32,
+        nonzero: u32,
+    },
+    /// Fused `CtorTest` + `JumpIfZero` (writes `dst`, branches directly, charges 2 steps).
+    BranchCtorTest {
+        expected_tag: u8,
+        expected_fields: u8,
+        dst: u16,
+        src: u16,
+        zero: u32,
+        nonzero: u32,
+    },
+    /// Fused `CtorLayoutTest` + `JumpIfZero` (writes `dst`, branches directly, charges 2 steps).
+    BranchCtorLayoutTest {
+        expected_tag: u8,
+        expected_fields: u8,
+        expected_bytes: u8,
+        dst: u16,
+        src: u16,
+        zero: u32,
+        nonzero: u32,
+    },
     /// `dst = mk_nat(src.is_scalar() && src.unbox() == expected_tag)`
     ScalarTagTest {
         dst: u16,
@@ -125,30 +174,56 @@ pub(super) enum FastOp {
         expected_fields: u16,
         field: u16,
     },
+    /// Fused pair of `CtorField` projections on the same `src` with identical header check.
+    CtorField2 {
+        dst0: u16,
+        dst1: u16,
+        src: u16,
+        expected_tag: u8,
+        expected_fields: u8,
+        field0: u8,
+        field1: u8,
+    },
     /// `dst = src.try_ctor_child(field)` (Slow on mismatch)
     CtorFieldDynamic { dst: u16, src: u16, field: u16 },
+    /// Zero-field, zero-scalar constructor allocation (`List.nil` / unit-like heap ctor).
+    CtorEmpty { dst: u16, tag: u8 },
     /// Zero-Vec small constructor (`1 <= arity <= 4`, `scalar_bytes == []`).
+    /// If `drop_after` is `1..=4`, field index `drop_after - 1` is immediately
+    /// dropped by `code[pc + 1]` and moved directly (zero inc_ref/dec_ref, 2 steps).
     CtorSmall {
         dst: u16,
         tag: u8,
         arity: u8,
+        drop_after: u8,
         fields: [u16; 4],
     },
     /// Perceus FBIP `reuse`: populate `slot` in place or fall back to `mk_ctor_inline`.
+    /// `arity_and_drops`: low 3 bits = `arity` (`1..=4`), bits 3..7 = `drop_mask`
+    /// (bit `i` set iff `fields[i]` is immediately dropped right after and moved directly).
     ReuseCtorSmall {
         dst: u16,
         slot: u16,
         tag: u8,
-        arity: u8,
+        arity_and_drops: u8,
         fields: [u16; 4],
     },
-    /// Tagged-scalar binary op; `consume_mask`: bit 0 consumes `a`, bit 1 consumes `b`.
+    /// Tagged-scalar binary op; `consume_mask`: bit 0 consumes `a`, bit 1 consumes `b`;
+    /// `drop_after_mask`: bit 0 fuses an immediate `Drop a`, bit 1 fuses an immediate `Drop b`.
     NatBinOp {
         dst: u16,
         a: u16,
         b: u16,
         op: FastNatBinOp,
         consume_mask: u8,
+        drop_after_mask: u8,
+    },
+    /// Tagged-scalar unary op (`Nat.pred`, `Nat.log2`).
+    NatUnOp {
+        dst: u16,
+        a: u16,
+        op: FastNatUnOp,
+        consume_a: bool,
     },
     /// Pre-validated direct call (`arity <= 4`, no consumed-register aliasing).
     CallSmall {
@@ -166,11 +241,23 @@ pub(super) enum FastOp {
         flags: u8,
         args: [u16; 4],
     },
+    /// Pre-validated direct call `wide[site]`, with more than four arguments.
+    CallWide { dst: u16, site: u32 },
+    /// Pre-validated tail call `wide[site]`, with more than four arguments.
+    TailCallWide { site: u32 },
+    /// Make the closure `makers[site]`.
+    Closure { dst: u16, site: u32 },
+    /// Call the closure `closures[site]` names, if that is an exact call.
+    Apply { dst: u16, site: u32 },
+    /// As `Apply`, in place of this frame.
+    TailApply { site: u32 },
     /// Return `src` with pre-decoded result ownership contract.
     Return {
         src: u16,
         result_kind: FastResultKind,
     },
+    /// Perform the native operation `natives[site]` on this frame's registers.
+    Native { dst: u16, site: u32 },
     /// Delegate this PC cleanly to canonical slow execution.
     Slow,
 }
@@ -181,6 +268,9 @@ const TAIL_SAME_FUNC_FLAG: u8 = 0x80;
 
 pub(super) struct FastFunction {
     pub(super) id: FunctionId,
+    pub(super) arity: usize,
+    pub(super) parameter_ownership: Box<[ArgumentOwnership]>,
+    pub(super) result_ownership: CallableResultOwnership,
     pub(super) base_regs: usize,
     pub(super) fast_regs: usize,
     pub(super) code: Vec<FastOp>,
@@ -188,6 +278,11 @@ pub(super) struct FastFunction {
 
 pub(super) struct FastProgram {
     pub(super) functions: Vec<FastFunction>,
+    natives: Vec<NativeCall>,
+    wide: Vec<WideCall>,
+    makers: Vec<ClosureMaker>,
+    closures: Vec<ClosureCall>,
+    words: WordProgram,
     dense_ids: bool,
     sparse_map: HashMap<FunctionId, usize>,
 }
@@ -197,6 +292,11 @@ pub(super) struct FastProgram {
 pub(super) struct FastState {
     reg_stack: Vec<Option<Obj>>,
     call_stack: Vec<FastFrame>,
+    /// The value of each parameterless function that has run, by function id.
+    constants: Vec<Option<Obj>>,
+    /// Arguments of a wide tail call between two frames; empty otherwise.
+    waiting: Vec<Option<Obj>>,
+    machine: word_lane::Machine,
 }
 
 impl FastState {
@@ -204,16 +304,32 @@ impl FastState {
         Self {
             reg_stack: Vec::new(),
             call_stack: Vec::new(),
+            constants: Vec::new(),
+            waiting: Vec::new(),
+            machine: word_lane::Machine::default(),
         }
+    }
+
+    pub(super) fn constant(&self, index: usize) -> Option<Obj> {
+        self.constants.get(index)?.as_ref().map(Obj::clone_ref)
+    }
+
+    pub(super) fn keep_constant(&mut self, index: usize, value: &Obj) {
+        if self.constants.len() <= index {
+            self.constants.resize_with(index + 1, || None);
+        }
+        self.constants[index] = Some(value.clone_ref());
     }
 }
 
 struct FastFrame {
-    fn_idx: usize,
-    pc: usize,
-    base: usize,
-    ret_dst: Register,
+    fn_idx: u32,
+    pc: u32,
+    base: u32,
+    ret_dst: u16,
 }
+
+const _: () = assert!(std::mem::size_of::<FastFrame>() <= 16);
 
 pub(super) enum FastOutcome {
     /// Entry function returned cleanly.
@@ -225,9 +341,11 @@ pub(super) enum FastOutcome {
     FallbackToSlow,
     /// Terminal non-authoritative stop (`max_steps` / `max_stack_depth` / fault).
     Stop(Stop),
+    /// The run is over without an answer: a native operation refused.
+    Exit(VmExit),
 }
 
-fn has_consumed_alias(args: &[Register], ownership: &[ArgumentOwnership]) -> bool {
+pub(super) fn has_consumed_alias(args: &[Register], ownership: &[ArgumentOwnership]) -> bool {
     for i in 0..args.len() {
         for j in (i + 1)..args.len() {
             if args[i] == args[j] && (ownership[i].consumes() || ownership[j].consumes()) {
@@ -322,6 +440,29 @@ fn decode_fast_nat_binop(
         IntrinsicImplementation::UInt32Mul if result_ownership == ResultOwnership::Scalar => {
             Some(FastNatBinOp::UInt32Mul)
         }
+        IntrinsicImplementation::UInt32DecEq if result_ownership == ResultOwnership::Scalar => {
+            Some(FastNatBinOp::UInt32DecEq)
+        }
+        IntrinsicImplementation::UInt32DecLe if result_ownership == ResultOwnership::Scalar => {
+            Some(FastNatBinOp::UInt32DecLe)
+        }
+        IntrinsicImplementation::UInt32DecLt if result_ownership == ResultOwnership::Scalar => {
+            Some(FastNatBinOp::UInt32DecLt)
+        }
+        _ => None,
+    }
+}
+
+fn decode_fast_nat_unop(
+    implementation: IntrinsicImplementation,
+    result_ownership: ResultOwnership,
+) -> Option<FastNatUnOp> {
+    if result_ownership != ResultOwnership::Owned {
+        return None;
+    }
+    match implementation {
+        IntrinsicImplementation::NatPred => Some(FastNatUnOp::Pred),
+        IntrinsicImplementation::NatLog2 => Some(FastNatUnOp::Log2),
         _ => None,
     }
 }
@@ -350,6 +491,11 @@ impl FastProgram {
         };
 
         let mut functions = Vec::with_capacity(raw_funcs.len());
+        let mut sources = Vec::with_capacity(raw_funcs.len());
+        let mut natives = Vec::new();
+        let mut wide = Vec::new();
+        let mut makers = Vec::new();
+        let mut closures = Vec::new();
         let word = std::mem::size_of::<usize>();
 
         for (caller_idx, func) in raw_funcs.iter().enumerate() {
@@ -548,28 +694,32 @@ impl FastProgram {
                         if let Some(dst) = reg_ok(*dst)
                             && *tag <= abi::TAG_MAX_CTOR_TAG
                             && scalar_bytes.is_empty()
-                            && !fields.is_empty()
                             && fields.len() <= 4
                         {
-                            let mut packed = [0u16; 4];
-                            let mut all_ok = true;
-                            for (i, &f) in fields.iter().enumerate() {
-                                if let Some(r) = reg_ok(f) {
-                                    packed[i] = r;
-                                } else {
-                                    all_ok = false;
-                                    break;
-                                }
-                            }
-                            if all_ok {
-                                FastOp::CtorSmall {
-                                    dst,
-                                    tag: *tag,
-                                    arity: fields.len() as u8,
-                                    fields: packed,
-                                }
+                            if fields.is_empty() {
+                                FastOp::CtorEmpty { dst, tag: *tag }
                             } else {
-                                FastOp::Slow
+                                let mut packed = [0u16; 4];
+                                let mut all_ok = true;
+                                for (i, &f) in fields.iter().enumerate() {
+                                    if let Some(r) = reg_ok(f) {
+                                        packed[i] = r;
+                                    } else {
+                                        all_ok = false;
+                                        break;
+                                    }
+                                }
+                                if all_ok {
+                                    FastOp::CtorSmall {
+                                        dst,
+                                        tag: *tag,
+                                        arity: fields.len() as u8,
+                                        drop_after: 0,
+                                        fields: packed,
+                                    }
+                                } else {
+                                    FastOp::Slow
+                                }
                             }
                         } else {
                             FastOp::Slow
@@ -606,8 +756,35 @@ impl FastProgram {
                                     b,
                                     op: bin_op,
                                     consume_mask,
+                                    drop_after_mask: 0,
                                 }
                             }
+                        } else if args.len() == 1
+                            && argument_ownership.len() == 1
+                            && let (Some(dst), Some(a)) = (reg_ok(*dst), reg_ok(args[0]))
+                            && let Ok(plan) =
+                                resolve_intrinsic_plan(row, argument_ownership, *result_ownership)
+                            && let Some(un_op) =
+                                decode_fast_nat_unop(plan.implementation, *result_ownership)
+                        {
+                            FastOp::NatUnOp {
+                                dst,
+                                a,
+                                op: un_op,
+                                consume_a: argument_ownership[0].consumes(),
+                            }
+                        } else if let Some(dst) = reg_ok(*dst)
+                            && let Ok(site) = u32::try_from(natives.len())
+                            && let Some(native) = NativeCall::decode(
+                                row,
+                                args,
+                                argument_ownership,
+                                *result_ownership,
+                                base_regs,
+                            )
+                        {
+                            natives.push(native);
+                            FastOp::Native { dst, site }
                         } else {
                             FastOp::Slow
                         }
@@ -619,17 +796,36 @@ impl FastProgram {
                         argument_ownership,
                         result_ownership,
                     } => {
-                        if let (Some(dst), Some(callee_idx)) = (reg_ok(*dst), lookup_idx(*function))
+                        if args.is_empty() {
+                            reg_ok(*dst).map_or(FastOp::Slow, |dst| FastOp::Constant {
+                                dst,
+                                index: function.get(),
+                            })
+                        } else if let (Some(dst), Some(callee_idx)) =
+                            (reg_ok(*dst), lookup_idx(*function))
                             && let Ok(callee_u16) = u16::try_from(callee_idx)
-                            && args.len() <= 4
                             && !has_consumed_alias(args, argument_ownership)
                         {
                             let callee = &raw_funcs[callee_idx];
-                            if callee.arity as usize == args.len()
+                            let agrees = callee.arity as usize == args.len()
                                 && callee.parameter_ownership.as_slice()
                                     == argument_ownership.as_slice()
-                                && callee.result_ownership == *result_ownership
-                            {
+                                && callee.result_ownership == *result_ownership;
+                            if agrees && args.len() > 4 {
+                                let registers: Option<Vec<u16>> =
+                                    args.iter().map(|arg| reg_ok(*arg)).collect();
+                                match (registers, u32::try_from(wide.len())) {
+                                    (Some(registers), Ok(site)) => {
+                                        wide.push(WideCall::call(
+                                            callee_idx,
+                                            &registers,
+                                            argument_ownership,
+                                        ));
+                                        FastOp::CallWide { dst, site }
+                                    }
+                                    _ => FastOp::Slow,
+                                }
+                            } else if agrees {
                                 let mut packed = [0u16; 4];
                                 let mut consume_mask = 0u8;
                                 let mut all_ok = true;
@@ -670,16 +866,29 @@ impl FastProgram {
                     } => {
                         if let Some(callee_idx) = lookup_idx(*function)
                             && let Ok(callee_u16) = u16::try_from(callee_idx)
-                            && args.len() <= 4
                             && !has_consumed_alias(args, argument_ownership)
                         {
                             let callee = &raw_funcs[callee_idx];
-                            if callee.arity as usize == args.len()
+                            let agrees = callee.arity as usize == args.len()
                                 && callee.parameter_ownership.as_slice()
                                     == argument_ownership.as_slice()
                                 && callee.result_ownership == *result_ownership
-                                && func.result_ownership == callee.result_ownership
-                            {
+                                && func.result_ownership == callee.result_ownership;
+                            if agrees && args.len() > 4 {
+                                let registers: Option<Vec<u16>> =
+                                    args.iter().map(|arg| reg_ok(*arg)).collect();
+                                match (registers, u32::try_from(wide.len())) {
+                                    (Some(registers), Ok(site)) => {
+                                        wide.push(WideCall::tail_call(
+                                            callee_idx,
+                                            &registers,
+                                            callee_idx == caller_idx,
+                                        ));
+                                        FastOp::TailCallWide { site }
+                                    }
+                                    _ => FastOp::Slow,
+                                }
+                            } else if agrees {
                                 let mut packed = [0u16; 4];
                                 let mut flags = if callee_idx == caller_idx {
                                     TAIL_SAME_FUNC_FLAG
@@ -715,6 +924,79 @@ impl FastProgram {
                             FastOp::Slow
                         }
                     }
+                    Instruction::Closure {
+                        dst,
+                        function,
+                        captures,
+                        capture_ownership,
+                    } => {
+                        let registers: Option<Vec<u16>> =
+                            captures.iter().map(|capture| reg_ok(*capture)).collect();
+                        if let (Some(dst), Some(registers), Some(callee), Ok(site)) = (
+                            reg_ok(*dst),
+                            registers,
+                            lookup_idx(*function).map(|index| &raw_funcs[index]),
+                            u32::try_from(makers.len()),
+                        ) && !has_consumed_alias(captures, capture_ownership)
+                            && let Some(maker) = ClosureMaker::decode(
+                                *function,
+                                callee,
+                                &registers,
+                                capture_ownership,
+                            )
+                        {
+                            makers.push(maker);
+                            FastOp::Closure { dst, site }
+                        } else {
+                            FastOp::Slow
+                        }
+                    }
+                    Instruction::Apply {
+                        closure,
+                        args,
+                        argument_ownership,
+                        result_ownership,
+                        ..
+                    }
+                    | Instruction::TailApply {
+                        closure,
+                        args,
+                        argument_ownership,
+                        result_ownership,
+                    } => {
+                        let registers: Option<Vec<u16>> =
+                            args.iter().map(|arg| reg_ok(*arg)).collect();
+                        let dst = match instr {
+                            Instruction::Apply { dst, .. } => reg_ok(*dst).map(Some),
+                            _ => Some(None),
+                        };
+                        if let (Some(dst), Some(closure), Some(registers), Ok(site)) = (
+                            dst,
+                            reg_ok(*closure),
+                            registers,
+                            u32::try_from(closures.len()),
+                        ) && argument_ownership.len() == args.len()
+                            && !has_consumed_alias(args, argument_ownership)
+                        {
+                            let make = if dst.is_some() {
+                                ClosureCall::call
+                            } else {
+                                ClosureCall::tail_call
+                            };
+                            closures.push(make(
+                                closure,
+                                &registers,
+                                argument_ownership,
+                                *result_ownership,
+                            ));
+                            match dst {
+                                Some(dst) => FastOp::Apply { dst, site },
+                                None => FastOp::TailApply { site },
+                            }
+                        } else {
+                            FastOp::Slow
+                        }
+                    }
                     Instruction::Return { src } => {
                         if let Some(src) = reg_ok(*src) {
                             FastOp::Return { src, result_kind }
@@ -727,10 +1009,23 @@ impl FastProgram {
                 code.push(op);
             }
 
+            sources.push(word_lane::Source::is_candidate(&code, base_regs).then(|| {
+                word_lane::Source {
+                    code: code.clone(),
+                    registers: base_regs,
+                    arity: usize::from(func.arity),
+                }
+            }));
             // Intra-block Perceus FBIP `ResetCtor` / `ReuseCtorSmall` pass.
             let extra_slots = apply_intra_block_fbip(&func.code, &mut code, base_regs);
+            // Exact-step superinstruction fusion (`ScalarTagTest+JumpIfZero`,
+            // `CtorTest+JumpIfZero`, adjacent same-src `CtorField+CtorField`).
+            apply_superinstructions(&func.code, &mut code);
             functions.push(FastFunction {
                 id: func.id,
+                arity: usize::from(func.arity),
+                parameter_ownership: func.parameter_ownership.as_slice().into(),
+                result_ownership: func.result_ownership,
                 base_regs,
                 fast_regs: base_regs + extra_slots,
                 code,
@@ -739,6 +1034,11 @@ impl FastProgram {
 
         Self {
             functions,
+            natives,
+            wide,
+            makers,
+            closures,
+            words: WordProgram::of(sources),
             dense_ids,
             sparse_map,
         }
@@ -752,6 +1052,11 @@ impl FastProgram {
         } else {
             self.sparse_map.get(&id).copied()
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn words(&self) -> &WordProgram {
+        &self.words
     }
 
     #[inline(always)]
@@ -897,6 +1202,11 @@ fn apply_intra_block_fbip(raw: &[Instruction], code: &mut [FastOp], base_regs: u
                 | FastOp::CtorShapeTest { dst, .. }
                 | FastOp::CtorFieldDynamic { dst, .. }
                 | FastOp::NatBinOp { dst, .. }
+                | FastOp::NatUnOp { dst, .. }
+                | FastOp::Native { dst, .. }
+                | FastOp::CallWide { dst, .. }
+                | FastOp::Closure { dst, .. }
+                | FastOp::Apply { dst, .. }
                 | FastOp::CallSmall { dst, .. } => {
                     known_ctor_arity.remove(&dst);
                 }
@@ -925,6 +1235,7 @@ fn apply_intra_block_fbip(raw: &[Instruction], code: &mut [FastOp], base_regs: u
                             tag,
                             arity,
                             fields,
+                            ..
                         } = code[ctor_pc]
                     {
                         code[cur] = FastOp::ResetCtor {
@@ -936,7 +1247,7 @@ fn apply_intra_block_fbip(raw: &[Instruction], code: &mut [FastOp], base_regs: u
                             dst,
                             slot: reuse_slot,
                             tag,
-                            arity,
+                            arity_and_drops: arity,
                             fields,
                         };
                         paired_ctors[ctor_pc - block_start] = true;
@@ -952,8 +1263,298 @@ fn apply_intra_block_fbip(raw: &[Instruction], code: &mut [FastOp], base_regs: u
     next_extra_slot - base_regs
 }
 
+/// Fuse adjacent straight-line fast opcodes into 16-byte superinstructions
+/// without altering `code[pc + 1]` (so exact `max_steps` exhaustion and slow
+/// fallbacks always land on the exact original instruction and `StepLocation`).
+fn apply_superinstructions(raw: &[Instruction], code: &mut [FastOp]) {
+    let n = code.len();
+    if n < 2 {
+        return;
+    }
+    let mut is_jump_target = vec![false; n];
+    for instr in raw {
+        match instr {
+            Instruction::Jump { target } => {
+                if let Some(slot) = is_jump_target.get_mut(target.get() as usize) {
+                    *slot = true;
+                }
+            }
+            Instruction::JumpIfZero { zero, nonzero, .. } => {
+                if let Some(slot) = is_jump_target.get_mut(zero.get() as usize) {
+                    *slot = true;
+                }
+                if let Some(slot) = is_jump_target.get_mut(nonzero.get() as usize) {
+                    *slot = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut pc = 0usize;
+    while pc + 1 < n {
+        if is_jump_target[pc + 1] {
+            pc += 1;
+            continue;
+        }
+        match (code[pc], code[pc + 1]) {
+            (
+                FastOp::ScalarTagTest {
+                    dst,
+                    src,
+                    expected_tag,
+                },
+                FastOp::JumpIfZero {
+                    cond,
+                    zero,
+                    nonzero,
+                },
+            ) if cond == dst && expected_tag <= u32::from(u8::MAX) => {
+                code[pc] = FastOp::BranchScalarTagEq {
+                    expected_tag: expected_tag as u8,
+                    dst,
+                    src,
+                    zero,
+                    nonzero,
+                };
+                pc += 2;
+            }
+            (
+                FastOp::CtorTest {
+                    dst,
+                    src,
+                    expected_tag,
+                    expected_fields,
+                },
+                FastOp::JumpIfZero {
+                    cond,
+                    zero,
+                    nonzero,
+                },
+            ) if cond == dst && expected_fields <= u16::from(u8::MAX) => {
+                code[pc] = FastOp::BranchCtorTest {
+                    expected_tag,
+                    expected_fields: expected_fields as u8,
+                    dst,
+                    src,
+                    zero,
+                    nonzero,
+                };
+                pc += 2;
+            }
+            (
+                FastOp::CtorLayoutTest {
+                    dst,
+                    src,
+                    expected_tag,
+                    expected_fields,
+                    expected_bytes,
+                },
+                FastOp::JumpIfZero {
+                    cond,
+                    zero,
+                    nonzero,
+                },
+            ) if cond == dst
+                && expected_fields <= u16::from(u8::MAX)
+                && expected_bytes <= u16::from(u8::MAX) =>
+            {
+                code[pc] = FastOp::BranchCtorLayoutTest {
+                    expected_tag,
+                    expected_fields: expected_fields as u8,
+                    expected_bytes: expected_bytes as u8,
+                    dst,
+                    src,
+                    zero,
+                    nonzero,
+                };
+                pc += 2;
+            }
+            (
+                FastOp::CtorSmall {
+                    dst,
+                    tag,
+                    arity,
+                    drop_after: 0,
+                    fields,
+                },
+                FastOp::Drop { src },
+            ) if src != dst => {
+                let arity_usize = usize::from(arity);
+                // Safe to move `src` directly into `CtorSmall` iff `src` appears
+                // in `fields[..arity]` exactly once (so no other field still needs it).
+                let mut found_idx = None;
+                let mut count = 0usize;
+                for (i, &f) in fields[..arity_usize].iter().enumerate() {
+                    if f == src {
+                        found_idx = Some(i);
+                        count += 1;
+                    }
+                }
+                if count == 1
+                    && let Some(idx) = found_idx
+                {
+                    code[pc] = FastOp::CtorSmall {
+                        dst,
+                        tag,
+                        arity,
+                        drop_after: (idx + 1) as u8,
+                        fields,
+                    };
+                    pc += 2;
+                } else {
+                    pc += 1;
+                }
+            }
+            (
+                FastOp::ReuseCtorSmall {
+                    dst,
+                    slot,
+                    tag,
+                    arity_and_drops,
+                    fields,
+                },
+                FastOp::Drop { src: d0 },
+            ) if (arity_and_drops >> 3) == 0 && d0 != dst && d0 != slot => {
+                let arity = arity_and_drops & 0x7;
+                let arity_usize = usize::from(arity);
+                let unique_field_idx = |reg: u16| -> Option<usize> {
+                    let mut found = None;
+                    let mut count = 0usize;
+                    for (i, &f) in fields[..arity_usize].iter().enumerate() {
+                        if f == reg {
+                            found = Some(i);
+                            count += 1;
+                        }
+                    }
+                    (count == 1).then_some(found).flatten()
+                };
+                if let Some(i0) = unique_field_idx(d0) {
+                    let mut drop_mask = 1u8 << i0;
+                    let mut advance = 2usize;
+                    if pc + 2 < n
+                        && !is_jump_target[pc + 2]
+                        && let FastOp::Drop { src: d1 } = code[pc + 2]
+                        && d1 != dst
+                        && d1 != slot
+                        && d1 != d0
+                        && let Some(i1) = unique_field_idx(d1)
+                    {
+                        drop_mask |= 1u8 << i1;
+                        advance = 3;
+                    }
+                    code[pc] = FastOp::ReuseCtorSmall {
+                        dst,
+                        slot,
+                        tag,
+                        arity_and_drops: arity | (drop_mask << 3),
+                        fields,
+                    };
+                    pc += advance;
+                } else {
+                    pc += 1;
+                }
+            }
+            (
+                FastOp::NatBinOp {
+                    dst,
+                    a,
+                    b,
+                    op,
+                    consume_mask,
+                    drop_after_mask: 0,
+                },
+                FastOp::Drop { src: d0 },
+            ) if d0 != dst => {
+                let bit_for = |reg: u16| -> u8 {
+                    if reg == a && (consume_mask & 1) == 0 {
+                        1
+                    } else if reg == b && (consume_mask & 2) == 0 {
+                        2
+                    } else {
+                        0
+                    }
+                };
+                let b0 = bit_for(d0);
+                if b0 != 0 {
+                    let mut mask = b0;
+                    let mut advance = 2usize;
+                    if pc + 2 < n
+                        && !is_jump_target[pc + 2]
+                        && let FastOp::Drop { src: d1 } = code[pc + 2]
+                        && d1 != dst
+                        && d1 != d0
+                    {
+                        let b1 = bit_for(d1);
+                        if b1 != 0 && (mask & b1) == 0 {
+                            mask |= b1;
+                            advance = 3;
+                        }
+                    }
+                    code[pc] = FastOp::NatBinOp {
+                        dst,
+                        a,
+                        b,
+                        op,
+                        consume_mask,
+                        drop_after_mask: mask,
+                    };
+                    pc += advance;
+                } else {
+                    pc += 1;
+                }
+            }
+            (FastOp::Drop { src: a }, FastOp::Drop { src: b }) => {
+                code[pc] = FastOp::Drop2 { a, b };
+                pc += 2;
+            }
+            (FastOp::Drop { src }, FastOp::Jump { target }) => {
+                code[pc] = FastOp::DropJump { src, target };
+                pc += 2;
+            }
+            (
+                FastOp::CtorField {
+                    dst: dst0,
+                    src: src0,
+                    expected_tag: tag0,
+                    expected_fields: fields0,
+                    field: field0,
+                },
+                FastOp::CtorField {
+                    dst: dst1,
+                    src: src1,
+                    expected_tag: tag1,
+                    expected_fields: fields1,
+                    field: field1,
+                },
+            ) if src0 == src1
+                && dst0 != src0
+                && tag0 == tag1
+                && fields0 == fields1
+                && fields0 <= u16::from(u8::MAX)
+                && field0 <= u16::from(u8::MAX)
+                && field1 <= u16::from(u8::MAX) =>
+            {
+                code[pc] = FastOp::CtorField2 {
+                    dst0,
+                    dst1,
+                    src: src0,
+                    expected_tag: tag0,
+                    expected_fields: fields0 as u8,
+                    field0: field0 as u8,
+                    field1: field1 as u8,
+                };
+                pc += 2;
+            }
+            _ => {
+                pc += 1;
+            }
+        }
+    }
+}
+
 #[inline(always)]
-fn eval_fast_nat_binop(op: FastNatBinOp, av: usize, bv: usize) -> Option<usize> {
+pub(super) fn eval_fast_nat_binop(op: FastNatBinOp, av: usize, bv: usize) -> Option<usize> {
     match op {
         FastNatBinOp::Add => {
             let sum = av + bv;
@@ -992,6 +1593,29 @@ fn eval_fast_nat_binop(op: FastNatBinOp, av: usize, bv: usize) -> Option<usize> 
             .then(|| (av as u32).wrapping_sub(bv as u32) as usize),
         FastNatBinOp::UInt32Mul => (av <= u32::MAX as usize && bv <= u32::MAX as usize)
             .then(|| (av as u32).wrapping_mul(bv as u32) as usize),
+        FastNatBinOp::UInt32DecEq => {
+            (av <= u32::MAX as usize && bv <= u32::MAX as usize).then(|| usize::from(av == bv))
+        }
+        FastNatBinOp::UInt32DecLe => {
+            (av <= u32::MAX as usize && bv <= u32::MAX as usize).then(|| usize::from(av <= bv))
+        }
+        FastNatBinOp::UInt32DecLt => {
+            (av <= u32::MAX as usize && bv <= u32::MAX as usize).then(|| usize::from(av < bv))
+        }
+    }
+}
+
+#[inline(always)]
+pub(super) fn eval_fast_nat_unop(op: FastNatUnOp, av: usize) -> usize {
+    match op {
+        FastNatUnOp::Pred => av.saturating_sub(1),
+        FastNatUnOp::Log2 => {
+            if av == 0 {
+                0
+            } else {
+                (usize::BITS - 1 - av.leading_zeros()) as usize
+            }
+        }
     }
 }
 
@@ -1040,14 +1664,23 @@ fn flush_fast_frames(
         let ret = if i == 0 {
             top_return_to.take()
         } else {
-            Some(ReturnTo::Store(state.call_stack[i - 1].ret_dst))
+            Some(ReturnTo::Store(Register::new(
+                state.call_stack[i - 1].ret_dst,
+            )))
         };
-        push_one(caller.fn_idx, caller.pc, caller.base, ret);
+        push_one(
+            caller.fn_idx as usize,
+            caller.pc as usize,
+            caller.base as usize,
+            ret,
+        );
     }
     let cur_ret = if caller_count == 0 {
         top_return_to.take()
     } else {
-        Some(ReturnTo::Store(state.call_stack[caller_count - 1].ret_dst))
+        Some(ReturnTo::Store(Register::new(
+            state.call_stack[caller_count - 1].ret_dst,
+        )))
     };
     push_one(cur_fn_idx, cur_pc, cur_base, cur_ret);
     state.call_stack.clear();
@@ -1062,13 +1695,88 @@ fn clear_fast_state(fast: &FastProgram, state: &mut FastState, cur_fn_idx: usize
         }
     }
     for caller in state.call_stack.drain(..) {
-        let end = caller.base + fast.functions[caller.fn_idx].fast_regs;
+        let c_base = caller.base as usize;
+        let end = c_base + fast.functions[caller.fn_idx as usize].fast_regs;
         if end <= state.reg_stack.len() {
-            for slot in &mut state.reg_stack[caller.base..end] {
+            for slot in &mut state.reg_stack[c_base..end] {
                 *slot = None;
             }
         }
     }
+}
+
+enum OnWords {
+    Returned(Obj),
+    /// The frames are back in `state`; this one runs next.
+    Early {
+        fn_idx: usize,
+        pc: usize,
+        base: usize,
+    },
+}
+
+/// Run the call set up at `base` on machine words, if the function and its
+/// arguments allow it. `None` leaves everything as it was.
+fn run_on_words(
+    fast: &FastProgram,
+    state: &mut FastState,
+    fn_idx: usize,
+    base: usize,
+    allowance: &mut word_lane::Allowance,
+) -> Option<OnWords> {
+    let FastState {
+        reg_stack,
+        call_stack,
+        machine,
+        ..
+    } = state;
+    let registers = base..base + fast.functions[fn_idx].fast_regs;
+    let arity = fast.functions[fn_idx].arity;
+    let arguments = &reg_stack[base..base + arity];
+    if !arguments.iter().flatten().all(Obj::is_scalar) || arguments.iter().any(Option::is_none) {
+        return None;
+    }
+    for (word, argument) in machine.begin().iter_mut().zip(arguments.iter().flatten()) {
+        *word = argument.unbox();
+    }
+    let mut next_base = base;
+    let mut running = None;
+    let exit = fast.words.run(machine, fn_idx, allowance, |frame| {
+        let function = &fast.functions[frame.function];
+        let end = next_base + function.fast_regs;
+        if reg_stack.len() < end {
+            reg_stack.resize_with(end, || None);
+        }
+        let slots = &mut reg_stack[next_base..end];
+        for (slot, word) in slots[..function.base_regs].iter_mut().zip(frame.words) {
+            *slot = Some(Obj::mk_nat(*word));
+        }
+        for (register, value) in frame.literals {
+            slots[usize::from(*register)] = Some(Obj::mk_nat(*value as usize));
+        }
+        match frame.awaits {
+            Some(ret_dst) => call_stack.push(FastFrame {
+                fn_idx: frame.function as u32,
+                pc: frame.pc as u32,
+                base: next_base as u32,
+                ret_dst,
+            }),
+            None => running = Some((frame.function, frame.pc, next_base)),
+        }
+        next_base = end;
+    });
+    Some(match exit {
+        word_lane::Exit::Returned(value) => {
+            for slot in &mut reg_stack[registers] {
+                *slot = None;
+            }
+            OnWords::Returned(Obj::mk_nat(value))
+        }
+        word_lane::Exit::Early => {
+            let (fn_idx, pc, base) = running.expect("an early exit hands back the running frame");
+            OnWords::Early { fn_idx, pc, base }
+        }
+    })
 }
 
 /// Execute as many compact [`FastOp`] steps as possible starting from the top
@@ -1143,19 +1851,7 @@ pub(super) fn run_fast_segment(
 
     macro_rules! charge_step {
         () => {{
-            let Some(next) = local_steps.checked_add(1) else {
-                *steps = local_steps;
-                *peak_stack_depth = local_peak;
-                if fbip_reuses > 0 {
-                    record_fbip_reuses(fbip_reuses);
-                }
-                clear_fast_state(fast, state, cur_fn_idx, base);
-                return FastOutcome::Stop(Stop::InternalFault(InternalFault::new(
-                    "FLBC-RESOURCE-ACCOUNTING",
-                    "step counter overflowed",
-                )));
-            };
-            if next > max_steps {
+            if local_steps >= max_steps {
                 *steps = local_steps;
                 *peak_stack_depth = local_peak;
                 if fbip_reuses > 0 {
@@ -1166,16 +1862,107 @@ pub(super) fn run_fast_segment(
                     pc,
                 };
                 clear_fast_state(fast, state, cur_fn_idx, base);
-                return FastOutcome::Stop(execution_steps_exhausted(
-                    max_steps,
-                    next,
-                    &location.to_string(),
-                ));
+                if let Some(observed) = local_steps.checked_add(1) {
+                    return FastOutcome::Stop(execution_steps_exhausted(
+                        max_steps,
+                        observed,
+                        &location.to_string(),
+                    ));
+                } else {
+                    return FastOutcome::Stop(Stop::InternalFault(InternalFault::new(
+                        "FLBC-RESOURCE-ACCOUNTING",
+                        "step counter overflowed",
+                    )));
+                }
             }
-            next
+            local_steps + 1
         }};
     }
 
+    macro_rules! deliver {
+        ($value:expr) => {
+            if let Some(caller) = state.call_stack.pop() {
+                let caller_base = caller.base as usize;
+                let caller_fn_idx = caller.fn_idx as usize;
+                state.reg_stack[caller_base + usize::from(caller.ret_dst)] = Some($value);
+                let caller_fn = &fast.functions[caller_fn_idx];
+                cur_fn_idx = caller_fn_idx;
+                cur_code = &caller_fn.code;
+                cur_fast_regs = caller_fn.fast_regs;
+                base = caller_base;
+                pc = caller.pc as usize;
+            } else {
+                *steps = local_steps;
+                *peak_stack_depth = local_peak;
+                if fbip_reuses > 0 {
+                    record_fbip_reuses(fbip_reuses);
+                }
+                match top_return_to.take() {
+                    None => {
+                        if !stack.is_empty() {
+                            return FastOutcome::Stop(Stop::InternalFault(InternalFault::new(
+                                "FLBC-FRAME-RETURN",
+                                "non-entry frame has no return action",
+                            )));
+                        }
+                        return FastOutcome::Returned($value);
+                    }
+                    Some(ReturnTo::Store(destination)) => {
+                        let Some(caller_frame) = stack.last_mut() else {
+                            return FastOutcome::Stop(Stop::InternalFault(InternalFault::new(
+                                "FLBC-FRAME-RETURN",
+                                "entry frame unexpectedly has a return action",
+                            )));
+                        };
+                        if let Err(err) = set_register(caller_frame, destination, $value) {
+                            return FastOutcome::Stop(err);
+                        }
+                        return FastOutcome::Continue;
+                    }
+                    Some(_) => unreachable!("non-Store top_return_to handled before Return"),
+                }
+            }
+        };
+    }
+
+    // A call has just been set up: numbers alone run faster on machine words.
+    macro_rules! on_words {
+        () => {
+            if fast.words.runs(cur_fn_idx) && state.machine.trusts(cur_fn_idx) {
+                let mut allowance = word_lane::Allowance {
+                    steps: local_steps,
+                    max_steps,
+                    depth: base_depth + state.call_stack.len() as u64 + 1,
+                    max_depth: max_stack_depth,
+                    peak: local_peak,
+                    delivers: !state.call_stack.is_empty()
+                        || matches!(top_return_to, None | Some(ReturnTo::Store(_))),
+                };
+                if let Some(outcome) = run_on_words(fast, state, cur_fn_idx, base, &mut allowance) {
+                    local_steps = allowance.steps;
+                    local_peak = allowance.peak;
+                    match outcome {
+                        OnWords::Returned(value) => deliver!(value),
+                        OnWords::Early {
+                            fn_idx,
+                            pc: next_pc,
+                            base: next_base,
+                        } => {
+                            cur_fn_idx = fn_idx;
+                            cur_code = &fast.functions[fn_idx].code;
+                            cur_fast_regs = fast.functions[fn_idx].fast_regs;
+                            pc = next_pc;
+                            base = next_base;
+                        }
+                    }
+                }
+            }
+        };
+    }
+
+    if pc == 0 {
+        on_words!();
+    }
     loop {
         let Some(&op) = cur_code.get(pc) else {
             fallback!();
@@ -1183,9 +1970,50 @@ pub(super) fn run_fast_segment(
 
         match op {
             FastOp::Slow => fallback!(),
+            FastOp::Native { dst, site } => {
+                let observed_steps = charge_step!();
+                let registers = &mut state.reg_stack[base..base + cur_fast_regs];
+                match fast.natives[site as usize].perform(registers, limits.max_nat_magnitude_bytes)
+                {
+                    Ok(value) => registers[usize::from(dst)] = Some(value),
+                    Err(Unfinished::Missing) => fallback!(),
+                    Err(Unfinished::Failed(failure)) => {
+                        *steps = observed_steps;
+                        *peak_stack_depth = local_peak;
+                        if fbip_reuses > 0 {
+                            record_fbip_reuses(fbip_reuses);
+                        }
+                        let location = StepLocation {
+                            function: fast.functions[cur_fn_idx].id,
+                            pc,
+                        };
+                        clear_fast_state(fast, state, cur_fn_idx, base);
+                        return match intrinsic_stopped(
+                            failure,
+                            observed_steps,
+                            local_peak,
+                            location,
+                        ) {
+                            Ok(exit) => FastOutcome::Exit(exit),
+                            Err(stop) => FastOutcome::Stop(stop),
+                        };
+                    }
+                }
+                local_steps = observed_steps;
+                pc += 1;
+            }
             FastOp::NatSmall { dst, value } => {
                 let observed_steps = charge_step!();
                 state.reg_stack[base + usize::from(dst)] = Some(Obj::mk_nat(value as usize));
+                local_steps = observed_steps;
+                pc += 1;
+            }
+            FastOp::Constant { dst, index } => {
+                let Some(value) = state.constant(index as usize) else {
+                    fallback!();
+                };
+                let observed_steps = charge_step!();
+                state.reg_stack[base + usize::from(dst)] = Some(value);
                 local_steps = observed_steps;
                 pc += 1;
             }
@@ -1218,6 +2046,40 @@ pub(super) fn run_fast_segment(
                 drop(val);
                 local_steps = observed_steps;
                 pc += 1;
+            }
+            FastOp::Drop2 { a, b } => {
+                let observed_1 = charge_step!();
+                let Some(va) = state.reg_stack[base + usize::from(a)].take() else {
+                    fallback!();
+                };
+                drop(va);
+                if observed_1 < max_steps {
+                    let Some(vb) = state.reg_stack[base + usize::from(b)].take() else {
+                        local_steps = observed_1;
+                        pc += 1;
+                        fallback!();
+                    };
+                    drop(vb);
+                    local_steps = observed_1 + 1;
+                    pc += 2;
+                } else {
+                    local_steps = observed_1;
+                    pc += 1;
+                }
+            }
+            FastOp::DropJump { src, target } => {
+                let observed_1 = charge_step!();
+                let Some(val) = state.reg_stack[base + usize::from(src)].take() else {
+                    fallback!();
+                };
+                drop(val);
+                if observed_1 < max_steps {
+                    local_steps = observed_1 + 1;
+                    pc = target as usize;
+                } else {
+                    local_steps = observed_1;
+                    pc += 1;
+                }
             }
             FastOp::ResetCtor {
                 src,
@@ -1256,6 +2118,96 @@ pub(super) fn run_fast_segment(
                 } else {
                     nonzero as usize
                 };
+            }
+            FastOp::BranchScalarTagEq {
+                expected_tag,
+                dst,
+                src,
+                zero,
+                nonzero,
+            } => {
+                let observed_1 = charge_step!();
+                let Some(ref val) = state.reg_stack[base + usize::from(src)] else {
+                    fallback!();
+                };
+                let matches = val.is_scalar() && val.unbox() == usize::from(expected_tag);
+                state.reg_stack[base + usize::from(dst)] = Some(Obj::mk_nat(usize::from(matches)));
+                if observed_1 < max_steps {
+                    local_steps = observed_1 + 1;
+                    pc = if matches {
+                        nonzero as usize
+                    } else {
+                        zero as usize
+                    };
+                } else {
+                    local_steps = observed_1;
+                    pc += 1;
+                }
+            }
+            FastOp::BranchCtorTest {
+                expected_tag,
+                expected_fields,
+                dst,
+                src,
+                zero,
+                nonzero,
+            } => {
+                let observed_1 = charge_step!();
+                let Some(ref val) = state.reg_stack[base + usize::from(src)] else {
+                    fallback!();
+                };
+                let matches = if val.is_scalar() {
+                    false
+                } else {
+                    let h = val.header();
+                    h.tag == expected_tag && h.other == expected_fields
+                };
+                state.reg_stack[base + usize::from(dst)] = Some(Obj::mk_nat(usize::from(matches)));
+                if observed_1 < max_steps {
+                    local_steps = observed_1 + 1;
+                    pc = if matches {
+                        nonzero as usize
+                    } else {
+                        zero as usize
+                    };
+                } else {
+                    local_steps = observed_1;
+                    pc += 1;
+                }
+            }
+            FastOp::BranchCtorLayoutTest {
+                expected_tag,
+                expected_fields,
+                expected_bytes,
+                dst,
+                src,
+                zero,
+                nonzero,
+            } => {
+                let observed_1 = charge_step!();
+                let Some(ref val) = state.reg_stack[base + usize::from(src)] else {
+                    fallback!();
+                };
+                let matches = if val.is_scalar() {
+                    false
+                } else {
+                    let h = val.header();
+                    h.tag == expected_tag
+                        && h.other == expected_fields
+                        && val.byte_size() == usize::from(expected_bytes)
+                };
+                state.reg_stack[base + usize::from(dst)] = Some(Obj::mk_nat(usize::from(matches)));
+                if observed_1 < max_steps {
+                    local_steps = observed_1 + 1;
+                    pc = if matches {
+                        nonzero as usize
+                    } else {
+                        zero as usize
+                    };
+                } else {
+                    local_steps = observed_1;
+                    pc += 1;
+                }
             }
             FastOp::ScalarTagTest {
                 dst,
@@ -1355,6 +2307,44 @@ pub(super) fn run_fast_segment(
                 local_steps = observed_steps;
                 pc += 1;
             }
+            FastOp::CtorField2 {
+                dst0,
+                dst1,
+                src,
+                expected_tag,
+                expected_fields,
+                field0,
+                field1,
+            } => {
+                let observed_1 = charge_step!();
+                let Some(ref val) = state.reg_stack[base + usize::from(src)] else {
+                    fallback!();
+                };
+                let Some(c0) = val.ctor_checked_field(
+                    expected_tag,
+                    u16::from(expected_fields),
+                    u16::from(field0),
+                ) else {
+                    fallback!();
+                };
+                if observed_1 < max_steps {
+                    let Some(c1) = val.ctor_checked_field(
+                        expected_tag,
+                        u16::from(expected_fields),
+                        u16::from(field1),
+                    ) else {
+                        fallback!();
+                    };
+                    state.reg_stack[base + usize::from(dst0)] = Some(c0);
+                    state.reg_stack[base + usize::from(dst1)] = Some(c1);
+                    local_steps = observed_1 + 1;
+                    pc += 2;
+                } else {
+                    state.reg_stack[base + usize::from(dst0)] = Some(c0);
+                    local_steps = observed_1;
+                    pc += 1;
+                }
+            }
             FastOp::CtorFieldDynamic { dst, src, field } => {
                 let observed_steps = charge_step!();
                 let Some(ref val) = state.reg_stack[base + usize::from(src)] else {
@@ -1367,63 +2357,115 @@ pub(super) fn run_fast_segment(
                 local_steps = observed_steps;
                 pc += 1;
             }
+            FastOp::CtorEmpty { dst, tag } => {
+                let observed_steps = charge_step!();
+                state.reg_stack[base + usize::from(dst)] =
+                    Some(Obj::mk_ctor_inline(tag, &mut [], &[]));
+                local_steps = observed_steps;
+                pc += 1;
+            }
             FastOp::CtorSmall {
                 dst,
                 tag,
                 arity,
+                drop_after,
                 fields,
             } => {
                 let observed_steps = charge_step!();
+                let fuse_drop = drop_after != 0 && observed_steps < max_steps;
+                let move_idx = usize::from(drop_after).wrapping_sub(1);
                 let ctor = if arity == 2 {
-                    let (Some(a), Some(b)) = (
-                        &state.reg_stack[base + usize::from(fields[0])],
-                        &state.reg_stack[base + usize::from(fields[1])],
-                    ) else {
+                    let i0 = base + usize::from(fields[0]);
+                    let i1 = base + usize::from(fields[1]);
+                    if state.reg_stack[i0].is_none() || state.reg_stack[i1].is_none() {
                         fallback!();
+                    }
+                    let c0 = if fuse_drop && move_idx == 0 {
+                        state.reg_stack[i0].take()
+                    } else {
+                        state.reg_stack[i0].as_ref().map(Obj::clone_ref)
                     };
-                    let mut children = [Some(a.clone_ref()), Some(b.clone_ref())];
+                    let c1 = if fuse_drop && move_idx == 1 {
+                        state.reg_stack[i1].take()
+                    } else {
+                        state.reg_stack[i1].as_ref().map(Obj::clone_ref)
+                    };
+                    let mut children = [c0, c1];
                     Obj::mk_ctor_inline(tag, &mut children, &[])
                 } else {
                     let arity_usize = usize::from(arity);
+                    for &f in &fields[..arity_usize] {
+                        if state.reg_stack[base + usize::from(f)].is_none() {
+                            fallback!();
+                        }
+                    }
                     let mut children: [Option<Obj>; 4] = [const { None }; 4];
                     for i in 0..arity_usize {
-                        let Some(ref val) = state.reg_stack[base + usize::from(fields[i])] else {
-                            fallback!();
+                        let idx = base + usize::from(fields[i]);
+                        children[i] = if fuse_drop && move_idx == i {
+                            state.reg_stack[idx].take()
+                        } else {
+                            state.reg_stack[idx].as_ref().map(Obj::clone_ref)
                         };
-                        children[i] = Some(val.clone_ref());
                     }
                     Obj::mk_ctor_inline(tag, &mut children[..arity_usize], &[])
                 };
                 state.reg_stack[base + usize::from(dst)] = Some(ctor);
-                local_steps = observed_steps;
-                pc += 1;
+                if fuse_drop {
+                    local_steps = observed_steps + 1;
+                    pc += 2;
+                } else {
+                    local_steps = observed_steps;
+                    pc += 1;
+                }
             }
             FastOp::ReuseCtorSmall {
                 dst,
                 slot,
                 tag,
-                arity,
+                arity_and_drops,
                 fields,
             } => {
                 let observed_steps = charge_step!();
+                let arity = arity_and_drops & 0x7;
+                let raw_drop_mask = arity_and_drops >> 3;
+                let drop_count = raw_drop_mask.count_ones() as u64;
+                let fuse_drops = drop_count != 0 && observed_steps + drop_count <= max_steps;
+                let active_mask = if fuse_drops { raw_drop_mask } else { 0 };
                 let (ctor, reused) = if arity == 2 {
-                    let (Some(a), Some(b)) = (
-                        &state.reg_stack[base + usize::from(fields[0])],
-                        &state.reg_stack[base + usize::from(fields[1])],
-                    ) else {
+                    let i0 = base + usize::from(fields[0]);
+                    let i1 = base + usize::from(fields[1]);
+                    if state.reg_stack[i0].is_none() || state.reg_stack[i1].is_none() {
                         fallback!();
+                    }
+                    let c0 = if (active_mask & 1) != 0 {
+                        state.reg_stack[i0].take()
+                    } else {
+                        state.reg_stack[i0].as_ref().map(Obj::clone_ref)
                     };
-                    let mut children = [Some(a.clone_ref()), Some(b.clone_ref())];
+                    let c1 = if (active_mask & 2) != 0 {
+                        state.reg_stack[i1].take()
+                    } else {
+                        state.reg_stack[i1].as_ref().map(Obj::clone_ref)
+                    };
+                    let mut children = [c0, c1];
                     let shell = state.reg_stack[base + usize::from(slot)].take();
                     Obj::reuse_or_mk_ctor_inline(shell, tag, &mut children, &[])
                 } else {
                     let arity_usize = usize::from(arity);
+                    for &f in &fields[..arity_usize] {
+                        if state.reg_stack[base + usize::from(f)].is_none() {
+                            fallback!();
+                        }
+                    }
                     let mut children: [Option<Obj>; 4] = [const { None }; 4];
                     for i in 0..arity_usize {
-                        let Some(ref val) = state.reg_stack[base + usize::from(fields[i])] else {
-                            fallback!();
+                        let idx = base + usize::from(fields[i]);
+                        children[i] = if ((active_mask >> i) & 1) != 0 {
+                            state.reg_stack[idx].take()
+                        } else {
+                            state.reg_stack[idx].as_ref().map(Obj::clone_ref)
                         };
-                        children[i] = Some(val.clone_ref());
                     }
                     let shell = state.reg_stack[base + usize::from(slot)].take();
                     Obj::reuse_or_mk_ctor_inline(shell, tag, &mut children[..arity_usize], &[])
@@ -1432,8 +2474,13 @@ pub(super) fn run_fast_segment(
                     fbip_reuses += 1;
                 }
                 state.reg_stack[base + usize::from(dst)] = Some(ctor);
-                local_steps = observed_steps;
-                pc += 1;
+                if fuse_drops {
+                    local_steps = observed_steps + drop_count;
+                    pc += 1 + (drop_count as usize);
+                } else {
+                    local_steps = observed_steps;
+                    pc += 1;
+                }
             }
             FastOp::NatBinOp {
                 dst,
@@ -1441,6 +2488,7 @@ pub(super) fn run_fast_segment(
                 b,
                 op: bin_op,
                 consume_mask,
+                drop_after_mask,
             } => {
                 let observed_steps = charge_step!();
                 let idx_a = base + usize::from(a);
@@ -1455,11 +2503,41 @@ pub(super) fn run_fast_segment(
                 let Some(res) = eval_fast_nat_binop(bin_op, va.unbox(), vb.unbox()) else {
                     fallback!();
                 };
-                if consume_mask & 1 != 0 {
+                let drop_count = drop_after_mask.count_ones() as u64;
+                let fuse_drops = drop_count != 0 && observed_steps + drop_count <= max_steps;
+                let clear_mask = consume_mask | if fuse_drops { drop_after_mask } else { 0 };
+                if clear_mask & 1 != 0 {
                     state.reg_stack[idx_a] = None;
                 }
-                if consume_mask & 2 != 0 {
+                if clear_mask & 2 != 0 {
                     state.reg_stack[idx_b] = None;
+                }
+                state.reg_stack[base + usize::from(dst)] = Some(Obj::mk_nat(res));
+                if fuse_drops {
+                    local_steps = observed_steps + drop_count;
+                    pc += 1 + (drop_count as usize);
+                } else {
+                    local_steps = observed_steps;
+                    pc += 1;
+                }
+            }
+            FastOp::NatUnOp {
+                dst,
+                a,
+                op: un_op,
+                consume_a,
+            } => {
+                let observed_steps = charge_step!();
+                let idx_a = base + usize::from(a);
+                let Some(ref va) = state.reg_stack[idx_a] else {
+                    fallback!();
+                };
+                if !va.is_scalar() {
+                    fallback!();
+                }
+                let res = eval_fast_nat_unop(un_op, va.unbox());
+                if consume_a {
+                    state.reg_stack[idx_a] = None;
                 }
                 state.reg_stack[base + usize::from(dst)] = Some(Obj::mk_nat(res));
                 local_steps = observed_steps;
@@ -1541,11 +2619,18 @@ pub(super) fn run_fast_segment(
                         state.reg_stack[next_base + i] = val;
                     }
                 }
+                let (Ok(fn_idx_u32), Ok(pc_u32), Ok(base_u32)) = (
+                    u32::try_from(cur_fn_idx),
+                    u32::try_from(pc + 1),
+                    u32::try_from(base),
+                ) else {
+                    fallback!();
+                };
                 state.call_stack.push(FastFrame {
-                    fn_idx: cur_fn_idx,
-                    pc: pc + 1,
-                    base,
-                    ret_dst: Register::new(dst),
+                    fn_idx: fn_idx_u32,
+                    pc: pc_u32,
+                    base: base_u32,
+                    ret_dst: dst,
                 });
                 local_steps = observed_steps;
                 if next_depth > local_peak {
@@ -1556,6 +2641,147 @@ pub(super) fn run_fast_segment(
                 cur_fast_regs = callee.fast_regs;
                 base = next_base;
                 pc = 0;
+                on_words!();
+            }
+            FastOp::CallWide { dst, site } => {
+                let observed_steps = charge_step!();
+                let next_depth = base_depth + (state.call_stack.len() as u64) + 2;
+                if next_depth > max_stack_depth {
+                    *steps = observed_steps;
+                    *peak_stack_depth = local_peak;
+                    if fbip_reuses > 0 {
+                        record_fbip_reuses(fbip_reuses);
+                    }
+                    let location = StepLocation {
+                        function: fast.functions[cur_fn_idx].id,
+                        pc,
+                    };
+                    clear_fast_state(fast, state, cur_fn_idx, base);
+                    return FastOutcome::Stop(stack_exhausted(
+                        max_stack_depth,
+                        next_depth,
+                        &location.to_string(),
+                    ));
+                }
+                let call = &fast.wide[site as usize];
+                let next_base = base + cur_fast_regs;
+                let callee = &fast.functions[call.callee];
+                let needed_len = next_base + callee.fast_regs;
+                if state.reg_stack.len() < needed_len {
+                    state.reg_stack.resize_with(needed_len, || None);
+                }
+                let (Ok(fn_idx_u32), Ok(pc_u32), Ok(base_u32)) = (
+                    u32::try_from(cur_fn_idx),
+                    u32::try_from(pc + 1),
+                    u32::try_from(base),
+                ) else {
+                    fallback!();
+                };
+                if let Err(wide_call::Missing) = call.pass(&mut state.reg_stack, base, next_base) {
+                    fallback!();
+                }
+                state.call_stack.push(FastFrame {
+                    fn_idx: fn_idx_u32,
+                    pc: pc_u32,
+                    base: base_u32,
+                    ret_dst: dst,
+                });
+                local_steps = observed_steps;
+                local_peak = local_peak.max(next_depth);
+                cur_fn_idx = call.callee;
+                cur_code = &callee.code;
+                cur_fast_regs = callee.fast_regs;
+                base = next_base;
+                pc = 0;
+            }
+            FastOp::TailCallWide { site } => {
+                let observed_steps = charge_step!();
+                let call = &fast.wide[site as usize];
+                let callee = &fast.functions[call.callee];
+                let end = base + cur_fast_regs.max(callee.fast_regs);
+                if state.reg_stack.len() < end {
+                    state.reg_stack.resize_with(end, || None);
+                }
+                let frame = &mut state.reg_stack[base..end];
+                if let Err(wide_call::Missing) = call.replace(frame, &mut state.waiting) {
+                    fallback!();
+                }
+                cur_fn_idx = call.callee;
+                cur_code = &callee.code;
+                cur_fast_regs = callee.fast_regs;
+                local_steps = observed_steps;
+                pc = 0;
+            }
+            FastOp::Closure { dst, site } => {
+                let observed_steps = charge_step!();
+                let Some(value) = fast.makers[site as usize]
+                    .make(&mut state.reg_stack[base..base + cur_fast_regs])
+                else {
+                    fallback!();
+                };
+                state.reg_stack[base + usize::from(dst)] = Some(value);
+                local_steps = observed_steps;
+                pc += 1;
+            }
+            FastOp::Apply { dst, site } => {
+                let observed_steps = charge_step!();
+                let call = &fast.closures[site as usize];
+                let next_base = base + cur_fast_regs;
+                let next_depth = base_depth + (state.call_stack.len() as u64) + 2;
+                let (Ok(fn_idx_u32), Ok(pc_u32), Ok(base_u32)) = (
+                    u32::try_from(cur_fn_idx),
+                    u32::try_from(pc + 1),
+                    u32::try_from(base),
+                ) else {
+                    fallback!();
+                };
+                // Too deep a stack is the general loop's to report.
+                let Some(target) = call
+                    .target(fast, &state.reg_stack[base..next_base])
+                    .filter(|_| next_depth <= max_stack_depth)
+                else {
+                    fallback!();
+                };
+                let callee_idx = target.callee;
+                let callee = &fast.functions[callee_idx];
+                let needed_len = next_base + callee.fast_regs;
+                if state.reg_stack.len() < needed_len {
+                    state.reg_stack.resize_with(needed_len, || None);
+                }
+                call.pass(target, &mut state.reg_stack, base, next_base);
+                state.call_stack.push(FastFrame {
+                    fn_idx: fn_idx_u32,
+                    pc: pc_u32,
+                    base: base_u32,
+                    ret_dst: dst,
+                });
+                local_steps = observed_steps;
+                local_peak = local_peak.max(next_depth);
+                cur_fn_idx = callee_idx;
+                cur_code = &callee.code;
+                cur_fast_regs = callee.fast_regs;
+                base = next_base;
+                pc = 0;
+            }
+            FastOp::TailApply { site } => {
+                let observed_steps = charge_step!();
+                let call = &fast.closures[site as usize];
+                let Some(target) = call.target(fast, &state.reg_stack[base..base + cur_fast_regs])
+                else {
+                    fallback!();
+                };
+                let callee_idx = target.callee;
+                let callee = &fast.functions[callee_idx];
+                let end = base + cur_fast_regs.max(callee.fast_regs);
+                if state.reg_stack.len() < end {
+                    state.reg_stack.resize_with(end, || None);
+                }
+                call.replace(target, &mut state.reg_stack[base..end], &mut state.waiting);
+                cur_fn_idx = callee_idx;
+                cur_code = &callee.code;
+                cur_fast_regs = callee.fast_regs;
+                local_steps = observed_steps;
+                pc = 0;
             }
             FastOp::TailCallSmall {
                 func,
@@ -1565,21 +2791,22 @@ pub(super) fn run_fast_segment(
             } => {
                 let observed_steps = charge_step!();
                 let same_func = (flags & TAIL_SAME_FUNC_FLAG) != 0;
+                // Since every register in the departing frame `base..base+cur_fast_regs`
+                // is unconditionally dropped right below, moving a unique argument
+                // (`.take()`) instead of cloning-then-dropping is 100% observationally
+                // equivalent and eliminates millions of redundant heap RC writes.
                 if same_func && arity == 2 {
                     let s0 = base + usize::from(args[0]);
                     let s1 = base + usize::from(args[1]);
                     if state.reg_stack[s0].is_none() || state.reg_stack[s1].is_none() {
                         fallback!();
                     }
-                    let v0 = if (flags & 1) != 0 {
-                        state.reg_stack[s0].take()
+                    let (v0, v1) = if s0 != s1 {
+                        (state.reg_stack[s0].take(), state.reg_stack[s1].take())
                     } else {
-                        state.reg_stack[s0].as_ref().map(Obj::clone_ref)
-                    };
-                    let v1 = if (flags & 2) != 0 {
-                        state.reg_stack[s1].take()
-                    } else {
-                        state.reg_stack[s1].as_ref().map(Obj::clone_ref)
+                        let first = state.reg_stack[s0].take();
+                        let second = first.as_ref().map(Obj::clone_ref);
+                        (first, second)
                     };
                     state.reg_stack[base] = v0;
                     state.reg_stack[base + 1] = v1;
@@ -1593,11 +2820,7 @@ pub(super) fn run_fast_segment(
                     if state.reg_stack[s0].is_none() {
                         fallback!();
                     }
-                    let v0 = if (flags & 1) != 0 {
-                        state.reg_stack[s0].take()
-                    } else {
-                        state.reg_stack[s0].as_ref().map(Obj::clone_ref)
-                    };
+                    let v0 = state.reg_stack[s0].take();
                     state.reg_stack[base] = v0;
                     for slot in &mut state.reg_stack[base + 1..base + cur_fast_regs] {
                         if slot.is_some() {
@@ -1614,7 +2837,8 @@ pub(super) fn run_fast_segment(
                     let mut incoming: [Option<Obj>; 4] = [const { None }; 4];
                     for i in 0..arity_usize {
                         let src_idx = base + usize::from(args[i]);
-                        incoming[i] = if (flags >> i) & 1 != 0 {
+                        let used_later = args[i + 1..arity_usize].contains(&args[i]);
+                        incoming[i] = if !used_later {
                             state.reg_stack[src_idx].take()
                         } else {
                             state.reg_stack[src_idx].as_ref().map(Obj::clone_ref)
@@ -1654,6 +2878,7 @@ pub(super) fn run_fast_segment(
                 }
                 local_steps = observed_steps;
                 pc = 0;
+                on_words!();
             }
             FastOp::Return { src, result_kind } => {
                 if state.call_stack.is_empty()
@@ -1680,45 +2905,7 @@ pub(super) fn run_fast_segment(
                     }
                 }
                 local_steps = observed_steps;
-                if let Some(caller) = state.call_stack.pop() {
-                    state.reg_stack[caller.base + caller.ret_dst.index()] = Some(value);
-                    let caller_fn = &fast.functions[caller.fn_idx];
-                    cur_fn_idx = caller.fn_idx;
-                    cur_code = &caller_fn.code;
-                    cur_fast_regs = caller_fn.fast_regs;
-                    base = caller.base;
-                    pc = caller.pc;
-                } else {
-                    *steps = local_steps;
-                    *peak_stack_depth = local_peak;
-                    if fbip_reuses > 0 {
-                        record_fbip_reuses(fbip_reuses);
-                    }
-                    match top_return_to.take() {
-                        None => {
-                            if !stack.is_empty() {
-                                return FastOutcome::Stop(Stop::InternalFault(InternalFault::new(
-                                    "FLBC-FRAME-RETURN",
-                                    "non-entry frame has no return action",
-                                )));
-                            }
-                            return FastOutcome::Returned(value);
-                        }
-                        Some(ReturnTo::Store(destination)) => {
-                            let Some(caller_frame) = stack.last_mut() else {
-                                return FastOutcome::Stop(Stop::InternalFault(InternalFault::new(
-                                    "FLBC-FRAME-RETURN",
-                                    "entry frame unexpectedly has a return action",
-                                )));
-                            };
-                            if let Err(err) = set_register(caller_frame, destination, value) {
-                                return FastOutcome::Stop(err);
-                            }
-                            return FastOutcome::Continue;
-                        }
-                        Some(_) => unreachable!("non-Store top_return_to handled before Return"),
-                    }
-                }
+                deliver!(value);
             }
         }
     }
