@@ -58,14 +58,6 @@ enum NameKind {
     },
 }
 
-/// Tag-only mirror of the 3-constructor `Name` enum so `std::hash::Hash` writes
-/// the exact same discriminant sequence as derived `Hash`.
-enum NameHashTag {
-    Anonymous,
-    Str,
-    Num,
-}
-
 enum NameDebugTask<'a> {
     Name(&'a Name, usize),
     Node(Option<&'a NameNode>, usize),
@@ -545,60 +537,10 @@ impl PartialEq for Name {
 impl Eq for Name {}
 
 impl std::hash::Hash for Name {
+    /// The stored Lean hash. It is a function of the components, so equal names hash alike, and
+    /// `Eq` decides between names that collide.
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        // Walk root-to-Anonymous hashing discriminants on the way down and
-        // component payloads on the way back up — bit-identical to derived
-        // `Hash`, with zero heap allocation for names of depth <= 32.
-        const INLINE_CAP: usize = 32;
-        let mut inline: [Option<&NameNode>; INLINE_CAP] = [None; INLINE_CAP];
-        let mut inline_len = 0usize;
-        let mut overflow: Vec<&NameNode> = Vec::new();
-        let mut cur = self.0.as_deref();
-        loop {
-            match cur {
-                None => {
-                    std::hash::Hash::hash(&std::mem::discriminant(&NameHashTag::Anonymous), state);
-                    break;
-                }
-                Some(node) => {
-                    let tag = match &node.kind {
-                        NameKind::Str(_) => NameHashTag::Str,
-                        NameKind::Num { .. } => NameHashTag::Num,
-                    };
-                    std::hash::Hash::hash(&std::mem::discriminant(&tag), state);
-                    if inline_len < INLINE_CAP {
-                        inline[inline_len] = Some(node);
-                        inline_len += 1;
-                    } else {
-                        overflow.push(node);
-                    }
-                    cur = node.pre.0.as_deref();
-                }
-            }
-        }
-        let mut hash_node = |node: &NameNode| match &node.kind {
-            NameKind::Str(component) => {
-                std::hash::Hash::hash(component.as_ref(), state);
-                std::hash::Hash::hash(&node.hash, state);
-            }
-            NameKind::Num {
-                component,
-                overflowed,
-            } => {
-                std::hash::Hash::hash(component, state);
-                std::hash::Hash::hash(overflowed, state);
-                std::hash::Hash::hash(&node.hash, state);
-            }
-        };
-        while let Some(node) = overflow.pop() {
-            hash_node(node);
-        }
-        while inline_len > 0 {
-            inline_len -= 1;
-            if let Some(node) = inline[inline_len] {
-                hash_node(node);
-            }
-        }
+        state.write_u64(Name::hash(self));
     }
 }
 
@@ -1305,12 +1247,13 @@ mod tests {
                 format!("{actual:#?}"),
                 normalized_legacy_debug(legacy, true)
             );
-            assert_eq!(standard_hash(actual), standard_hash(legacy));
         }
 
         for (left_index, (left, legacy_left)) in pairs.iter().enumerate() {
             for (right_index, (right, legacy_right)) in pairs.iter().enumerate() {
                 assert_eq!(left == right, legacy_left == legacy_right);
+                // The contract of `Hash`, here with every pair of distinct names told apart too.
+                assert_eq!(standard_hash(left) == standard_hash(right), left == right);
                 assert_eq!(left.cmp(right), recursive_cmp(left, right));
                 assert_eq!(
                     left.quick_cmp_aux(right),

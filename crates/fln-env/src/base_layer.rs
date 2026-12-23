@@ -16,7 +16,7 @@ use fln_core::name::Name;
 use fln_hash::domain::Digest;
 use fln_hash::root::LogicalRoot;
 
-use crate::constants::ConstantInfo;
+use crate::constants::{ConstantInfo, ConstantVal};
 use crate::environment::Environment;
 
 const SLOT_CHUNK_SHIFT: u32 = 6;
@@ -103,6 +103,12 @@ pub trait EnvBaseLayer: Send + Sync + fmt::Debug {
     /// `TAG_DISCR_TREE_BLOB`).
     fn base_aux_blobs(&self) -> (&[u8], &[u8]);
 
+    /// Decode only the name, universe parameters and type at `slot`, not its value or proof
+    /// (`None`: this layer cannot).
+    fn base_decode_statement(&self, _slot: u32) -> Option<Result<ConstantVal, String>> {
+        None
+    }
+
     /// Zero-decode check for whether `slot` is a safe `Induct` or `Axiom` class.
     fn base_slot_is_valid_class(&self, _slot: u32) -> Option<bool> {
         None
@@ -162,6 +168,8 @@ pub struct BaseLayerOverlay {
     count: usize,
     decls_merkle_root: Digest,
     const_chunks: LazySlotChunks<Option<Arc<ConstantInfo>>>,
+    /// Statements read without the proof, for theorems not decoded whole.
+    statement_chunks: LazySlotChunks<Option<Arc<ConstantVal>>>,
     digest_chunks: LazySlotChunks<Digest>,
     name_chunks: LazySlotChunks<Option<Name>>,
     hygienic_scan_cache: OnceLock<(
@@ -197,6 +205,7 @@ impl BaseLayerOverlay {
             count,
             decls_merkle_root,
             const_chunks: make_outer(num_chunks),
+            statement_chunks: make_outer(num_chunks),
             digest_chunks: make_outer(num_chunks),
             name_chunks: make_outer(num_chunks),
             hygienic_scan_cache: OnceLock::new(),
@@ -269,6 +278,40 @@ impl BaseLayerOverlay {
             v.into_boxed_slice()
         });
         chunk.get(in_chunk)
+    }
+
+    fn statement_cell(&self, slot: u32) -> Option<&OnceLock<Option<Arc<ConstantVal>>>> {
+        let idx = usize::try_from(slot).ok()?;
+        if idx >= self.count {
+            return None;
+        }
+        let chunk_idx = idx >> SLOT_CHUNK_SHIFT;
+        let in_chunk = idx & (SLOT_CHUNK_SIZE - 1);
+        let chunk = self.statement_chunks.get(chunk_idx)?.get_or_init(|| {
+            let len = (self.count - (chunk_idx << SLOT_CHUNK_SHIFT)).min(SLOT_CHUNK_SIZE);
+            let mut v = Vec::with_capacity(len);
+            v.resize_with(len, OnceLock::new);
+            v.into_boxed_slice()
+        });
+        chunk.get(in_chunk)
+    }
+
+    /// Borrow the statement of `name`. A theorem's proof is not decoded for it.
+    pub fn statement(&self, name: &Name) -> Option<&ConstantVal> {
+        let slot = self.lookup_slot(name)?;
+        if let Some(whole) = self.const_cell(slot)?.get() {
+            return whole.as_deref().map(ConstantInfo::constant_val);
+        }
+        if self.slot_kind_tag(slot)? == BASE_KIND_THM {
+            let cell = self.statement_cell(slot)?;
+            if let Some(statement) = cell.get() {
+                return statement.as_deref();
+            }
+            if let Some(decoded) = self.layer.base_decode_statement(slot) {
+                return cell.get_or_init(|| decoded.ok().map(Arc::new)).as_deref();
+            }
+        }
+        self.slot_arc(slot).map(|info| info.constant_val())
     }
 
     fn digest_cell(&self, slot: u32) -> Option<&OnceLock<Digest>> {

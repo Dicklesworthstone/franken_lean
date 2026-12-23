@@ -27,7 +27,9 @@ use crate::base_layer::{
     BASE_KIND_CTOR, BASE_KIND_DEFN, BASE_KIND_INDUCT, BASE_KIND_OPAQUE, BASE_KIND_THM,
     BaseLayerOverlay, EnvBaseLayer,
 };
-use crate::constants::{ConstantInfo, DefinitionSafety, QuotKind, ReducibilityHints};
+use crate::constants::{
+    ConstantInfo, ConstantVal, DefinitionSafety, DefinitionVal, QuotKind, ReducibilityHints,
+};
 use crate::extensions::{
     CheckpointError, CheckpointLimits, CheckpointSemantics, ExtensionCheckpoint,
     ExtensionDescriptor, ExtensionEntry, ExtensionState, ProofBudget,
@@ -2150,6 +2152,26 @@ impl Environment {
         self.base_layer
             .as_ref()
             .is_some_and(|base| base.overlay.contains(name))
+    }
+
+    /// The name, universe parameters and type of `name`. Unlike [`Self::find`], this does not decode
+    /// the proof of a theorem that lies in a sealed base layer.
+    pub fn statement(&self, name: &Name) -> Option<&ConstantVal> {
+        if let Some(info) = self.constants.get(name) {
+            return Some(info.constant_val());
+        }
+        self.base_layer.as_ref()?.overlay.statement(name)
+    }
+
+    /// `name` as a definition. Any other constant of a sealed base layer is not decoded.
+    pub fn find_defn(&self, name: &Name) -> Option<&DefinitionVal> {
+        if !self.is_defn(name)? {
+            return None;
+        }
+        match self.find(name) {
+            Some(ConstantInfo::Defn(definition)) => Some(definition),
+            _ => None,
+        }
     }
 
     /// Classify whether `name` is present in `self` and whether it is a

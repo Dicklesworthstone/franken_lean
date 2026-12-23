@@ -36,6 +36,7 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{PoisonError, RwLock};
 
 use fln_core::arena::{
     ArenaBudget, ArenaExprNode, ArenaLevelNode, ArenaNameNode, ExprArena, ExprId, LevelId, NameId,
@@ -1732,6 +1733,45 @@ pub struct MappedBaseImage {
     sec_constants: SectionSpan,
     sec_grammar: SectionSpan,
     sec_discr_tree: SectionSpan,
+    slots: SlotMemo,
+}
+
+/// The answers of [`MappedBaseImage::lookup_slot`]. The mapping never changes, so neither do
+/// they; finding one anew hashes the whole name cryptographically and compares it with the image.
+struct SlotMemo {
+    shards: [RwLock<HashMap<Name, Option<u32>>>; Self::SHARDS],
+}
+
+impl SlotMemo {
+    const SHARDS: usize = 64;
+    /// Entries kept per shard. Later names are looked up in the image each time.
+    const SHARD_ENTRIES: usize = 4_096;
+
+    fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| RwLock::default()),
+        }
+    }
+
+    fn shard(&self, name: &Name) -> &RwLock<HashMap<Name, Option<u32>>> {
+        &self.shards[usize::from(name.hash().to_le_bytes()[0]) % Self::SHARDS]
+    }
+
+    fn get(&self, name: &Name) -> Option<Option<u32>> {
+        let shard = self.shard(name).read();
+        shard
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(name)
+            .copied()
+    }
+
+    fn insert(&self, name: &Name, slot: Option<u32>) {
+        let shard = self.shard(name).write();
+        let mut shard = shard.unwrap_or_else(PoisonError::into_inner);
+        if shard.len() < Self::SHARD_ENTRIES {
+            shard.insert(name.clone(), slot);
+        }
+    }
 }
 
 // RegionMapping owns a sealed read-only mapping (`PROT_READ` enforced by the
@@ -1782,6 +1822,13 @@ impl fln_env::base_layer::EnvBaseLayer for MappedBaseImage {
     fn base_decode_slot(&self, slot: u32) -> Result<ConstantInfo, String> {
         self.decode_constant_at_slot(slot)
             .map_err(|e| e.to_string())
+    }
+
+    fn base_decode_statement(&self, slot: u32) -> Option<Result<ConstantVal, String>> {
+        Some(
+            self.decode_statement_at_slot(slot)
+                .map_err(|e| e.to_string()),
+        )
     }
 
     fn base_slot_name(&self, slot: u32) -> Result<Name, String> {
@@ -1968,6 +2015,7 @@ impl MappedBaseImage {
             flags,
             constant_count,
             mphf,
+            slots: SlotMemo::new(),
             sec_fst,
             sec_strings,
             sec_names,
@@ -2417,6 +2465,15 @@ impl MappedBaseImage {
     /// O(1) BBHash MPHF slot lookup with exact name-digest and zero-allocation
     /// canonical-name verification.
     pub fn lookup_slot(&self, name: &Name) -> Result<Option<u32>, BaseImageError> {
+        if let Some(slot) = self.slots.get(name) {
+            return Ok(slot);
+        }
+        let slot = self.find_slot(name)?;
+        self.slots.insert(name, slot);
+        Ok(slot)
+    }
+
+    fn find_slot(&self, name: &Name) -> Result<Option<u32>, BaseImageError> {
         let digest = canonical_name_digest(name);
         let Some(slot) = self.mphf.lookup(digest) else {
             return Ok(None);
@@ -2801,18 +2858,25 @@ impl MappedBaseImage {
         }
     }
 
+    /// The fields every constant record starts with.
+    fn read_statement(&self, r: &mut SliceReader<'_>) -> Result<ConstantVal, BaseImageError> {
+        let _stored_digest = r.read_u64()?;
+        Ok(ConstantVal {
+            name: self.decode_name(r.read_u32()?)?,
+            level_params: self.decode_name_vec(r)?,
+            type_: self.decode_expr(r.read_u32()?)?,
+        })
+    }
+
+    /// Decode the statement at `slot`, leaving its value or proof in the image.
+    pub fn decode_statement_at_slot(&self, slot: u32) -> Result<ConstantVal, BaseImageError> {
+        self.read_statement(&mut self.constant_reader_at_slot(slot)?)
+    }
+
     /// Zero-copy single-slot constant decode directly from the sealed `mmap`.
     pub fn decode_constant_at_slot(&self, slot: u32) -> Result<ConstantInfo, BaseImageError> {
         let mut r = self.constant_reader_at_slot(slot)?;
-        let _stored_digest = r.read_u64()?;
-        let stored_name = self.decode_name(r.read_u32()?)?;
-        let level_params = self.decode_name_vec(&mut r)?;
-        let type_ = self.decode_expr(r.read_u32()?)?;
-        let base = ConstantVal {
-            name: stored_name,
-            level_params,
-            type_,
-        };
+        let base = self.read_statement(&mut r)?;
         let kind_tag = r.read_u8()?;
         let info = match kind_tag {
             0 => ConstantInfo::Axiom(AxiomVal {

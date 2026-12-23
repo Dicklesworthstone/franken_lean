@@ -8804,6 +8804,16 @@ mod tests {
         let expected_root = rebuilt.logical_root(&KVMap::new());
         let actual_root = target.logical_root(&KVMap::new());
         assert_eq!(actual_root, expected_root);
+        // The version 1 roots of these two journals, as recorded before the Merkle root replaced
+        // that version: a receipt naming one must stay checkable.
+        assert_eq!(
+            target.logical_root_v1(&KVMap::new()).to_string(),
+            "cffbec6eac072caa55a121f4e21f4bc6ac9c13bb324470a8f8ff8ba04ab797f9"
+        );
+        assert_eq!(
+            snapshot.logical_root_v1(&KVMap::new()).to_string(),
+            "8f1976245ae9dce33f3eb0d3febd2bc32e2b5f1f88710c7aa579b80b0c1705ab"
+        );
         println!(
             "{{\"schema\":\"fln.e2e.environment-state\",\"version\":1,\"run_id\":\"{run_id}\",\"beads\":[\"fln-amv.5\",\"fln-amv.7\"],\"scenario\":\"persistent-journal\",\"status\":\"pass\",\"entry_count\":{},\"chunk_capacity\":{JOURNAL_CHUNK_CAPACITY},\"chunk_count\":{chunk_count},\"node_count\":{node_count},\"shared_node_count\":{shared_nodes},\"fresh_node_count\":{fresh_nodes},\"append_operations\":{},\"replay_operations\":{},\"node_allocations\":{},\"copied_child_slots\":{},\"copied_entry_slots\":{},\"payload_bytes\":{},\"expected_order_hash\":\"{expected_order_hash:016x}\",\"actual_order_hash\":\"{actual_order_hash:016x}\",\"expected_root\":\"{expected_root}\",\"actual_root\":\"{actual_root}\",\"snapshot_root\":\"{}\",\"elapsed_us\":{},\"final_state\":\"verified\"}}",
             target_state.len(),

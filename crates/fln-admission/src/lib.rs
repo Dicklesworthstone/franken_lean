@@ -6941,12 +6941,20 @@ impl Admitted {
                 ),
             });
         }
-        let mut admitted = match self.admit_declaration_unrooted(
-            declaration,
-            options,
-            limits,
-            ReadingCheck::Unread,
-        )? {
+        let outcome = if is_worth_two_threads(&declaration) {
+            self.admit_declaration_unrooted_concurrent_release(
+                declaration,
+                options,
+                limits,
+                ReadingCheck::Unread,
+                &mut (0, 0),
+                limits.kernel.calibration().stack_bytes(),
+                None,
+            )?
+        } else {
+            self.admit_declaration_unrooted(declaration, options, limits, ReadingCheck::Unread)?
+        };
+        let mut admitted = match outcome {
             Outcome::Complete(admitted) => admitted,
             Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
@@ -8404,6 +8412,46 @@ fn is_trivial_declaration(declaration: &Declaration) -> bool {
         declaration,
         Declaration::Axiom(_) | Declaration::Quotient(_)
     )
+}
+
+/// Whether judging `declaration` takes the kernel and the checker long enough to repay starting a
+/// thread for one of them. The verdict does not depend on the answer.
+fn is_worth_two_threads(declaration: &Declaration) -> bool {
+    /// Distinct subexpressions. A thread costs some tens of microseconds, about what each seat
+    /// spends on a few hundred of them.
+    const NODES: usize = 512;
+    static PARALLEL: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::thread::available_parallelism().is_ok_and(|threads| threads.get() > 1)
+    });
+    if !*PARALLEL {
+        return false;
+    }
+    let mut pending = Vec::new();
+    push_declaration_roots(declaration, &mut pending);
+    let mut seen = std::collections::HashSet::new();
+    while let Some(expression) = pending.pop() {
+        if !seen.insert(expression.allocation_identity()) {
+            continue;
+        }
+        if seen.len() > NODES {
+            return true;
+        }
+        match expression.node() {
+            ExprNode::App { f, a } => pending.extend([f, a]),
+            ExprNode::Lam {
+                binder_type, body, ..
+            }
+            | ExprNode::ForallE {
+                binder_type, body, ..
+            } => pending.extend([binder_type, body]),
+            ExprNode::LetE {
+                type_, value, body, ..
+            } => pending.extend([type_, value, body]),
+            ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => pending.push(expr),
+            _ => {}
+        }
+    }
+    false
 }
 
 fn declaration_approx_depth(declaration: &Declaration) -> u8 {
