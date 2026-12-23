@@ -1408,6 +1408,7 @@ meta def notationInputs (kind : Name) : List Syntax :=
         "conditionals",
         &format!("{oracle}\nmeta def runNotationMacros{runner}"),
         0,
+        0,
     );
 }
 
@@ -1553,6 +1554,7 @@ fn check_pinned_notation_candidates(
     label: &str,
     oracle: &str,
     expected_errors: usize,
+    expected_unsupported: usize,
 ) {
     use std::path::PathBuf;
     use std::process::Command;
@@ -1730,9 +1732,9 @@ fn check_pinned_notation_candidates(
     assert_eq!(
         (expanded, errors, unsupported),
         (
-            matching_inputs - expected_errors,
+            matching_inputs - expected_errors - expected_unsupported,
             expected_errors,
-            4 * candidates.len()
+            expected_unsupported + 4 * candidates.len()
         )
     );
     std::fs::write(dir.join("native.stdout"), &native).unwrap();
@@ -1756,6 +1758,7 @@ meta def notationCandidates : List (Macro × Name) :=
         sequencing_inputs,
         "sequencing",
         &format!("{oracle}{NOTATION_ORACLE_INPUTS}"),
+        0,
         0,
     );
 }
@@ -1888,6 +1891,7 @@ meta def notationCandidates : List (Macro × Name) :=
         operator_inputs,
         "operators",
         &format!("{oracle}{NOTATION_ORACLE_INPUTS}"),
+        0,
         0,
     );
 }
@@ -2250,6 +2254,7 @@ fn live_pinned_binder_candidates_match_complete_quotations_errors_and_state() {
         "binders",
         BINDER_ORACLE,
         32,
+        0,
     );
 }
 
@@ -2326,4 +2331,102 @@ meta def runBinderMacros : IO Unit := do
       | _ => IO.println "unexpected-result"
 
 #eval runBinderMacros
+"#;
+
+/// `{x}`, `{x, y}` and the partial trees the pin's two rules accept, then the ones they refuse.
+fn set_inputs(candidate: NativeTacticMacro) -> Vec<Syntax> {
+    let kind = candidate.input_kind();
+    let wrong = || atom(SourceInfo::None, "wrong");
+    let right = || {
+        node(
+            "Client.right",
+            vec![control_body(), atom(SourceInfo::None, "right")],
+        )
+    };
+    let elements = |kind: &str, args| node(kind, args);
+    let root = |elements| node(kind, vec![wrong(), elements, wrong()]);
+    vec![
+        root(elements("null", vec![control_body()])),
+        root(elements("null", vec![control_body(), wrong(), right()])),
+        root(elements(
+            "null",
+            vec![right(), wrong(), control_body(), wrong(), Syntax::Missing],
+        )),
+        // A trailing separator, a separator list of another kind, and missing or extra children.
+        root(elements("null", vec![control_body(), wrong()])),
+        root(elements(
+            "Client.list",
+            vec![control_body(), wrong(), right()],
+        )),
+        node(kind, vec![wrong(), elements("null", vec![control_body()])]),
+        node(
+            kind,
+            vec![
+                Syntax::Missing,
+                elements("null", vec![control_body(), wrong(), right()]),
+                wrong(),
+                right(),
+            ],
+        ),
+        // Unsupported.
+        node(kind, vec![]),
+        root(elements("null", vec![])),
+        root(elements("Client.list", vec![control_body()])),
+        root(wrong()),
+        root(Syntax::Missing),
+    ]
+}
+
+#[test]
+fn live_pinned_set_candidate_matches_complete_quotations_and_state() {
+    // The five refused inputs above, and an atom spelled like the kind.
+    let unsupported = 6 * contexts().len() * references().len();
+    check_pinned_notation_candidates(
+        &[NativeTacticMacro::Set],
+        set_inputs,
+        "sets",
+        SET_ORACLE,
+        0,
+        unsupported,
+    );
+}
+
+const SET_ORACLE: &str = r#"
+meta def setInputs (kind : Name) : List Syntax :=
+  let wrong := Syntax.atom .none "wrong"
+  let right := Syntax.node .none `Client.right #[controlBody, .atom .none "right"]
+  let list (kind : Name) (args : Array Syntax) := Syntax.node .none kind args
+  let root (elements : Syntax) := Syntax.node .none kind #[wrong, elements, wrong]
+  [root (list `null #[controlBody]),
+   root (list `null #[controlBody, wrong, right]),
+   root (list `null #[right, wrong, controlBody, wrong, .missing]),
+   root (list `null #[controlBody, wrong]),
+   root (list `Client.list #[controlBody, wrong, right]),
+   .node .none kind #[wrong, list `null #[controlBody]],
+   .node .none kind #[.missing, list `null #[controlBody, wrong, right], wrong, right],
+   .node .none kind #[],
+   root (list `null #[]),
+   root (list `Client.list #[controlBody]),
+   root wrong,
+   root .missing]
+
+meta def runSetMacro : IO Unit := do
+  let state : Macro.State := ⟨9, [(`Trace, "keep")], [`Prior]⟩
+  let kind := `«term{_}»
+  let print (result : EStateM.Result Macro.Exception Macro.State Syntax) : IO Unit :=
+    match result with
+    | .ok stx next => IO.println ("ok:" ++ controlSyntax stx ++ s!":{controlStateExact next}")
+    | .error .unsupportedSyntax next => IO.println s!"unsupported:{controlStateExact next}"
+    | .error _ _ => IO.println "unexpected-error"
+  for context in controlContexts do
+    for reference in controlReferences do
+      for input in setInputs kind ++ [.atom .none "term{_}"] do
+        print («_aux_Init_NotationExtra___macroRules_term{_}_1» input
+          { context with ref := reference } state)
+  for input in [Syntax.missing, .atom .none "wrong", .node .none `User.term #[],
+    .node .none (`Lean.Parser.Term ++ kind) #[]] do
+    print («_aux_Init_NotationExtra___macroRules_term{_}_1» input
+      ⟨default, `Client.Scope, 17, 3, 512, .missing⟩ state)
+
+#eval runSetMacro
 "#;

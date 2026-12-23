@@ -424,8 +424,11 @@ impl Engine<'_> {
                         // the inferred type. Solver-only distribution is valid
                         // for conversion but can change the type's kernel
                         // normal form when an unresolved guard later becomes
-                        // the domain universe (including Prop).
-                        inferred = Expr::sort(level);
+                        // the domain universe (including Prop). The pin's own
+                        // normal form is taken once, for the whole telescope
+                        // (`inferForallType`, `src/Lean/Meta/InferType.lean:185`).
+                        let inner = matches!(frames.last(), Some(TypeFrame::PiBody { .. }));
+                        inferred = Expr::sort(if inner { level } else { level.normalize() });
                         context.truncate(checkpoint);
                     }
                     TypeFrame::Let {

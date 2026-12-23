@@ -889,11 +889,11 @@ fn local_declaration_name(declaration: &Syntax, opaque: bool) -> Option<Name> {
 }
 
 /// A `have`/`let`/`replace` declaration's single `letIdDecl`, with no binders: its name
-/// (`this` for an anonymous `have`), its optional type and its value.
+/// (`this` for an anonymous `have`, none for `_`), its optional type and its value.
 pub(super) fn local_declaration(
     declaration: &Syntax,
     opaque: bool,
-) -> Result<(Name, Option<&Syntax>, &Syntax), NatDefinitionElabError> {
+) -> Result<(Option<Name>, Option<&Syntax>, &Syntax), NatDefinitionElabError> {
     let [declaration] = expect_node(
         declaration,
         &parser_kind(&["Term", "letDecl"]),
@@ -919,10 +919,11 @@ pub(super) fn local_declaration(
     };
     let name = match id {
         Syntax::Node { kind, .. } if opaque && kind == &Name::from_components(["hygieneInfo"]) => {
-            Name::from_components(["this"])
+            Some(Name::from_components(["this"]))
         }
+        Syntax::Node { kind, .. } if kind == &parser_kind(&["Term", "hole"]) => None,
         Syntax::Ident { val, .. } if !val.is_anonymous() && val.parent().is_anonymous() => {
-            val.clone()
+            Some(val.clone())
         }
         _ => return Err(error(TacticError::MalformedScript)),
     };
@@ -2350,6 +2351,7 @@ impl Context {
                 return Ok(None);
             }
             let (name, annotation, value) = local_declaration(declaration, opaque)?;
+            let name = self.local_binder_name(name)?;
             return Ok(Some(ProofAction::Binding {
                 goal,
                 binding: LocalBinding {
@@ -2448,6 +2450,7 @@ impl Context {
                 return Ok(None);
             }
             let (name, annotation, value) = local_declaration(declaration, true)?;
+            let name = self.local_binder_name(name)?;
             let replaces = goal
                 .lctx
                 .find_by_user_name(&name)

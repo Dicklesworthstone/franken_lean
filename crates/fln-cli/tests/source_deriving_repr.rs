@@ -157,7 +157,8 @@ fn installed_direct_record_evaluations_use_checked_printers_without_changing_raw
     assert!(!failed.status.success());
     assert!(failed.stdout.is_empty());
     assert!(
-        String::from_utf8_lossy(&failed.stderr).contains("could not synthesize a Repr or ToString"),
+        String::from_utf8_lossy(&failed.stderr)
+            .contains("could not synthesize a `Repr` or `ToString` instance for type"),
         "{failed:?}"
     );
     std::fs::write(&source, program).unwrap();
@@ -263,12 +264,9 @@ instance : ToString StringOnly where
             .unwrap();
         assert_eq!(pin.status.code(), Some(1), "{body}: {pin:?}");
         let ours = run(&source);
-        // MissingPrinter retains the native capability classification (5),
-        // while a failed #synth is an elaboration failure (1). The pin uses 1
-        // for both. A completed private fallback's output remains visible
-        // when the later #synth fails, without installing a global instance.
-        let expected_exit = if index == 0 { 1 } else { 5 };
-        assert_eq!(ours.status.code(), Some(expected_exit), "{body}: {ours:?}");
+        // A completed private fallback's output remains visible when the later
+        // #synth fails, without installing a global instance.
+        assert_eq!(ours.status.code(), Some(1), "{body}: {ours:?}");
         if index == 0 {
             let diagnostic = String::from_utf8_lossy(&ours.stdout);
             assert!(diagnostic.starts_with("PrivateRepr.mk\n"), "{body}: {ours:?}");
@@ -276,12 +274,8 @@ instance : ToString StringOnly where
             assert!(diagnostic.contains("Repr"), "{body}: {ours:?}");
             assert!(ours.stderr.is_empty(), "{body}: {ours:?}");
         } else {
-            assert!(ours.stdout.is_empty(), "{body}: {ours:?}");
-            let diagnostic = String::from_utf8_lossy(&ours.stderr);
-            assert!(
-                diagnostic.contains("could not synthesize a Repr or ToString instance"),
-                "{body}: {ours:?}",
-            );
+            assert_eq!(ours.stdout, pin.stdout, "{body}");
+            assert_eq!(ours.stderr, pin.stderr, "{body}");
         }
     }
 }

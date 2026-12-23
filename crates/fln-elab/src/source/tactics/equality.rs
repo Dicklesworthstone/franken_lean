@@ -933,7 +933,12 @@ impl Context {
             .lctx
             .decls()
             .iter()
-            .filter(|local| removed.contains(&local.id) && local.id != variable)
+            // The definition's own name is cleared, never reverted (`MVarId.revert`).
+            .filter(|local| {
+                removed.contains(&local.id)
+                    && local.id != variable
+                    && !self.is_private_self(&local.id)
+            })
             .cloned()
             .collect();
         let mut retained = LocalContext::new();

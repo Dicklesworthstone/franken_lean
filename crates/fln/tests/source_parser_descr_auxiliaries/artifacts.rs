@@ -485,7 +485,10 @@ fn runtime_parser_references_and_incomplete_grammar_exports_remain_typed_refusal
         let source = "module\npublic import Init.Prelude\nlocal syntax \"localOnly%\" : term";
         let Err(error) = compile(
             &mut session,
-            &[("Main", source), ("Init", "prelude\nimport Init.Prelude")],
+            &[
+                ("Main", source),
+                ("Init", "module\nprelude\npublic import Init.Prelude"),
+            ],
         ) else {
             panic!("local grammar use cannot masquerade as complete parser export metadata");
         };

@@ -7,6 +7,7 @@
 use super::inheritance::{RecordParent, RecordParents};
 use super::{RecordBudget, RecordError};
 use crate::instances::{InstanceRegistryError, read_name, write_name};
+use crate::journal_memo::JournalMemo;
 use fln_core::expr::{BinderInfo, Expr, ExprNode};
 use fln_core::level::Level;
 use fln_core::name::{LeafView, Name};
@@ -15,7 +16,9 @@ use fln_env::environment::Environment;
 use fln_env::extensions::{
     CheckpointSemantics, ExtensionDescriptor, MergeSemantics, PayloadProvenance,
 };
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 mod equality;
 pub mod export;
@@ -56,8 +59,14 @@ pub struct StructureEntry {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ImportedStructures {
-    entries: BTreeMap<Name, StructureEntry>,
-    generated_defaults: BTreeMap<Name, Vec<Name>>,
+    entries: Arc<BTreeMap<Name, StructureEntry>>,
+    generated_defaults: Arc<BTreeMap<Name, Vec<Name>>>,
+}
+
+thread_local! {
+    /// The rows of visible structures, and every row.
+    static VISIBLE: RefCell<JournalMemo<ImportedStructures>> = const { RefCell::new(JournalMemo::new()) };
+    static ALL: RefCell<JournalMemo<ImportedStructures>> = const { RefCell::new(JournalMemo::new()) };
 }
 
 fn extension_name() -> Name {
@@ -662,17 +671,38 @@ impl ImportedStructures {
     }
 
     pub fn read(env: &Environment) -> Result<Self, RecordError> {
+        let journals = [&extension_name(), &super::inheritance::extension_name()];
+        if let Some(registry) = VISIBLE.with_borrow(|memo| memo.get(env, &journals)) {
+            return Ok(registry);
+        }
         let mut registry = Self::read_all(env)?;
-        registry.entries.retain(|name, _| env.contains(name));
-        registry.generated_defaults.retain(|name, helpers| {
-            helpers.retain(|helper| env.contains(helper));
-            env.contains(name) && !helpers.is_empty()
+        let mut hidden = BTreeSet::new();
+        let mut visible = |name: &Name| {
+            let visible = env.contains(name);
+            if !visible {
+                hidden.insert(name.clone());
+            }
+            visible
+        };
+        Arc::make_mut(&mut registry.entries).retain(|name, _| visible(name));
+        Arc::make_mut(&mut registry.generated_defaults).retain(|name, helpers| {
+            helpers.retain(|helper| visible(helper));
+            visible(name) && !helpers.is_empty()
         });
+        VISIBLE.with_borrow_mut(|memo| memo.set(env, hidden, registry.clone()));
         Ok(registry)
     }
 
+    /// Every row, whether or not its structure is visible. Rows are validated where they were
+    /// activated, so no later declaration changes them.
     pub(super) fn read_all(env: &Environment) -> Result<Self, RecordError> {
-        Self::read_all_with_row_budget(env, MAX_NODES)
+        let journals = [&extension_name(), &super::inheritance::extension_name()];
+        if let Some(registry) = ALL.with_borrow(|memo| memo.get(env, &journals)) {
+            return Ok(registry);
+        }
+        let registry = Self::read_all_with_row_budget(env, MAX_NODES)?;
+        ALL.with_borrow_mut(|memo| memo.set(env, BTreeSet::new(), registry.clone()));
+        Ok(registry)
     }
 
     fn read_all_with_row_budget(
@@ -720,8 +750,8 @@ impl ImportedStructures {
         let mut acyclic_remaining = MAX_NODES;
         acyclic(&entries, entries.keys(), &mut acyclic_remaining)?;
         Ok(Self {
-            entries,
-            generated_defaults,
+            entries: Arc::new(entries),
+            generated_defaults: Arc::new(generated_defaults),
         })
     }
 }
@@ -857,11 +887,10 @@ impl Activation {
                 .ok_or(RecordError::ResourceLimit)?;
             payloads.push(payload);
             if !defaults.is_empty() {
-                self.registry
-                    .generated_defaults
+                Arc::make_mut(&mut self.registry.generated_defaults)
                     .insert(row.name.clone(), defaults.to_vec());
             }
-            self.registry.entries.insert(row.name.clone(), row.clone());
+            Arc::make_mut(&mut self.registry.entries).insert(row.name.clone(), row.clone());
         }
         // A new edge can reach an earlier record. Only that new edge's reachable
         // graph needs walking; the retained predecessor was already acyclic.

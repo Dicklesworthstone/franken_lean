@@ -16,7 +16,7 @@ mod graph;
 pub mod imported;
 mod imported_macros;
 pub mod persisted;
-mod phase;
+pub(crate) mod phase;
 mod replay;
 pub mod reuse;
 pub(crate) mod visibility;
@@ -200,6 +200,13 @@ pub enum SourceModuleCheckError {
         module: Name,
         import: Name,
     },
+    /// A `module` file directly imports a file that is not one.
+    NonModuleImport {
+        module: Name,
+        import: Name,
+        /// The start of the file's header, where the pin reports import errors.
+        at: fln_parse::BytePos,
+    },
     ImportContext {
         module: Name,
         reason: &'static str,
@@ -254,6 +261,11 @@ impl std::fmt::Display for SourceModuleCheckError {
                 f,
                 "module `{}` does not import ambient module `{}`; artifact checking requires the exact declared import closure",
                 module.to_display_string(),
+                import.to_display_string()
+            ),
+            Self::NonModuleImport { import, .. } => write!(
+                f,
+                "cannot import non-`module` {} from `module`",
                 import.to_display_string()
             ),
             Self::ImportContext { module, reason } => write!(

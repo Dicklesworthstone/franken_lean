@@ -279,20 +279,22 @@ impl Context {
         {
             let cache = Arc::clone(&self.simp_key_cache.0);
             let mut memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
-            if !memo.matches(&environment) {
-                memo.reset_for(environment);
-            }
             for rule in rules {
                 let Some(entry) = simp_rule_entry(rule) else {
                     continue;
                 };
                 let declaration = entry.proof.as_ref().unwrap_or(&entry.declaration);
-                let perm = *memo.perms.entry(declaration.clone()).or_insert_with(|| {
-                    self.txn
-                        .env
-                        .find(declaration)
-                        .is_some_and(|info| statement_is_perm(&info.constant_val().type_))
-                });
+                let perm = *memo.rules.get_or_insert(
+                    &environment,
+                    declaration,
+                    declaration.clone(),
+                    |facts| &mut facts.perms,
+                    || {
+                        environment
+                            .statement(declaration)
+                            .is_some_and(|statement| statement_is_perm(&statement.type_))
+                    },
+                );
                 if perm {
                     return Ok(true);
                 }

@@ -240,7 +240,7 @@ impl OriginalConstKinds {
                 if name.is_anonymous() {
                     return Err(OriginalConstKindError::Malformed);
                 }
-                if env.find(&name).is_none() {
+                if !env.contains(&name) {
                     return Err(OriginalConstKindError::UnknownDeclaration(name));
                 }
                 if !batch_seen.insert(name.clone()) {

@@ -68,6 +68,109 @@ impl Preparation<'_> {
         Ok(None)
     }
 
+    /// The first declaration `value` runs that this file imports for `meta` code only.
+    /// Compiling a definition follows an `implemented_by`, extern or noncomputable owner first,
+    /// as [`Self::meta_dependency`] does.
+    fn comptime_dependency(
+        &mut self,
+        base: &fln_env::constants::ConstantVal,
+        value: &Expr,
+        meta: &BTreeSet<Name>,
+        phases: &source::ImportPhases,
+    ) -> Result<Option<(Name, Name)>, IngressError> {
+        if meta.contains(&base.name)
+            || self.is_noncomputable_name(&base.name)?
+            || self.has_extern_attribute(&base.name)?
+            || self.implementations()?.get(&base.name).is_some()
+        {
+            return Ok(None);
+        }
+        Ok(self
+            .compiled_references(&base.type_, value)?
+            .into_iter()
+            .find_map(|name| {
+                let module = phases.comptime_only(&name)?.clone();
+                Some((name, module))
+            }))
+    }
+
+    /// The declarations a compiled body names, in the order the pin's `NameSet` lists them: the
+    /// constants left by `toDecl` (`src/Lean/Compiler/LCNF/ToLCNF.lean`). By then a matcher, a
+    /// `casesOn`, a `noConfusion` and a structure projection have become `cases` or `proj`, and
+    /// a `@[macro_inline]` body has replaced its call.
+    fn compiled_references(
+        &mut self,
+        type_: &Expr,
+        value: &Expr,
+    ) -> Result<Vec<Name>, IngressError> {
+        let environment = self.environment;
+        let mut references = BTreeSet::new();
+        let mut inlined = BTreeSet::new();
+        let mut pending = vec![(value.clone(), type_.clone())];
+        while let Some((value, type_)) = pending.pop() {
+            for name in self.phase_body_dependencies(&value, &type_)? {
+                let (name, _) = self.runtime_phase_reference(&name)?;
+                let name = self.csimp_target(&name)?.unwrap_or(name);
+                let definition = match environment.find(&name) {
+                    Some(ConstantInfo::Defn(definition)) => definition,
+                    // An imported definition that is not exposed arrives without its body.
+                    Some(
+                        ConstantInfo::Ctor(_) | ConstantInfo::Opaque(_) | ConstantInfo::Axiom(_),
+                    ) => {
+                        references.insert(name);
+                        continue;
+                    }
+                    _ => continue,
+                };
+                if fln_elab::source::matcher::journal::matcher_shaped(&name)
+                    || self.compiles_to_cases(&name)
+                {
+                    continue;
+                }
+                let projection = fln_elab::records::generated_projection_parameters(
+                    environment,
+                    definition,
+                    || self.tick(),
+                )?;
+                if projection.is_some()
+                    && !fln_elab::inductive::auxiliaries::is_runtime_builtin_type(&name.parent())
+                {
+                    continue;
+                }
+                if self.compiler_macro_inline(&name)? {
+                    if inlined.insert(name) {
+                        reserve(&mut pending, self.limits.max_nodes)?;
+                        pending.push((definition.value.clone(), definition.base.type_.clone()));
+                    }
+                } else {
+                    references.insert(name);
+                }
+            }
+        }
+        let mut references: Vec<_> = references.into_iter().collect();
+        references.sort_by(Name::quick_cmp);
+        Ok(references)
+    }
+
+    /// An eliminator the kernel generates for an inductive type, or a part of one.
+    fn compiles_to_cases(&self, name: &Name) -> bool {
+        let mut name = name.clone();
+        while !name.is_anonymous() {
+            let parent = name.parent();
+            if matches!(
+                name.leaf_view(),
+                LeafView::Str("casesOn" | "recOn" | "brecOn" | "binductionOn" | "noConfusion")
+            ) && matches!(
+                self.environment.find(&parent),
+                Some(ConstantInfo::Induct(_))
+            ) {
+                return true;
+            }
+            name = parent;
+        }
+        false
+    }
+
     fn phase_body_dependencies(
         &mut self,
         value: &Expr,

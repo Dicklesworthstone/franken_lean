@@ -383,3 +383,222 @@ fn bootstrap_option_is_scoped_and_never_disables_structural_or_universe_checks()
     // Recovery uses the unchanged base and the option changes no ordinary data rules.
     check("inductive Recovered : Type where | unit");
 }
+
+/// The sorts a constructor's own binders range over, in order.
+fn binder_sorts(source: &str, constructor: &str) -> Vec<Level> {
+    let engine = Engine::with_source_seed(limits().admission)
+        .unwrap()
+        .into_complete()
+        .unwrap()
+        .check_source_files(&[source.as_bytes()], &KVMap::new(), limits())
+        .unwrap_or_else(|error| panic!("{source}\n{error:?}"))
+        .into_complete()
+        .expect("source and both judges complete")
+        .engine;
+    let info = engine
+        .environment()
+        .find(&Name::from_components(constructor.split('.')))
+        .unwrap_or_else(|| panic!("missing {constructor}"));
+    let mut sorts = Vec::new();
+    let mut type_ = &info.constant_val().type_;
+    while let ExprNode::ForallE {
+        binder_type, body, ..
+    } = type_.node()
+    {
+        if let ExprNode::Sort { level } = binder_type.node() {
+            sorts.push(level.clone());
+        }
+        type_ = body;
+    }
+    sorts
+}
+
+/// A universe only a constructor (or a structure field) mentions takes the one value the
+/// family's result universe allows (`propagateUniversesToConstructors`,
+/// `src/Lean/Elab/MutualInductive.lean:1019-1102`). Every expected sort is what the pinned
+/// v4.36.0 prints for the constructor under `pp.universes`.
+#[test]
+fn constructor_only_universes_take_the_value_the_result_allows() {
+    let prop = Level::zero();
+    let type_ = Level::one();
+    let type_u = Level::succ(Level::param(Name::from_components(["u"]))).unwrap();
+    for (source, constructor, expected) in [
+        (
+            "inductive F : Type 1 where\n | const {α} (a : α)\n | pair (x y : F)",
+            "F.const",
+            vec![type_.clone()],
+        ),
+        (
+            "inductive F : Type 1 where\n | mk {α} (f : α → Nat)",
+            "F.mk",
+            vec![type_.clone()],
+        ),
+        (
+            "structure Prod (α : Type u) (β : Type v) where\n fst : α\n snd : β\n\
+             inductive F : Type 1 where\n | mk {α} (s : α) (step : α → Prod Nat α)",
+            "F.mk",
+            vec![type_.clone()],
+        ),
+        (
+            "inductive F (β : Type u) : Type (u+1) where\n | mk {α} (a : α) (f : α → β)",
+            "F.mk",
+            vec![type_u.clone(), type_u.clone()],
+        ),
+        (
+            "class inductive F : Type 1 where\n | mk {α} (a : α)",
+            "F.mk",
+            vec![type_.clone()],
+        ),
+        // An inferred result: the holes count for nothing when it is found, then follow it.
+        (
+            "inductive F where\n | mk {A : Sort _}",
+            "F.mk",
+            vec![prop.clone()],
+        ),
+        (
+            "inductive F where\n | mk (A : Type _) (n : Nat)",
+            "F.mk",
+            vec![type_.clone()],
+        ),
+        (
+            "mutual\ninductive F : Type 1 where\n | mk {α} (a : α) (g : G)\n\
+             inductive G : Type 1 where\n | mk {α} (a : α) (g : F)\n | nil\nend",
+            "G.mk",
+            vec![type_.clone()],
+        ),
+        (
+            "mutual\ninductive F where\n | mk {α} (a : α) (g : G)\n\
+             inductive G where\n | mk (g : Type)\nend",
+            "F.mk",
+            vec![type_.clone()],
+        ),
+        (
+            "structure F where\n β : Type _",
+            "F.mk",
+            vec![type_.clone()],
+        ),
+        ("structure F where\n β : Sort _", "F.mk", vec![prop]),
+        (
+            "structure F where\n {α : Type _}\n a : α\n n : Nat",
+            "F.mk",
+            vec![type_.clone()],
+        ),
+        (
+            "structure F : Type 1 where\n β : Type _",
+            "F.mk",
+            vec![type_.clone()],
+        ),
+        (
+            "structure F (γ : Type u) : Type (u+1) where\n β : Type _\n f : β → γ",
+            "F.mk",
+            vec![type_u.clone(), type_u],
+        ),
+        (
+            "class F : Type 1 where\n β : Type _\n z : β",
+            "F.mk",
+            vec![type_.clone()],
+        ),
+        (
+            "structure P : Type 1 where\n β : Type _\nstructure F extends P where\n γ : Type _",
+            "F.mk",
+            vec![type_],
+        ),
+    ] {
+        assert_eq!(binder_sorts(source, constructor), expected, "{source}");
+    }
+}
+
+/// With more than one universe that would do, the pin refuses the declaration.
+#[test]
+fn constructor_only_universes_with_a_choice_are_refused() {
+    for source in [
+        "inductive F : Type where\n | mk {α} (a : α) (n : Nat)",
+        "inductive F : Type 2 where\n | mk {α} (a : α) (m : α → Type)",
+        "inductive F where\n | mk (A : Type _) (B : Type 1)",
+        "inductive F where\n | mk {A} (a : A) (n : Nat)\n | other",
+        "inductive F : Type (max u v + 1) where\n | mk {α} (a : α) (b : Type u) (c : Type v)",
+        "structure F : Type 2 where\n β : Type _\n b : β",
+        "structure F : Type where\n β : Type _",
+        "structure F (γ : Type u) where\n β : Type _\n f : β → γ",
+        // The value found is `Type`, so a larger type does not fit.
+        "structure F where\n β : Type _\nexample : F := ⟨Type⟩",
+    ] {
+        let engine = Engine::with_source_seed(limits().admission)
+            .unwrap()
+            .into_complete()
+            .unwrap();
+        assert!(
+            engine
+                .check_source_files(&[source.as_bytes()], &KVMap::new(), limits())
+                .is_err(),
+            "{source}"
+        );
+    }
+}
+
+/// A written `Type _` or `Sort _` takes the least universe its fields allow, and keeps the shape
+/// it was written with (`inferResultingUniverse`, `src/Lean/Elab/MutualInductive.lean:953-1009`).
+/// Every expected level is the pinned v4.36.0's own `getConstInfo` term for the family.
+#[test]
+fn written_result_holes_store_the_pins_solution() {
+    let u = Level::param(Name::from_components(["u"]));
+    let v = Level::param(Name::from_components(["v"]));
+    let max = |a: &Level, b: &Level| Level::max(a.clone(), b.clone()).unwrap();
+    let succ = |level: &Level| Level::succ(level.clone()).unwrap();
+    let one = Level::one();
+    stored_result_levels(
+        "universe u v\n\
+         inductive W1 (α : Sort u) : Type _ where | mk (x : α)\n\
+         inductive W2 (α : Sort u) : Sort _ where | mk (x : α)\n\
+         inductive W3 (α : Type u) (β : Type v) : Type _ where | mk (x : α) (y : β)\n\
+         inductive W4 (α : Type u) (β : Type v) : Type (max _ v) where | mk (x : α) (y : β)\n\
+         inductive W5 : Type _ where | a | b\n\
+         inductive W6 : Type (_ + 1) where | a\n\
+         inductive W7 (p : Prop) : Sort _ where | mk (h : p)\n\
+         structure W8 (α : Sort u) (β : Sort v) : Sort _ where\n x : α\n y : β\n\
+         structure W9 (α : Type u) : Type _ where\n x : α\n\
+         class W10 (α : Sort u) (β : Sort v) : Type (max _ v) where\n x : α\n y : β\n\
+         mutual\n\
+         inductive W11 (α : Type u) : Type _ where | mk (x : α)\n\
+         inductive W12 (α : Type u) : Type _ where | mk (x : W11 α)\n\
+         end\n\
+         mutual\n\
+         inductive W13 (α : Type u) : Type _ where | mk (x : α)\n\
+         inductive W14 (α : Type u) where | mk (x : W13 α)\n\
+         end\n\
+         mutual\n\
+         inductive W15 (α : Type u) : Type _ where | mk (x : α)\n\
+         inductive W16 (α : Type u) : Type u where | mk (x : W15 α)\n\
+         end\n\
+         structure W17 (p : Prop) : Sort _ where\n h : p\n\
+         inductive W18 (α : Sort (imax u v)) where | mk (x : α)\n\
+         structure W19 (α : Sort (imax u v)) where\n x : α\n\
+         inductive W20 : Type _ where | mk {α : Type _} (a : α)\n\
+         inductive W21 (α : Sort u) : Sort (max _ v) where | mk (x : α)\n\
+         inductive W22 (α : Sort u) : Sort (max _ v 1) where | mk (x : α)\n",
+        &[
+            ("W1", succ(&u)),
+            ("W2", max(&one, &u)),
+            ("W3", succ(&max(&u, &v))),
+            ("W4", succ(&max(&u, &v))),
+            ("W5", one.clone()),
+            ("W6", succ(&one)),
+            ("W7", Level::zero()),
+            ("W8", max(&max(&one, &u), &v)),
+            ("W9", succ(&u)),
+            ("W10", succ(&max(&u, &v))),
+            ("W11", succ(&u)),
+            ("W12", succ(&u)),
+            ("W13", succ(&u)),
+            ("W14", succ(&u)),
+            ("W15", succ(&u)),
+            ("W16", succ(&u)),
+            ("W17", Level::zero()),
+            ("W18", max(&max(&one, &u), &v)),
+            ("W19", max(&max(&one, &u), &v)),
+            ("W20", succ(&one)),
+            ("W21", max(&max(&one, &u), &v)),
+            ("W22", max(&u, &max(&v, &one))),
+        ],
+    );
+}

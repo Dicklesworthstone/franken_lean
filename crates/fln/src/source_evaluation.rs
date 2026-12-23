@@ -288,9 +288,18 @@ pub(super) fn elaborate(
     }
     let mut preparation = runtime::Preparation::new(engine.environment(), limits.ingress)
         .with_kernel_budget(limits.kernel);
-    let action = preparation
-        .evaluation_presentation_type(prepared.type_())
-        .map_err(EngineExecutionError::Ingress)?;
+    let action = preparation.evaluation_presentation_type(prepared.type_());
+    // Only what looks like an action is asked about; an ordinary value costs no search.
+    let action = if matches!(action, Ok(None)) {
+        None
+    } else {
+        match source_records::elaboration_outcome(prepared.runs_in_io())? {
+            Outcome::Complete(Some(false)) => None,
+            Outcome::Complete(_) => action.map_err(EngineExecutionError::Ingress)?,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        }
+    };
     let carrier = action
         .as_ref()
         .map_or_else(|| prepared.type_().clone(), |action| action.value.clone());
@@ -417,9 +426,197 @@ fn missing_printer(error: &fln_elab::NatDefinitionElabError) -> bool {
             fln_elab::source::SourceInferenceError::EvaluationPrinting(
                 fln_elab::source::evaluation::PrintingError::MissingPrinter
                     | fln_elab::source::evaluation::PrintingError::MissingMessageDataPrinter
+                    | fln_elab::source::evaluation::PrintingError::NoInstance(_)
             )
         )
     )
+}
+
+/// The message of an exception an `IO` action threw, as `#eval` logs it: `IO.Error.toString`
+/// (`Init/System/IOError.lean`). `lean_io_error_to_string` in `fln-unsafe-abi` is the same table
+/// for compiled programs; this one reads a VM value through its checked constructor.
+///
+/// `None` means the value does not have the admitted constructor's layout. A constructor the
+/// pinned family does not declare answers its own name.
+pub fn io_error_message<'a>(
+    constant: impl Fn(&Name) -> Option<&'a ConstantInfo>,
+    runtime_type: &Expr,
+    error: &fln_rt::obj::Obj,
+) -> Option<String> {
+    let family_name = Name::from_components(["IO", "Error"]);
+    if runtime_type != &Expr::const_(family_name.clone(), Vec::new()) {
+        return None;
+    }
+    let ConstantInfo::Induct(family) = constant(&family_name)? else {
+        return None;
+    };
+    if family.is_unsafe || family.num_params != 0 || !family.base.level_params.is_empty() {
+        return None;
+    }
+    let tag = if error.is_scalar() {
+        error.unbox()
+    } else {
+        usize::from(error.header().tag)
+    };
+    let ctor_name = family.ctors.get(tag)?;
+    let ConstantInfo::Ctor(ctor) = constant(ctor_name)? else {
+        return None;
+    };
+    if ctor.is_unsafe
+        || ctor.induct != family_name
+        || ctor.cidx as usize != tag
+        || ctor.num_params != 0
+        || !ctor.base.level_params.is_empty()
+        || (error.is_scalar() && ctor.num_fields != 0)
+    {
+        return None;
+    }
+    let short = ctor_name.to_display_string();
+    let short = short.strip_prefix("IO.Error.").unwrap_or(&short);
+    // What each constructor prints: the fixed text (`None`: its own details), whether it holds
+    // a file name, and whether the details follow the error code.
+    let (gist, file, details_follow) = match short {
+        "unexpectedEof" if ctor.num_fields == 0 => return Some("end of file".to_owned()),
+        "userError" => {
+            let fields = io_error_fields(&ctor.base.type_)?;
+            if fields.as_slice() != [IoErrorField::Text] || error.header().other != 1 {
+                return None;
+            }
+            return io_error_text(&error.try_ctor_child(0)?);
+        }
+        "alreadyExists" => (Some("already exists"), true, true),
+        "otherError" => (None, false, false),
+        "resourceBusy" => (Some("resource busy"), false, true),
+        "resourceVanished" => (Some("resource vanished"), false, true),
+        "unsupportedOperation" => (Some("unsupported operation"), false, true),
+        "hardwareFault" => (Some("hardware fault"), false, false),
+        "unsatisfiedConstraints" => (Some("directory not empty"), false, false),
+        "illegalOperation" => (Some("illegal operation"), false, true),
+        "protocolError" => (Some("protocol error"), false, true),
+        "timeExpired" => (Some("time expired"), false, true),
+        "interrupted" => (Some("interrupted system call"), true, true),
+        "noFileOrDirectory" => (Some("no such file or directory"), true, false),
+        "invalidArgument" => (Some("invalid argument"), true, true),
+        "permissionDenied" => (None, true, false),
+        "resourceExhausted" => (Some("resource exhausted"), true, true),
+        "inappropriateType" => (Some("inappropriate type"), true, true),
+        "noSuchThing" => (Some("no such thing"), true, true),
+        _ => return Some(ctor_name.to_display_string()),
+    };
+    let fields = io_error_fields(&ctor.base.type_)?;
+    let (file_field, rest) = match fields.as_slice() {
+        [
+            first @ (IoErrorField::Text | IoErrorField::OptionalText),
+            rest @ ..,
+        ] if file => (Some(*first), rest),
+        rest if !file => (None, rest),
+        _ => return None,
+    };
+    if rest != [IoErrorField::Code, IoErrorField::Text] {
+        return None;
+    }
+    // The code is raw constructor storage in a native value, and a word record where compiled
+    // source built the value. The object-field count says which.
+    let objects = usize::from(error.header().other);
+    let strings = usize::from(file) + 1;
+    let (code, details) = if objects == strings {
+        (error.try_ctor_scalar_u32(8 * objects)?, objects - 1)
+    } else if objects == fields.len() {
+        let mut word = error.try_ctor_child(objects - 2)?;
+        for _ in 0..3 {
+            if word.is_scalar() {
+                break;
+            }
+            word = word.try_ctor_child(0)?;
+        }
+        if !word.is_scalar() {
+            return None;
+        }
+        (u32::try_from(word.unbox()).ok()?, objects - 1)
+    } else {
+        return None;
+    };
+    let details = io_error_text(&error.try_ctor_child(details)?)?;
+    let file = match file_field {
+        None => None,
+        Some(IoErrorField::Text) => Some(io_error_text(&error.try_ctor_child(0)?)?),
+        Some(_) => {
+            // `none` is a scalar in native code and an object without fields in the VM.
+            let value = error.try_ctor_child(0)?;
+            let tag = if value.is_scalar() {
+                value.unbox()
+            } else {
+                usize::from(value.header().tag)
+            };
+            match tag {
+                0 => None,
+                1 => Some(io_error_text(&value.try_ctor_child(0)?)?),
+                _ => return None,
+            }
+        }
+    };
+    // `String.decapitalize` lowers an ASCII first letter and nothing else.
+    let lowered = |text: &str| {
+        let mut characters = text.chars();
+        match characters.next() {
+            Some(first) => format!("{}{}", first.to_ascii_lowercase(), characters.as_str()),
+            None => String::new(),
+        }
+    };
+    let mut message = format!("{} (error code: {code}", lowered(gist.unwrap_or(&details)));
+    if details_follow {
+        message.push_str(", ");
+        message.push_str(&lowered(&details));
+    }
+    message.push(')');
+    if let Some(file) = file {
+        message.push_str("\n  file: ");
+        message.push_str(&file);
+    }
+    Some(message)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum IoErrorField {
+    Text,
+    OptionalText,
+    Code,
+}
+
+/// The field types of an `IO.Error` constructor, or `None` for one the pin does not use.
+fn io_error_fields(type_: &Expr) -> Option<Vec<IoErrorField>> {
+    let constant = |name: &str| Expr::const_(Name::from_components([name]), Vec::new());
+    let text = constant("String");
+    let mut fields = Vec::new();
+    let mut type_ = type_;
+    while let fln_core::expr::ExprNode::ForallE {
+        binder_type, body, ..
+    } = type_.node()
+    {
+        let field = if binder_type == &text {
+            IoErrorField::Text
+        } else if binder_type == &constant("UInt32") {
+            IoErrorField::Code
+        } else if let fln_core::expr::ExprNode::App { f, a } = binder_type.node()
+            && a == &text
+            && matches!(f.node(), fln_core::expr::ExprNode::Const { name, .. }
+                if name == &Name::from_components(["Option"]))
+        {
+            IoErrorField::OptionalText
+        } else {
+            return None;
+        };
+        fields.push(field);
+        type_ = body;
+    }
+    (type_ == &Expr::const_(Name::from_components(["IO", "Error"]), Vec::new())).then_some(fields)
+}
+
+fn io_error_text(value: &fln_rt::obj::Obj) -> Option<String> {
+    let (size, _, _, bytes) = value.try_borrow_string_view()?;
+    std::str::from_utf8(bytes.get(..size.checked_sub(1)?)?)
+        .ok()
+        .map(str::to_owned)
 }
 
 /// `Lean.Parser.Command.guardCmd`, the node `#guard e` parses to.

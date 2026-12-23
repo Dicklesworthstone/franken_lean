@@ -103,8 +103,8 @@ impl Drop for Project {
     }
 }
 
-const BASE: &str = "prelude\ninductive Truth : Prop where\n| make\nclass Law (P : Prop) : Prop where\n  proof : P\ndef chosenLaw (P : Prop) [law : Law P] : Law P := law\ninductive Bool where\n| false\n| true\nclass Pick where\n  value : Bool";
-const SECRET: &str = "prelude\nimport Base\ndef hiddenProof : Truth := Truth.make\ndef Hidden (P : Prop) : Prop := P\ninductive Secret : Prop where\n| make";
+const BASE: &str = "module\nprelude\n@[expose] public section\ninductive Truth : Prop where\n| make\nclass Law (P : Prop) : Prop where\n  proof : P\ndef chosenLaw (P : Prop) [law : Law P] : Law P := law\ninductive Bool where\n| false\n| true\nclass Pick where\n  value : Bool";
+const SECRET: &str = "module\nprelude\npublic import Base\n@[expose] public section\ndef hiddenProof : Truth := Truth.make\ndef Hidden (P : Prop) : Prop := P\ninductive Secret : Prop where\n| make";
 const HEADER: &str = "module\nprelude\npublic import Base\nimport Secret\n";
 
 #[test]

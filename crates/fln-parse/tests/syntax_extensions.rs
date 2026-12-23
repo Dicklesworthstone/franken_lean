@@ -1028,6 +1028,26 @@ fn empty_and_abbreviated_braces_are_the_pins_choice_with_init_notation() {
             "{source}"
         );
     }
+    // A file that enters only its own syntax reads `{…}` as the pin does too: a name or a numeral
+    // can also be a field, any other element leaves one reading.
+    let ordinary = grammar_after(&["Init"], &[]).own_syntax_only();
+    for (source, ambiguous) in [
+        ("def e : Nat := f {a, b}", true),
+        ("def e : Nat := f {1, b}", true),
+        ("def e : Nat := f {a + 1}", false),
+        ("def e : Nat := f {{1}, {a}}", true),
+    ] {
+        let parsed = with_grammar(&ordinary.grammar(), || {
+            parse_source_command(source.as_bytes())
+        })
+        .unwrap_or_else(|error| panic!("{source}: {error:?}"));
+        let found = kinds(parsed.syntax());
+        assert!(
+            found.contains(&Name::from_components(["term{_}"])),
+            "{source}"
+        );
+        assert_eq!(found.contains(&name("choice")), ambiguous, "{source}");
+    }
     // Under implicit Init, `{}` builds the same `choice` node; under `prelude` or
     // `own_syntax_only` there is no second reading.
     let implicit = parse_source_command("def e : Nat := f {}".as_bytes()).expect("parses");
@@ -1097,9 +1117,14 @@ fn own_syntax_only_enters_the_files_declarations_and_not_the_imports() {
         })
         .unwrap_or_else(|error| panic!("{source}: {error:?}"))
     };
-    for source in ["def e : Nat := f {}", "def e : Nat := f {a, b}"] {
+    // `{}` is read through `Init`'s notation, which stays out. A set literal is the exception: with
+    // any syntax of its own a file still reads `{a, b}` both ways, as at the pin.
+    for (source, ambiguous) in [
+        ("def e : Nat := f {}", false),
+        ("def e : Nat := f {a, b}", true),
+    ] {
         let found = kinds(parse(source).syntax());
-        assert!(!found.contains(&name("choice")), "{source}");
+        assert_eq!(found.contains(&name("choice")), ambiguous, "{source}");
         assert!(
             found.contains(&name("Lean.Parser.Term.structInst")),
             "{source}"

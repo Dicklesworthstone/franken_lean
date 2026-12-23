@@ -88,12 +88,11 @@ impl Context {
             | SimpRule::SetBoundary(_) => false,
             SimpRule::Global(rule) => {
                 rule.proof.is_none()
-                    && match self.txn.env.find(&rule.declaration) {
-                        Some(ConstantInfo::Defn(definition)) => {
+                    && match self.txn.env.find_defn(&rule.declaration) {
+                        Some(definition) => {
                             definition.safety == DefinitionSafety::Safe && !rule.reverse
                         }
-                        Some(_) => false,
-                        None => true,
+                        None => !self.txn.env.contains(&rule.declaration),
                     }
             }
         }

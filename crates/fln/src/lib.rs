@@ -174,7 +174,7 @@ pub use fln_vm::interpreter::{
 };
 pub use source_evaluation::{
     EvaluationPresentation, EvaluationResultPresentation, IoEvaluationOutcome,
-    IoEvaluationProjectionError,
+    IoEvaluationProjectionError, io_error_message,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -1286,6 +1286,7 @@ impl EngineBuilder {
             reproducibility: self.reproducibility,
             options: self.options.clone(),
             trace_sink: None,
+            import_phases: None,
         }
     }
 
@@ -1306,6 +1307,7 @@ impl EngineBuilder {
             reproducibility: self.reproducibility,
             options: self.options.clone(),
             trace_sink: None,
+            import_phases: None,
         }
     }
 
@@ -1332,6 +1334,7 @@ impl EngineBuilder {
             reproducibility: self.reproducibility,
             options,
             trace_sink: None,
+            import_phases: None,
         }
     }
 
@@ -1596,6 +1599,9 @@ pub struct Engine {
     options: KVMap,
     /// Optional observer-only Palimpsest trace sink (plan §15, zero semantic impact).
     trace_sink: Option<fln_core::trace_port::TraceSinkHandle>,
+    /// What the `module` file this world was built for may compile against, when it imports a
+    /// module for ordinary code only or for `meta` code only. Never an admission authority.
+    import_phases: Option<std::sync::Arc<runtime::ImportPhases>>,
 }
 
 fn bounded_source_module_name_depth(
@@ -1808,6 +1814,7 @@ impl Engine {
             reproducibility: ReproducibilityProfile::Standard,
             options: KVMap::new(),
             trace_sink: None,
+            import_phases: None,
         }
     }
 }
@@ -1843,6 +1850,7 @@ impl Engine {
             reproducibility: self.reproducibility,
             options: state.options().clone(),
             trace_sink: self.trace_sink.clone(),
+            import_phases: None,
         }
     }
 
@@ -2119,6 +2127,7 @@ impl Engine {
             reproducibility: self.reproducibility,
             options: admitted.options,
             trace_sink: self.trace_sink.clone(),
+            import_phases: self.import_phases.clone(),
         }
     }
 
@@ -3541,6 +3550,7 @@ impl Engine {
         // values are never evaluated. Raw command/seed APIs keep their existing
         // admission-and-evaluation contract; neither path runs a body here.
         let check_compilation = |environment: &Environment,
+                                 file_base: &Environment,
                                  admission: &DeclarationBatchAdmission,
                                  index: usize,
                                  at: fln_parse::BytePos,
@@ -3554,7 +3564,9 @@ impl Engine {
                     environment,
                     admission,
                     limits.ingress,
-                    scope.noncomputable_section,
+                    // The pin reports what keeps a `meta` declaration from compiling even there
+                    // (`src/Lean/Elab/PreDefinition/Basic.lean:140`).
+                    scope.noncomputable_section && !scope.meta_declarations,
                 )
                 .map_err(|error| EngineExecutionError::BatchCommand {
                     index,
@@ -3567,6 +3579,8 @@ impl Engine {
                     .get_bool(&gen_ctor_idx_opt, options.get_bool(&gen_ctor_idx_opt, true));
                 let (extra_noncomputable, diagnostics) = runtime::check_prelude_constructions(
                     environment,
+                    file_base,
+                    self.import_phases.as_deref(),
                     admission,
                     limits.ingress,
                     scope,
@@ -3693,6 +3707,11 @@ impl Engine {
             if let Some((module, imports)) = private_context {
                 scopes.current.private_module = Some(module.clone());
                 scopes.current.import_all_modules = imports.to_vec();
+                scopes.current.private_imports = self.import_phases.clone().map(|phases| {
+                    fln_elab::source::scope::PrivateImports(std::sync::Arc::new(move |name| {
+                        phases.hidden(name).cloned()
+                    }))
+                });
             }
             scopes.current.source_module = source_module.cloned();
             scopes
@@ -4666,6 +4685,7 @@ impl Engine {
                                 at: Some(original_offset),
                             })?
                     };
+                    let deriving = matches!(expanded, Some(ProgramCommandSyntax::Deriving(_)));
                     let mut scope = if public.is_some() {
                         let scope = match &expanded {
                             Some(ProgramCommandSyntax::Deriving(syntax)) => {
@@ -4675,13 +4695,24 @@ impl Engine {
                                     limits.kernel,
                                     &scopes.current,
                                 )
-                                .map(|request| request.scope)
                                 .map_err(DefinitionFrontendError::Elaborate)
+                                .map_err(EngineExecutionError::Frontend)
+                                .and_then(|request| {
+                                    let mut scope = request.scope;
+                                    scope.meta_declarations |=
+                                        source_check::modules::phase::derives_meta(
+                                            engine.environment(),
+                                            &request.targets,
+                                            limits.ingress,
+                                        )?;
+                                    Ok(scope)
+                                })
                             }
                             Some(ProgramCommandSyntax::Mutual(members)) => scopes
                                 .current
                                 .for_mutual_declarations(members)
-                                .map_err(DefinitionFrontendError::Elaborate),
+                                .map_err(DefinitionFrontendError::Elaborate)
+                                .map_err(EngineExecutionError::Frontend),
                             Some(ProgramCommandSyntax::Single(parsed))
                                 if matches!(
                                     parsed.kind(),
@@ -4692,8 +4723,11 @@ impl Engine {
                                     .current
                                     .for_declaration(parsed.syntax())
                                     .map_err(DefinitionFrontendError::Elaborate)
+                                    .map_err(EngineExecutionError::Frontend)
                             }
-                            _ => grammar.enter(|| scopes.command_scope(command_source)),
+                            _ => grammar
+                                .enter(|| scopes.command_scope(command_source))
+                                .map_err(EngineExecutionError::Frontend),
                         };
                         // Visibility selection parses a command slice before admission.
                         // Continuation needs the same file-relative position either way.
@@ -4701,7 +4735,7 @@ impl Engine {
                             batch_command_error(
                                 command_index,
                                 original_offset,
-                                EngineExecutionError::Frontend(error),
+                                error,
                                 engine.environment(),
                                 &scopes.current,
                                 Some(&grammar.notations()),
@@ -5013,8 +5047,32 @@ impl Engine {
                             original_offset,
                             !is_async_theorem,
                         )?;
+                        match source_check::modules::phase::record_command(
+                            Some(&mut *public),
+                            &mut next,
+                            &mut admission,
+                            deriving,
+                            &scope,
+                            options,
+                        )
+                        .map_err(|error| {
+                            EngineExecutionError::BatchCommand {
+                                index: command_index,
+                                error: Box::new(error),
+                                at: Some(original_offset),
+                            }
+                        })? {
+                            Outcome::Complete(()) => {}
+                            Outcome::Inconclusive(reason) => {
+                                return Ok(Outcome::Inconclusive(reason));
+                            }
+                            Outcome::InternalFault(fault) => {
+                                return Ok(Outcome::InternalFault(fault));
+                            }
+                        }
                         let (noncomputable, prelude_diagnostics) = check_compilation(
                             next.environment(),
+                            &file_base,
                             &admission,
                             command_index,
                             original_offset,
@@ -5145,8 +5203,33 @@ impl Engine {
                                 return Ok(Outcome::InternalFault(fault));
                             }
                         };
+                        let mut marked = admission.engine.clone();
+                        match source_check::modules::phase::record_command(
+                            public.as_deref_mut(),
+                            &mut marked,
+                            &mut admission,
+                            deriving,
+                            &scope,
+                            options,
+                        )
+                        .map_err(|error| {
+                            EngineExecutionError::BatchCommand {
+                                index: command_index,
+                                error: Box::new(error),
+                                at: Some(original_offset),
+                            }
+                        })? {
+                            Outcome::Complete(()) => {}
+                            Outcome::Inconclusive(reason) => {
+                                return Ok(Outcome::Inconclusive(reason));
+                            }
+                            Outcome::InternalFault(fault) => {
+                                return Ok(Outcome::InternalFault(fault));
+                            }
+                        }
                         let (noncomputable, prelude_diagnostics) = check_compilation(
                             admission.engine.environment(),
+                            &file_base,
                             &admission,
                             command_index,
                             original_offset,
@@ -5357,7 +5440,11 @@ impl Engine {
                         match &error {
                             fln_elab::NatDefinitionElabError::Inference(
                                 SourceInferenceError::NameScope(
-                                    ScopeError::AuxiliaryDeclared(_) | ScopeError::ReservedName(_),
+                                    ScopeError::AuxiliaryDeclared(_)
+                                    | ScopeError::ReservedName(_)
+                                    | ScopeError::AlreadyDeclared { .. }
+                                    | ScopeError::PrivateShadowsPublic(_)
+                                    | ScopeError::PublicShadowsPrivate(_),
                                 ),
                             ) => {
                                 // The pin's `checkNotAlreadyDeclared` stops before the body. A
@@ -5625,6 +5712,53 @@ impl Engine {
                         // A `#check` line prints through the notations active at its command.
                         if !is_example {
                             checked.notations = grammar.notations();
+                        } else if presentation == EvaluationPresentation::Lean
+                            && let Some(message) = runtime::check_example(
+                                engine.environment(),
+                                &file_base,
+                                self.import_phases.as_deref(),
+                                &checked.declaration,
+                                limits.ingress,
+                                &scope,
+                            )
+                            .map_err(|error| {
+                                EngineExecutionError::BatchCommand {
+                                    index: command_index,
+                                    error: Box::new(error),
+                                    at: Some(original_offset),
+                                }
+                            })?
+                        {
+                            // After the modifiers: the pin's error is at `example` itself.
+                            let at = match checked.parsed.syntax() {
+                                fln_syntax::tree::Syntax::Node { args, .. } => {
+                                    args.last().and_then(linters::first_position)
+                                }
+                                _ => None,
+                            }
+                            .map_or(original_offset, |at| {
+                                fln_parse::BytePos(original_offset.0 + at)
+                            });
+                            let error = EngineExecutionError::ScopeTransition {
+                                message: message.clone(),
+                            };
+                            let guarded = guards
+                                .last()
+                                .is_some_and(|guard| guard.command_index == command_index);
+                            if !continue_on_command_error || guarded {
+                                return Err(EngineExecutionError::BatchCommand {
+                                    index: command_index,
+                                    error: Box::new(error),
+                                    at: Some(at),
+                                });
+                            }
+                            command_errors.push(SourceWarning {
+                                command_index,
+                                at,
+                                message,
+                                severity: SourceSeverity::CommandError("error"),
+                                follows_output: false,
+                            });
                         }
                         let check_index = checks.len();
                         checks.push(checked);
@@ -5864,8 +5998,36 @@ impl Engine {
                             original_offset,
                             Some(&grammar.notations()),
                         )?;
+                        let mut marked = admission.engine.clone();
+                        match source_check::modules::phase::record_command(
+                            public.as_deref_mut(),
+                            &mut marked,
+                            &mut admission,
+                            deriving,
+                            &scope,
+                            options,
+                        )
+                        .map_err(|error| {
+                            keep_body_error(
+                                &mut body_error,
+                                EngineExecutionError::BatchCommand {
+                                    index: command_index,
+                                    error: Box::new(error),
+                                    at: Some(original_offset),
+                                },
+                            )
+                        })? {
+                            Outcome::Complete(()) => {}
+                            Outcome::Inconclusive(reason) => {
+                                return Ok(Outcome::Inconclusive(reason));
+                            }
+                            Outcome::InternalFault(fault) => {
+                                return Ok(Outcome::InternalFault(fault));
+                            }
+                        }
                         let (noncomputable, prelude_diagnostics) = check_compilation(
                             admission.engine.environment(),
+                            &file_base,
                             &admission,
                             command_index,
                             original_offset,
@@ -6680,8 +6842,36 @@ impl Engine {
                             admission.base_logical_root = matched.base_logical_root;
                             admission.admissions.splice(0..0, matched.admissions);
                         }
+                        let mut marked = admission.engine.clone();
+                        match source_check::modules::phase::record_command(
+                            public.as_deref_mut(),
+                            &mut marked,
+                            &mut admission,
+                            deriving,
+                            &scope,
+                            options,
+                        )
+                        .map_err(|error| {
+                            recovery_fallback(
+                                &mut pending_continuation_error,
+                                EngineExecutionError::BatchCommand {
+                                    index: command_index,
+                                    error: Box::new(error),
+                                    at: Some(original_offset),
+                                },
+                            )
+                        })? {
+                            Outcome::Complete(()) => {}
+                            Outcome::Inconclusive(reason) => {
+                                return Ok(Outcome::Inconclusive(reason));
+                            }
+                            Outcome::InternalFault(fault) => {
+                                return Ok(Outcome::InternalFault(fault));
+                            }
+                        }
                         let (noncomputable, prelude_diagnostics) = check_compilation(
                             admission.engine.environment(),
+                            &file_base,
                             &admission,
                             command_index,
                             original_offset,
@@ -6747,6 +6937,28 @@ impl Engine {
                                     "auxiliary theorems in a definition this engine compiles"
                                 },
                             }),
+                            at: Some(original_offset),
+                        });
+                    }
+                    if is_evaluation
+                        && let Some(message) = runtime::check_evaluation(
+                            evaluation_base.environment(),
+                            self.import_phases.as_deref(),
+                            &declaration,
+                            limits.ingress,
+                            &scope,
+                        )
+                        .map_err(|error| {
+                            EngineExecutionError::BatchCommand {
+                                index: command_index,
+                                error: Box::new(error),
+                                at: Some(original_offset),
+                            }
+                        })?
+                    {
+                        return Err(EngineExecutionError::BatchCommand {
+                            index: command_index,
+                            error: Box::new(EngineExecutionError::ScopeTransition { message }),
                             at: Some(original_offset),
                         });
                     }
@@ -7038,6 +7250,40 @@ impl Engine {
                         for helper in &execution.local_functions {
                             scopes.admitted(&helper.declaration);
                         }
+                    }
+                    // An exception ends its own `#eval` with an error, after what the action
+                    // printed; the file goes on. A guard that checks errors judges the message.
+                    let guard = guards
+                        .last()
+                        .filter(|guard| guard.command_index == command_index);
+                    let judged = guard.is_some_and(|guard| {
+                        use fln_parse::command_scope::guard_spec::{Action, Severity};
+                        guard.spec.action(Severity::Error) == Action::Check
+                    });
+                    if is_evaluation
+                        && (judged || (guard.is_none() && continue_on_command_error))
+                        && let Ok(Some(IoEvaluationOutcome::Raised {
+                            runtime_type,
+                            exit: VmExit::Returned(raised),
+                        })) = execution.io_evaluation_outcome()
+                        && let Some(message) = io_error_message(
+                            |name| engine.environment().find(name),
+                            &runtime_type,
+                            &raised.value,
+                        )
+                    {
+                        let (errors, severity) = if judged {
+                            (&mut guarded_errors, SourceSeverity::Error)
+                        } else {
+                            (&mut command_errors, SourceSeverity::CommandError("error"))
+                        };
+                        errors.push(SourceWarning {
+                            command_index,
+                            at: original_offset,
+                            message,
+                            severity,
+                            follows_output: true,
+                        });
                     }
                     let execution_index = executions.len();
                     // Printer candidates retain their checked successor in the
@@ -9857,13 +10103,8 @@ fn executable_dependencies(
             }
         };
         if let Some(binding) = intrinsic {
-            if preparation.nat_primitive_intrinsic_alias(&binding, &intrinsics, &mut functions)?
-                || preparation.array_intrinsic_alias(&binding, &mut intrinsics, &mut functions)?
-                || preparation.string_bytes_intrinsic_alias(
-                    &binding,
-                    &intrinsics,
-                    &mut functions,
-                )?
+            if preparation.array_intrinsic_alias(&binding, &mut intrinsics, &mut functions)?
+                || preparation.native_row_alias(&binding, &intrinsics, &mut functions)?
             {
                 continue;
             }
@@ -11439,6 +11680,23 @@ pub(crate) fn attach_lean_elaboration_diagnostics_with_notations(
         }
         EngineExecutionError::Frontend(NatDefinitionFrontendError::Elaborate(
             fln_elab::NatDefinitionElabError::Inference(
+                fln_elab::source::SourceInferenceError::EvaluationPrinting(
+                    fln_elab::source::evaluation::PrintingError::NoInstance(missing),
+                ),
+            ),
+        )) if missing.lean_message.is_none() => {
+            missing.lean_message = pretty::goals::term_in_locals_with_notations(
+                env,
+                scope,
+                &[],
+                &missing.type_,
+                notations,
+            )
+            .ok()
+            .map(|type_| missing.message(&type_));
+        }
+        EngineExecutionError::Frontend(NatDefinitionFrontendError::Elaborate(
+            fln_elab::NatDefinitionElabError::Inference(
                 fln_elab::source::SourceInferenceError::Tactic(
                     fln_elab::source::TacticError::KernelDecideFalse {
                         proposition,
@@ -11551,8 +11809,8 @@ fn field_receiver_message(
     ))
 }
 
-/// The pin's `lean.invalidField` diagnostic when a field-projection receiver's
-/// type is not of the form `C ...` (`resolveLValAux`, vendored `Lean/Elab/App.lean`).
+/// The pin's `lean.invalidField` diagnostic when a field-projection receiver's type is not of
+/// the form `C ...`, or has no such field (`resolveLValAux`, vendored `Lean/Elab/App.lean`).
 fn invalid_field_type_message(
     env: &Environment,
     scope: &fln_elab::source::scope::SourceScope,
@@ -11579,16 +11837,26 @@ fn invalid_field_type_message(
         notations,
     )
     .ok()?;
-    let receiver_type = if receiver_type.chars().count() > 30 || receiver_type.contains('\n') {
-        format!("\n  {}\n", receiver_type.replace('\n', "\n  "))
+    let receiver = receiver.replace('\n', "\n  ");
+    let block = receiver_type.chars().count() > 30 || receiver_type.contains('\n');
+    let receiver_type = if block {
+        format!("\n  {}", receiver_type.replace('\n', "\n  "))
     } else {
-        format!(" `{receiver_type}` ")
+        format!(" `{receiver_type}`")
     };
+    if let Some((field, full_name)) = &refusal.absent {
+        let (field, full_name) = (field.to_display_string(), full_name.to_display_string());
+        return Some(format!(
+            "Invalid field `{field}`: The environment does not contain `{full_name}`, so it is \
+             not possible to project the field `{field}` from an expression\n  {receiver}\nof \
+             type{receiver_type}"
+        ));
+    }
+    let separator = if block { '\n' } else { ' ' };
     Some(format!(
         "Invalid field notation: Field projection operates on types of the form `C ...` where C \
-         is a constant. The expression\n  {}\nhas type{receiver_type}which does not have the \
-         necessary form.",
-        receiver.replace('\n', "\n  "),
+         is a constant. The expression\n  {receiver}\nhas type{receiver_type}{separator}which \
+         does not have the necessary form."
     ))
 }
 
@@ -13202,6 +13470,13 @@ impl EngineExecutionError {
                 .map(|msg| ("error(lean.invalidField)", msg)),
             Self::Frontend(NatDefinitionFrontendError::Elaborate(
                 fln_elab::NatDefinitionElabError::Inference(
+                    fln_elab::source::SourceInferenceError::EvaluationPrinting(
+                        fln_elab::source::evaluation::PrintingError::NoInstance(missing),
+                    ),
+                ),
+            )) => missing.lean_message.as_deref().map(|msg| ("error", msg)),
+            Self::Frontend(NatDefinitionFrontendError::Elaborate(
+                fln_elab::NatDefinitionElabError::Inference(
                     fln_elab::source::SourceInferenceError::Tactic(
                         fln_elab::source::TacticError::KernelDecideFalse { lean_message, .. }
                         | fln_elab::source::TacticError::NativeDecideFalse { lean_message, .. },
@@ -13311,7 +13586,11 @@ impl EngineExecutionError {
                 Self::Frontend(NatDefinitionFrontendError::Elaborate(
                     fln_elab::NatDefinitionElabError::Inference(
                         SourceInferenceError::NameScope(
-                            ScopeError::ReservedName(_) | ScopeError::AuxiliaryDeclared(_)
+                            ScopeError::ReservedName(_)
+                                | ScopeError::AuxiliaryDeclared(_)
+                                | ScopeError::AlreadyDeclared { .. }
+                                | ScopeError::PrivateShadowsPublic(_)
+                                | ScopeError::PublicShadowsPrivate(_)
                         ) | SourceInferenceError::InstanceRegistry(
                             fln_elab::instances::InstanceRegistryError::OutParamDependency { .. }
                         )

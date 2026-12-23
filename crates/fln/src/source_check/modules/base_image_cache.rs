@@ -851,7 +851,7 @@ fn encode_metadata_blob(
             &mut out,
             u32::try_from(omitted.len()).map_err(|_| "too many owner omissions")?,
         );
-        for &index in omitted {
+        for index in omitted {
             write_u32(
                 &mut out,
                 u32::try_from(index).map_err(|_| "invalid owner omission")?,

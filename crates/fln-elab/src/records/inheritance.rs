@@ -4,6 +4,7 @@
 //! can create a declaration or turn an ordinary function into a projection.
 use super::{RecordBudget, RecordError};
 use crate::instances::{InstanceRegistryError, read_name, write_name};
+use crate::journal_memo::JournalMemo;
 use fln_core::expr::{Expr, ExprNode};
 use fln_core::name::Name;
 use fln_env::constants::ConstantInfo;
@@ -11,7 +12,9 @@ use fln_env::environment::Environment;
 use fln_env::extensions::{
     CheckpointSemantics, ExtensionDescriptor, MergeSemantics, PayloadProvenance,
 };
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 const MAGIC: &[u8] = b"FLNRPAR\x01";
 const MAX_ROWS: usize = 16_384;
@@ -26,7 +29,13 @@ pub struct RecordParent {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RecordParents {
-    rows: BTreeMap<Name, Vec<RecordParent>>,
+    rows: Arc<BTreeMap<Name, Vec<RecordParent>>>,
+}
+
+thread_local! {
+    /// The parents of visible structures, and every row.
+    static VISIBLE: RefCell<JournalMemo<RecordParents>> = const { RefCell::new(JournalMemo::new()) };
+    static ALL: RefCell<JournalMemo<RecordParents>> = const { RefCell::new(JournalMemo::new()) };
 }
 
 /// An inherited field is a chain of real constructor projections. Paths contain
@@ -226,17 +235,33 @@ impl RecordParents {
     }
 
     pub fn read(env: &Environment) -> Result<Self, RecordError> {
+        let journal = extension_name();
+        if let Some(registry) = VISIBLE.with_borrow(|memo| memo.get(env, &[&journal])) {
+            return Ok(registry);
+        }
         let mut registry = Self::read_all(env)?;
-        registry.rows.retain(|name, _| env.contains(name));
+        let mut hidden = BTreeSet::new();
+        Arc::make_mut(&mut registry.rows).retain(|name, _| {
+            let visible = env.contains(name);
+            if !visible {
+                hidden.insert(name.clone());
+            }
+            visible
+        });
+        VISIBLE.with_borrow_mut(|memo| memo.set(env, hidden, registry.clone()));
         Ok(registry)
     }
 
     /// Retain inaccessible imported rows while cross-validating the exact
     /// structure journals. They are not offered by the public traversal view.
     pub(super) fn read_all(env: &Environment) -> Result<Self, RecordError> {
-        let Some(extension) = env.extension(&extension_name()) else {
+        let journal = extension_name();
+        let Some(extension) = env.extension(&journal) else {
             return Ok(Self::default());
         };
+        if let Some(registry) = ALL.with_borrow(|memo| memo.get(env, &[&journal])) {
+            return Ok(registry);
+        }
         if extension.descriptor != descriptor() {
             return Err(RecordError::InvalidTelescope);
         }
@@ -254,11 +279,14 @@ impl RecordParents {
             validate(validation, &row, &mut remaining)?;
             registry.insert(row)?;
         }
+        ALL.with_borrow_mut(|memo| memo.set(env, BTreeSet::new(), registry.clone()));
         Ok(registry)
     }
 
     fn insert(&mut self, row: RecordParent) -> Result<(), RecordError> {
-        let parents = self.rows.entry(row.record.clone()).or_default();
+        let parents = Arc::make_mut(&mut self.rows)
+            .entry(row.record.clone())
+            .or_default();
         if parents
             .iter()
             .any(|p| p.field == row.field || p.parent == row.parent)

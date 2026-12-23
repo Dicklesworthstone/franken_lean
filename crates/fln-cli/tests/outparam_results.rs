@@ -313,7 +313,7 @@ theorem callCoerced_correct (pair : Pair) : SameBox (callCoerced pair) (Box.some
     assert!(
         refusal.starts_with("missing.lean:")
             && refusal.contains(": error")
-            && refusal.contains("unknown record field missing"),
+            && refusal.contains("error(lean.invalidField): Invalid field `missing`: "),
         "{refused:?}"
     );
 

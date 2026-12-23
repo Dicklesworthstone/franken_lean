@@ -190,74 +190,21 @@ fn unit_payload(
     Ok(())
 }
 
-/// Read only the admitted exception constructor. The userError tag is taken
-/// from the checked family, never from a pinned numeric tag. Other exceptions
-/// retain their constructor name rather than guessing IO.Error.toString.
+/// The exception's text, read through its admitted constructor.
 fn exception_message(
     execution: impl EvaluationConstants,
     runtime_type: &fln::Expr,
-    exit: fln::VmExit,
+    exit: &fln::VmExit,
 ) -> Result<String, Error> {
-    if !constant(runtime_type, &["IO", "Error"]) {
-        return Err(Error::InvalidException);
-    }
-    let fln::VmExit::Returned(mut returned) = exit else {
+    let fln::VmExit::Returned(returned) = exit else {
         return Err(Error::InvalidException);
     };
-    let family_name = fln::Name::from_components(["IO", "Error"]);
-    let Some(fln::ConstantInfo::Induct(family)) = execution.constant(&family_name) else {
-        return Err(Error::InvalidException);
-    };
-    if family.is_unsafe || family.num_params != 0 || !family.base.level_params.is_empty() {
-        return Err(Error::InvalidException);
-    }
-    let tag = if returned.value.is_scalar() {
-        returned.value.unbox()
-    } else {
-        usize::from(returned.value.header().tag)
-    };
-    let Some(ctor_name) = family.ctors.get(tag) else {
-        return Err(Error::InvalidException);
-    };
-    let Some(fln::ConstantInfo::Ctor(ctor)) = execution.constant(ctor_name) else {
-        return Err(Error::InvalidException);
-    };
-    if ctor.is_unsafe
-        || ctor.induct != family_name
-        || ctor.cidx as usize != tag
-        || ctor.num_params != 0
-        || !ctor.base.level_params.is_empty()
-        || (returned.value.is_scalar() && ctor.num_fields != 0)
-    {
-        return Err(Error::InvalidException);
-    }
-    if ctor_name != &fln::Name::from_components(["IO", "Error", "userError"]) {
-        return Ok(ctor_name.to_display_string());
-    }
-    let fln::ExprNode::ForallE {
-        binder_type, body, ..
-    } = ctor.base.type_.node()
-    else {
-        return Err(Error::InvalidException);
-    };
-    if ctor.num_fields != 1
-        || !constant(binder_type, &["String"])
-        || !constant(body, &["IO", "Error"])
-        || returned.value.is_scalar()
-        || returned.value.header().other != 1
-    {
-        return Err(Error::InvalidException);
-    }
-    returned.value = returned
-        .value
-        .try_ctor_child(0)
-        .ok_or(Error::InvalidException)?;
-    match fln::closed_vm_value(&fln::VmExit::Returned(returned))
-        .map_err(|error| Error::Value(SourceValueProjectionError::Runtime(error)))?
-    {
-        Some(fln::ClosedVmValue::String(message)) => Ok(message),
-        _ => Err(Error::InvalidException),
-    }
+    fln::io_error_message(
+        |name| execution.constant(name),
+        runtime_type,
+        &returned.value,
+    )
+    .ok_or(Error::InvalidException)
 }
 
 pub(super) fn raised<'a>(
@@ -270,7 +217,7 @@ pub(super) fn raised<'a>(
         return Error::InvalidException;
     };
     let usage = returned.usage;
-    match exception_message(execution, runtime_type, exit) {
+    match exception_message(execution, runtime_type, &exit) {
         Ok(message) => Error::Raised {
             message,
             steps: usage.steps,
@@ -279,6 +226,25 @@ pub(super) fn raised<'a>(
         },
         Err(error) => error,
     }
+}
+
+/// Whether this `#eval`'s exception is already an error message of its own command. The run
+/// then goes on, and its exit code comes from that message.
+pub(super) fn exception_is_logged<'a>(
+    command: usize,
+    execution: impl Into<fln::SourceEvaluationObservation<'a>>,
+    warnings: &[fln::SourceWarning],
+) -> bool {
+    warnings.iter().any(|warning| {
+        warning.command_index == command
+            && matches!(
+                warning.severity,
+                fln::SourceSeverity::CommandError(_) | fln::SourceSeverity::Error
+            )
+    }) && matches!(
+        execution.into().io_evaluation_outcome(),
+        Ok(Some(fln::IoEvaluationOutcome::Raised { .. }))
+    )
 }
 
 /// Validate every execution before rendering any output, including evaluations
@@ -835,7 +801,7 @@ mod tests {
             exception_message(
                 execution.engine.environment(),
                 &execution.runtime_type,
-                execution.exit,
+                &execution.exit,
             )
             .unwrap(),
             "expected λ failure"
@@ -851,7 +817,7 @@ mod tests {
             exception_message(
                 execution.engine.environment(),
                 &execution.runtime_type,
-                execution.exit,
+                &execution.exit,
             )
             .unwrap(),
             "IO.Error.custom"
@@ -867,7 +833,7 @@ mod tests {
             exception_message(
                 execution.engine.environment(),
                 &execution.runtime_type,
-                execution.exit,
+                &execution.exit,
             ),
             Err(Error::InvalidException)
         ));

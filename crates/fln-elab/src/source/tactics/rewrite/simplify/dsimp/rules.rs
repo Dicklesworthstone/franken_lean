@@ -47,16 +47,16 @@ impl Context {
         if rules.iter().any(|rule| matches!(rule, SimpRule::Global(_))) {
             let cache = Arc::clone(&self.simp_key_cache.0);
             let mut memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
-            if !memo.matches(&environment) {
-                memo.reset_for(environment.clone());
-            }
             global_heads.reserve(rules.len());
             for rule in &rules {
                 let head = if let SimpRule::Global(entry) = rule {
                     let name = entry.proof.as_ref().unwrap_or(&entry.declaration);
                     if !entry.reverse
                         && entry.proof.is_none()
-                        && let Some(&flag) = memo.dsimp_global_unfold.get(&entry.declaration)
+                        && let Some(&flag) = memo
+                            .dsimp_facts(&environment)
+                            .unfold
+                            .get(&entry.declaration)
                     {
                         cached_global_unfold.insert(entry.declaration.clone(), flag);
                     }
@@ -66,7 +66,7 @@ impl Context {
                         entry.reverse,
                         strict_dsimp,
                     );
-                    if let Some(&flag) = memo.dsimp_global_rfl.get(&rfl_key) {
+                    if let Some(&flag) = memo.dsimp_facts(&environment).rfl.get(&rfl_key) {
                         cached_global_rfl.insert(rfl_key, flag);
                     }
                     let needs_head = match self.txn.env.find(name) {
@@ -76,16 +76,7 @@ impl Context {
                         _ => !self.simp_rule_may_unfold(rule),
                     };
                     if needs_head {
-                        let identity = (
-                            entry.declaration.clone(),
-                            entry.proof.clone(),
-                            entry.reverse,
-                        );
-                        let keys = memo
-                            .rules
-                            .entry(identity)
-                            .or_insert_with(|| simp_rule_keys(&self.txn.env, &table, entry));
-                        keys[SimpKeySide::Rewrite as usize]
+                        memo.rule_keys(&environment, &table, entry)[SimpKeySide::Rewrite as usize]
                             .as_ref()
                             .map(|key| key.head.clone())
                     } else {
@@ -241,14 +232,7 @@ impl Context {
         if !new_global_unfold.is_empty() || !new_global_rfl.is_empty() {
             let cache = Arc::clone(&self.simp_key_cache.0);
             let mut memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
-            if memo.matches(&environment) {
-                for (name, flag) in new_global_unfold {
-                    memo.dsimp_global_unfold.insert(name, flag);
-                }
-                for (key, flag) in new_global_rfl {
-                    memo.dsimp_global_rfl.insert(key, flag);
-                }
-            }
+            memo.record_dsimp_facts(&environment, new_global_unfold, new_global_rfl);
         }
         Ok(set)
     }

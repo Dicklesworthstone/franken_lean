@@ -312,11 +312,11 @@ fn public_completion_uses_exported_imports_without_parsing_the_unfinished_body()
             &[
                 open(
                     &secret,
-                    "prelude\ndef hiddenValue (A : Type) (x : A) : A := x",
+                    "module\nprelude\n@[expose] public def hiddenValue (A : Type) (x : A) : A := x",
                 ),
                 open(
                     &api,
-                    "prelude\ndef visibleValue (A : Type) (x : A) : A := x",
+                    "module\nprelude\n@[expose] public def visibleValue (A : Type) (x : A) : A := x",
                 ),
                 open(&main, &public),
                 request(80, &main, &public, public.len()),
@@ -390,9 +390,12 @@ fn public_theorem_completion_switches_from_public_header_to_private_proof() {
         let mut requests = vec![
             open(
                 &secret,
-                "prelude\ntheorem hiddenProof (P : Prop) (h : P) : P := h",
+                "module\nprelude\npublic theorem hiddenProof (P : Prop) (h : P) : P := h",
             ),
-            open(&api, "prelude\ndef visibleStatement (P : Prop) : Prop := P"),
+            open(
+                &api,
+                "module\nprelude\n@[expose] public def visibleStatement (P : Prop) : Prop := P",
+            ),
             open(&main, &visible),
             request(100, &main, &visible, visible.len()),
         ];

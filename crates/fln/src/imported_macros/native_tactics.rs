@@ -79,6 +79,7 @@ pub(super) enum NativeTacticMacro {
     PSigma,
     DependentPair,
     DependentPairSort,
+    Set,
 }
 
 enum NativeQuotation {
@@ -90,7 +91,7 @@ impl NativeTacticMacro {
     // Exact registrations from REFERENCE_GRAMMAR_CENSUS.txt, not spellings
     // inferred from a caller's syntax kind. The partition and checked module
     // owner remain mandatory before any candidate receives native execution.
-    const ALL: [Self; 50] = [
+    const ALL: [Self; 51] = [
         Self::ApplyRfl,
         Self::EqRefl,
         Self::ExactHEq,
@@ -141,6 +142,7 @@ impl NativeTacticMacro {
         Self::PSigma,
         Self::DependentPair,
         Self::DependentPairSort,
+        Self::Set,
     ];
 
     pub(super) fn identify(
@@ -191,7 +193,8 @@ impl NativeTacticMacro {
             | Self::Sigma
             | Self::PSigma
             | Self::DependentPair
-            | Self::DependentPairSort => "Init.NotationExtra",
+            | Self::DependentPairSort
+            | Self::Set => "Init.NotationExtra",
             _ => "Init.Tactics",
         }
     }
@@ -280,6 +283,7 @@ impl NativeTacticMacro {
             Self::PSigma => "_aux_Init_NotationExtra___macroRules_termΣ'_,__1",
             Self::DependentPair => "_aux_Init_NotationExtra___macroRules_term_×__1_1",
             Self::DependentPairSort => "_aux_Init_NotationExtra___macroRules_term_×'__1_1",
+            Self::Set => "_aux_Init_NotationExtra___macroRules_term{_}_1",
         }
     }
 
@@ -367,6 +371,7 @@ impl NativeTacticMacro {
             Self::PSigma => "mirror:_aux_Init_NotationExtra___macroRules_termΣ'_,__1",
             Self::DependentPair => "mirror:_aux_Init_NotationExtra___macroRules_term_×__1_1",
             Self::DependentPairSort => "mirror:_aux_Init_NotationExtra___macroRules_term_×'__1_1",
+            Self::Set => "mirror:_aux_Init_NotationExtra___macroRules_term{_}_1",
         }
     }
 
@@ -419,6 +424,7 @@ impl NativeTacticMacro {
             Self::PSigma => "termΣ'_,_",
             Self::DependentPair => "term_×__1",
             Self::DependentPairSort => "term_×'__1",
+            Self::Set => "term{_}",
         }
     }
 
@@ -433,6 +439,16 @@ impl NativeTacticMacro {
     fn matches(self, input: &Syntax) -> bool {
         if !is_of_kind(input, &self.syntax_kind()) {
             return false;
+        }
+        // The set rules also match the elements: a `null` node of one, or any node with a second
+        // child, the separator.
+        if self == Self::Set {
+            let elements = argument_ref(input, 1);
+            return match arguments(elements).len() {
+                0 => false,
+                1 => is_of_kind(elements, &name("null")),
+                _ => true,
+            };
         }
         // rw's body performs a second quotation-pattern match on its rule
         // sequence; the other candidates only match their input node kind.
@@ -664,6 +680,33 @@ impl NativeTacticMacro {
                     ]),
                 ],
             ),
+            Self::Set => {
+                // `{x}` is `singleton x`; `{x, xs,*}` is `insert x {xs,*}`, whose braces this
+                // macro expands again. Both names are exported from their classes.
+                let elements = argument_ref(input, 1);
+                let first = argument(elements, 0);
+                let exported = |text: &str, declaration: &str| {
+                    let mut function = identifier(text)?;
+                    if let Syntax::Ident { preresolved, .. } = &mut function {
+                        *preresolved = vec![Preresolved::Decl {
+                            name: name(declaration),
+                            fields: Vec::new(),
+                        }];
+                    }
+                    Ok::<_, SyntaxConversionError>(function)
+                };
+                let (function, actuals) = if arguments(elements).len() == 1 {
+                    (exported("singleton", "Singleton.singleton")?, vec![first])
+                } else {
+                    let rest = node("null", arguments(elements)[2..].to_vec());
+                    let rest = node(self.input_kind(), vec![atom("{"), rest, atom("}")]);
+                    (exported("insert", "Insert.insert")?, vec![first, rest])
+                };
+                node(
+                    "Lean.Parser.Term.app",
+                    vec![function, node("null", actuals)],
+                )
+            }
             Self::BoolIf => {
                 let mut function = identifier("cond")?;
                 // cond is both a declaration and a namespace at the macro's

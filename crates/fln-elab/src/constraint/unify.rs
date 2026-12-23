@@ -475,7 +475,7 @@ fn level_mk_max_args_diff(
     let mut acc = initial;
     for leaf in leaves {
         meter.node()?;
-        acc = Level::max(acc, leaf).map_err(|_| UnificationError::ExpressionScope)?;
+        acc = Level::try_smart_max(acc, leaf).map_err(|_| UnificationError::ExpressionScope)?;
     }
     Ok(acc)
 }
@@ -2141,13 +2141,15 @@ impl Engine<'_> {
                 .universes
                 .instantiate_with_limit(&right, remaining)
                 .map_err(UnificationError::Universe)?;
-            // Solver normal forms prove conversion, but need not be the
-            // kernel's observable normal forms. Retain the instantiated
-            // operands when choosing a value for a direct universe hole.
-            let original_left = left;
-            let original_right = right;
-            let left = simplify_level(&original_left, &mut self.meter)?;
-            let right = simplify_level(&original_right, &mut self.meter)?;
+            // Solver normal forms prove conversion, but order a maximum's operands by
+            // hash. A hole takes the instantiated operand's `Level.normalize`, as
+            // `isLevelDefEqAux` assigns it (vendored `Lean/Meta/LevelDefEq.lean:155-161`).
+            // `simplify_level` has already metered a walk of each operand.
+            let (instantiated_left, instantiated_right) = (left, right);
+            let left = simplify_level(&instantiated_left, &mut self.meter)?;
+            let right = simplify_level(&instantiated_right, &mut self.meter)?;
+            let original_left = instantiated_left.normalize();
+            let original_right = instantiated_right.normalize();
             self.scan(&Expr::sort(left.clone()))?;
             self.scan(&Expr::sort(right.clone()))?;
             if same_levels(&left, &right, &mut self.meter)? {

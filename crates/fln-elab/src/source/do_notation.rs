@@ -13,6 +13,7 @@ mod for_loop;
 mod if_let;
 mod lift;
 mod repeat;
+pub(super) use for_loop::is_compound_loop;
 pub(super) use repeat::is_while_loop;
 mod loop_returns;
 mod matching;
@@ -251,6 +252,21 @@ impl Context {
         let serial = self.next;
         self.fresh_name()?;
         Ok(ident(Name::num(Name::anonymous(), serial)))
+    }
+
+    /// A fresh name for a variable that the generated `do` block declares with `let mut` or matches
+    /// in a pattern: those are read as source names, so it is `stem` under a macro scope, as in the
+    /// pin's macros. The numeric context is no module's name.
+    fn do_scoped_name(&mut self, stem: &str) -> Result<Syntax, NatDefinitionElabError> {
+        let serial = self.next;
+        self.fresh_name()?;
+        fln_syntax::hygiene::add_macro_scope(
+            &Name::num(Name::anonymous(), 0),
+            &Name::from_components([stem]),
+            serial,
+        )
+        .map(ident)
+        .map_err(|_| failure(SourceInferenceError::Scope))
     }
 
     pub(super) fn do_monad(

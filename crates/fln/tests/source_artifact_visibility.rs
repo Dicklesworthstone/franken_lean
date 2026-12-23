@@ -376,7 +376,7 @@ fn modern_opaque_imports_execute_from_checked_private_bodies_and_replay_bytecode
     let mut first_bytecode = None;
     for (receipt, expected) in [(receipt(), [0, 1, 2, 0]), (&changed, [1, 1, 2, 1])] {
         let main = n("Main");
-        let source = b"module\nprelude\npublic import Producer\n#eval hidden\n#eval exposed\n#eval indirect\n#eval (fun x : Token => x) hidden\n";
+        let source = b"module\nprelude\nmeta import Producer\n#eval hidden\n#eval exposed\n#eval indirect\n#eval (fun x : Token => x) hidden\n";
         let program = receipt
             .execute_source_modules(
                 &[SourceModuleInput {

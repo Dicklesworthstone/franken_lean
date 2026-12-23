@@ -62,6 +62,19 @@ impl SourceSite {
     }
 }
 
+/// The module declaring a public name this file imports only for itself.
+#[derive(Clone)]
+pub struct PrivateImports(pub std::sync::Arc<PrivateImport>);
+
+/// The module a privately imported public name comes from.
+pub type PrivateImport = dyn Fn(&Name) -> Option<Name> + Send + Sync;
+
+impl std::fmt::Debug for PrivateImports {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PrivateImports")
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct SourceScope {
     pub namespace: Name,
@@ -77,6 +90,12 @@ pub struct SourceScope {
     /// module's checked `import all` closure, in import resolution order.
     /// Legacy imports may load private implementations without granting access.
     pub import_all_modules: Vec<Name>,
+    /// Which import brings in a declaration that importers of this `module` file will not see.
+    /// Only the note on an unknown identifier reads it, so scope equality excludes it.
+    pub private_imports: Option<PrivateImports>,
+    /// While a public declaration is elaborated in the exported world: the complete world. A name
+    /// only it has is an error, never a new implicit variable. It gives no other access.
+    pub private_names: Option<Environment>,
     /// Location used by source terms such as `panic!` that embed their own position.
     /// This is not an exported environment effect or admission authority.
     /// Scope equality excludes this presentation-only metadata.
@@ -92,6 +111,11 @@ pub struct SourceScope {
     /// failures may mark the checked declaration noncomputable. Queries still
     /// require executable code, and successful definitions are not blanket-tagged.
     pub noncomputable_section: bool,
+    /// `meta section`'s inherited default or, after [`Self::for_declaration`], whether one
+    /// declaration is `meta`: compiled for use while other files elaborate, never at run time.
+    /// It changes nothing about elaboration or checking. In a `module` file, the caller that
+    /// publishes the checked declaration records it and restricts what may refer to what.
+    pub meta_declarations: bool,
     pub opened: Vec<Name>,
     /// Exact identifiers hidden by a particular simple open, keyed by its
     /// position in `opened`. A separate open can still expose the same name.
@@ -186,10 +210,13 @@ impl PartialEq for SourceScope {
             private_module,
             source_module,
             import_all_modules,
+            private_imports: _,
+            private_names: _,
             source_site: _,
             public_declarations,
             expose_definitions,
             noncomputable_section,
+            meta_declarations,
             opened,
             open_exclusions,
             explicit_opens,
@@ -228,6 +255,7 @@ impl PartialEq for SourceScope {
             && public_declarations == &other.public_declarations
             && expose_definitions == &other.expose_definitions
             && noncomputable_section == &other.noncomputable_section
+            && meta_declarations == &other.meta_declarations
             && opened == &other.opened
             && open_exclusions == &other.open_exclusions
             && explicit_opens == &other.explicit_opens
@@ -266,6 +294,11 @@ pub enum ScopeError {
     ProtectedOutsideNamespace,
     PrivateShadowsPublic(Name),
     PublicShadowsPrivate(Name),
+    /// The name is taken (`checkNotAlreadyDeclared`); `private` when both are private.
+    AlreadyDeclared {
+        name: Name,
+        private: bool,
+    },
     InaccessiblePrivate(Name),
     /// One of the pin's reserved-name predicates claims the name ([`reserved`]).
     ReservedName(Name),
@@ -316,12 +349,18 @@ impl std::fmt::Display for ScopeError {
             }
             Self::PrivateShadowsPublic(name) => write!(
                 f,
-                "private declaration `{}` conflicts with an existing public declaration",
+                "a non-private declaration `{}` has already been declared",
                 name.to_display_string()
             ),
             Self::PublicShadowsPrivate(name) => write!(
                 f,
-                "public declaration `{}` conflicts with an existing private declaration",
+                "a private declaration `{}` has already been declared",
+                name.to_display_string()
+            ),
+            Self::AlreadyDeclared { name, private } => write!(
+                f,
+                "{}`{}` has already been declared",
+                if *private { "private declaration " } else { "" },
                 name.to_display_string()
             ),
             Self::InaccessiblePrivate(name) => write!(
@@ -508,6 +547,15 @@ impl SourceScope {
         {
             return name.clone();
         }
+        Self::private_to_user_name(name)
+    }
+
+    /// The pin's `privateToUserName`: the name as its author wrote it, whichever module owns it.
+    /// For messages only; it does not make the declaration accessible.
+    pub(super) fn private_to_user_name(name: &Name) -> Name {
+        let Some(module) = Self::private_module_of(name) else {
+            return name.clone();
+        };
         let prefix = Name::num(Name::from_components(["_private"]).append_core(&module), 0);
         let mut cursor = name.clone();
         let mut suffix = Vec::new();
@@ -923,6 +971,7 @@ impl Context {
         // The evaluator is the entry point's to enable (`Context::native`): a route that does
         // not carry the axioms on to admission must not run `native_decide`.
         context.source_scope.native = None;
+        context.auto_bound_private_names = context.source_scope.private_names.take();
         context.txn.options = scope.options.clone();
         context.txn.budget.max_heartbeats =
             crate::txn::ElabBudget::command_heartbeats(&scope.options);
@@ -1414,6 +1463,12 @@ impl Context {
         name: &Name,
         user_name: &Name,
     ) -> Result<(), NatDefinitionElabError> {
+        if self.txn.env.contains(name) {
+            return Err(error(ScopeError::AlreadyDeclared {
+                name: user_name.clone(),
+                private: name != user_name,
+            }));
+        }
         if self.source_scope.private_module.is_some()
             && !self.source_scope.public_declarations
             && self.txn.env.contains(user_name)
@@ -1642,9 +1697,9 @@ pub(super) fn example_in_context(
     // instead of silently losing an attribute failure when the scratch closes.
     super::doc_comment_slot(&modifiers[0])?;
     for (index, modifier) in modifiers.iter().enumerate().skip(1) {
-        // `noncomputable example`: the pin's examples are never compiled anyway.
+        // `noncomputable` and `meta` say how an example is compiled, not what it means.
         if index == super::NONCOMPUTABLE_SLOT {
-            super::noncomputable_slot(modifier)?;
+            super::compute_modifier_slot(modifier)?;
             continue;
         }
         expect_empty_null(modifier, "unmodified example")?;
@@ -1880,10 +1935,13 @@ mod tests {
             private_module: None,
             source_module: None,
             import_all_modules: Vec::new(),
+            private_imports: None,
+            private_names: None,
             source_site: None,
             public_declarations: false,
             expose_definitions: false,
             noncomputable_section: false,
+            meta_declarations: false,
             opened: vec![n("O")],
             open_exclusions: BTreeMap::new(),
             explicit_opens: Vec::new(),
@@ -2095,10 +2153,13 @@ mod tests {
             private_module: None,
             source_module: None,
             import_all_modules: Vec::new(),
+            private_imports: None,
+            private_names: None,
             source_site: None,
             public_declarations: false,
             expose_definitions: false,
             noncomputable_section: false,
+            meta_declarations: false,
             namespace: n(namespace),
             opened: opened.iter().map(|o| n(o)).collect(),
             open_exclusions: BTreeMap::new(),
@@ -2193,10 +2254,13 @@ mod tests {
             private_module: None,
             source_module: None,
             import_all_modules: Vec::new(),
+            private_imports: None,
+            private_names: None,
             source_site: None,
             public_declarations: false,
             expose_definitions: false,
             noncomputable_section: false,
+            meta_declarations: false,
             namespace: n("Outer.Inner"),
             opened: vec![n("A"), n("B"), n("A")],
             open_exclusions: BTreeMap::new(),

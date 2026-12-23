@@ -60,8 +60,15 @@ impl Context {
         }
         let annotation = parts.pop().expect("validated pattern annotation");
         let pattern = parts.pop().expect("validated pattern");
-        let subject = self.do_control_name()?;
-        let body = self.lower_do_binding_pattern(pattern, subject.clone(), body)?;
+        // `let _ ← e` binds nothing to match: the continuation is `fun _ => …`.
+        let (subject, body) = if is_hole(&pattern) {
+            (pattern, body)
+        } else {
+            // `let __x ← e; match __x with | pattern => …`.
+            let subject = ident(self.fresh_inaccessible(&Name::from_components(["__x"]))?);
+            let body = self.lower_do_binding_pattern(pattern, subject.clone(), body)?;
+            (subject, body)
+        };
         Ok(call(
             true,
             vec![
@@ -70,6 +77,10 @@ impl Context {
             ],
         ))
     }
+}
+
+fn is_hole(pattern: &Syntax) -> bool {
+    pattern.kind() == Some(&parser_kind(&["Term", "hole"]))
 }
 
 pub(super) fn is_pattern_let(declaration: &Syntax) -> Result<bool, NatDefinitionElabError> {
@@ -90,8 +101,7 @@ pub(super) fn is_pattern_let(declaration: &Syntax) -> Result<bool, NatDefinition
     }
     Ok(matches!(args.first(), Some(Syntax::Node { kind, args, .. })
         if kind == &parser_kind(&["Term", "letId"])
-            && matches!(args.as_slice(), [pattern]
-                if pattern.kind() == Some(&parser_kind(&["Term", "hole"])))))
+            && matches!(args.as_slice(), [pattern] if is_hole(pattern))))
 }
 
 impl Context {
@@ -129,15 +139,20 @@ impl Context {
         let pattern = if ignored {
             let mut binder = node(pattern, "letId", 1)?;
             let pattern = binder.pop().expect("validated ignored binder");
-            if pattern.kind() != Some(&parser_kind(&["Term", "hole"])) {
+            if !is_hole(&pattern) {
                 return Err(invalid());
             }
             pattern
         } else {
             pattern
         };
-        let subject = self.do_control_name()?;
-        let body = self.lower_do_binding_pattern(pattern, subject.clone(), body)?;
+        let (subject, body) = if ignored {
+            (pattern, body)
+        } else {
+            let subject = self.do_control_name()?;
+            let body = self.lower_do_binding_pattern(pattern, subject.clone(), body)?;
+            (subject, body)
+        };
         // Keep the annotated value in an ordinary checked let, including when
         // the source pattern is `_`. An unused binding must not erase an
         // invalid value or silently replace its written type annotation.
@@ -225,8 +240,10 @@ mod tests {
 
     #[test]
     fn generated_subject_cannot_capture_a_source_identifier() {
+        // The subject is the pin's `__x` under a macro scope, so that not even
+        // a source variable called `__x` is taken for it.
         let actual = context()
-            .expand_do_pattern_binding(declaration(named("x")), named("x"))
+            .expand_do_pattern_binding(declaration(named("x")), named("__x"))
             .unwrap();
         let parts = expect_node(
             &actual,
@@ -245,7 +262,8 @@ mod tests {
         .unwrap();
         let binders = expect_null_args(&fun[0], "test binders").unwrap();
         assert!(matches!(&binders[0], Syntax::Ident { val, .. }
-            if val == &Name::num(Name::anonymous(), 0)));
+            if val.has_macro_scopes()
+                && val.erase_macro_scopes() == Name::from_components(["__x"])));
     }
 
     #[test]

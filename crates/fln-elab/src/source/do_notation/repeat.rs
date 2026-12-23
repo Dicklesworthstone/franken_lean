@@ -218,7 +218,7 @@ impl Context {
     }
 
     /// `syntax` with every `while` and `repeat` loop rewritten, inner loops first.
-    pub(in crate::source) fn expand_while_loops(
+    pub(in crate::source) fn expand_loop_macros(
         &mut self,
         syntax: &Syntax,
     ) -> Result<Syntax, NatDefinitionElabError> {
@@ -240,12 +240,20 @@ impl Context {
                 }
                 Task::Visit(leaf) => built.push(leaf.clone()),
                 Task::Build(Syntax::Node { info, kind, .. }, start) => {
+                    let mut args = built.split_off(start);
+                    // An expanded `for` joins the statements of its sequence: the streams it
+                    // declares have names no source spells. Anywhere else it is a nested `do`.
+                    if kind != &parser_kind(&["Term", "doSeqItem"]) {
+                        args = for_loop::splice(args);
+                    }
                     let node = Syntax::Node {
                         info: *info,
                         kind: kind.clone(),
-                        args: built.split_off(start),
+                        args,
                     };
-                    built.push(if is(&node, "doWhile") {
+                    built.push(if for_loop::is_compound_loop(&node) {
+                        for_loop::expand_compound(self, node)?
+                    } else if is(&node, "doWhile") {
                         while_loop(node)?
                     } else if is(&node, "doRepeat") {
                         repeat_loop(self, node)?
@@ -262,6 +270,6 @@ impl Context {
         if !built.is_empty() {
             return Err(invalid());
         }
-        Ok(result)
+        for_loop::splice(vec![result]).pop().ok_or_else(invalid)
     }
 }

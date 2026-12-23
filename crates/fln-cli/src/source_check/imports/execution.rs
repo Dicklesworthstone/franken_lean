@@ -404,6 +404,23 @@ fn module_failure(
                     return output;
                 }
             }
+            fln::source_check::modules::SourceModuleCheckError::NonModuleImport {
+                module,
+                at,
+                ..
+            } if module == entry => {
+                if let Some(output) = render_lean_diagnostic(
+                    display,
+                    source,
+                    at.0,
+                    0,
+                    "error",
+                    error.to_string(),
+                    exit,
+                ) {
+                    return output;
+                }
+            }
             fln::source_check::modules::SourceModuleCheckError::Source {
                 module,
                 error:
@@ -1873,6 +1890,17 @@ fn validate_module_exits(
         }
         previous = Some(command);
         let (class, detail, usage) = match &execution.exit {
+            // An exception logged at its own command is an error of the source, reported with
+            // the file's other messages; it does not make the run malformed.
+            fln::VmExit::Returned(_)
+                if source_evaluation::exception_is_logged(
+                    command,
+                    execution,
+                    &commands.warnings,
+                ) =>
+            {
+                continue;
+            }
             fln::VmExit::Returned(_) => {
                 source_evaluation::check(execution).map_err(|error| {
                     let (class, authority, exit) = error.disposition();

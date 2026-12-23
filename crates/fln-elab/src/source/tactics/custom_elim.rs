@@ -182,7 +182,14 @@ impl Context {
                 }
             }
         }
+        let mut cleared_self = HashSet::new();
         for local in goal.lctx.decls() {
+            if let Some(cleared) = self.elimination_clears_self(local, &removed)? {
+                if cleared {
+                    cleared_self.insert(local.id.clone());
+                }
+                continue;
+            }
             let mut reads = self.elimination_reads(&local.type_)?;
             if let Some(value) = &local.value {
                 reads.extend(self.elimination_reads(value)?);
@@ -230,7 +237,7 @@ impl Context {
             .collect();
         let mut retained = LocalContext::new();
         for local in goal.lctx.decls() {
-            if !removed.contains(&local.id) {
+            if !removed.contains(&local.id) && !cleared_self.contains(&local.id) {
                 add_local(&mut retained, local);
             }
         }

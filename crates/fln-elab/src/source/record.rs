@@ -217,48 +217,6 @@ impl Context {
     }
 }
 
-/// Inferred result sorts collect both bounds of a surviving `imax` (the pin's
-/// MutualInductive.accLevel). Normalize first so that a function returning a
-/// known proposition contributes zero. A polymorphic range, however, cannot
-/// erase the domain bound when a caller later specializes it to Prop.
-fn inferred_record_sort(
-    context: &mut Context,
-    level: &Level,
-) -> Result<Level, NatDefinitionElabError> {
-    use fln_core::level::LevelView;
-
-    let normalized = level.normalize();
-    if !matches!(
-        normalized.get_level_offset().view(),
-        LevelView::Max(..) | LevelView::IMax(..)
-    ) {
-        return Ok(normalized);
-    }
-    let mut pending = vec![(&normalized, 0u32)];
-    let mut seen = std::collections::HashSet::new();
-    let mut result = Level::zero();
-    while let Some((current, offset)) = pending.pop() {
-        context.tick()?;
-        if !seen.insert((current.allocation_identity(), offset)) {
-            continue;
-        }
-        match current.view() {
-            LevelView::Max(a, b) | LevelView::IMax(a, b) => {
-                pending.extend([(a, offset), (b, offset)]);
-            }
-            LevelView::Succ(inner) => pending.push((inner, offset + 1)),
-            LevelView::Zero | LevelView::Param(_) | LevelView::MVar(_) => {
-                let bound = current
-                    .add_offset(offset)
-                    .map_err(|_| failure(SourceInferenceError::Scope))?;
-                result =
-                    Level::max(result, bound).map_err(|_| failure(SourceInferenceError::Scope))?;
-            }
-        }
-    }
-    Ok(result.normalize())
-}
-
 /// Elaborate a nonrecursive structure/class with named fields. Prop-valued
 /// records require proof fields, as in the pin's projection generator.
 /// Registration is intentionally absent here: only checked successors can own it.
@@ -278,32 +236,12 @@ pub(super) fn elaborate_record_scoped(
     budget: RecordBudget,
     scope: &SourceScope,
 ) -> Result<SourceRecord, NatDefinitionElabError> {
-    elaborate_record_in_world(syntax, environment, None, kernel, budget, scope, None)
-}
-
-/// Elaborate a modern exported record using only public declarations. The
-/// complete predecessor is consulted solely to deny auto-binding a private
-/// spelling as a fresh implicit; it grants no private term or body lookup.
-pub fn elaborate_record_with_private_names(
-    syntax: &Syntax,
-    public: &Environment,
-    private: &Environment,
-    kernel: Budget,
-    budget: RecordBudget,
-    scope: &SourceScope,
-) -> Result<SourceRecord, NatDefinitionElabError> {
-    if !scope.for_declaration(syntax)?.exports_declaration() {
-        return Err(NatDefinitionElabError::UnexpectedSyntax {
-            expected: "a public record in a module file",
-        });
-    }
-    elaborate_record_in_world(syntax, public, Some(private), kernel, budget, scope, None)
+    elaborate_record_in_world(syntax, environment, kernel, budget, scope, None)
 }
 
 pub(super) fn elaborate_record_in_world(
     syntax: &Syntax,
     environment: &Environment,
-    private_names: Option<&Environment>,
     kernel: Budget,
     budget: RecordBudget,
     scope: &SourceScope,
@@ -365,7 +303,6 @@ pub(super) fn elaborate_record_in_world(
     let own = super::own_short_name(name);
     let mut context = Context::scoped(environment, kernel, &scope)?;
     context.references = references.as_deref().cloned();
-    context.auto_bound_private_names = private_names.cloned();
     if is_protected {
         context.check_protected_declaration_name(name)?;
     }
@@ -419,6 +356,7 @@ pub(super) fn elaborate_record_in_world(
     context.check_record_parent_member_names(&inheritance)?;
     let mut labels = std::mem::take(&mut inheritance.labels);
     let mut inferred = inheritance.level.clone();
+    let mut field_universes = vec![inferred.clone()];
     let (constructor, fields) = match expect_null_args(&parts[4], "record body")? {
         [] => (constructor::Constructor::default(), &[][..]),
         [keyword, ctor, fields] => {
@@ -846,6 +784,7 @@ pub(super) fn elaborate_record_in_world(
             type_,
         })?;
         let universe = context.sort_level(&completed)?;
+        field_universes.push(universe.clone());
         inferred =
             Level::max(inferred, universe).map_err(|_| failure(SourceInferenceError::Scope))?;
         let id = FVarId(context.fresh_name()?);
@@ -869,20 +808,25 @@ pub(super) fn elaborate_record_in_world(
         auto_parameters.insert(field, Expr::const_(quote, Vec::new()));
     }
     context.deprecated_uses.append(&mut default_uses);
-    let inferred_result_level = explicit.is_none();
-    let result_level = match explicit {
-        Some(value) => {
+    let written = explicit
+        .map(|value| {
             let sort = context.whnf(&value)?;
             let ExprNode::Sort { level } = sort.node() else {
                 return Err(failure(SourceInferenceError::ExpectedType));
             };
-            level.clone()
-        }
-        // `isPropCandidate` (vendored `Lean/Elab/MutualInductive.lean:903-924`): with no
-        // resulting sort written, a structure with at least one field, every field a proof, is a
-        // `Prop` (`structure G where m (n : Nat) : n = n` is `G : Prop`).
-        None if !output.is_empty() && context.record_fields_are_proofs(&output)? => Level::zero(),
-        None => inferred,
+            Ok(level.clone())
+        })
+        .transpose()?;
+    // `isPropCandidate` (vendored `Lean/Elab/MutualInductive.lean:903-924`): with no resulting
+    // sort written, or only `Sort _`, a structure with at least one field, every field a proof,
+    // is a `Prop` (`structure G where m (n : Nat) : n = n` is `G : Prop`).
+    let proofs = written.as_ref().is_none_or(inductive::is_hole)
+        && !output.is_empty()
+        && context.record_fields_are_proofs(&output)?;
+    let result_level = if proofs {
+        Level::zero()
+    } else {
+        written.clone().unwrap_or(inferred)
     };
     if result_level.normalize_fixpoint().is_zero() {
         for field in &output {
@@ -980,9 +924,9 @@ pub(super) fn elaborate_record_in_world(
     // `@Box : {α : Sort u_1} → α → Type` for `structure Box (x : α)`, 2026-10-11). Only the
     // header's holes, in the parameters and the parents, become parameters, as at the pin
     // (`collectExtraHeaderLMVars`; `levelMVarToParamAtInductives` skips a constructor hole no
-    // header mentions). A hole only a field mentions is fitted or defaulted there, never
-    // generalized: generalizing it accepted `structure S where β : Type _` with `⟨Type⟩`,
-    // which the pin rejects. It stays refused here.
+    // header mentions). A hole only a field mentions is fitted to the record's universe
+    // (`β : Type` in `structure S where β : Type _`), never generalized: that accepted `⟨Type⟩`,
+    // which the pin rejects. It is refused when the record's universe leaves a choice.
     let mut header: Vec<Expr> = parameters
         .iter()
         .chain(&section)
@@ -990,7 +934,17 @@ pub(super) fn elaborate_record_in_world(
         .map(|local| local.type_.clone())
         .collect();
     header.extend(inheritance.copied.iter().map(|parent| parent.type_.clone()));
-    context.generalize_declaration_universes(&header)?;
+    let written = match written {
+        Some(level) => inductive::instantiate_level(&context, &level)?,
+        None => context.level()?,
+    };
+    let result_level = inductive::settle_universes(
+        &mut context,
+        &written,
+        &header,
+        proofs,
+        std::slice::from_mut(&mut field_universes),
+    )?;
     for root in &roots {
         context.tick()?;
         if context.instantiate(root)?.has_level_mvar() {
@@ -1005,15 +959,6 @@ pub(super) fn elaborate_record_in_world(
         context.tick()?;
         local.type_ = context.instantiate(&local.type_)?;
     }
-    let result_level = match context.instantiate(&Expr::sort(result_level))?.node() {
-        // As for inductives, normalize the inferred universe after resolving
-        // its metavariables. Explicit sorts retain their authored form.
-        ExprNode::Sort { level } if inferred_result_level => {
-            inferred_record_sort(&mut context, level)?
-        }
-        ExprNode::Sort { level } => level.clone(),
-        _ => return Err(failure(SourceInferenceError::ExpectedType)),
-    };
     for helper in &mut helpers {
         if let Declaration::Defn(definition) = helper {
             definition.base.type_ = context.instantiate(&definition.base.type_)?;

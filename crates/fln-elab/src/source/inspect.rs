@@ -255,7 +255,7 @@ pub fn declaration_references(
         .map(ReferenceCollector::finish);
     }
     if is_record(syntax) {
-        return record_references(syntax, environment, None, kernel, scope, max_references);
+        return record_references(syntax, environment, kernel, scope, max_references);
     }
     let scope = scope.for_declaration(syntax)?;
     let mut context = Context::scoped(environment, kernel, &scope)?;
@@ -271,14 +271,9 @@ pub fn public_declaration_references(
     max_references: usize,
 ) -> Result<Option<Vec<SourceReference>>, NatDefinitionElabError> {
     if is_record(syntax) {
-        return record_references(
-            syntax,
-            worlds.public,
-            Some(worlds.private),
-            kernel,
-            worlds.public_scope,
-            max_references,
-        );
+        let mut scope = worlds.public_scope.clone();
+        scope.private_names = Some(worlds.private.clone());
+        return record_references(syntax, worlds.public, kernel, &scope, max_references);
     }
     let mut context = if is_theorem(syntax) {
         Context::public_theorem(syntax, worlds, kernel)?
@@ -295,7 +290,6 @@ pub fn public_declaration_references(
 fn record_references(
     syntax: &Syntax,
     environment: &Environment,
-    private_names: Option<&Environment>,
     kernel: Budget,
     scope: &SourceScope,
     max_references: usize,
@@ -304,7 +298,6 @@ fn record_references(
     record::elaborate_record_in_world(
         syntax,
         environment,
-        private_names,
         kernel,
         crate::records::RecordBudget::default(),
         scope,

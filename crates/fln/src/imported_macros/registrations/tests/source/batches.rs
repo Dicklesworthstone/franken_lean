@@ -38,7 +38,17 @@ pub(super) fn artifact_import_fixture() -> (SourceOleanImport, Vec<IrModule>) {
     artifact_import_fixture_with_extra_rows(&[])
 }
 
-pub(super) type FixtureArtifacts = Vec<(Name, Vec<u8>)>;
+/// A library that is a `module`: the exported, server and private parts.
+pub(super) type FixtureArtifacts = Vec<(Name, [Vec<u8>; 3])>;
+
+pub(super) fn module_input<'a>(name: &'a Name, parts: &'a [Vec<u8>; 3]) -> OleanModuleInput<'a> {
+    OleanModuleInput {
+        name,
+        artifact: &parts[0],
+        server_artifact: Some(&parts[1]),
+        private_artifact: Some(&parts[2]),
+    }
+}
 
 /// Artifact export requires every declaration to belong to its checked import
 /// receipt. Keep the ordinary checking fixture's ambient seed separate: this
@@ -208,31 +218,40 @@ fn artifact_import_fixture_with_foundation(
             entries: parser_rows,
         });
     }
-    let header = || OleanWriteHeader {
-        version: format::OLEAN_ACCEPTED_VERSIONS[0],
-        flags: 1,
-        lean_version: format::PIN_TAG.strip_prefix('v').unwrap(),
-        githash: format::PIN_COMMIT,
-        base_addr: (format::REGION_ALIGN * 2) as u64,
+    // Nothing here is private, so the three parts of a module hold the same rows.
+    let encode_parts = |constants: &[ConstantInfo], imports: &[_], extensions: &[_]| {
+        [1, 2, 3].map(|part| {
+            encode_module_with_extensions(
+                ModuleWriteInput {
+                    is_module: true,
+                    imports,
+                    constants,
+                    extra_const_names: &[],
+                },
+                extensions,
+                OleanWriteHeader {
+                    version: format::OLEAN_ACCEPTED_VERSIONS[0],
+                    flags: 1,
+                    lean_version: format::PIN_TAG.strip_prefix('v').unwrap(),
+                    githash: format::PIN_COMMIT,
+                    base_addr: part << 40,
+                },
+                WriteBudget::default(),
+            )
+            .unwrap()
+            .bytes
+        })
     };
     let dependency_name = dependency.map(|(label, _, _)| name(label));
-    let dependency_bytes = dependency.map(|(_, constants, rows)| {
-        encode_module_with_extensions(
-            ModuleWriteInput {
-                is_module: false,
-                imports: &[],
-                constants,
-                extra_const_names: &[],
-            },
+    let dependency_parts = dependency.map(|(_, constants, rows)| {
+        encode_parts(
+            constants,
+            &[],
             &[ModuleExtensionInput {
                 name: &parser_extension,
                 entries: rows,
             }],
-            header(),
-            WriteBudget::default(),
         )
-        .unwrap()
-        .bytes
     });
     let imports: Vec<_> = dependency_name
         .iter()
@@ -243,46 +262,24 @@ fn artifact_import_fixture_with_foundation(
             is_meta: false,
         })
         .collect();
-    let bytes = encode_module_with_extensions(
-        ModuleWriteInput {
-            is_module: false,
-            imports: &imports,
-            constants: &constants,
-            extra_const_names: &[],
-        },
-        &extensions,
-        header(),
-        WriteBudget::default(),
-    )
-    .unwrap()
-    .bytes;
     let module = name("SourceLibrary");
-    let mut inputs = Vec::new();
-    if let (Some(name), Some(bytes)) = (&dependency_name, &dependency_bytes) {
-        inputs.push(OleanModuleInput {
-            name,
-            artifact: bytes,
-            server_artifact: None,
-            private_artifact: None,
-        });
-    }
-    inputs.push(OleanModuleInput {
-        name: &module,
-        artifact: &bytes,
-        server_artifact: None,
-        private_artifact: None,
-    });
-    // Retain the exact physical inputs for rechecking emitted artifacts from
-    // an empty engine; an admitted base cannot replace their import closure.
-    let retained = if include_foundation {
-        inputs
-            .iter()
-            .map(|input| (input.name.clone(), input.artifact.to_vec()))
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let total_bytes = bytes.len() + dependency_bytes.as_ref().map_or(0, Vec::len);
+    let libraries: FixtureArtifacts = dependency_name
+        .into_iter()
+        .zip(dependency_parts)
+        .chain([(
+            module.clone(),
+            encode_parts(&constants, &imports, &extensions),
+        )])
+        .collect();
+    let inputs: Vec<_> = libraries
+        .iter()
+        .map(|(name, parts)| module_input(name, parts))
+        .collect();
+    let total_bytes = libraries
+        .iter()
+        .flat_map(|(_, parts)| parts)
+        .map(Vec::len)
+        .sum();
     let base = if include_foundation {
         Engine::builder().build_empty()
     } else {
@@ -329,6 +326,13 @@ fn artifact_import_fixture_with_foundation(
         function("SourceLibrary.attributeProbe", Behavior::Unsupported),
     ];
     declarations.extend_from_slice(extra_ir);
+    // Retain the exact physical inputs for rechecking emitted artifacts from
+    // an empty engine; an admitted base cannot replace their import closure.
+    let retained = if include_foundation {
+        libraries
+    } else {
+        Vec::new()
+    };
     (imported, code(declarations), retained)
 }
 

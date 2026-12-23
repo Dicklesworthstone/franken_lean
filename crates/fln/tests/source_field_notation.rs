@@ -847,8 +847,8 @@ def bad (left : Token) : Token :=
 def bad (left : Token) : Token :=
   let call (x : _) := x.missing Token.mk
   call left"#,
-            // Token is an enum, so failed lookup reports this existing refusal.
-            Some("ExpectedRecordType"),
+            // The receiver's type is known by now, so the text names it, as at the pin.
+            Some("Invalid field `missing`: The environment does not contain `Token.missing`"),
         ),
         (
             r#"def sentinelPrefix : Token := Token.mk
@@ -921,8 +921,8 @@ theorem selected_correct (token : Token) : selected token = 7 := by rfl
 /// `fln-dyfz`: in `Lean/Elab/App.lean:1580-1588`, a dotted identifier whose prefix resolves to a
 /// declared function constant (`def f (n : Nat) : Nat := n; def g := f.nope`) reports the pin's
 /// `Unknown constant \`f.nope\`` (`error(lean.unknownIdentifier)` at v4.32.0), whereas a local
-/// function variable `(f : Nat → Nat)` or parenthesized projection `(f).nope` keeps field-notation
-/// unknown-field refusal and genuine structure projection (`p.fst`) is unaffected.
+/// function variable `(f : Nat → Nat)` or parenthesized projection `(f).nope` gets the pin's
+/// `Invalid field` text and genuine structure projection (`p.fst`) is unaffected.
 #[test]
 fn dotted_name_on_declared_function_reports_unknown_constant_as_at_the_pin() {
     let base = Engine::with_source_seed(limits().admission)
@@ -945,11 +945,11 @@ fn dotted_name_on_declared_function_reports_unknown_constant_as_at_the_pin() {
         ),
         (
             "def g (f : Nat → Nat) := f.nope\n",
-            "unknown record field nope",
+            "Invalid field `nope`: The environment does not contain `Function.nope`",
         ),
         (
             "def f (n : Nat) : Nat := n\ndef g := (f).nope\n",
-            "unknown record field nope",
+            "Invalid field `nope`: The environment does not contain `Function.nope`",
         ),
     ] {
         let error = base

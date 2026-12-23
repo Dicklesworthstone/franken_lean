@@ -34,6 +34,210 @@ fn monad_argument() -> Syntax {
     )
 }
 
+fn term(kind: &str, args: Vec<Syntax>) -> Syntax {
+    Syntax::node(parser_kind(&["Term", kind]), args)
+}
+
+fn is(syntax: &Syntax, kind: &str) -> bool {
+    syntax.kind() == Some(&parser_kind(&["Term", kind]))
+}
+
+/// Whether `syntax` is a `for` that the pin's macro still rewrites: one over several collections, or
+/// one that binds a pattern (`expandDoFor`, vendored `Lean/Elab/BuiltinDo/For.lean:24-86`).
+pub(in crate::source) fn is_compound_loop(syntax: &Syntax) -> bool {
+    let Syntax::Node { args, .. } = syntax else {
+        return false;
+    };
+    let Some(Syntax::Node {
+        args: declarations, ..
+    }) = args.get(1)
+    else {
+        return false;
+    };
+    (is(syntax, "doFor") || is(syntax, "termFor"))
+        && (declarations.len() > 1
+            || matches!(declarations.first(), Some(Syntax::Node { args, .. })
+                if args.get(1).is_some_and(|binder| !is_plain_binder(binder))))
+}
+
+/// A binder that `split_for_loop` reads: a name, `_`, or a name with its type.
+fn is_plain_binder(binder: &Syntax) -> bool {
+    let name = ascribed_binder(binder.clone()).0;
+    matches!(name, Syntax::Ident { .. }) || is(&name, "hole")
+}
+
+/// The statements a compound `for` becomes, until `splice` puts them in their sequence.
+const STATEMENTS: &str = "nativeDoStatements";
+
+/// `for p in xs, q in ys do s` as the pin's macro writes it:
+///
+/// ```text
+/// let mut t := @Std.toStream _ _ _ ys
+/// for x in xs do
+///   match @Std.Stream.next? _ _ _ t with
+///   | none => break
+///   | some (q, t') => t := t'; do match x with | p => s
+/// ```
+///
+/// A name or `_` in the place of `p` binds the element itself, with no `match`.
+pub(super) fn expand_compound(
+    context: &mut Context,
+    syntax: Syntax,
+) -> Result<Syntax, NatDefinitionElabError> {
+    let block = is(&syntax, "termFor");
+    let mut parts = node(syntax, if block { "termFor" } else { "doFor" }, 6)?;
+    let mut body = parts.pop().expect("loop body");
+    let mut declarations = Vec::new();
+    for (index, declaration) in children(std::mem::replace(&mut parts[1], Syntax::Missing))?
+        .into_iter()
+        .enumerate()
+    {
+        context.tick()?;
+        if index % 2 == 0 {
+            declarations.push(node(declaration, "doForDecl", 4)?);
+        } else {
+            expect_atom(&declaration, ",", "loop declaration separator")?;
+        }
+    }
+    let matching = |subject: Syntax, rows: Vec<(Syntax, Syntax)>| {
+        let rows = rows
+            .into_iter()
+            .map(|(pattern, sequence)| {
+                let patterns = null(vec![null(vec![pattern])]);
+                term("matchAlt", vec![atom("|"), patterns, atom("=>"), sequence])
+            })
+            .collect();
+        term(
+            "doMatch",
+            vec![
+                atom("match"),
+                null(vec![]),
+                null(vec![]),
+                null(vec![]),
+                null(vec![term("matchDiscr", vec![null(vec![]), subject])]),
+                atom("with"),
+                term("matchAlts", vec![null(rows)]),
+            ],
+        )
+    };
+    let sequence = |elements: Vec<Syntax>| {
+        let items = elements
+            .into_iter()
+            .map(|element| term("doSeqItem", vec![element, null(vec![])]))
+            .collect();
+        term("doSeqIndent", vec![null(items)])
+    };
+    // `@f _ _ _ e`: explicit, as in the pin, so that no coercion is tried at the class's outputs.
+    let explicit = |components: &[&str], argument: Syntax| {
+        let hole = || term("hole", vec![atom("_")]);
+        application(
+            term("explicit", vec![atom("@"), root(components)]),
+            vec![hole(), hole(), hole(), argument],
+        )
+    };
+    let mut rest = declarations.into_iter();
+    let mut first = rest.next().ok_or_else(invalid)?;
+    if !is_plain_binder(&first[1]) {
+        let element = context.do_control_name()?;
+        let pattern = std::mem::replace(&mut first[1], element.clone());
+        body = sequence(vec![matching(element, vec![(pattern, body)])]);
+    }
+    let mut statements = Vec::new();
+    for mut declaration in rest {
+        context.tick()?;
+        // The pin: "The proof annotation here has not been implemented yet."
+        expect_empty_null(&declaration[0], "membership proof of a later collection")?;
+        expect_atom(&declaration[2], "in", "loop membership keyword")?;
+        let collection = declaration.pop().expect("validated collection");
+        let pattern = declaration.swap_remove(1);
+        let stream = context.do_scoped_name("__s")?;
+        let next = context.do_scoped_name("s'")?;
+        statements.push(term(
+            "doLet",
+            vec![
+                atom("let"),
+                null(vec![atom("mut")]),
+                term("letConfig", vec![null(vec![])]),
+                term(
+                    "letDecl",
+                    vec![term(
+                        "letIdDecl",
+                        vec![
+                            term("letId", vec![stream.clone()]),
+                            null(vec![]),
+                            null(vec![]),
+                            atom(":="),
+                            explicit(&["Std", "ToStream", "toStream"], collection),
+                        ],
+                    )],
+                ),
+            ],
+        ));
+        let advance = term(
+            "doReassign",
+            vec![term(
+                "letIdDeclNoBinders",
+                vec![
+                    term("letId", vec![stream.clone()]),
+                    null(vec![]),
+                    null(vec![]),
+                    atom(":="),
+                    next.clone(),
+                ],
+            )],
+        );
+        let pair = application(root(&["Prod", "mk"]), vec![pattern, next]);
+        body = sequence(vec![matching(
+            explicit(&["Std", "Stream", "next?"], stream),
+            vec![
+                (
+                    root(&["Option", "none"]),
+                    sequence(vec![term("doBreak", vec![atom("break")])]),
+                ),
+                (
+                    application(root(&["Option", "some"]), vec![pair]),
+                    sequence(vec![advance, term("doNested", vec![atom("do"), body])]),
+                ),
+            ],
+        )]);
+    }
+    parts[1] = null(vec![term("doForDecl", first)]);
+    parts.push(body);
+    statements.push(term("doFor", parts));
+    Ok(if block {
+        term("do", vec![atom("do"), sequence(statements)])
+    } else {
+        term(STATEMENTS, statements)
+    })
+}
+
+/// `args` with every expanded `for` in place: its statements among a sequence's items, and a nested
+/// `do` anywhere else.
+pub(super) fn splice(args: Vec<Syntax>) -> Vec<Syntax> {
+    let item = |element: Syntax| term("doSeqItem", vec![element, null(vec![])]);
+    let mut spliced = Vec::with_capacity(args.len());
+    for mut argument in args {
+        let Syntax::Node { kind, args, .. } = &mut argument else {
+            spliced.push(argument);
+            continue;
+        };
+        let marker = parser_kind(&["Term", STATEMENTS]);
+        if kind == &marker {
+            let items = null(std::mem::take(args).into_iter().map(item).collect());
+            let block = vec![atom("do"), term("doSeqIndent", vec![items])];
+            spliced.push(term("doNested", block));
+        } else if kind == &parser_kind(&["Term", "doSeqItem"])
+            && let Some(Syntax::Node { kind, args, .. }) = args.first_mut()
+            && kind == &marker
+        {
+            spliced.extend(std::mem::take(args).into_iter().map(item));
+        } else {
+            spliced.push(argument);
+        }
+    }
+    spliced
+}
+
 pub(super) struct LoopHeader {
     name: Syntax,
     /// The element binder's type, `(x : T)`, as the callback lambda's annotation; empty when the
@@ -333,6 +537,93 @@ mod tests {
             }
             other => panic!("a do block keeps its marker: {other:?}"),
         }
+    }
+
+    /// `for d₁, d₂, … do continue`, each declaration a witness, a binder and a collection's name.
+    fn loop_over(declarations: &[(Option<&str>, Syntax, &str)]) -> Syntax {
+        let mut rows = Vec::new();
+        for (witness, binder, collection) in declarations {
+            if !rows.is_empty() {
+                rows.push(atom(","));
+            }
+            let witness = witness.map_or(vec![], |name| vec![named(name), atom(":")]);
+            rows.push(term(
+                "doForDecl",
+                vec![null(witness), binder.clone(), atom("in"), named(collection)],
+            ));
+        }
+        let body = sequence(vec![term("doContinue", vec![atom("continue")])], false);
+        term(
+            "doFor",
+            vec![
+                atom("for"),
+                null(rows),
+                null(vec![]),
+                null(vec![]),
+                atom("do"),
+                body,
+            ],
+        )
+    }
+    fn count_kind(syntax: &Syntax, kind: &str) -> usize {
+        let mut count = 0;
+        let mut pending = vec![syntax];
+        while let Some(syntax) = pending.pop() {
+            count += usize::from(is(syntax, kind));
+            if let Syntax::Node { args, .. } = syntax {
+                pending.extend(args);
+            }
+        }
+        count
+    }
+
+    #[test]
+    fn each_later_collection_is_a_stream_declared_before_the_loop_over_the_first() {
+        for later in 0..3 {
+            let mut declarations = vec![(Some("h"), named("x"), "xs")];
+            declarations.extend((0..later).map(|_| (None, named("y"), "ys")));
+            let input = loop_over(&declarations);
+            assert_eq!(is_compound_loop(&input), later > 0);
+            let block = term("do", vec![atom("do"), sequence(vec![input], false)]);
+            let output = context().expand_loop_macros(&block).unwrap();
+            let Syntax::Node { args, .. } = &output else {
+                panic!("a block")
+            };
+            // The streams share the block with the loop: no `do` of its own around them.
+            let Syntax::Node { args, .. } = &args[1] else {
+                panic!("a sequence")
+            };
+            let items = expect_null_args(&args[0], "items").unwrap();
+            assert_eq!(items.len(), later + 1);
+            assert_eq!(count_kind(&output, "doFor"), 1);
+            assert_eq!(count_kind(&output, "doLet"), later);
+            assert_eq!(count_kind(&output, "doReassign"), later);
+            assert_eq!(count_kind(&output, "doBreak"), later);
+            assert_eq!(count_name(&output, &Name::from_components(["ys"])), later);
+            assert_eq!(count_name(&output, &Name::from_components(["h"])), 1);
+        }
+    }
+
+    #[test]
+    fn a_pattern_is_matched_in_the_body_and_a_later_witness_is_refused() {
+        let pattern = || {
+            term(
+                "anonymousCtor",
+                vec![atom("⟨"), null(vec![named("a")]), atom("⟩")],
+            )
+        };
+        let output = context()
+            .expand_loop_macros(&loop_over(&[(None, pattern(), "xs")]))
+            .unwrap();
+        assert!(is(&output, "doNested"), "{output:?}");
+        assert_eq!(count_kind(&output, "doMatch"), 1);
+        assert_eq!(count_kind(&output, "doLet"), 0);
+        // The pin: "The proof annotation here has not been implemented yet."
+        let witness = loop_over(&[(None, named("x"), "xs"), (Some("h"), named("y"), "ys")]);
+        assert!(context().expand_loop_macros(&witness).is_err());
+        let mut limited = context();
+        limited.txn.budget.max_heartbeats = 1;
+        assert!(limited.expand_loop_macros(&witness).is_err());
     }
 
     #[test]

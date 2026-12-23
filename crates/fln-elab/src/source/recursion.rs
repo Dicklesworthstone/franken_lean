@@ -1047,7 +1047,7 @@ impl Recursion {
 /// component matches `name`'s leaf (covering plain `f`, qualified `Ns.f`, and
 /// dot-notation `x.f`). Used only as a sound hint to skip a redundant
 /// non-recursive elaboration pass when an explicit `termination_by` is present.
-fn syntax_mentions_leaf(syntax: &Syntax, name: &Name) -> bool {
+pub(super) fn syntax_mentions_leaf(syntax: &Syntax, name: &Name) -> bool {
     let target = name.leaf_view();
     if matches!(target, fln_core::name::LeafView::Anonymous) {
         return false;
@@ -1526,6 +1526,11 @@ impl Context {
         self.predefinition
             .as_ref()
             .filter(|reference| &reference.name == name)
+            // An elimination clears it where its type reads the eliminated variable.
+            .filter(|reference| {
+                matches!(reference.reference.value.node(), ExprNode::FVar { id }
+                    if self.txn.lctx.contains(id))
+            })
             .map(|reference| reference.reference.clone())
     }
 

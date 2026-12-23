@@ -146,6 +146,69 @@ impl Preparation<'_> {
             &mut self.externs,
         )
     }
+
+    /// Two checked names can denote one native operation: a library function
+    /// and the private copy an adapter uses, or the copies of two adapters
+    /// (hashing and `Array` indexing both convert to a word, string building
+    /// and binary IO both pack bytes). FIR declares each native row once, so
+    /// the name found second becomes an ordinary function that calls the
+    /// first. Names whose contracts differ in any way are left to ingress,
+    /// which refuses the duplicate row.
+    pub(crate) fn native_row_alias(
+        &mut self,
+        binding: &IntrinsicBinding,
+        intrinsics: &[IntrinsicBinding],
+        functions: &mut Vec<FunctionBinding>,
+    ) -> Result<bool, IngressError> {
+        let mut known = None;
+        for candidate in intrinsics {
+            self.tick()?;
+            if candidate.row == binding.row {
+                known = Some(candidate);
+                break;
+            }
+        }
+        let Some(known) = known else {
+            return Ok(false);
+        };
+        let mut renamed = copy_binding(binding)?;
+        renamed.name = known.name.clone();
+        if &renamed != known {
+            return Ok(false);
+        }
+        // An ABI carrier is private to its adapter, so its type does not say
+        // whether the forwarded value owns an object. The row does.
+        let result_ownership = match (binding.result, binding.result_ownership) {
+            (ValueType::Abi, fln_comp::flbc::ResultOwnership::Owned) => {
+                CallableResultOwnership::Owned
+            }
+            (ValueType::Abi, fln_comp::flbc::ResultOwnership::Scalar) => {
+                CallableResultOwnership::Scalar
+            }
+            (ValueType::Abi, _) => return Ok(false),
+            (result, _) => result_ownership(result),
+        };
+        reserve(functions, self.limits.fir.max_functions.saturating_sub(1))?;
+        let mut body = Expr::const_(known.name.clone(), Vec::new());
+        for index in (0..binding.arguments.len()).rev() {
+            self.tick()?;
+            let index =
+                u32::try_from(index).map_err(|_| unsupported("native row alias binder scope"))?;
+            let argument =
+                Expr::bvar(index).map_err(|_| unsupported("native row alias binder scope"))?;
+            body = Expr::app(body, argument);
+        }
+        functions.push(FunctionBinding {
+            name: binding.name.clone(),
+            universe_arity: binding.universe_arity,
+            parameters: binding.arguments.clone(),
+            parameter_ownership: binding.argument_ownership.clone(),
+            result: binding.result,
+            result_ownership,
+            body,
+        });
+        Ok(true)
+    }
 }
 
 #[cfg(test)]

@@ -135,6 +135,55 @@ fn recursive_inductives_and_structural_recursion_are_universe_polymorphic() {
     assert_eq!(family.base.level_params, vec![n("u")]);
 }
 
+/// Only a declaration's type turns leftover universe holes into parameters
+/// (`levelMVarToParamTypesPreDecls`, vendored `Lean/Elab/PreDefinition/Basic.lean:56-58`); one that
+/// only the body has is an error. The pinned `lean` v4.36.0 gives the same verdict on each program.
+#[test]
+fn a_universe_only_the_body_mentions_is_refused() {
+    let base = checked(
+        &engine(),
+        "def identity.{u} {A : Sort u} (x : A) : A := x\ndef tagged.{u} (A : Type u) (n : Nat) : Nat := n",
+    );
+    for source in [
+        "def bad : Nat :=\n  let h := @identity\n  3",
+        "theorem bad : 3 = 3 :=\n  have h := @identity\n  rfl",
+        "theorem bad : 3 = 3 := by\n  have h := @identity\n  rfl",
+        "def bad : Nat := (fun (f : Type _ → Nat) => 3) (fun _ => 3)",
+        "example : Nat :=\n  let h := @tagged\n  3",
+        "def bad : Nat :=\n  helper 3\nwhere\n  helper (n : Nat) : Nat :=\n    let h := @identity\n    n",
+    ] {
+        let error = base
+            .check_source_files(
+                &[source.as_bytes()],
+                &KVMap::new(),
+                SourceCheckLimits::new(limits()),
+            )
+            .expect_err(source);
+        assert!(
+            error
+                .to_string()
+                .contains("source elaboration left unresolved universes"),
+            "{source}: {error}"
+        );
+        assert!(!base.environment().contains(&n("bad")));
+    }
+    let result = checked(
+        &base,
+        "def alias := @identity\ndef sort (A : Type _) : Type _ := A\ndef fixed : Nat :=\n  let h := @identity.{1}\n  h 3\ndef solved : Nat := (fun (A : Type _) => 3) (Type 2)\ndef second.{u_1} (A : Sort u_1) := @identity\ndef outer (n : Nat) := (fun (A : Type _) (_ : A) => n)",
+    );
+    for (name, levels) in [
+        ("alias", vec![n("u_1")]),
+        ("sort", vec![n("u_1")]),
+        ("fixed", vec![]),
+        ("solved", vec![]),
+        ("second", vec![n("u_1"), n("u_2")]),
+        ("outer", vec![n("u_1")]),
+    ] {
+        let constant = result.environment().find(&n(name)).unwrap();
+        assert_eq!(constant.constant_val().level_params, levels, "{name}");
+    }
+}
+
 #[test]
 fn invalid_universes_never_publish_a_partial_source_file() {
     let base = checked(&engine(), "def identity.{u} {A : Sort u} (x : A) : A := x");

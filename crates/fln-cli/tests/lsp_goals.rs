@@ -353,8 +353,8 @@ fn module_queries_restore_each_worlds_scoped_instance_chronology_on_cache_hits()
     let base_uri = "file:///tmp/ScopeGoalBase.lean";
     let hidden_uri = "file:///tmp/ScopeGoalHidden.lean";
     let uri = "file:///tmp/ScopeGoalMain.lean";
-    let base = "prelude\ninductive Token where\n | first\n | second\n | third\nclass Pick where\n value : Token\ninstance fallback : Pick := Pick.mk Token.first\nnamespace Chosen\ndef dictionary : Pick := Pick.mk Token.second\nattribute [scoped instance] dictionary\nend Chosen";
-    let hidden = "prelude\nimport ScopeGoalBase\ninstance hidden : Pick := Pick.mk Token.third";
+    let base = "module\nprelude\n@[expose] public section\ninductive Token where\n | first\n | second\n | third\nclass Pick where\n value : Token\ninstance fallback : Pick := Pick.mk Token.first\nnamespace Chosen\ndef dictionary : Pick := Pick.mk Token.second\nattribute [scoped instance] dictionary\nend Chosen";
+    let hidden = "module\nprelude\npublic import ScopeGoalBase\n@[expose] public section\ninstance hidden : Pick := Pick.mk Token.third";
     let prefix = "module\nprelude\npublic import ScopeGoalBase\nimport ScopeGoalHidden\nopen scoped Chosen\n@[expose] public section\ndef later : Pick := Pick.mk Token.first\nattribute [instance] later\nend\nprivate def localChoice : Pick := Pick.mk Token.third\nattribute [instance] localChoice\n";
     let public = format!(
         "{prefix}@[expose] public def verified (P : Token -> Prop) (h : P Token.first) : P Pick.value := by\n  exact h"

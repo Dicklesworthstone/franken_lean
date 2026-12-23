@@ -19,7 +19,7 @@ use fln_env::constants::DefinitionVal;
 const MAX_CONDITION_DEPTH: usize = 64;
 const MAX_HEAD_REDUCTIONS: usize = 64;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(in crate::source::tactics::rewrite) struct Selections {
     pub(super) definitions: HashMap<Name, DefinitionVal>,
     pub(super) locals: HashMap<FVarId, Expr>,

@@ -53,7 +53,10 @@ fn anonymous_instances_are_private_and_avoid_both_public_and_private_names() {
         &base,
         &[
             ("Main", source),
-            ("Existing", "prelude\ndef Local.instPick : Nat := 0"),
+            (
+                "Existing",
+                "module\nprelude\npublic def Local.instPick : Nat := 0",
+            ),
         ],
     );
     for declaration in [

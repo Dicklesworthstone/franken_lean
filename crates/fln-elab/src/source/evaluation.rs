@@ -1,21 +1,60 @@
 //! An explicitly requested printer around one fully resolved evaluation term.
 //! The retained transaction keeps original obligations and spent work intact;
 //! neither this candidate nor its selected dictionary grants admission.
+use super::instances::nonmatch;
 use super::*;
 use fln_core::options::DataValue;
 use fln_env::constants::ConstantInfo;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrintingError {
+    /// No printer, in a world that does not declare every class the pin would have searched.
     /// `mkFormat` failed: no `Lean.MessageData.ofFormat`, so no `ToExpr` was tried.
     MissingPrinter,
     /// `mkMessageData` failed, which tries `ToExpr` before `mkFormat`.
     MissingMessageDataPrinter,
+    /// Every class the pin searches is declared, and none has an instance for the type.
+    NoInstance(Box<NoPrinterInstance>),
     MissingComponent(Name),
     MessageData,
     Proof,
     Type,
     UnsupportedOption(Name),
+}
+
+/// What the pin prints when `#eval` finds no printer (`mkFormat` and `mkMessageData`, vendored
+/// `Lean/Elab/BuiltinEvalCommand.lean`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoPrinterInstance {
+    pub type_: Expr,
+    /// `mkMessageData` reports it, which also tried `ToExpr`.
+    pub message_data: bool,
+    /// The type is `m α` for a monad `m`, and an `α` could be printed: what is missing is a way
+    /// to run it.
+    pub monadic: bool,
+    pub lean_message: Option<String>,
+}
+
+impl NoPrinterInstance {
+    /// The message without the type's own line.
+    pub fn summary(&self) -> &'static str {
+        if self.monadic {
+            "Unable to synthesize `MonadEval` instance to adapt"
+        } else if self.message_data {
+            "Could not synthesize a `ToExpr`, `Repr`, or `ToString` instance for type"
+        } else {
+            "could not synthesize a `Repr` or `ToString` instance for type"
+        }
+    }
+
+    /// The whole message, `type_` being the printed type.
+    pub fn message(&self, type_: &str) -> String {
+        let mut message = format!("{}\n  {}", self.summary(), type_.replace('\n', "\n  "));
+        if self.monadic {
+            message.push_str("\nto `IO` or `Lean.Elab.Command.CommandElabM`.");
+        }
+        message
+    }
 }
 
 impl std::fmt::Display for PrintingError {
@@ -27,6 +66,9 @@ impl std::fmt::Display for PrintingError {
             Self::MissingMessageDataPrinter => f.write_str(
                 "#eval could not synthesize a ToExpr, Repr, or ToString instance for the result type",
             ),
+            Self::NoInstance(missing) => {
+                f.write_str(missing.lean_message.as_deref().unwrap_or(missing.summary()))
+            }
             Self::MissingComponent(name) => write!(
                 f,
                 "#eval printing requires the actual `{}` declaration",
@@ -44,6 +86,13 @@ impl std::fmt::Display for PrintingError {
             ),
         }
     }
+}
+
+fn missing_instance(error: &NatDefinitionElabError) -> bool {
+    matches!(
+        error,
+        NatDefinitionElabError::Inference(SourceInferenceError::InstanceSynthesisRequired(_))
+    )
 }
 
 fn error(reason: PrintingError) -> NatDefinitionElabError {
@@ -274,6 +323,128 @@ impl PreparedEvaluation {
                     self.safety,
                 )))
             }
+        }
+    }
+
+    /// Whether the pin runs this value as an action: `mkMAct?` (vendored
+    /// src/Lean/Elab/BuiltinEvalCommand.lean) asks for `MonadEvalT.monadEval` into `IO`, and
+    /// without it the value is an ordinary one to print. `ExceptT String IO Nat` unfolds to an
+    /// `IO` action and still has no such instance, so its exception would go unnoticed.
+    ///
+    /// `None` where that question cannot be asked here: a declaration it needs is absent or was
+    /// never registered as the class it is, or an elaborator monad is present, which the pin asks
+    /// for first.
+    pub fn runs_in_io(&mut self) -> Result<Option<bool>, NatDefinitionElabError> {
+        let adapter = name("MonadEvalT.monadEval");
+        let io = name("IO");
+        let env = &self.context.txn.env;
+        if !env.contains(&adapter)
+            || !env.contains(&io)
+            || ["Lean.CoreM", "Lean.Meta.MetaM", "Lean.Elab.Term.TermElabM"]
+                .iter()
+                .any(|monad| env.contains(&name(monad)))
+        {
+            return Ok(None);
+        }
+        if !self
+            .context
+            .instance_registry()?
+            .is_class(&name("MonadEvalT"))
+        {
+            return Ok(None);
+        }
+        let saved = self.context.clone();
+        let adapted = (|| {
+            let adapter = self.context.constant(&adapter)?;
+            let adapter = self
+                .context
+                .insert_implicits(adapter, ImplicitInsertion::ExplicitArgument)?;
+            let result = self.context.match_apply(adapter, self.term.clone())?;
+            let value = self.context.hole(Expr::sort(Level::one()))?;
+            let expected = Expr::app(self.context.constant(&io)?.value, value);
+            self.context.constrain(&result.type_, &expected)?;
+            self.context.finish(result)
+        })();
+        let spent = self.context.txn.budget.heartbeats_consumed;
+        self.context = saved;
+        self.context.txn.budget.heartbeats_consumed = spent;
+        match adapted {
+            Ok(_) => Ok(Some(true)),
+            Err(error) if nonmatch(&error) || missing_instance(&error) => Ok(Some(false)),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The pin's diagnosis of a value without a printer: its type is `m α`, `m` is a monad, and
+    /// an `α` has a printer (`elabEvalCoreUnsafe`'s handler, same file).
+    fn is_unrunnable_action(&mut self) -> Result<bool, NatDefinitionElabError> {
+        let class = name("Monad");
+        if !self.context.instance_registry()?.is_class(&class) {
+            return Ok(false);
+        }
+        let type_ = self.context.whnf_with_transparency(
+            &self.term.type_,
+            UnificationTransparency::Abbreviations,
+            false,
+        )?;
+        let ExprNode::App {
+            f: monad,
+            a: payload,
+        } = type_.node()
+        else {
+            return Ok(false);
+        };
+        let saved = self.context.clone();
+        let original = self.term.clone();
+        let printable = (|| {
+            let Some(monad_type) = self.context.known_type(monad)? else {
+                return Ok(false);
+            };
+            let class = self.context.constant(&class)?;
+            let class = self.context.match_apply(
+                class,
+                Typed {
+                    value: monad.clone(),
+                    type_: monad_type,
+                },
+            )?;
+            let dictionary = self.context.instance_hole(class.value.clone())?;
+            self.context.finish(Typed {
+                value: dictionary,
+                type_: class.value,
+            })?;
+            let id = FVarId(self.context.fresh_name()?);
+            self.context.txn.lctx.add_param(
+                id.clone(),
+                name("x"),
+                payload.clone(),
+                BinderInfo::Default,
+            );
+            self.term = Typed {
+                value: Expr::fvar(id),
+                type_: payload.clone(),
+            };
+            self.format_value().map(|_| true)
+        })();
+        let spent = self.context.txn.budget.heartbeats_consumed;
+        self.context = saved;
+        self.context.txn.budget.heartbeats_consumed = spent;
+        self.term = original;
+        match printable {
+            Ok(printable) => Ok(printable),
+            Err(error)
+                if nonmatch(&error)
+                    || missing_instance(&error)
+                    || matches!(
+                        error,
+                        NatDefinitionElabError::Inference(
+                            SourceInferenceError::EvaluationPrinting(_)
+                        )
+                    ) =>
+            {
+                Ok(false)
+            }
+            Err(error) => Err(error),
         }
     }
 
@@ -570,11 +741,25 @@ impl PreparedEvaluation {
             let result = self.context.match_apply(text, string)?;
             self.context.finish(result)?
         } else {
-            return Err(error(if message_data {
-                PrintingError::MissingMessageDataPrinter
-            } else {
-                PrintingError::MissingPrinter
-            }));
+            let declared = |class: &str| self.context.txn.env.contains(&name(class));
+            return Err(error(
+                if declared("Repr")
+                    && declared("ToString")
+                    && (!message_data || declared("Lean.ToExpr"))
+                {
+                    let monadic = self.is_unrunnable_action()?;
+                    PrintingError::NoInstance(Box::new(NoPrinterInstance {
+                        type_: self.context.instantiate(&self.term.type_)?,
+                        message_data,
+                        monadic,
+                        lean_message: None,
+                    }))
+                } else if message_data {
+                    PrintingError::MissingMessageDataPrinter
+                } else {
+                    PrintingError::MissingPrinter
+                },
+            ));
         };
         let format_name = name("Std.Format");
         if !self.context.txn.env.contains(&format_name) {

@@ -47,9 +47,8 @@ fn references(expr: &Expr, target: &Name) -> bool {
     }
     false
 }
-const BASE: &str = "prelude\ninductive Bit where\n| off\n| on\nclass Pick where\n  value : Bit";
-const PRIVATE_IMPORT: &str =
-    "prelude\nimport Base\ndef hiddenValue : Bit := Bit.on\ndef Hidden : Type := Bit";
+const BASE: &str = "module\nprelude\n@[expose] public section\ninductive Bit where\n| off\n| on\nclass Pick where\n  value : Bit";
+const PRIVATE_IMPORT: &str = "module\nprelude\npublic import Base\n@[expose] public section\ndef hiddenValue : Bit := Bit.on\ndef Hidden : Type := Bit";
 const PREFIX: &str = "module\nprelude\npublic import Base\nimport Secret\nprivate def hiddenLocal : Bit := hiddenValue\n";
 fn inputs<'a>(names: &'a [Name; 3], source: &'a str) -> [SourceModuleInput<'a>; 3] {
     [

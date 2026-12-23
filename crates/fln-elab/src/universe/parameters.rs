@@ -192,10 +192,12 @@ fn instantiate_param_level<E>(
                 .map_or_else(|| current.clone(), |level| (*level).clone()),
             LevelView::Succ(inner) => child(inner).succ().map_err(|_| scope())?,
             LevelView::Max(left, right) => {
-                Level::max(child(left), child(right)).map_err(|_| scope())?
+                // `Level.substParams` rebuilds with `mkLevelMax'` and `mkLevelIMax'`
+                // (vendored `Lean/Level.lean:601-611`).
+                Level::try_smart_max(child(left), child(right)).map_err(|_| scope())?
             }
             LevelView::IMax(left, right) => {
-                Level::imax(child(left), child(right)).map_err(|_| scope())?
+                Level::try_smart_imax(child(left), child(right)).map_err(|_| scope())?
             }
             _ => current.clone(),
         };

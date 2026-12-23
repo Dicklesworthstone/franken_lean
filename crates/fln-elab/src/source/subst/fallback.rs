@@ -392,7 +392,11 @@ impl Context {
         let reverted: Vec<_> = pre_subst_lctx
             .decls()
             .iter()
-            .filter(|local| removed.contains(&local.id) && local.id != variable)
+            .filter(|local| {
+                removed.contains(&local.id)
+                    && local.id != variable
+                    && !self.is_private_self(&local.id)
+            })
             .cloned()
             .collect();
         let mut retained = LocalContext::new();

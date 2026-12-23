@@ -158,19 +158,17 @@ impl Engine {
         // against private predecessor declarations. Private-field dependencies
         // requiring exported type sanitization remain an explicit capability
         // boundary; elaborating the whole family privately would leak them.
-        let record =
-            match elaboration_outcome(fln_elab::source::elaborate_record_with_private_names(
-                syntax,
-                public.environment(),
-                self.environment(),
-                limits.kernel,
-                fln_elab::records::RecordBudget::default(),
-                public_scope,
-            ))? {
-                Outcome::Complete(record) => record,
-                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-            };
+        let record = match elaboration_outcome(fln_elab::source::scope::elaborate_record(
+            syntax,
+            public.environment(),
+            limits.kernel,
+            fln_elab::records::RecordBudget::default(),
+            public_scope,
+        ))? {
+            Outcome::Complete(record) => record,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        };
         let has_private_members = !record.private_members.is_empty();
         let family = record.name.clone();
         let default_helpers = record.default_helpers.clone();

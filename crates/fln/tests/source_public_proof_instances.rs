@@ -84,9 +84,9 @@ fn references(expr: &Expr, target: &Name) -> bool {
     false
 }
 
-const BASE: &str = "prelude\ninductive Truth : Prop where\n| make\nclass Law (P : Prop) : Prop where\n  proof : P\ndef chosenLaw (P : Prop) [law : Law P] : Law P := law\ninductive Token where\n| left\n| right\nclass Pick where\n  value : Token\ndef chosen [p : Pick] : Token := p.value";
+const BASE: &str = "module\nprelude\n@[expose] public section\ninductive Truth : Prop where\n| make\nclass Law (P : Prop) : Prop where\n  proof : P\ndef chosenLaw (P : Prop) [law : Law P] : Law P := law\ninductive Token where\n| left\n| right\nclass Pick where\n  value : Token\ndef chosen [p : Pick] : Token := p.value";
 const HEADER: &str = "module\nprelude\npublic import Base\n";
-const SECRET: &str = "prelude\nimport Base\ndef hiddenProof : Truth := Truth.make\ndef Hidden (P : Prop) : Prop := P\ninductive Secret : Prop where\n| make";
+const SECRET: &str = "module\nprelude\npublic import Base\n@[expose] public section\ndef hiddenProof : Truth := Truth.make\ndef Hidden (P : Prop) : Prop := P\ninductive Secret : Prop where\n| make";
 const API: &str = "module\nprelude\npublic import Base\nimport Secret\nnamespace API\ndef localProof : Truth := hiddenProof\npublic instance witness : Law Truth := Law.mk localProof\nend API";
 const MAIN: &str = "module\nprelude\npublic import Api\npublic theorem client : Truth := @Law.proof Truth (chosenLaw Truth)";
 
@@ -118,9 +118,11 @@ fn private_checked_theorems_export_safe_proof_interfaces_and_instance_metadata()
     assert!(!interface.is_unsafe);
     assert_eq!(interface.base, proof.base);
     assert!(matches!(env.find(&n("client")), Some(ConstantInfo::Thm(_))));
+    // The pin's `Base.olean` for this library stores `Law.proof` as an axiom too: a `module`
+    // exports every theorem without its proof.
     assert!(matches!(
         env.find(&n("Law.proof")),
-        Some(ConstantInfo::Thm(_))
+        Some(ConstantInfo::Axiom(_))
     ));
     assert!(!env.contains(&n("hiddenProof")));
     assert!(!env.contains(&private("Api", "API.localProof")));

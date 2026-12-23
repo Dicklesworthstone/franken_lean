@@ -1257,6 +1257,7 @@ impl Scopes {
                 public,
                 expose,
                 noncomputable,
+                meta,
             } => {
                 let labels = match name {
                     Some(name) => {
@@ -1284,6 +1285,7 @@ impl Scopes {
                     self.current.public_declarations |= public;
                     self.current.expose_definitions |= expose;
                     self.current.noncomputable_section |= noncomputable;
+                    self.current.meta_declarations |= meta;
                 }
             }
             ScopeCommand::End(label) => {
@@ -1681,6 +1683,7 @@ mod tests {
                 public: true,
                 expose: true,
                 noncomputable: false,
+                meta: false,
             })
             .unwrap();
         assert!(scopes.current.public_declarations);
@@ -1712,6 +1715,7 @@ mod tests {
                 public: true,
                 expose: false,
                 noncomputable: false,
+                meta: false,
             })
             .unwrap();
         let public = scopes.current.clone();
@@ -1721,6 +1725,7 @@ mod tests {
                 public: false,
                 expose: true,
                 noncomputable: false,
+                meta: false,
             })
             .unwrap();
         assert!(scopes.current.public_declarations);
@@ -1742,6 +1747,7 @@ mod tests {
             public: true,
             expose: true,
             noncomputable: false,
+            meta: false,
         };
         assert_eq!(scopes.check_limits(&command), Err(("scope depth", 256)));
         assert!(!scopes.current.public_declarations);

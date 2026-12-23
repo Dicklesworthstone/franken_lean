@@ -256,8 +256,21 @@ fn elaborate_mutual_core(
         h.context.explicit_levels = declared_levels.len();
     }
     let mut explicit = None::<Level>;
+    // The offset of a result some member wrote with a hole, as `Type _`. Each member's hole is
+    // its own, so only `?r + k` can be told to be one sort for the whole block.
+    let mut open = None::<u32>;
     for h in &headers {
         if let Some(level) = &h.explicit {
+            if level.has_mvar() {
+                let offset = level.get_offset();
+                if !is_hole(level.get_level_offset()) || open.is_some_and(|k| k != offset) {
+                    return Err(failure(SourceInferenceError::Inductive(
+                        InductiveError::UnsupportedSort,
+                    )));
+                }
+                open = Some(offset);
+                continue;
+            }
             // The bootstrap option changes only the source heuristic. All
             // members still need the same result universe, and the mutual
             // generator retains Prop-only elimination when it may be zero.
@@ -282,7 +295,6 @@ fn elaborate_mutual_core(
         })
         .collect();
     let mut provisionals = Vec::new();
-    let mut allows_prop = true;
     let family_names: Vec<_> = headers.iter().map(|h| h.name.clone()).collect();
     let protected_families: Vec<_> = headers
         .iter()
@@ -290,14 +302,17 @@ fn elaborate_mutual_core(
         .map(|h| h.name.clone())
         .collect();
     let mut all_bodies = Vec::new();
-    let mut inferred = Level::one();
     let mut base = LocalContext::new();
     for i in 0..headers.len() {
         // The siblings share a result sort, but each elaborator owns its
         // own universe store. Never export a hole to the next context.
-        let provisional = match &explicit {
-            Some(level) => level.clone(),
-            None => headers[i].context.level()?,
+        let provisional = match (&explicit, &headers[i].explicit) {
+            (Some(level), _) | (None, Some(level)) => level.clone(),
+            (None, None) => headers[i]
+                .context
+                .level()?
+                .add_offset(open.unwrap_or(0))
+                .map_err(|_| invalid())?,
         };
         let initial_types = headers
             .iter()
@@ -317,7 +332,7 @@ fn elaborate_mutual_core(
         if i == 0 {
             base = h.context.txn.lctx.clone();
         }
-        let mut result = bodies(
+        let result = bodies(
             &mut h.context,
             &h.parameters,
             &h.indices,
@@ -328,17 +343,12 @@ fn elaborate_mutual_core(
         auxiliary_environment = h.context.txn.env.clone();
         aux_names = h.context.aux_names.clone();
         auxiliary_declarations.append(&mut h.context.auxiliary_declarations);
-        let (fixed, member_allows_prop) = constructor_universes(
-            &mut h.context,
-            &provisional,
-            &mut result.inferred,
-            &mut result.field_universes,
-            scope,
-        )?;
-        explicit = fixed;
-        allows_prop &= member_allows_prop;
+        // A member's constructors can fix the shared result; later members then start from it.
+        let settled = instantiate_level(&h.context, &provisional)?;
+        if !settled.has_mvar() {
+            explicit = Some(settled);
+        }
         provisionals.push(provisional);
-        inferred = Level::max(inferred, result.inferred.clone()).map_err(|_| invalid())?;
         for name in &h.context.level_params {
             if !levels.contains(name) {
                 levels.push(name.clone());
@@ -346,37 +356,73 @@ fn elaborate_mutual_core(
         }
         all_bodies.push(result);
     }
+    // One result universe serves the whole block, so every member's fields bound it before any
+    // member's own holes are fitted to it.
+    let result_level = if let Some(level) = explicit {
+        for (h, provisional) in headers.iter_mut().zip(&provisionals) {
+            settle_result_sort(&mut h.context, provisional, &level)?;
+            if let Some(written) = &h.explicit {
+                settle_result_sort(&mut h.context, written, &level)?;
+            }
+        }
+        level
+    } else {
+        let mut holes = Vec::with_capacity(headers.len());
+        for ((h, body), provisional) in headers.iter().zip(&mut all_bodies).zip(&provisionals) {
+            instantiate_levels(&h.context, &mut body.field_universes)?;
+            let written = instantiate_level(&h.context, provisional)?;
+            holes.push(result_hole(&written)?.ok_or_else(invalid)?);
+        }
+        let top = holes.iter().map(|(_, offset)| *offset).max().unwrap_or(0);
+        let proofs = top == 0
+            && prop_candidate(
+                &mut headers[0].context,
+                &all_bodies
+                    .iter()
+                    .map(|body| {
+                        (
+                            body.constructors.as_slice(),
+                            body.field_universes.as_slice(),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+                &ids,
+            )?;
+        let value = if proofs {
+            Level::zero()
+        } else {
+            let mut bounds = ResultBounds::default();
+            for ((h, body), (hole, own)) in headers.iter_mut().zip(&all_bodies).zip(&holes) {
+                bounds.collect(&mut h.context, (hole, *own), top, &body.field_universes)?;
+            }
+            bounds.solve(&raise(&holes[0].0, top)?, top)?
+        };
+        for (h, (hole, own)) in headers.iter_mut().zip(&holes) {
+            assign_universe(&mut h.context, hole, raise(&value, top - own)?)?;
+        }
+        raise(&value, top)?
+    };
+    if !check_resulting_universe(scope, &result_level) {
+        return Err(failure(SourceInferenceError::Inductive(
+            InductiveError::UnsupportedSort,
+        )));
+    }
+    for (h, body) in headers.iter_mut().zip(&mut all_bodies) {
+        propagate_universes(&mut h.context, &result_level, &body.field_universes)?;
+        finish_field_universes(&mut h.context, &mut body.field_universes)?;
+    }
     for header in &mut headers {
         header.context.txn.env = auxiliary_environment.clone();
     }
-    let result_level = if let Some(level) = explicit {
-        level
-    } else if allows_prop
-        && prop_candidate(
-            &mut headers[0].context,
-            &all_bodies
-                .iter()
-                .map(|body| {
-                    (
-                        body.constructors.as_slice(),
-                        body.field_universes.as_slice(),
-                    )
-                })
-                .collect::<Vec<_>>(),
-            &ids,
-        )?
-    {
-        Level::zero()
-    } else {
-        inferred.normalize()
-    };
-    for ((h, body), provisional) in headers.iter_mut().zip(&mut all_bodies).zip(&provisionals) {
-        settle_result_sort(&mut h.context, provisional, &result_level)?;
+    for (h, body) in headers.iter_mut().zip(&mut all_bodies) {
         for ctor in &mut body.constructors {
             for field in &mut ctor.fields {
                 field.type_ = h.context.instantiate(&field.type_)?;
                 h.context
                     .require_resolved(std::slice::from_ref(&field.type_))?;
+            }
+            for index in &mut ctor.result_indices {
+                *index = h.context.instantiate(index)?;
             }
         }
     }

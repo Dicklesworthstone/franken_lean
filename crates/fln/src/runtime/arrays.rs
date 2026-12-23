@@ -482,6 +482,7 @@ impl Preparation<'_> {
                 ValueType::Array,
             ),
             Operation::Pop => (vec![c(HANDLE)], c(HANDLE), ValueType::Array),
+            Operation::Replicate => (vec![c("Nat"), c(PAYLOAD)], c(HANDLE), ValueType::Array),
         };
         let ownership = fln_vm::extern_row::Ownership::parse(row.ownership)
             .map_err(|_| unsupported("generated Array ownership contract"))?;
@@ -667,6 +668,11 @@ impl Preparation<'_> {
                 )
             }
             Operation::Pop => (vec![family.clone()], family, Expr::app(primitive, b(0)?)),
+            Operation::Replicate => (
+                vec![c("Nat"), payload],
+                family,
+                application(primitive, [b(1)?, b(0)?]),
+            ),
         };
         let type_ = function(&domains, result);
         let mut wrapper = body;
@@ -758,7 +764,7 @@ impl Preparation<'_> {
         };
         let erased_element = if self.type_parameter(alpha)? {
             match operation {
-                Operation::Push => Some(1),
+                Operation::Push | Operation::Replicate => Some(1),
                 Operation::Set => Some(2),
                 _ => None,
             }

@@ -312,8 +312,9 @@ impl Preparation<'_> {
 
     /// Explicit native implementations belong to the logical declaration and
     /// precede its companion, as in the pin's ToDecl. Checked Float helpers use
-    /// their complete model before preserving the logical native head. Unknown
-    /// externs never disappear when an executable head acquires a different name.
+    /// their complete model before preserving the logical native head. An extern
+    /// that is not the pin's never disappears when an executable head acquires a
+    /// different name: the attribute check refuses it first.
     fn companion_has_native_parent(&mut self, logical: &Name) -> Result<bool, IngressError> {
         source_intrinsics::check_selected_extern_attribute(
             self.environment,
@@ -342,12 +343,18 @@ impl Preparation<'_> {
                 )?,
                 None => false,
             };
-        if !native {
+        // A safe definition's value is exactly what the pin's extern contract computes
+        // (`executable_definition`), so `Lean.Name.beq` runs its checked companion. An opaque's
+        // value is only an inhabitant, and its extern may have effects.
+        if !native
+            && !matches!(self.environment.find(logical), Some(ConstantInfo::Defn(definition))
+                if definition.safety == DefinitionSafety::Safe)
+        {
             return Err(unsupported(
                 "recursive companion extern has no supported native implementation",
             ));
         }
-        Ok(true)
+        Ok(native)
     }
 
     /// Select before executable inlining, while retaining the source telescope.

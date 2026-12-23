@@ -426,6 +426,7 @@ impl Context {
                 let root = &*frames.last().expect("owned expansion frame").syntax;
                 if prepared_pattern_literal(root)?.is_some()
                     || super::super::patterns::prepared_empty_matrix(root)?.is_some()
+                    || super::super::patterns::is_numeral_pattern_test(root)
                 {
                     break self
                         .term_prepared_scoped(root, expected.clone(), None, None, finish)

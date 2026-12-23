@@ -65,6 +65,7 @@ pub(super) fn is_notation(syntax: &Syntax) -> bool {
             || kind == &Name::from_components(["term#[_,]"])
             || kind == &Name::from_components(["Vector", "term#v[_,]"])
             || kind == &Name::from_components(["term{_:_//_}"])
+            || kind == &Name::from_components(["term{_}"])
             || kind == &Name::from_components(["term_::_"])
             || kind == &parser_kind(&["Term", "tuple"])
     })
@@ -341,6 +342,44 @@ impl Context {
         Ok(tuple)
     }
 
+    /// `{a, b, c}` is `insert a (insert b (singleton c))` (`Init/NotationExtra.lean:347-354`), the
+    /// macro's quoted names resolved where it is defined. Not a pattern.
+    fn expand_set(
+        &mut self,
+        mut args: Vec<Syntax>,
+        pattern: bool,
+    ) -> Result<Syntax, NatDefinitionElabError> {
+        if pattern {
+            return Err(failure(SourceInferenceError::Scope));
+        }
+        expect_atom(&args[0], "{", "set opener")?;
+        expect_atom(&args[2], "}", "set closer")?;
+        for (index, element) in expect_null_args(&args[1], "set elements")?
+            .iter()
+            .enumerate()
+        {
+            self.tick()?;
+            if index % 2 == 1 {
+                expect_atom(element, ",", "set element separator")?;
+            }
+        }
+        let Syntax::Node { args: elements, .. } = &mut args[1] else {
+            return Err(failure(SourceInferenceError::Scope));
+        };
+        // The grammar has no trailing separator, so the last child is an element.
+        if elements.len() % 2 == 0 {
+            return Err(failure(SourceInferenceError::Scope));
+        }
+        let mut elements = std::mem::take(elements).into_iter().step_by(2).rev();
+        let last = elements.next().expect("an odd number of children");
+        let mut set = application(root_ident(&["Singleton", "singleton"]), vec![last]);
+        for element in elements {
+            self.tick()?;
+            set = application(root_ident(&["Insert", "insert"]), vec![element, set]);
+        }
+        Ok(set)
+    }
+
     /// Called by the existing inside-out pattern-planning traversal. Children
     /// are already lowered; the pattern flag comes from matchAlt's pattern slot.
     /// This leaves that traversal's recursion-root and source-row witnesses intact.
@@ -369,6 +408,9 @@ impl Context {
         }
         if args.len() != 3 {
             return Err(failure(SourceInferenceError::Scope));
+        }
+        if kind == &Name::from_components(["term{_}"]) {
+            return self.expand_set(std::mem::take(args), pattern);
         }
         if kind == &parser_kind(&["Term", "tuple"]) {
             parenthesis_hygiene_name(&args[0])?;

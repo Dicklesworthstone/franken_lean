@@ -52,7 +52,7 @@ fn check_both(
     ]
 }
 
-const BASE: &str = "prelude\ninductive Token where\n| left\n| right\n| extra\nclass Pick (A : Type) where\n  value : A\nstructure Box (A : Type) where\n  value : A\ndef chosen {A : Type} [p : Pick A] : A := p.value";
+const BASE: &str = "module\nprelude\n@[expose] public section\ninductive Token where\n| left\n| right\n| extra\nclass Pick (A : Type) where\n  value : A\nstructure Box (A : Type) where\n  value : A\ndef chosen {A : Type} [p : Pick A] : A := p.value";
 const HEADER: &str = "module\nprelude\npublic import Base\n";
 
 /// At the pin, `processHeaderCore` selects `.private` for a legacy root and
@@ -313,7 +313,7 @@ fn public_sections_export_instances_and_restore_the_private_default() {
 
 #[test]
 fn public_instance_signatures_and_bodies_cannot_use_private_dependencies() {
-    let secret = "prelude\nimport Base\ninductive Secret where\n| make\ndef hidden : Token := Token.right\ninstance hiddenDictionary : Pick Token := Pick.mk Token.right";
+    let secret = "module\nprelude\npublic import Base\n@[expose] public section\ninductive Secret where\n| make\ndef hidden : Token := Token.right\ninstance hiddenDictionary : Pick Token := Pick.mk Token.right";
     for declaration in [
         "public instance leak : Pick Token := Pick.mk hidden",
         "public instance leak : Pick Secret := Pick.mk Secret.make",

@@ -168,7 +168,7 @@ fn private_mutual_families_and_partial_consumers_execute_in_the_module_world() {
     let name = n("Main");
     let support = n("Support");
     // Supply real, checked support declarations instead of exporting an ambient seed.
-    let support_source = b"prelude\nuniverse u\nclass Inhabited (A : Sort u) where\n default : A\ndef default {A : Sort u} [inst : Inhabited A] : A := Inhabited.default\n";
+    let support_source = b"module\nprelude\n@[expose] public section\nuniverse u\nclass Inhabited (A : Sort u) where\n default : A\ndef default {A : Sort u} [inst : Inhabited A] : A := Inhabited.default\n";
     let source = r#"module
 prelude
 import Support

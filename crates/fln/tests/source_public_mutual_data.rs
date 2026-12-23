@@ -150,7 +150,7 @@ fn public_section_defaults_and_explicit_private_groups_restore_lexical_visibilit
 #[test]
 fn exported_constructor_fields_require_public_import_dependencies() {
     let base = engine();
-    let secret = "prelude\ninductive Token where\n| one\n| two";
+    let secret = "module\nprelude\n@[expose] public section\ninductive Token where\n| one\n| two";
     let group = "mutual\n  public inductive Box where\n    | token (x : Token)\n    | nest (x : Boxes)\n  public inductive Boxes where\n    | nil\n    | cons (x : Box) (xs : Boxes)\nend";
     let hidden = format!("module\nprelude\nimport Secret\n{group}");
     assert!(check(&base, &[("Api", &hidden), ("Secret", secret)]).is_err());
@@ -226,7 +226,8 @@ fn public_mutual_data_runs_through_the_actual_source_module_execution_graph() {
     let modules = [
         SourceModuleInput {
             name: &names[0],
-            source: b"module\nprelude\npublic import Facade\n#eval selected",
+            source:
+                b"module\nprelude\npublic import Facade\npublic meta import Facade\n#eval selected",
         },
         SourceModuleInput {
             name: &names[1],

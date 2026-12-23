@@ -66,7 +66,7 @@ fn auxiliaries(engine: &Engine, owner: &Name) -> Vec<Name> {
         .collect()
 }
 
-const BASE: &str = "prelude\ninductive Truth : Prop where\n| make\nstructure Box : Type where\n  proof : Truth\nclass Law : Prop where\n  proof : Truth\nclass Pick : Type where\n  proof : Truth";
+const BASE: &str = "module\nprelude\n@[expose] public section\ninductive Truth : Prop where\n| make\nstructure Box : Type where\n  proof : Truth\nclass Law : Prop where\n  proof : Truth\nclass Pick : Type where\n  proof : Truth";
 const HEADER: &str = "module\nprelude\npublic import Base\n";
 // Exercise the public-only mode as well as the v4.36 default, which
 // elaborates Prop-valued tactics privately and exports a proof interface.

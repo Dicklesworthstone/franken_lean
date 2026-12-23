@@ -2221,12 +2221,7 @@ fn imported_macro_builds_emit_recheckable_artifacts_with_real_implicit_imports()
     assert_declared_value(&product.checked.checked.engine, "second", 17);
     let mut imports: Vec<_> = retained
         .iter()
-        .map(|(name, artifact)| crate::OleanModuleInput {
-            name,
-            artifact,
-            server_artifact: None,
-            private_artifact: None,
-        })
+        .map(|(name, parts)| batches::module_input(name, parts))
         .collect();
     imports.extend(
         product

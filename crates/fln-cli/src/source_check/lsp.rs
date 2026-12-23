@@ -1069,6 +1069,11 @@ fn check_sources_with_cancel(
                     module,
                     error: fln::SourceCheckError::Scope { offset, .. },
                 } if module == &sources.names[0] => (*offset, None),
+                SourceModuleCheckError::NonModuleImport { module, at, .. }
+                    if module == &sources.names[0] =>
+                {
+                    (at.0, None)
+                }
                 _ => (0, None),
             };
             let (class, _, _) = error.disposition();

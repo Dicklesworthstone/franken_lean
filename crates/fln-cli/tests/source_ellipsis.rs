@@ -243,8 +243,9 @@ def P (n : Nat) : Prop := n = n
 theorem P.mk' (_h : P 0) : True := trivial
 example (h : ∀ ⦃n : Nat⦄, P n) : True := h.mk' ..
 ",
-        "5:0: error:",
-        "unknown record field mk'",
+        "5:43: error(lean.invalidField):",
+        "error(lean.invalidField): Invalid field `mk'`: The environment does not contain \
+         `Function.mk'`",
         "5:43: error(lean.invalidField): Invalid field `mk'`: The environment does not contain \
          `Function.mk'`",
     ),

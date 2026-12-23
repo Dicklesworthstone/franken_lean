@@ -213,14 +213,14 @@ impl Context {
             .is_some_and(|state| !state.locals.definitions.is_empty())
     }
 
-    pub(in crate::source) fn partial_local_roots(&self) -> impl Iterator<Item = Expr> + '_ {
+    pub(in crate::source) fn partial_local_roots(&self) -> impl Iterator<Item = [Expr; 2]> + '_ {
         self.partial.iter().flat_map(|state| {
             state
                 .locals
                 .closures
                 .iter()
                 .chain(state.locals.owner.iter())
-                .flat_map(|closed| [closed.term.type_.clone(), closed.term.value.clone()])
+                .map(|closed| [closed.term.type_.clone(), closed.term.value.clone()])
         })
     }
 

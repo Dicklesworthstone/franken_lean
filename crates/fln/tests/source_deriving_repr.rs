@@ -2109,7 +2109,7 @@ def needs [Need] : Bool := true
         };
         let missing = run(b"set_option eval.derive.repr false in\n#eval MissingPrinter.mk", &KVMap::new()).unwrap_err();
         assert!(matches!(reason(&missing), SourceInferenceError::EvaluationPrinting(
-            PrintingError::MissingPrinter,
+            PrintingError::NoInstance(_),
         )));
         // The original query has an unsolved dictionary, even though its Bool
         // result has both valid printers. Printer fallback must not catch it.

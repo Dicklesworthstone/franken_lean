@@ -79,6 +79,7 @@ impl Context {
         let mut successes: Vec<(usize, Box<Context>, Typed)> = Vec::new();
         let mut failures: Vec<(usize, String)> = Vec::new();
         let mut undetermined = None;
+        let mut stuck = None;
         let mut index = 0;
         while let Some(candidate) = pending.pop() {
             self.tick()?;
@@ -105,15 +106,22 @@ impl Context {
             self.header_aux_names = trial.header_aux_names.clone();
             self.next = trial.next;
             match outcome? {
-                Some(Ok(term)) => successes.push((index, trial, term)),
-                Some(Err(reason)) => failures.push((index, reason)),
-                None => {
+                Reading::Elaborated(term) => successes.push((index, trial, term)),
+                Reading::Fails(reason) => failures.push((index, reason)),
+                Reading::Stuck(reason) => {
+                    stuck.get_or_insert(index);
+                    failures.push((index, reason));
+                }
+                Reading::Undetermined => {
                     undetermined.get_or_insert(index);
                 }
             }
         }
         if index == 0 {
             return Err(failure(SourceInferenceError::Scope));
+        }
+        if !successes.is_empty() {
+            undetermined = undetermined.or(stuck);
         }
         if successes.len() > 1 {
             return Err(failure(SourceInferenceError::AmbiguousSyntax {
@@ -164,6 +172,7 @@ impl Context {
         let mut successes: Vec<(Name, Box<Context>, Typed)> = Vec::new();
         let mut failures: Vec<(Name, String)> = Vec::new();
         let mut undetermined: Option<Name> = None;
+        let mut stuck: Option<Name> = None;
         for candidate in candidates {
             self.tick()?;
             let syntax =
@@ -173,12 +182,19 @@ impl Context {
             let outcome = trial.interpretation(&syntax, expected, false);
             self.txn.budget.heartbeats_consumed = trial.txn.budget.heartbeats_consumed;
             match outcome? {
-                Some(Ok(term)) => successes.push((candidate.clone(), trial, term)),
-                Some(Err(reason)) => failures.push((candidate.clone(), reason)),
-                None => {
+                Reading::Elaborated(term) => successes.push((candidate.clone(), trial, term)),
+                Reading::Fails(reason) => failures.push((candidate.clone(), reason)),
+                Reading::Stuck(reason) => {
+                    stuck.get_or_insert_with(|| candidate.clone());
+                    failures.push((candidate.clone(), reason));
+                }
+                Reading::Undetermined => {
                     undetermined.get_or_insert_with(|| candidate.clone());
                 }
             }
+        }
+        if !successes.is_empty() {
+            undetermined = undetermined.or(stuck);
         }
         if successes.len() > 1 {
             return Err(failure(SourceInferenceError::AmbiguousTerm {
@@ -211,14 +227,25 @@ impl Context {
         }
     }
 
-    /// One interpretation: `Some(Ok)` a success, `Some(Err)` a definite failure the
-    /// pin's elaborator shares, `None` neither established nor ruled out.
+    /// Elaborate one interpretation.
     fn interpretation(
         &mut self,
         syntax: &Syntax,
         expected: Option<&Expr>,
         prepare: bool,
-    ) -> Result<Option<Result<Typed, String>>, NatDefinitionElabError> {
+    ) -> Result<Reading, NatDefinitionElabError> {
+        // Like `{}` (`begin_empty_braces`), braces are a set only where the library that gives
+        // them that meaning is in scope; anywhere else the structure instance is all there is.
+        if syntax.kind() == Some(&Name::from_components(["term{_}"]))
+            && !self
+                .txn
+                .env
+                .contains(&Name::from_components(["Singleton", "singleton"]))
+        {
+            return Ok(Reading::Fails(
+                "set notation needs `Singleton.singleton`".to_owned(),
+            ));
+        }
         let attempted = (|| {
             let syntax = if prepare {
                 self.lower_pattern_matrices(syntax)?
@@ -250,9 +277,11 @@ impl Context {
                     // missing implementation establishes no negative answer.
                     return match reason {
                         crate::tactic_macros::TacticMacroError::Diagnostic { .. } => {
-                            Ok(Some(Err(reason.to_string())))
+                            Ok(Reading::Fails(reason.to_string()))
                         }
-                        crate::tactic_macros::TacticMacroError::Unsupported(_) => Ok(None),
+                        crate::tactic_macros::TacticMacroError::Unsupported(_) => {
+                            Ok(Reading::Undetermined)
+                        }
                         crate::tactic_macros::TacticMacroError::Inconclusive(_)
                         | crate::tactic_macros::TacticMacroError::InternalFault(_) => Err(error),
                     };
@@ -261,9 +290,26 @@ impl Context {
                     &error,
                     NatDefinitionElabError::Inference(SourceInferenceError::FunctionCoercionAbsent)
                 ) {
-                    return Ok(Some(Err(
+                    return Ok(Reading::Fails(
                         "function type is unavailable after argument inference".to_owned(),
-                    )));
+                    ));
+                }
+                // `{a, b}` read as a structure instance: `elabStructInst` throws when an element is
+                // no field name, or when the expected type is unknown or no structure, has no field
+                // of that name, or keeps a field without a value. `observing` counts even a postponement as this reading's
+                // failure (vendored Lean/Elab/StructInst.lean, Term/TermElabM.lean).
+                if syntax.kind() == Some(&parser_kind(&["Term", "structInst"]))
+                    && matches!(
+                        &error,
+                        NatDefinitionElabError::Inference(SourceInferenceError::RecordTerm(
+                            record_terms::RecordTermError::ExpectedRecordType
+                                | record_terms::RecordTermError::FieldAbbreviation
+                                | record_terms::RecordTermError::UnknownField(_)
+                                | record_terms::RecordTermError::MissingField(_),
+                        ))
+                    )
+                {
+                    return Ok(Reading::Fails(error.to_string()));
                 }
                 let mismatch = matches!(
                     &error,
@@ -276,31 +322,68 @@ impl Context {
                         })
                 );
                 if mismatch && self.coercions_are_the_pins()? {
-                    return Ok(Some(Err("type mismatch".to_owned())));
+                    return Ok(Reading::Fails("type mismatch".to_owned()));
                 }
                 if !super::operators::probe_says_no(&error) {
                     return Err(error);
                 }
-                return Ok(None);
+                return self.unresolved_reading(&error);
             }
         };
         let Some(expected) = expected else {
-            return Ok(Some(Ok(term)));
+            return Ok(Reading::Elaborated(term));
         };
         if self.defeq_guarded(&term.type_, expected)? {
-            return Ok(Some(Ok(term)));
+            return Ok(Reading::Elaborated(term));
         }
         let actual = self.instantiate(&term.type_)?;
         let target = self.instantiate(expected)?;
         let closed = |e: &Expr| !(e.has_expr_mvar() || e.has_level_mvar() || e.has_fvar());
         if !closed(&actual) || !closed(&target) || !self.coercions_are_the_pins()? {
-            return Ok(None);
+            return Ok(Reading::Undetermined);
         }
         if self.coercion_kernel_eq(actual, target)? {
-            return Ok(Some(Ok(term)));
+            return Ok(Reading::Elaborated(term));
         }
-        Ok(Some(Err("type mismatch".to_owned())))
+        Ok(Reading::Fails("type mismatch".to_owned()))
     }
+
+    /// A reading that stops at an unknown name or at an instance nobody declared. Both are the
+    /// pin's own failures when its library is the one searched. An instance goal still waiting for
+    /// an input may instead be left pending by the pin, so it eliminates nothing.
+    fn unresolved_reading(
+        &self,
+        error: &NatDefinitionElabError,
+    ) -> Result<Reading, NatDefinitionElabError> {
+        let NatDefinitionElabError::Inference(reason) = error else {
+            return Ok(Reading::Undetermined);
+        };
+        let stuck = match reason {
+            SourceInferenceError::UnknownConstant(_)
+            | SourceInferenceError::UnknownConstantAt { .. } => false,
+            SourceInferenceError::InstanceSynthesisRequired(Some(search)) => search.waiting,
+            _ => return Ok(Reading::Undetermined),
+        };
+        Ok(if !self.coercions_are_the_pins()? {
+            Reading::Undetermined
+        } else if stuck {
+            Reading::Stuck(error.to_string())
+        } else {
+            Reading::Fails(error.to_string())
+        })
+    }
+}
+
+/// What elaborating one interpretation of an overloaded term established.
+enum Reading {
+    Elaborated(Typed),
+    /// The pin's elaborator fails on it too.
+    Fails(String),
+    /// It fails here at a goal the pin might postpone: no reason to prefer another interpretation,
+    /// but a failure when every other interpretation fails as well.
+    Stuck(String),
+    /// Neither established nor ruled out.
+    Undetermined,
 }
 
 /// Parser alternatives retain their order and are never deduplicated by kind,

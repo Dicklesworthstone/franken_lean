@@ -59,20 +59,47 @@ impl Context {
         &mut self,
         terms: &[Expr],
     ) -> Result<(), NatDefinitionElabError> {
+        self.generalize_header_universes(terms, &[])
+    }
+
+    /// The same when the declaration also has `bodies`. Only the holes of its `headers` become
+    /// parameters (`levelMVarToParamTypesPreDecls`, vendored `Lean/Elab/PreDefinition/Basic.lean:
+    /// 56-58`); one that only a body has is an error (`ensureNoUnassignedLevelMVarsAtPreDef`,
+    /// `PreDefinition/Main.lean:76-99`), so `let h := Sum Nat; 3` is refused. A body's own
+    /// parameters still reserve their names.
+    pub(in crate::source) fn generalize_header_universes(
+        &mut self,
+        headers: &[Expr],
+        bodies: &[Expr],
+    ) -> Result<(), NatDefinitionElabError> {
         self.resolve_instances(true)?;
         self.flush(true)?;
-        let mut roots = Vec::with_capacity(terms.len());
-        for term in terms {
+        let mut roots = Vec::with_capacity(headers.len() + bodies.len());
+        for term in headers.iter().chain(bodies) {
             roots.push(self.instantiate(term)?);
         }
         self.require_resolved_terms(&roots)?;
+        self.generalize_root_universes(&roots, headers.len())?;
+        for body in &roots[headers.len()..] {
+            if self.instantiate(body)?.has_level_mvar() {
+                return Err(failure(SourceInferenceError::UnresolvedUniverses));
+            }
+        }
+        Ok(())
+    }
 
+    /// Give the holes of the first `headers` roots parameters whose names no root uses.
+    fn generalize_root_universes(
+        &mut self,
+        roots: &[Expr],
+        headers: usize,
+    ) -> Result<(), NatDefinitionElabError> {
         // Instantiated roots carry exact, cached subtree flags. With no
         // reachable universe hole the scan cannot publish any assignment or
         // parameter, so avoid walking a fully monomorphic declaration. Keep
         // every finalization check above this shortcut.
         let mut has_holes = false;
-        for root in &roots {
+        for root in &roots[..headers] {
             self.tick()?;
             if root.has_level_mvar() {
                 has_holes = true;
@@ -85,12 +112,19 @@ impl Context {
 
         let mut reserved: HashSet<Name> = self.level_params.iter().cloned().collect();
         reserved.extend(self.source_scope.universes.iter().cloned());
-        let mut pending: Vec<_> = roots.iter().rev().collect();
+        let mut pending: Vec<_> = roots
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(index, root)| (root, index < headers))
+            .collect();
         let mut seen = HashSet::new();
         let mut level_seen = HashSet::new();
         let mut hole_seen = HashSet::new();
         let mut holes = Vec::new();
-        while let Some(expr) = pending.pop() {
+        // Every header root is scanned before the first body, so a shared subterm counts as the
+        // header's.
+        while let Some((expr, header)) = pending.pop() {
             self.tick()?;
             if !seen.insert(expr.allocation_identity()) {
                 continue;
@@ -105,17 +139,19 @@ impl Context {
             match expr.node() {
                 ExprNode::Sort { level } => levels.push(level),
                 ExprNode::Const { levels: args, .. } => levels.extend(args.iter().rev()),
-                ExprNode::App { f, a } => pending.extend([a, f]),
+                ExprNode::App { f, a } => pending.extend([(a, header), (f, header)]),
                 ExprNode::Lam {
                     binder_type, body, ..
                 }
                 | ExprNode::ForallE {
                     binder_type, body, ..
-                } => pending.extend([body, binder_type]),
+                } => pending.extend([(body, header), (binder_type, header)]),
                 ExprNode::LetE {
                     type_, value, body, ..
-                } => pending.extend([body, value, type_]),
-                ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => pending.push(expr),
+                } => pending.extend([(body, header), (value, header), (type_, header)]),
+                ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => {
+                    pending.push((expr, header));
+                }
                 _ => {}
             }
             while let Some(level) = levels.pop() {
@@ -128,7 +164,7 @@ impl Context {
                         reserved.insert(name.clone());
                     }
                     LevelView::MVar(id) => {
-                        if hole_seen.insert(id.clone()) {
+                        if header && hole_seen.insert(id.clone()) {
                             holes.push(id.clone());
                         }
                     }
@@ -163,6 +199,7 @@ impl Context {
         }
         for (id, name) in assignments {
             self.assign_level(id, Level::param(name.clone()))?;
+            self.txn.universes.note_generalized(name.clone());
             self.level_params.push(name);
         }
         Ok(())
@@ -278,6 +315,34 @@ mod tests {
             context.instantiate(&root).unwrap(),
             Expr::sort(Level::param(Name::from_components(["u_2"])))
         );
+    }
+
+    #[test]
+    fn a_body_reserves_names_but_its_own_holes_are_errors() {
+        let mut context = context();
+        let shared = Expr::sort(context.level().unwrap());
+        let rigid = Expr::sort(Level::param(Name::from_components(["u_1"])));
+        // A hole the header shares is the header's, wherever else it occurs.
+        context
+            .generalize_header_universes(
+                std::slice::from_ref(&shared),
+                &[Expr::app(rigid, shared.clone())],
+            )
+            .unwrap();
+        let name = Name::from_components(["u_2"]);
+        assert_eq!(context.level_params, vec![name.clone()]);
+        assert_eq!(
+            context.instantiate(&shared).unwrap(),
+            Expr::sort(Level::param(name))
+        );
+        let body = Expr::sort(context.level().unwrap());
+        assert!(matches!(
+            context.generalize_header_universes(&[nat_const()], &[body]),
+            Err(NatDefinitionElabError::Inference(
+                SourceInferenceError::UnresolvedUniverses
+            ))
+        ));
+        assert_eq!(context.level_params.len(), 1);
     }
 
     #[test]

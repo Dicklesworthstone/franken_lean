@@ -87,11 +87,20 @@ fn named_sorts_and_type_families_do_not_acquire_executable_dependencies() {
 fn dependent_polymorphic_type_formers_open_their_original_telescope() {
     let next = check(
         &seed(),
-        "universe u\ndef U : Type (u + 1) := Type u\naxiom Family : (A : Type u) -> A -> U\ndef alias : (A : Type u) -> A -> U := Family\ndef keep (F : (A : Type u) -> A -> U) : Nat := 11\ndef answer : Nat := keep Family\n",
+        "universe u v\ndef U : Type (u + 1) := Type u\naxiom Family : (A : Type u) -> A -> U\ndef alias : (A : Type u) -> A -> U := Family\ndef keep (F : (A : Type u) -> A -> U) : Nat := 11\ndef answer : Nat := keep.{u, v} Family\n",
     );
     no_tags(&next);
     // Input and output universe parameters generalize independently.
     assert_eq!(eval(&next, "#eval answer.{0, 0}\n"), ["11"]);
+    // Left out, neither has a value, and the pin refuses the body.
+    let error = next
+        .check_source_files(
+            &[b"def undetermined : Nat := keep Family\n"],
+            &KVMap::new(),
+            SourceCheckLimits::new(limits()),
+        )
+        .expect_err("the body leaves two universes undetermined");
+    assert!(error.to_string().contains("universe"), "{error}");
 }
 
 #[test]

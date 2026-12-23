@@ -210,6 +210,9 @@ fn requested_divergence_is_a_typed_stop_and_does_not_publish() {
         matches!(result, Ok(fln::Outcome::Inconclusive(_))),
         "{result:?}"
     );
-    assert!(format!("{result:?}").contains("ExecutionSteps"));
+    assert!(
+        format!("{result:?}").contains("ExecutionSteps"),
+        "{result:?}"
+    );
     assert_eq!(base.logical_root(&options), root);
 }

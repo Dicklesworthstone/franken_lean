@@ -66,16 +66,17 @@ impl Context {
     }
 
     /// The types and bodies whose universes the owner's generalization must also cover.
-    pub(in crate::source) fn well_founded_local_roots(&self) -> Vec<Expr> {
+    pub(in crate::source) fn well_founded_local_roots(&self) -> Vec<[Expr; 2]> {
         self.deferred_local_functions
             .iter()
             .filter_map(|local| Some((&local.value, local.well_founded.as_ref()?)))
             .flat_map(|(value, executable)| {
                 [
-                    value.type_.clone(),
-                    value.value.clone(),
-                    executable.factory.type_.clone(),
-                    executable.factory.value.clone(),
+                    [value.type_.clone(), value.value.clone()],
+                    [
+                        executable.factory.type_.clone(),
+                        executable.factory.value.clone(),
+                    ],
                 ]
             })
             .collect()

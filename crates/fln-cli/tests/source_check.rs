@@ -840,7 +840,9 @@ fn late_record_field_failure_emits_no_success_or_output_artifacts() {
     assert_ne!(output.exit_code, 0);
     assert!(output.stdout.is_empty());
     assert!(
-        output.stderr.contains("unknown record field"),
+        output
+            .stderr
+            .contains("Invalid field `unknown`: The environment does not contain `Point.unknown`"),
         "{}",
         output.stderr
     );

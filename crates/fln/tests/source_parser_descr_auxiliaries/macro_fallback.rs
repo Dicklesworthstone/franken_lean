@@ -99,7 +99,7 @@ fn checked_prelude_throw_unsupported_drives_source_checks_and_execution() {
         let program = with_parser_modules(
             &[
                 ("Main", &executable),
-                ("Init", "prelude\nimport Init.Prelude\n"),
+                ("Init", "module\nprelude\npublic import Init.Prelude\n"),
             ],
             |inputs, entry| {
                 imported.execute_lean_source_modules(
@@ -136,7 +136,7 @@ fn checked_prelude_throw_unsupported_drives_source_checks_and_execution() {
             &mut session,
             &[
                 ("Main", &source),
-                ("Init", "prelude\nimport Init.Prelude\n"),
+                ("Init", "module\nprelude\npublic import Init.Prelude\n"),
             ],
         )
         .unwrap()
@@ -302,7 +302,7 @@ theorem beforeLateOverride : (lateGuard! 0) = (41 : Nat) := rfl
             .replace("theorem ", "public theorem ");
         let module_prefix = format!("module\npublic import Init.Prelude\n{local_prefix}");
         let module_source = format!("{module_prefix}{ATTRIBUTE}");
-        let init = "prelude\nimport Init.Prelude\n";
+        let init = "module\nprelude\npublic import Init.Prelude\n";
         let mut session = parser_module_session(prelude_import());
         let projected = checked_modules(&mut session, &[("Main", &module_prefix), ("Init", init)])
             .unwrap()

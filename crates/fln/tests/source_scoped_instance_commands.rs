@@ -211,11 +211,11 @@ fn public_scoped_proof_instances_export_only_their_checked_interfaces() {
     let modules = [
         SourceModuleInput {
             name: &base,
-            source: b"prelude\ninductive Truth : Prop where\n| make\nclass Law (P : Prop) : Prop where\n  proof : P\ndef chosenLaw (P : Prop) [law : Law P] : Law P := law",
+            source: b"module\nprelude\n@[expose] public section\ninductive Truth : Prop where\n| make\nclass Law (P : Prop) : Prop where\n  proof : P\ndef chosenLaw (P : Prop) [law : Law P] : Law P := law",
         },
         SourceModuleInput {
             name: &secret,
-            source: b"prelude\nimport Base\ndef hiddenProof : Truth := Truth.make",
+            source: b"module\nprelude\npublic import Base\n@[expose] public section\ndef hiddenProof : Truth := Truth.make",
         },
         SourceModuleInput {
             name: &library,

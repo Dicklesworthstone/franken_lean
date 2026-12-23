@@ -974,8 +974,8 @@ fn module_local_grammar_requires_actual_meta_interfaces_from_implicit_init() {
     let base = Engine::builder().build_empty();
     let source = "module\nlocal syntax \"kept! \" term:max : term\nlocal macro_rules | `(kept! $value) => `($value)\npublic theorem checked (P : Prop) (h : P) : P := kept! h";
     for init in [
-        "prelude",
-        "prelude\naxiom Lean.ParserDescr : Type\naxiom Lean.Macro : Type",
+        "module\nprelude",
+        "module\nprelude\npublic axiom Lean.ParserDescr : Type\npublic axiom Lean.Macro : Type",
     ] {
         let error = check(&base, &[("Main", source), ("Init", init)])
             .expect_err("a module name and same-named constants do not supply the meta interfaces");
@@ -1026,7 +1026,7 @@ fn module_system_grammar_keeps_an_explicit_phase_and_visibility_boundary() {
         vec![("Main", "module\nprelude\nnotation \"UnitType\" => Type")],
         vec![
             ("Main", "module\nnotation \"UnitType\" => Type"),
-            ("Init", "prelude"),
+            ("Init", "module\nprelude"),
         ],
         vec![(
             "Main",
@@ -1037,17 +1037,17 @@ fn module_system_grammar_keeps_an_explicit_phase_and_visibility_boundary() {
                 "Main",
                 "module\nprelude\nimport Lib\ndef identity (A : UnitType) (x : A) : A := x",
             ),
-            ("Lib", "prelude\nnotation \"UnitType\" => Type"),
+            ("Lib", "module\nprelude\nnotation \"UnitType\" => Type"),
         ],
         vec![
             ("Main", "module\nprelude\nimport Lib"),
-            ("Lib", "prelude\nnotation \"UnitType\" => Type"),
+            ("Lib", "module\nprelude\nnotation \"UnitType\" => Type"),
         ],
         vec![
             ("Main", "module\nprelude\nimport Lib"),
             (
                 "Lib",
-                "prelude\nsection\nlocal notation \"UnitType\" => Type\nend",
+                "module\nprelude\nsection\nlocal notation \"UnitType\" => Type\nend",
             ),
         ],
     ] {

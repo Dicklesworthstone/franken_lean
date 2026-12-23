@@ -514,7 +514,10 @@ public theorem testSecond : (select% second%) = 22 := by rfl
 public theorem testThird : (select% third%) = 33 := by rfl
 "#;
             let checked = with_inputs(
-                &[("Use", source), ("Init", "prelude\nimport Init.Prelude\n")],
+                &[
+                    ("Use", source),
+                    ("Init", "module\nprelude\npublic import Init.Prelude\n"),
+                ],
                 |inputs, entry| {
                     fresh.check_source_modules_with_deferred_imported_macros(
                         inputs,
@@ -640,7 +643,7 @@ local macro_rules | `(relayAlias% physicalAlias%) => `(71)
 public theorem reimported_alias_works : (relayAlias% physicalAlias%) = 71 := by rfl
 "#,
                     ),
-                    ("Init", "prelude\nimport Init.Prelude\n"),
+                    ("Init", "module\nprelude\npublic import Init.Prelude\n"),
                 ],
                 |inputs, entry| {
                     fresh.check_source_modules_with_deferred_imported_macros(

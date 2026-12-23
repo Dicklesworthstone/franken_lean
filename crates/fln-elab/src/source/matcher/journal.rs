@@ -390,6 +390,13 @@ pub fn matcher_shaped(name: &Name) -> bool {
     }))
 }
 
+/// Whether a proof declared this matcher: `t.match_1_1`, where a statement or a definition
+/// declares `t.match_1`.
+pub fn declared_in_a_proof(name: &Name) -> bool {
+    matcher_shaped(name)
+        && matches!(name.leaf_view(), LeafView::Str(leaf) if leaf.matches('_').count() > 1)
+}
+
 /// `matcher`'s row, whether declared in source or imported from `.olean` `MatcherInfo`.
 /// Uses a content-digest-keyed thread-local map so lookups stay O(1) across large imports.
 pub fn find(

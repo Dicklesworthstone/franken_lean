@@ -535,11 +535,10 @@ pub(super) fn nat_add_recursor_functional() -> Declaration {
         &[pred, ih, next_history],
         succ(Expr::app(previous, fv(&left))),
     );
-    // The source elaborator retains the raw maximum for the history → Nat
-    // motive. Match it exactly, without relaxing universe checks elsewhere.
-    let result_level = Level::max(universe.clone(), universe).expect("fixed history arrow level");
+    // The motive is a function from the history to Nat. Both live in universe
+    // one, and the source elaborator stores the normalized level.
     let body = app(
-        constant("Nat.rec", vec![result_level]),
+        constant("Nat.rec", vec![universe.clone()]),
         [rec_motive, first, next, fv(&value), fv(&history)],
     );
     terms.definition("Nat.add._f", &[], &[value, history, left], nat(), body)

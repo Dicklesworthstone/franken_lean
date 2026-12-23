@@ -11,6 +11,7 @@ mod coverage;
 pub(super) mod definitions;
 mod functions;
 mod literals;
+pub(in crate::source) use literals::is_numeral_pattern_test;
 pub(super) mod named;
 pub(super) mod records;
 use fln_env::constants::ConstantInfo;
@@ -717,6 +718,19 @@ fn expand_field_equations(mut syntax: Syntax, pattern: bool) -> Syntax {
     }
 }
 
+fn pattern_lambda(keyword: Syntax, names: Vec<Syntax>, body: Syntax) -> Syntax {
+    Syntax::node(
+        parser_kind(&["Term", "fun"]),
+        vec![
+            keyword,
+            Syntax::node(
+                parser_kind(&["Term", "basicFun"]),
+                vec![null(names), null(vec![]), atom("=>"), body],
+            ),
+        ],
+    )
+}
+
 fn pattern_function(syntax: &Syntax) -> bool {
     matches!(syntax, Syntax::Node {kind,args,..}
         if kind == &parser_kind(&["Term","fun"])
@@ -933,6 +947,32 @@ impl Context {
         Ok(built.pop())
     }
 
+    /// `fun | p => e` as the value of a definition that names itself: `fun x => match x with
+    /// | p => e` (the pin's `expandMatchAlts`). The match stays in the source form, so recursion
+    /// reads it as the definition's root match, as it reads `def f : T | p => e`.
+    pub(super) fn open_recursive_pattern_function(
+        &mut self,
+        body: &Syntax,
+        name: &Name,
+    ) -> Result<Option<Syntax>, NatDefinitionElabError> {
+        let mut function = body;
+        while let Some(inner) = parenthesized_inner(function)? {
+            self.tick()?;
+            function = inner;
+        }
+        if !pattern_function(function) || !recursion::syntax_mentions_leaf(function, name) {
+            return Ok(None);
+        }
+        let mut copy = self.copy_pattern_syntax(function)?;
+        let Syntax::Node { args, .. } = &mut copy else {
+            return Err(invalid());
+        };
+        let alternatives = args.pop().ok_or_else(invalid)?;
+        let keyword = args.pop().ok_or_else(invalid)?;
+        let (names, body) = self.pattern_function_match(alternatives)?;
+        Ok(Some(pattern_lambda(keyword, names, body)))
+    }
+
     /// Pattern lambdas are ordinary lambdas over fresh private names. Domain
     /// inference/checking stays in the existing lambda elaborator. The body's
     /// original alternatives go through the same matrix compiler as match.
@@ -952,6 +992,31 @@ impl Context {
         if !matches!(&keyword, Syntax::Atom {val,..} if val == "fun" || val == "λ") {
             return Err(invalid());
         }
+        let (names, body) = self.pattern_function_match(alternatives)?;
+        let body = if self.should_defer_for_inline_matcher(&body, original) {
+            body
+        } else {
+            let mut required = Vec::new();
+            let body = self.compile_pattern_matrix(&body, &mut required, None)?;
+            // Coverage belongs to the match body. Keeping this scope inside the
+            // lambda also preserves an enclosing `@fun` telescope marker.
+            if required.is_empty() {
+                body
+            } else {
+                Syntax::node(
+                    parser_kind(&["Term", "matrixScope"]),
+                    vec![null(required.into_iter().map(identifier).collect()), body],
+                )
+            }
+        };
+        Ok(pattern_lambda(keyword, names, body))
+    }
+
+    /// One fresh binder per pattern column, and the match over them.
+    fn pattern_function_match(
+        &mut self,
+        alternatives: Syntax,
+    ) -> Result<(Vec<Syntax>, Syntax), NatDefinitionElabError> {
         let arity = self.equation_arity(&alternatives)?;
         let mut names = Vec::new();
         let mut discriminants = Vec::new();
@@ -984,32 +1049,7 @@ impl Context {
                 alternatives,
             ],
         );
-        let body = if self.should_defer_for_inline_matcher(&body, original) {
-            body
-        } else {
-            let mut required = Vec::new();
-            let body = self.compile_pattern_matrix(&body, &mut required, None)?;
-            // Coverage belongs to the match body. Keeping this scope inside the
-            // lambda also preserves an enclosing `@fun` telescope marker.
-            if required.is_empty() {
-                body
-            } else {
-                Syntax::node(
-                    parser_kind(&["Term", "matrixScope"]),
-                    vec![null(required.into_iter().map(identifier).collect()), body],
-                )
-            }
-        };
-        Ok(Syntax::node(
-            parser_kind(&["Term", "fun"]),
-            vec![
-                keyword,
-                Syntax::node(
-                    parser_kind(&["Term", "basicFun"]),
-                    vec![null(names), null(vec![]), atom("=>"), body],
-                ),
-            ],
-        ))
+        Ok((names, body))
     }
 
     pub(super) fn matrix_name(&mut self) -> Result<Name, NatDefinitionElabError> {
@@ -2663,7 +2703,7 @@ impl Context {
             }
             mutation |= do_notation::is_mutation(node);
             nested |= node.kind() == Some(&parser_kind(&["Term", "nestedAction"]));
-            loops |= do_notation::is_while_loop(node);
+            loops |= do_notation::is_while_loop(node) || do_notation::is_compound_loop(node);
             needed |= self.complex_pattern_match(node)?
                 || pattern_function(node)
                 || diagnostics::is_diagnostic(node)
@@ -2693,9 +2733,10 @@ impl Context {
                 scan.extend(args);
             }
         }
-        // `while` is its `for` loop first: the pin's macro expands before the element elaborates.
+        // `while`, and a `for` over a pattern or several collections, are their plain `for` loop
+        // first: the pin's macros expand before the element elaborates.
         if loops {
-            let expanded = self.expand_while_loops(syntax)?;
+            let expanded = self.expand_loop_macros(syntax)?;
             return Ok(Cow::Owned(
                 self.lower_pattern_matrices(&expanded)?.into_owned(),
             ));

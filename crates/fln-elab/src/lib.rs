@@ -43,6 +43,7 @@ pub mod implemented_by;
 pub mod inductive;
 pub mod info;
 pub mod instances;
+mod journal_memo;
 pub mod lctx;
 pub mod macro_inline;
 pub mod match_pattern;
@@ -115,8 +116,8 @@ pub enum NatDefinitionElabError {
         reason: &'static str,
     },
     UnknownAttribute(Name),
-    /// An attribute the pin refuses on this declaration, in the pin's words, with the start of
-    /// the attribute relative to the command.
+    /// An attribute or modifier the pin refuses on this declaration, in the pin's words, with the
+    /// position it reports, relative to the command.
     InvalidAttribute {
         message: String,
         offset: Option<BytePos>,

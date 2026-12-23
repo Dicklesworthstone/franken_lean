@@ -49,57 +49,6 @@ impl Preparation<'_> {
         }))
     }
 
-    /// A program can use both checked native public arithmetic and private
-    /// structural operations. FIR requires one declaration per intrinsic row.
-    /// Preserve both callable names through an ordinary typed forwarding body;
-    /// do not relax ingress's duplicate-row or ownership validation.
-    pub(crate) fn nat_primitive_intrinsic_alias(
-        &mut self,
-        binding: &IntrinsicBinding,
-        intrinsics: &[IntrinsicBinding],
-        functions: &mut Vec<FunctionBinding>,
-    ) -> Result<bool, IngressError> {
-        let Some(private) = self
-            .nat_primitives
-            .iter()
-            .flatten()
-            .find(|private| binding.row == private.row)
-        else {
-            return Ok(false);
-        };
-        let private_name = private.name.clone();
-        for known in intrinsics {
-            self.tick()?;
-            if known.row != binding.row
-                || (known.name != private_name && binding.name != private_name)
-            {
-                continue;
-            }
-            let mut renamed = binding.clone();
-            renamed.name = known.name.clone();
-            if &renamed != known {
-                return Err(unsupported("Nat structural arithmetic aliases disagree"));
-            }
-            reserve(functions, self.limits.fir.max_functions.saturating_sub(1))?;
-            let mut body = Expr::const_(known.name.clone(), vec![]);
-            for index in (0..binding.arguments.len()).rev() {
-                self.tick()?;
-                body = Expr::app(body, variable(index)?);
-            }
-            functions.push(FunctionBinding {
-                name: binding.name.clone(),
-                universe_arity: binding.universe_arity,
-                parameters: binding.arguments.clone(),
-                parameter_ownership: binding.argument_ownership.clone(),
-                result: binding.result,
-                result_ownership: result_ownership(binding.result),
-                body,
-            });
-            return Ok(true);
-        }
-        Ok(false)
-    }
-
     fn nat_primitive(&mut self, primitive: Primitive) -> Result<Name, IngressError> {
         self.check_nat_family()?;
         self.tick()?;

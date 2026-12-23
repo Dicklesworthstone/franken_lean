@@ -69,6 +69,8 @@ pub(crate) struct PreludeDiagnostic {
 /// Legacy files have no phase separation. Neither check executes a body.
 pub(crate) fn check_prelude_constructions(
     environment: &Environment,
+    file_base: &Environment,
+    phases: Option<&super::ImportPhases>,
     admission: &DeclarationBatchAdmission,
     limits: IngressLimits,
     scope: &fln_elab::source::scope::SourceScope,
@@ -76,7 +78,7 @@ pub(crate) fn check_prelude_constructions(
 ) -> Result<(Vec<usize>, Vec<PreludeDiagnostic>), EngineExecutionError> {
     let noncomputable_section = scope.noncomputable_section;
     let (mut noncomputable, mut diagnostics) =
-        super::phases::source::check(environment, admission, limits, scope)?;
+        super::phases::source::check(environment, file_base, phases, admission, limits, scope)?;
     let nat_name = name("Nat");
     if !environment.contains(&nat_name) {
         return Ok((noncomputable, diagnostics));
@@ -1333,7 +1335,10 @@ impl Preparation<'_> {
         })
     }
 
-    fn compiler_macro_inline(&mut self, declaration: &Name) -> Result<bool, IngressError> {
+    pub(super) fn compiler_macro_inline(
+        &mut self,
+        declaration: &Name,
+    ) -> Result<bool, IngressError> {
         if self.macro_inline.is_none() {
             self.compiler_metadata_work(&fln_elab::macro_inline::journal_name())?;
             self.macro_inline = Some(fln_elab::macro_inline::read(self.environment).map_err(

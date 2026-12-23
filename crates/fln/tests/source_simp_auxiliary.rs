@@ -269,8 +269,9 @@ fn public_simp_auxiliaries_sync_into_private_world_for_theorems_and_hidden_defs(
         .unwrap()
         .into_complete()
         .unwrap();
-    let support = r#"prelude
-theorem eq_true {a : Prop} (h : a) : a = True :=
+    let support = r#"module
+prelude
+public theorem eq_true {a : Prop} (h : a) : a = True :=
   propext (Iff.intro (fun _ => True.intro) (fun _ => h))
 "#;
     let api = r#"module

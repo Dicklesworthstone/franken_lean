@@ -36,6 +36,8 @@ pub enum ScopeCommand {
         expose: bool,
         /// Suppress declaration code-generation failures, not elaboration or checking.
         noncomputable: bool,
+        /// Declarations without a modifier of their own are `meta`.
+        meta: bool,
     },
     End(Option<Name>),
     Open(Vec<Name>),
@@ -1101,7 +1103,7 @@ pub fn parse(source: &[u8]) -> Result<Option<ScopeCommand>, DefinitionParseError
                 && matches!(args.as_slice(), [Syntax::Atom { val, .. }] if val == "init_quot"))
         .then_some(ScopeCommand::InitQuot));
     }
-    if matches!(keyword.as_str(), "public" | "noncomputable" | "@[")
+    if matches!(keyword.as_str(), "public" | "noncomputable" | "meta" | "@[")
         && let Some(section) = trees::modified_section(&view, &tokens)
     {
         return Ok(Some(section));
@@ -2480,6 +2482,7 @@ def after : Nat := 3
                     public,
                     expose,
                     noncomputable: false,
+                    meta: false,
                 }),
                 "{source}"
             );
@@ -2494,6 +2497,7 @@ def after : Nat := 3
                 public: true,
                 expose: true,
                 noncomputable: false,
+                meta: false,
             })
         );
         let mut joined = Vec::new();
@@ -2506,9 +2510,23 @@ def after : Nat := 3
 
     #[test]
     fn unsupported_or_escaped_section_modifiers_are_never_consumed_as_scope_flags() {
+        for (source, expose, noncomputable) in [
+            ("public noncomputable meta section", false, true),
+            ("@[expose] public meta section", true, false),
+        ] {
+            assert_eq!(
+                parse(source.as_bytes()).unwrap(),
+                Some(ScopeCommand::SectionWithModifiers {
+                    name: None,
+                    public: true,
+                    expose,
+                    noncomputable,
+                    meta: true,
+                }),
+                "{source}"
+            );
+        }
         for source in [
-            "public noncomputable meta section",
-            "@[expose] public meta section",
             "public @[expose] section",
             "@[local expose] public section",
             "@[«expose»] public section",

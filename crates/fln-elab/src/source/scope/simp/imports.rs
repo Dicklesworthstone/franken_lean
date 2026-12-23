@@ -137,6 +137,9 @@ fn unfold_theorems_payload(declaration: &Name, theorems: &[Name]) -> Result<Vec<
 }
 
 pub(super) fn validate_proof(env: &Environment, proof: &Name) -> Result<(), SimpSetError> {
+    if env.is_thm(proof) == Some(true) {
+        return validate(env, proof, false);
+    }
     match env.find(proof) {
         Some(ConstantInfo::Defn(definition)) if definition.safety == DefinitionSafety::Safe => {
             // Safe data-valued definitions are not proofs. This bounded shape

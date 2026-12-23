@@ -8,7 +8,7 @@
 //! The raw Nat decision bindings share these checks and keep their constructor
 //! representation rather than applying `Decidable.decide`.
 use super::*;
-use crate::source_intrinsics::array_iteration::{Inventory, Selection, execution_inventory};
+use crate::source_intrinsics::array_iteration::{Selection, execution_inventory};
 
 const STRING: &str = include_str!("string_dependencies.txt");
 const CHARACTER: &str = include_str!("char_dependencies.txt");
@@ -118,22 +118,11 @@ impl Preparation<'_> {
         } else {
             (STRING, "@instDecidableEqString")
         };
-        let selection = match self.checked_equality_inventory(Inventory::Exact(inventory))? {
-            // The native compiler abstracts nested proofs in div and
-            // modCore. Their presence selects the full 339-row model from
-            // extract_text_equality SourcePrelude ... Text. No borrowing
-            // individual digests from the earlier 337-row closures.
-            Selection::DifferentModel
-                if !character && self.environment.contains(&name("Nat.div._proof_1")) =>
-            {
-                let rows = source_intrinsics::inventory_section(
-                    source_intrinsics::SOURCE_TEXT,
-                    "@instDecidableEqStringProofs",
-                    &mut self.visited,
-                    self.limits,
-                )?;
-                self.checked_equality_inventory(Inventory::Exact(rows))?
-            }
+        let selection = match self.checked_equality_inventory(inventory)? {
+            // The Prelude this toolchain builds from source differs from the
+            // pin's in its recursive workers and proof terms. Require its one
+            // complete inventory (extract_text_equality SourcePrelude ... Text),
+            // never digests picked from both.
             Selection::DifferentModel => {
                 let source = source_intrinsics::inventory_section(
                     source_intrinsics::SOURCE_TEXT,
@@ -141,15 +130,7 @@ impl Preparation<'_> {
                     &mut self.visited,
                     self.limits,
                 )?;
-                let borrowed = if character {
-                    "a41888cf44fa2b6a47bbd114fba64a831836469bc0008b95e8531d91b0c8fdab"
-                } else {
-                    "3489194fa00aec3537695e611659ed38ca21d5799786d1cbffa6e55abe116866"
-                };
-                self.checked_equality_inventory(Inventory::Source {
-                    rows: source,
-                    borrowed,
-                })?
+                self.checked_equality_inventory(source)?
             }
             selection => selection,
         };
@@ -172,7 +153,7 @@ impl Preparation<'_> {
         let header = format!("@{}", requested.to_display_string());
         let pinned =
             source_intrinsics::inventory_section(NATURAL, &header, &mut self.visited, self.limits)?;
-        match self.checked_equality_inventory(Inventory::Exact(pinned))? {
+        match self.checked_equality_inventory(pinned)? {
             Selection::DifferentModel => {
                 // Native structural workers and proof helpers differ. Require
                 // one complete inventory, including all dispatch metadata,
@@ -183,31 +164,13 @@ impl Preparation<'_> {
                     &mut self.visited,
                     self.limits,
                 )?;
-                let borrowed = match header.as_str() {
-                    "@Nat.decEq" => {
-                        "7ce60c57c36723d6ecf083c0191ac5465af657b7b08b22348e7f6c454ba55899"
-                    }
-                    "@Nat.decLe" => {
-                        "4e94c6232daf4a0aaf315bf7443f13d7f24f5527dc63af955ebbe6497a9db936"
-                    }
-                    "@Nat.decLt" => {
-                        "b519aee2a9fb7b14cc0e2880e34580d767f117ce8c82257499431daafaeda48b"
-                    }
-                    _ => return Err(unsupported("unknown natural decision model")),
-                };
-                checked_selection(self.checked_equality_inventory(Inventory::Source {
-                    rows: source,
-                    borrowed,
-                })?)
+                checked_selection(self.checked_equality_inventory(source)?)
             }
             selection => checked_selection(selection),
         }
     }
 
-    fn checked_equality_inventory(
-        &mut self,
-        inventory: Inventory<'_>,
-    ) -> Result<Selection, IngressError> {
+    fn checked_equality_inventory(&mut self, inventory: &str) -> Result<Selection, IngressError> {
         // The pin itself replaces some ctorIdx definitions. Require the
         // recorded edge and its complete target closure, and never authorize
         // the adapter for a different user-selected implementation.
@@ -1067,46 +1030,30 @@ def stringBoth (a b : String) : Bool :=
 
     #[test]
     fn execution_models_cannot_mix_rows_or_ignore_the_dispatch_columns() {
-        use fln_hash::domain::{Domain, DomainHasher};
         on_stack(|| {
             let env = environment();
             let digest = |label| env.entry(&name(label)).unwrap().digest().to_hex();
             let boolean = digest("Bool");
             let natural = digest("Nat");
             let other = digest("Unit");
-            let model = |first: &str, second: &str| {
-                let mut h = DomainHasher::new(Domain::ArtifactClosureComponent);
-                h.update(b"fln.native-prelude-execution/1\0");
-                h.update(first.as_bytes());
-                h.update(second.as_bytes());
-                h.finalize().to_hex()
-            };
-            let select = |first: &str, second: &str, native: &str, alternate: &str| {
+            let select = |first: &str, second: &str, native: &str| {
                 let rows = format!("s:Bool\t{first}\t-\t-\t-\ns:Nat\t{second}\t-\t{native}\t-");
                 Preparation::new(env, IngressLimits::default())
-                    .checked_equality_inventory(Inventory::Source {
-                        rows: &rows,
-                        borrowed: alternate,
-                    })
+                    .checked_equality_inventory(&rows)
                     .unwrap()
             };
-            let right = model(&boolean, &natural);
-            let wrong_first = model(&other, &natural);
+            assert!(matches!(select(&boolean, &natural, "-"), Selection::Pinned));
+            // One row that matches does not carry the other.
             assert!(matches!(
-                select(&boolean, &natural, "-", &wrong_first),
-                Selection::Pinned
-            ));
-            assert!(matches!(
-                select(&boolean, &other, "-", &right),
-                Selection::Pinned
-            ));
-            // Each row matches one producer but neither producer matches both.
-            assert!(matches!(
-                select(&boolean, &other, "-", &wrong_first),
+                select(&boolean, &other, "-"),
                 Selection::DifferentModel
             ));
             assert!(matches!(
-                select(&boolean, &other, "extern", &right),
+                select(&other, &natural, "-"),
+                Selection::DifferentModel
+            ));
+            assert!(matches!(
+                select(&boolean, &natural, "extern"),
                 Selection::DifferentExtern
             ));
         });
@@ -1127,7 +1074,7 @@ def stringBoth (a b : String) : Bool :=
         ] {
             assert!(
                 matches!(
-                    prep.checked_equality_inventory(Inventory::Exact(&row)),
+                    prep.checked_equality_inventory(&row),
                     Err(IngressError::UnsupportedNode {
                         kind: "malformed executable dependency inventory"
                     })

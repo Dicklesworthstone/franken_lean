@@ -193,7 +193,9 @@ fn spells(syntax: &fln_syntax::tree::Syntax, word: &str) -> bool {
     }
 }
 
-fn attribute_offset(attribute: &fln_syntax::tree::Syntax) -> Option<fln_syntax::source::BytePos> {
+pub(super) fn attribute_offset(
+    attribute: &fln_syntax::tree::Syntax,
+) -> Option<fln_syntax::source::BytePos> {
     super::super::deprecated::syntax_span(attribute)
         .map(|(start, _)| fln_syntax::source::BytePos(start))
 }
@@ -1012,6 +1014,10 @@ pub struct SimpEntry {
 /// Directional masks stay separate so erasing one orientation preserves its converse.
 pub(in crate::source) type SimpSelection = (Vec<SimpEntry>, BTreeSet<Name>, BTreeSet<(Name, bool)>);
 
+pub(in crate::source) fn journal_name() -> Name {
+    descriptor().name
+}
+
 fn descriptor() -> ExtensionDescriptor {
     ExtensionDescriptor {
         name: Name::from_components(["FrankenLean", "sourceSimp", "v1"]),
@@ -1021,6 +1027,10 @@ fn descriptor() -> ExtensionDescriptor {
     }
 }
 fn validate(env: &Environment, name: &Name, reverse: bool) -> Result<(), SimpSetError> {
+    // A theorem is a proposition by admission. Its kind says so without decoding its proof.
+    if !reverse && env.is_thm(name) == Some(true) {
+        return Ok(());
+    }
     let info = env
         .find(name)
         .ok_or_else(|| SimpSetError::UnknownDeclaration(name.clone()))?;
@@ -1375,6 +1385,30 @@ struct SimpState {
     suppressed: BTreeSet<(Name, bool)>,
 }
 
+/// A replayed journal prefix and the environment whose journal it is.
+struct Replayed {
+    anchor: Environment,
+    replay: Replay,
+}
+
+thread_local! {
+    static REPLAYED: std::cell::RefCell<Option<Replayed>> = const { std::cell::RefCell::new(None) };
+}
+
+impl Replayed {
+    /// Whether `env` only adds declarations and rows to what was replayed: rows already
+    /// validated against admitted declarations stay valid, and only the new ones are read.
+    fn is_prefix_of(&self, env: &Environment, journal: &Name) -> bool {
+        env.is_declaration_extension_of(&self.anchor)
+            && env.has_same_metadata_validation(&self.anchor)
+            && matches!(
+                (self.anchor.extension(journal), env.extension(journal)),
+                (Some(old), Some(new))
+                    if old.len() == self.replay.rows && new.shares_structural_prefix(old)
+            )
+    }
+}
+
 fn read_state(env: &Environment) -> Result<SimpState, SimpSetError> {
     let expected = descriptor();
     let Some(extension) = env.extension(&expected.name) else {
@@ -1384,12 +1418,23 @@ fn read_state(env: &Environment) -> Result<SimpState, SimpSetError> {
         return Err(SimpSetError::Malformed);
     }
     check_journal_capacity(extension.len(), extension.payload_bytes())?;
-    read_entries(
-        env,
-        env.metadata_validation_entries(&expected.name)
-            .enumerate()
-            .map(|(order, (row, validation))| (order, row.payload.as_ref(), validation)),
-    )
+    let mut replay = REPLAYED
+        .take()
+        .filter(|cached| cached.is_prefix_of(env, &expected.name))
+        .map_or_else(Replay::default, |cached| cached.replay);
+    let replayed = replay.rows;
+    for (row, validation) in env
+        .metadata_validation_entries(&expected.name)
+        .skip(replayed)
+    {
+        replay.apply(replay.rows, row.payload.as_ref(), validation)?;
+    }
+    let state = replay.finish(env);
+    REPLAYED.set(Some(Replayed {
+        anchor: env.clone(),
+        replay,
+    }));
+    Ok(state)
 }
 
 /// Share validated replay, stable priority and equation-origin erasure between
@@ -1398,17 +1443,47 @@ fn read_entries<'a>(
     env: &Environment,
     entries: impl IntoIterator<Item = (usize, &'a [u8], &'a Environment)>,
 ) -> Result<SimpState, SimpSetError> {
-    let mut active: BTreeMap<(Name, bool), BTreeMap<Option<Name>, SimpEntry>> = BTreeMap::new();
-    let mut positions = BTreeMap::new();
-    let mut unfold_theorems: BTreeMap<Name, Vec<Name>> = BTreeMap::new();
-    let mut erased = std::collections::BTreeSet::new();
-    // An origin's direction is shared by the pre and post trees. Adding its
-    // converse suppresses every prior phase, and adding that origin again
-    // does not clear the converse mask (`addSimpTheorem`/`eraseFwdIfBwd`).
-    let mut directions = BTreeSet::new();
-    let mut suppressed = BTreeSet::new();
-    let mut erase_work = MAX_JOURNAL_BYTES;
+    let mut replay = Replay::default();
     for (order, payload, validation) in entries {
+        replay.apply(order, payload, validation)?;
+    }
+    Ok(replay.finish(env))
+}
+
+/// What the rows read so far have registered, erased and suppressed.
+#[derive(Default)]
+struct Replay {
+    rows: usize,
+    active: BTreeMap<(Name, bool), BTreeMap<Option<Name>, SimpEntry>>,
+    positions: BTreeMap<(Name, bool, bool), usize>,
+    unfold_theorems: BTreeMap<Name, Vec<Name>>,
+    erased: BTreeSet<Name>,
+    /// An origin's direction is shared by the pre and post trees. Adding its
+    /// converse suppresses every prior phase, and adding that origin again
+    /// does not clear the converse mask (`addSimpTheorem`/`eraseFwdIfBwd`).
+    directions: BTreeSet<(Name, bool)>,
+    suppressed: BTreeSet<(Name, bool)>,
+    erase_work: u128,
+}
+
+impl Replay {
+    fn apply(
+        &mut self,
+        order: usize,
+        payload: &[u8],
+        validation: &Environment,
+    ) -> Result<(), SimpSetError> {
+        let Self {
+            rows,
+            active,
+            positions,
+            unfold_theorems,
+            erased,
+            directions,
+            suppressed,
+            erase_work,
+        } = self;
+        *rows += 1;
         match decode_entry(payload, order)? {
             JournalEntry::Add {
                 mut entry,
@@ -1416,8 +1491,7 @@ fn read_entries<'a>(
             } if entry.proof.is_none() => {
                 validate(validation, &entry.declaration, entry.reverse)?;
                 if matches!(snapshot, Some(export::Snapshot::Theorem { .. }))
-                    && let Some(ConstantInfo::Defn(definition)) =
-                        validation.find(&entry.declaration)
+                    && let Some(definition) = validation.find_defn(&entry.declaration)
                     && definition.safety == DefinitionSafety::Safe
                 {
                     // A captured proof-valued definition selects its evidence,
@@ -1437,17 +1511,12 @@ fn read_entries<'a>(
                     }
                     entry.proof = Some(entry.declaration.clone());
                 }
-                if entry.proof.is_none()
-                    && matches!(
-                        validation.find(&entry.declaration),
-                        Some(ConstantInfo::Defn(_))
-                    )
-                {
+                if entry.proof.is_none() && validation.is_defn(&entry.declaration) == Some(true) {
                     // Unfolding has no theorem phase, including definitions
                     // whose export snapshot is unsupported or exhausted.
                     entry.post = true;
                 } else {
-                    suppress_converse(&entry, &mut directions, &mut suppressed);
+                    suppress_converse(&entry, directions, suppressed);
                 }
                 entry.order = *positions
                     .entry((entry.declaration.clone(), entry.reverse, entry.post))
@@ -1466,7 +1535,11 @@ fn read_entries<'a>(
                 let mut pending = vec![declaration];
                 let mut seen = std::collections::BTreeSet::new();
                 while let Some(name) = pending.pop() {
-                    erase_work = erase_work.checked_sub(1).ok_or(SimpSetError::Limit)?;
+                    // Counted upwards so that an empty replay needs no budget of its own.
+                    *erase_work += 1;
+                    if *erase_work > MAX_JOURNAL_BYTES {
+                        return Err(SimpSetError::Limit);
+                    }
                     if !seen.insert(name.clone()) {
                         continue;
                     }
@@ -1495,7 +1568,7 @@ fn read_entries<'a>(
                     return Err(SimpSetError::UnknownDeclaration(entry.declaration));
                 }
                 imports::validate_proof(validation, proof)?;
-                suppress_converse(&entry, &mut directions, &mut suppressed);
+                suppress_converse(&entry, directions, suppressed);
                 // The pin compares simp entries by their proof and updates an
                 // existing leaf slot in place. Erasure only hides that slot;
                 // re-adding it at equal priority does not make a newer rule.
@@ -1511,31 +1584,41 @@ fn read_entries<'a>(
                 group.insert(Some(proof.clone()), entry);
             }
         }
+        Ok(())
     }
-    let mut rows: Vec<SimpEntry> = active
-        .into_values()
-        .flat_map(BTreeMap::into_values)
-        .filter(|entry| {
-            env.contains(&entry.declaration)
-                && entry.proof.as_ref().is_none_or(|proof| env.contains(proof))
-                && !suppressed.contains(&(entry.declaration.clone(), entry.reverse))
-        })
-        .collect();
-    unfold_theorems.retain(|name, theorems| {
-        theorems.retain(|theorem| env.contains(theorem));
-        env.contains(name)
-    });
-    rows.sort_by(|a, b| {
-        b.priority
-            .cmp(&a.priority)
-            .then_with(|| a.order.cmp(&b.order))
-    });
-    Ok(SimpState {
-        rows,
-        unfold_theorems,
-        erased,
-        suppressed,
-    })
+
+    /// The rules visible in `env`, in their order of application.
+    fn finish(&self, env: &Environment) -> SimpState {
+        let mut rows: Vec<SimpEntry> = self
+            .active
+            .values()
+            .flat_map(BTreeMap::values)
+            .filter(|entry| {
+                env.contains(&entry.declaration)
+                    && entry.proof.as_ref().is_none_or(|proof| env.contains(proof))
+                    && !self
+                        .suppressed
+                        .contains(&(entry.declaration.clone(), entry.reverse))
+            })
+            .cloned()
+            .collect();
+        let mut unfold_theorems = self.unfold_theorems.clone();
+        unfold_theorems.retain(|name, theorems| {
+            theorems.retain(|theorem| env.contains(theorem));
+            env.contains(name)
+        });
+        rows.sort_by(|a, b| {
+            b.priority
+                .cmp(&a.priority)
+                .then_with(|| a.order.cmp(&b.order))
+        });
+        SimpState {
+            rows,
+            unfold_theorems,
+            erased: self.erased.clone(),
+            suppressed: self.suppressed.clone(),
+        }
+    }
 }
 
 fn suppress_converse(

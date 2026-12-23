@@ -29,6 +29,7 @@ mod options;
 mod print;
 mod raw;
 mod structures;
+mod unexpanders;
 use format::Format;
 pub use options::PpOptions;
 
@@ -41,200 +42,6 @@ type Printed = Result<String, Unsupported>;
 /// Precedences of the pin's notations (`Init/Notation.lean`, `Init/Core.lean`).
 const MAX_PREC: u32 = 1024;
 const ARROW_PREC: u32 = 25;
-
-struct Infix {
-    function: &'static str,
-    /// Total arguments of the fully applied function; the last two are the operands.
-    arity: usize,
-    symbol: &'static str,
-    precedence: u32,
-    right: bool,
-}
-
-/// `scoped syntax:25 term:26 " ⊢ₛ " term:25`, printed by `unexpandEntails`
-/// (`Std/Do/SPred/Notation.lean:25,70-77`).
-const SPRED_ENTAILS: Infix = Infix {
-    function: "Std.Do.SPred.entails",
-    arity: 3,
-    symbol: "⊢ₛ",
-    precedence: 25,
-    right: true,
-};
-
-const INFIXES: &[Infix] = &[
-    Infix {
-        function: "HAdd.hAdd",
-        arity: 6,
-        symbol: "+",
-        precedence: 65,
-        right: false,
-    },
-    Infix {
-        function: "HSub.hSub",
-        arity: 6,
-        symbol: "-",
-        precedence: 65,
-        right: false,
-    },
-    Infix {
-        function: "HMul.hMul",
-        arity: 6,
-        symbol: "*",
-        precedence: 70,
-        right: false,
-    },
-    Infix {
-        function: "HDiv.hDiv",
-        arity: 6,
-        symbol: "/",
-        precedence: 70,
-        right: false,
-    },
-    Infix {
-        function: "HMod.hMod",
-        arity: 6,
-        symbol: "%",
-        precedence: 70,
-        right: false,
-    },
-    Infix {
-        function: "HPow.hPow",
-        arity: 6,
-        symbol: "^",
-        precedence: 75,
-        right: true,
-    },
-    Infix {
-        function: "HAppend.hAppend",
-        arity: 6,
-        symbol: "++",
-        precedence: 65,
-        right: false,
-    },
-    Infix {
-        function: "Eq",
-        arity: 3,
-        symbol: "=",
-        precedence: 50,
-        right: false,
-    },
-    Infix {
-        function: "Ne",
-        arity: 3,
-        symbol: "≠",
-        precedence: 50,
-        right: false,
-    },
-    Infix {
-        function: "Membership.mem",
-        arity: 5,
-        symbol: "∈",
-        precedence: 50,
-        right: false,
-    },
-    Infix {
-        function: "BEq.beq",
-        arity: 4,
-        symbol: "==",
-        precedence: 50,
-        right: false,
-    },
-    // `infix:50 " != " => bne` (`Init/Core.lean`).
-    Infix {
-        function: "bne",
-        arity: 4,
-        symbol: "!=",
-        precedence: 50,
-        right: false,
-    },
-    // `infixl:35 " && " => and`, `infixl:30 " || " => or` (`Init/Notation.lean`), whose
-    // `and`/`or` are `Bool.and`/`Bool.or` through `export Bool (or and not)`.
-    Infix {
-        function: "Bool.and",
-        arity: 2,
-        symbol: "&&",
-        precedence: 35,
-        right: false,
-    },
-    Infix {
-        function: "Bool.or",
-        arity: 2,
-        symbol: "||",
-        precedence: 30,
-        right: false,
-    },
-    Infix {
-        function: "LT.lt",
-        arity: 4,
-        symbol: "<",
-        precedence: 50,
-        right: false,
-    },
-    Infix {
-        function: "LE.le",
-        arity: 4,
-        symbol: "≤",
-        precedence: 50,
-        right: false,
-    },
-    Infix {
-        function: "GT.gt",
-        arity: 4,
-        symbol: ">",
-        precedence: 50,
-        right: false,
-    },
-    Infix {
-        function: "GE.ge",
-        arity: 4,
-        symbol: "≥",
-        precedence: 50,
-        right: false,
-    },
-    Infix {
-        function: "And",
-        arity: 2,
-        symbol: "∧",
-        precedence: 35,
-        right: true,
-    },
-    Infix {
-        function: "Or",
-        arity: 2,
-        symbol: "∨",
-        precedence: 30,
-        right: true,
-    },
-    Infix {
-        function: "Iff",
-        arity: 2,
-        symbol: "↔",
-        precedence: 20,
-        right: false,
-    },
-    Infix {
-        function: "Prod",
-        arity: 2,
-        symbol: "×",
-        precedence: 35,
-        right: true,
-    },
-    Infix {
-        function: "List.cons",
-        arity: 3,
-        symbol: "::",
-        precedence: 67,
-        right: true,
-    },
-    // `infixr:90 " ∘ " => Function.comp` (`Init/Notation.lean:272`).
-    Infix {
-        function: "Function.comp",
-        arity: 5,
-        symbol: "∘",
-        precedence: 90,
-        right: true,
-    },
-];
 
 /// An application's head and arguments.
 fn spine(e: &Expr) -> (Expr, Vec<Expr>) {
@@ -364,6 +171,49 @@ fn beta_reduce(e: &Expr) -> Result<Expr, Unsupported> {
     })
 }
 
+/// Whether two terms differ at most in the universe levels of their sorts and constants.
+fn equal_but_levels(left: &Expr, right: &Expr) -> bool {
+    let mut pending = vec![(left, right)];
+    while let Some((left, right)) = pending.pop() {
+        if left == right {
+            continue;
+        }
+        match (left.node(), right.node()) {
+            (ExprNode::Sort { .. }, ExprNode::Sort { .. }) => {}
+            (ExprNode::Const { name: a, .. }, ExprNode::Const { name: b, .. }) if a == b => {}
+            (ExprNode::App { f: a, a: b }, ExprNode::App { f: c, a: d }) => {
+                pending.extend([(a, c), (b, d)]);
+            }
+            (
+                ExprNode::Lam {
+                    binder_type: a,
+                    body: b,
+                    ..
+                },
+                ExprNode::Lam {
+                    binder_type: c,
+                    body: d,
+                    ..
+                },
+            )
+            | (
+                ExprNode::ForallE {
+                    binder_type: a,
+                    body: b,
+                    ..
+                },
+                ExprNode::ForallE {
+                    binder_type: c,
+                    body: d,
+                    ..
+                },
+            ) => pending.extend([(a, c), (b, d)]),
+            _ => return false,
+        }
+    }
+    true
+}
+
 fn node(content: Format) -> Format {
     content.nest(2).fill()
 }
@@ -461,17 +311,20 @@ fn level(level: &Level, argument: bool, mvars: bool) -> Printed {
             }
             format!("{} + {offset}", escaped_name(name))
         }
-        LevelView::Max(a, b) | LevelView::IMax(a, b) => {
-            let keyword = if matches!(base.view(), LevelView::Max(..)) {
-                "max"
-            } else {
-                "imax"
-            };
-            let inner = format!(
-                "{keyword} {} {}",
-                self::level(a, true, mvars)?,
-                self::level(b, true, mvars)?
-            );
+        LevelView::Max(..) | LevelView::IMax(..) => {
+            // `max u (max v w)` is `max u v w` (`Level.PP.Result.max`); `max (max u v) w` is not.
+            let is_max = matches!(base.view(), LevelView::Max(..));
+            let mut inner = if is_max { "max" } else { "imax" }.to_owned();
+            let mut rest = base;
+            while let (LevelView::Max(a, b), true) | (LevelView::IMax(a, b), false) =
+                (rest.view(), is_max)
+            {
+                inner.push(' ');
+                inner.push_str(&self::level(a, true, mvars)?);
+                rest = b;
+            }
+            inner.push(' ');
+            inner.push_str(&self::level(rest, true, mvars)?);
             if offset == 0 {
                 inner
             } else {
@@ -500,21 +353,17 @@ fn level(level: &Level, argument: bool, mvars: bool) -> Printed {
     Ok(if argument { format!("({text})") } else { text })
 }
 
+/// `delabSort` (`src/Lean/PrettyPrinter/Delaborator/Builtins.lean:74-82`): the level as it is
+/// stored, one below it after `Type` wherever `Level.dec` finds one.
 fn sort(level_: &Level, mvars: bool) -> Printed {
-    // The pin prints inferred sorts normalized (`Sort (imax 1 0)` is `Prop`).
-    let normalized = level_.normalize();
-    let level_ = &normalized;
     if level_.is_zero() {
         return Ok("Prop".to_owned());
     }
-    if let LevelView::Succ(inner) = level_.view() {
-        return Ok(if inner.is_zero() {
-            "Type".to_owned()
-        } else {
-            format!("Type {}", level(inner, true, mvars)?)
-        });
-    }
-    Ok(format!("Sort {}", level(level_, true, mvars)?))
+    Ok(match level_.dec() {
+        Some(below) if below.is_zero() => "Type".to_owned(),
+        Some(below) => format!("Type {}", level(&below, true, mvars)?),
+        None => format!("Sort {}", level(level_, true, mvars)?),
+    })
 }
 
 /// Whether a name prints as itself (the pin shows other binder names as `x✝`).
@@ -1380,9 +1229,16 @@ impl<'a> Printer<'a> {
                     return false;
                 }
                 let outside = scope.iter().chain(&local).cloned().collect::<Vec<_>>();
+                // A motive's application contracts (`instantiateBetaRevRange`):
+                // `Eq.rec (motive := fun x h => x = a) rfl h` is a proof of `b = a`.
                 result
                     .subst_loose(0, &args[..taken])
-                    .is_ok_and(|result| Self::prop_in(env, &outside, &result))
+                    .ok()
+                    .and_then(|result| {
+                        let (head, rest) = spine(&result);
+                        beta_head(&head, &rest).ok()
+                    })
+                    .is_some_and(|result| Self::prop_in(env, &outside, &result))
             }),
             // A binder's type is relative to the binders outside it.
             ExprNode::BVar { idx } => {
@@ -1453,11 +1309,25 @@ impl<'a> Printer<'a> {
             }
             return Ok(normalized);
         }
+        let (function, actuals) = spine(strip_mdata(term));
+        // The type is inferred again from the finished term, so its universes come from the
+        // constant's signature at the final levels: `Sum α : Type u_1 → Type u_1`, where the
+        // elaborated type still reads `Type (max 0 u_1)`.
+        if let ExprNode::Const { name, levels } = function.node()
+            && let Ok(inferred) = self.application_type(name, levels, &actuals)
+            && inferred != *result
+            && equal_but_levels(&inferred, result)
+        {
+            let mut inferred = inferred;
+            for (name, domain, info) in binders.into_iter().rev() {
+                inferred = Expr::forall_e(name.clone(), domain.clone(), inferred, *info);
+            }
+            return Ok(inferred);
+        }
         let (head, args) = spine(result);
         if args.is_empty() || !matches!(strip_mdata(&head).node(), ExprNode::Lam { .. }) {
             return Ok(ty.clone());
         }
-        let (function, actuals) = spine(strip_mdata(term));
         let ExprNode::Const { name, .. } = function.node() else {
             return Ok(ty.clone());
         };
@@ -1618,7 +1488,7 @@ impl<'a> Printer<'a> {
         self.nested = false;
         // The root is always grouped (`formatCategory` is `fill (nest 2 …)` with no
         // `isUngrouped` check), so a `fun` that is ungrouped as a child is grouped here.
-        let lambda = matches!(root.node(), ExprNode::Lam { .. }) && outer == 0;
+        let lambda = outer == 0 && self.open_ended(root);
         let doc = printed?;
         self.finish_doc(if lambda { node(doc) } else { doc })
     }
@@ -1993,42 +1863,28 @@ impl<'a> Printer<'a> {
             && (!self.pp.explicit || (ctor.num_params == 0 && anonymous_explicit()))
     }
 
-    /// Whether a builtin delaborator this printer does not reproduce prints `function` applied
-    /// to `count` arguments under the options in force (vendored
-    /// `PrettyPrinter/Delaborator/Builtins.lean:1280-1513`): `cond`'s `bif`,
-    /// `⟨a, b⟩` of `PProd.mk`/`MProd.mk`, the ranges, `do`, the lazy binary
-    /// operators and name literals. Where one is switched off by `pp.notation` or `pp.explicit`,
-    /// the application prints as one.
-    fn builtin_unreproduced(&self, function: &str, count: usize) -> bool {
-        match function {
-            "cond" => self.builtin_notation() && count >= 4,
-            "PProd.mk" | "MProd.mk" => self.builtin_notation() && count == 4,
-            "Bind.bind" => self.builtin_notation() && count == 6,
-            "HOrElse.hOrElse" | "HAndThen.hAndThen" | "Seq.seq" | "SeqLeft.seqLeft"
-            | "SeqRight.seqRight" => self.builtin_notation() && count >= 6,
-            "Std.Rcc.mk" | "Std.Rco.mk" | "Std.Rci.mk" | "Std.Roc.mk" | "Std.Roo.mk"
-            | "Std.Roi.mk" | "Std.Ric.mk" | "Std.Rio.mk" | "Std.Rii.mk" => self.builtin_notation(),
-            "Std.Legacy.Range.mk" => self.pp.notation && count == 4,
-            "Lean.Name.str" | "Lean.Name.num" | "Lean.Name.mkStr1" | "Lean.Name.mkStr2"
-            | "Lean.Name.mkStr3" | "Lean.Name.mkStr4" | "Lean.Name.mkStr5" | "Lean.Name.mkStr6"
-            | "Lean.Name.mkStr7" | "Lean.Name.mkStr8" => self.pp.notation,
-            // `delabAppMatch`: a matcher application is `match … with`, under `pp.match` too.
-            _ => {
-                self.builtin_notation()
-                    && self.pp.match_
-                    && function.rsplit('.').next().is_some_and(|leaf| {
-                        leaf.strip_prefix("match_")
-                            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-                    })
-            }
-        }
+    /// Whether `function` is a matcher whose application [`Printer::matcher`] did not print:
+    /// the pin's `delabAppMatch` shows `match … with`, under `pp.match` too.
+    fn unprinted_matcher(&self, function: &str) -> bool {
+        self.builtin_notation()
+            && self.pp.match_
+            && function.rsplit('.').next().is_some_and(|leaf| {
+                leaf.strip_prefix("match_")
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            })
     }
 
     /// `unexpandIte` and `delabDIte` share the conditional syntax's explicit
     /// groups (`Init/Notation.lean`, `termIfThenElse`/`termDepIfThenElse`). A
     /// dependent conditional opens each proof lambda separately under the name
     /// chosen from the first branch, as the pinned delaborator does.
-    fn conditional(&mut self, args: &[Expr], dependent: bool, outer: u32) -> Doc {
+    fn conditional(
+        &mut self,
+        keyword: &'static str,
+        args: &[Expr],
+        dependent: bool,
+        outer: u32,
+    ) -> Doc {
         let [result_type, condition, _, yes, no, rest @ ..] = args else {
             return Err(Unsupported("an incomplete conditional application"));
         };
@@ -2077,7 +1933,7 @@ impl<'a> Printer<'a> {
                 self.with_trailing(false, |printer| printer.doc(no, 0))?,
             )
         };
-        let mut header = Format::text("if").then(Format::Line);
+        let mut header = Format::text(keyword).then(Format::Line);
         if let Some(binder) = binder {
             header = header
                 .then(Format::text(format!("{binder} :")))
@@ -2471,10 +2327,13 @@ impl<'a> Printer<'a> {
                         "a character literal that is not a scalar value",
                     ));
             }
-            if self.builtin_unreproduced(&text, args.len()) {
+            if self.unprinted_matcher(&text) {
                 return Err(Unsupported(
                     "an application a builtin notation delaborator prints",
                 ));
+            }
+            if let Some(printed) = self.builtin_notation_doc(name, levels, &args, outer)? {
+                return Ok(printed);
             }
             // A non-lambda branch makes the pin's builtin delaborator fail, leaving
             // the ordinary application printer to show the branch functions.
@@ -2484,7 +2343,7 @@ impl<'a> Printer<'a> {
                 && matches!(strip_mdata(&args[3]).node(), ExprNode::Lam { .. })
                 && matches!(strip_mdata(&args[4]).node(), ExprNode::Lam { .. })
             {
-                return self.conditional(&args, true, outer);
+                return self.conditional("if", &args, true, outer);
             }
             if self.numerals()
                 && let Some(printed) = self.numeric_literal(&text, &args, outer)
@@ -2513,7 +2372,7 @@ impl<'a> Printer<'a> {
                     let kinds = self.param_kinds(name, levels, &args);
                     return self.explicit_application(name, levels, &args, &kinds, outer);
                 }
-                return self.conditional(&args, false, outer);
+                return self.conditional("if", &args, false, outer);
             }
             // `notation:max "¬" p:40 => Not p`; `notation:max "!" b:40 => not b`
             // (`Init/Notation.lean`, `not` being `Bool.not`).
@@ -2696,7 +2555,7 @@ impl<'a> Printer<'a> {
                 return Ok(self.applied(node(shown), open, outer));
             }
             if spred
-                && text == SPRED_ENTAILS.function
+                && text == unexpanders::SPRED_ENTAILS
                 && let [_, premise, conclusion] = args.as_slice()
                 && let (head, premise_args) = spine(premise)
                 && let ExprNode::Const { name: pure, .. } = head.node()
@@ -2705,79 +2564,16 @@ impl<'a> Printer<'a> {
                 && let ExprNode::Const { name: truth, .. } = strip_mdata(proposition).node()
                 && truth.to_display_string() == "True"
             {
-                let trailing = self.trailing && SPRED_ENTAILS.precedence >= outer;
-                let conclusion = self.with_trailing(trailing, |printer| {
-                    printer.doc(conclusion, SPRED_ENTAILS.precedence)
-                })?;
-                let doc = node(
-                    Format::text(SPRED_ENTAILS.symbol)
-                        .then(Format::Line)
-                        .then(conclusion),
-                );
-                return Ok(paren_doc(doc, SPRED_ENTAILS.precedence, outer));
+                let trailing = self.trailing && 25 >= outer;
+                let conclusion =
+                    self.with_trailing(trailing, |printer| printer.doc(conclusion, 25))?;
+                let doc = node(Format::text("⊢ₛ").then(Format::Line).then(conclusion));
+                return Ok(paren_doc(doc, 25, outer));
             }
-            // Each operator is an `infixl`/`infixr`/`notation` of `Init.Notation`, which registers
-            // its unexpander: without that import the pin prints the application.
-            if let Some(infix) = INFIXES
-                .iter()
-                .find(|infix| infix.function == text && infix.arity == args.len())
-                .filter(|infix| unexpanding && self.registered(infix.function))
-                .or_else(|| {
-                    (spred && text == SPRED_ENTAILS.function && args.len() == SPRED_ENTAILS.arity)
-                        .then_some(&SPRED_ENTAILS)
-                })
-                && let [.., a, b] = args.as_slice()
+            if unexpanding
+                && let Some(printed) = self.imported_notation(name, levels, &args, outer)?
             {
-                // `notation:50 a:50 " ∈ " b:50 => Membership.mem b a` (Init.Notation).
-                // Both operands admit precedence 50, unlike a nonassociative infix.
-                let membership = infix.function == "Membership.mem";
-                let (left, right) = if membership { (b, a) } else { (a, b) };
-                let (lhs_prec, rhs_prec) = if membership {
-                    (infix.precedence, infix.precedence)
-                } else if infix.right {
-                    (infix.precedence + 1, infix.precedence)
-                } else if matches!(infix.symbol, "=" | "≠" | "==" | "<" | "≤" | ">" | "≥" | "↔")
-                {
-                    (infix.precedence + 1, infix.precedence + 1)
-                } else {
-                    (infix.precedence, infix.precedence + 1)
-                };
-                // `infixl:65 " + "`: the token's trailing space is a line.
-                let lhs = self.with_trailing(true, |printer| printer.doc(left, lhs_prec))?;
-                // A right operand that is a bare `fun` would absorb a token after the
-                // operation: the parenthesizer brackets the operation whole there,
-                // `(id = fun x => x) ∧ True`, as it does an application ending so. A `fun`
-                // operand that nothing follows is left bare, as an application's last argument
-                // is (`argument`): the pin prints `(fun x => x) = fun x => x`.
-                let bare_fun = matches!(strip_mdata(right).node(), ExprNode::Lam { .. });
-                // A second ∈ at the same precedence would bind inside the right operand.
-                let open = self.trailing
-                    && infix.precedence >= outer
-                    && (bare_fun || (membership && outer == infix.precedence));
-                let trailing = self.trailing && infix.precedence >= outer && !open;
-                let rhs = if !trailing && bare_fun {
-                    self.with_trailing(false, |printer| printer.doc(right, 0))?
-                } else {
-                    self.with_trailing(trailing, |printer| printer.doc(right, rhs_prec))?
-                };
-                // Only the four infixes with paired spellings in Init.Notation.
-                let symbol = match (self.pp.unicode, infix.symbol) {
-                    (false, "≤") => "<=",
-                    (false, "≥") => ">=",
-                    (false, "∧") => "/\\",
-                    (false, "∨") => "\\/",
-                    (_, symbol) => symbol,
-                };
-                let doc = node(
-                    lhs.then(Format::text(format!(" {symbol}")))
-                        .then(Format::Line)
-                        .then(rhs),
-                );
-                return Ok(if open {
-                    paren_doc(doc, 0, 1)
-                } else {
-                    paren_doc(doc, infix.precedence, outer)
-                });
+                return Ok(printed);
             }
             // `delabSorry` (vendored `PrettyPrinter/Delaborator/Builtins.lean:1515-1542`): a
             // labeled sorry, `sorryAx (Lean.Name → α) synthetic tag`, and a plain one,
@@ -2806,14 +2602,24 @@ impl<'a> Printer<'a> {
                 let ctor = ctor.clone();
                 return self.structure_instance(&ctor, levels, &args);
             }
-            // Any other constant an imported `@[app_unexpander]` prints
-            // (`GetElem.getElem` as `xs[i]`, …) runs code this door does not reproduce:
-            // its application is refused rather than printed as an application. Where no
-            // unexpander runs, the application prints as one. `ite`'s unexpander is
-            // reproduced above; a partial application prints as an ordinary application, as
-            // one of `SPred.entails` does: its unexpander wants both sides.
-            let declined = text == "ite"
-                || (text == SPRED_ENTAILS.function && args.len() < SPRED_ENTAILS.arity);
+            // Any other constant an imported `@[app_unexpander]` prints runs code this door does
+            // not reproduce: its application is refused rather than printed as an application.
+            // Where no unexpander runs, or a reproduced one threw above (too few arguments, or
+            // ones its pattern does not match), the application prints as one.
+            let declined = matches!(
+                text.as_str(),
+                "ite"
+                    | "Not"
+                    | "Bool.not"
+                    | "Sigma"
+                    | "PSigma"
+                    | "Subtype"
+                    | "Exists"
+                    | "Neg.neg"
+                    | "List.nil"
+                    | "List.toArray"
+                    | "Prod.mk"
+            ) || unexpanders::arity(&text).is_some();
             if !declined && unexpanding && self.imported_tags && self.unexpander_in_force(name) {
                 return Err(Unsupported("an application an `@[app_unexpander]` prints"));
             }
@@ -3061,7 +2867,7 @@ impl<'a> Printer<'a> {
         while let ExprNode::MData { expr, .. } = bare.node() {
             bare = expr;
         }
-        if last && matches!(bare.node(), ExprNode::Lam { .. }) {
+        if last && self.open_ended(bare) {
             Ok((
                 self.with_trailing(false, |printer| printer.doc(arg, 0))?,
                 true,

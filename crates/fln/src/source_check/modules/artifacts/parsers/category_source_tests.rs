@@ -152,7 +152,7 @@ public theorem artifact_category_works : (furtherCategory% furtherAtom%) = 61 :=
                 source: further_source,
             }, SourceModuleInput {
                 name: &init,
-                source: b"prelude\nimport Init.Prelude\n",
+                source: b"module\nprelude\npublic import Init.Prelude\n",
             }],
             &consumer, &KVMap::new(), limits(), macro_inputs(), None,
         );
@@ -176,7 +176,7 @@ local macro_rules | `(furtherCategory% furtherAtom%) => `(61)
             }, SourceModuleInput {
                 name: &further, source: further_source,
             }, SourceModuleInput {
-                name: &init, source: b"prelude\nimport Init.Prelude\n",
+                name: &init, source: b"module\nprelude\npublic import Init.Prelude\n",
             }],
             &evaluation, &KVMap::new(),
             SourceProgramLimits::new(EngineExecutionLimits::new(Budget::for_stack_bytes(STACK))),

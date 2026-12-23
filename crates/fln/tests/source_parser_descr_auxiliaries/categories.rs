@@ -207,7 +207,7 @@ public theorem root_category_works : (rootCategoryTerm% rootCategoryAtom%) = 43 
             ("Forward", CATEGORY_FORWARDER),
             ("Library", CATEGORY_LIBRARY),
             ("CategoryBase", CATEGORY_BASE),
-            ("Init", "prelude\nimport Init.Prelude"),
+            ("Init", "module\nprelude\npublic import Init.Prelude"),
         ];
         let executable = format!("{source}\n#eval (categoryTerm% categoryAtom%)\n");
         let execution = with_parser_modules(
@@ -216,7 +216,7 @@ public theorem root_category_works : (rootCategoryTerm% rootCategoryAtom%) = 43 
                 ("Forward", CATEGORY_FORWARDER),
                 ("Library", CATEGORY_LIBRARY),
                 ("CategoryBase", CATEGORY_BASE),
-                ("Init", "prelude\nimport Init.Prelude"),
+                ("Init", "module\nprelude\npublic import Init.Prelude"),
             ],
             |inputs, entry| {
                 imported.execute_lean_source_modules(

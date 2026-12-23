@@ -40,6 +40,16 @@ with
     | .empty => 0
     | .add n tail => Nat.add n tail.total
 "#;
+/// A record made and read in one place needs no cache at run time, and the optimizer leaves none.
+/// Here the family crosses calls that stay calls, so its cached representation has to exist.
+const CROSSING: &str = r#"
+def build : Nat → Cache
+  | 0 => .empty
+  | n + 1 => .add n (build n)
+def settle : Nat → Cache → Nat
+  | 0, value => value.total
+  | n + 1, value => settle n value
+"#;
 const CROSS: &str = r#"
 inductive Cross where
   | empty
@@ -295,11 +305,12 @@ fn cache_read(instruction: &Instruction) -> bool {
 }
 
 fn execute_stored_cache_control(bytecode: &ValidatedProgram) {
+    // `settle`: at zero rounds it is the generated getter.
     let getter = bytecode
         .functions()
         .iter()
         .find(|function| {
-            function.arity == 1
+            function.arity == 2
                 && function.result_ownership == CallableResultOwnership::OwnedOrScalar
                 && function.code.iter().any(cache_read)
         })
@@ -311,7 +322,7 @@ fn execute_stored_cache_control(bytecode: &ValidatedProgram) {
         id: entry,
         arity: 0,
         parameter_ownership: Vec::new(),
-        register_count: 5,
+        register_count: 6,
         result_ownership: CallableResultOwnership::OwnedOrScalar,
         code: vec![
             Instruction::Nat {
@@ -332,14 +343,18 @@ fn execute_stored_cache_control(bytecode: &ValidatedProgram) {
                 fields: vec![r(0), r(1), r(2)],
                 scalar_bytes: Vec::new(),
             },
-            Instruction::Call {
+            Instruction::Nat {
                 dst: r(4),
+                value: 0,
+            },
+            Instruction::Call {
+                dst: r(5),
                 function: getter.id,
-                args: vec![r(3)],
+                args: vec![r(4), r(3)],
                 argument_ownership: getter.parameter_ownership.clone(),
                 result_ownership: getter.result_ownership,
             },
-            Instruction::Return { src: r(4) },
+            Instruction::Return { src: r(5) },
         ],
     });
     // This representation control stays below source elaboration and grants
@@ -431,22 +446,22 @@ def retain (value : CacheAlias) : CacheAlias := value
 def observe (value : CacheAlias) : Nat := match value with
   | .empty => 0
   | .add n tail => Nat.add n tail.total
-"#
+{CROSSING}"#
         );
-        let evaluations = "#eval sample.total\n#eval (retain sample).total\n#eval observe (retain sample)\n#eval Cache.empty.total\n";
+        let evaluations = "#eval sample.total\n#eval (retain sample).total\n#eval observe (retain sample)\n#eval Cache.empty.total\n#eval settle 3 (build 5)\n";
         reference(
             &fixture.compiler,
             &format!("{source}{evaluations}"),
-            Some("5\n5\n5\n0"),
+            Some("5\n5\n5\n0\n10"),
         );
         let engine = checked(&fixture.imported.engine, &source);
         assert_generated(&engine, "Cache", "add", &["total"], 1);
-        let artifacts = execute(&engine, evaluations, &["5", "5", "5", "0"]);
+        let artifacts = execute(&engine, evaluations, &["5", "5", "5", "0", "10"]);
         assert_eq!(
             artifacts,
-            execute(&engine, evaluations, &["5", "5", "5", "0"])
+            execute(&engine, evaluations, &["5", "5", "5", "0", "10"])
         );
-        let bytecode = fln_comp::flbc::decode_canonical(&artifacts[0], Default::default()).unwrap();
+        let bytecode = fln_comp::flbc::decode_canonical(&artifacts[4], Default::default()).unwrap();
         execute_stored_cache_control(&bytecode);
         assert!(bytecode.functions().iter().flat_map(|function| &function.code).any(|instruction| {
             matches!(instruction, Instruction::Ctor { tag: 1, fields, .. } if fields.len() == 3)
@@ -504,21 +519,28 @@ theorem second_equation : Eq sample.second 29 := rfl
             r#"{WORD}
 def sample : Digest := .add (UInt64.ofNatLT 2 (of_decide_eq_true rfl))
   (.add (UInt64.ofNatLT 3 (of_decide_eq_true rfl)) .empty)
+def grow : Nat → Digest
+  | 0 => .empty
+  | n + 1 => .add (UInt64.ofNatLT 3 (of_decide_eq_true rfl)) (grow n)
 "#
         );
-        let evaluations = "#eval BitVec.toNat (UInt64.toBitVec sample.hash)\n#eval BitVec.toNat (UInt64.toBitVec Digest.empty.hash)\n";
+        let evaluations = "#eval BitVec.toNat (UInt64.toBitVec sample.hash)\n#eval BitVec.toNat (UInt64.toBitVec Digest.empty.hash)\n#eval BitVec.toNat (UInt64.toBitVec (grow 2).hash)\n";
         reference(
             &fixture.compiler,
             &format!("{word}{evaluations}"),
-            Some("5467619628213459297\n1"),
+            Some("5467619628213459297\n1\n7353399612477997525"),
         );
         let engine = checked(&fixture.imported.engine, &word);
         assert_generated(&engine, "Digest", "add", &["hash"], 1);
         // Native Golem keeps imported UInt64 as its checked record carrier;
         // only the hash primitive uses a scalar. The family still adds a real
         // cached field, independent of the future pinned module IR layout.
-        let artifacts = execute(&engine, evaluations, &["5467619628213459297", "1"]);
-        let bytecode = fln_comp::flbc::decode_canonical(&artifacts[0], Default::default()).unwrap();
+        let artifacts = execute(
+            &engine,
+            evaluations,
+            &["5467619628213459297", "1", "7353399612477997525"],
+        );
+        let bytecode = fln_comp::flbc::decode_canonical(&artifacts[2], Default::default()).unwrap();
         assert!(bytecode.functions().iter().flat_map(|function| &function.code).any(|instruction| {
             matches!(instruction, Instruction::Ctor { tag: 1, fields, .. } if fields.len() == 3)
         }), "cached UInt64 values must occupy the augmented native record representation");
@@ -989,13 +1011,15 @@ fn physical_module_roundtrip_recovers_cached_execution_and_scalar_field_order() 
                 "physical module recovery changed {family}"
             );
         }
-        let samples = r#"
+        let samples = format!(
+            r#"{CROSSING}
 def importedCache : Cache := .add 2 (.add 3 .empty)
 def importedCross : Cross := .add 2 (.add 3 (.add 4 .empty))
 def importedDigest : Digest := .add (UInt64.ofNatLT 2 (of_decide_eq_true rfl))
   (.add (UInt64.ofNatLT 3 (of_decide_eq_true rfl)) .empty)
 def importedPacked : PackedCache := .mk true (UInt64.ofNatLT 2 (of_decide_eq_true rfl)) 7
-"#;
+"#
+        );
         let controls = r#"#eval importedCache.total
 #eval importedCross.first
 #eval importedCross.second
@@ -1003,20 +1027,21 @@ def importedPacked : PackedCache := .mk true (UInt64.ofNatLT 2 (of_decide_eq_tru
 #eval BitVec.toNat (UInt64.toBitVec importedPacked.wide)
 #eval match importedPacked.flag with | false => 11 | true => 13
 #eval match importedPacked with | .empty => 0 | .mk _ _ payload => payload
+#eval settle 3 (build 5)
 "#;
         reference(
             &fixture.compiler,
             &format!("{SINGLE}{CROSS}{WORD}{PACKED}{WIDTHS}{samples}{controls}"),
-            Some("5\n19\n29\n5467619628213459297\n2\n11\n7"),
+            Some("5\n19\n29\n5467619628213459297\n2\n11\n7\n10"),
         );
-        let sample_engine = checked(&fresh.engine, samples);
+        let sample_engine = checked(&fresh.engine, &samples);
         let bytecode = execute(
             &sample_engine,
             controls,
-            &["5", "19", "29", "5467619628213459297", "2", "11", "7"],
+            &["5", "19", "29", "5467619628213459297", "2", "11", "7", "10"],
         );
         execute_stored_cache_control(
-            &fln_comp::flbc::decode_canonical(&bytecode[0], Default::default()).unwrap(),
+            &fln_comp::flbc::decode_canonical(&bytecode[7], Default::default()).unwrap(),
         );
 
         // The Reference reads our actual emitted maps. UInt64 slots precede

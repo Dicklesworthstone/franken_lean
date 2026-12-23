@@ -15659,6 +15659,9 @@ fn render_lean_source_observation(
             );
         }
         previous_execution_command = Some(command_index);
+        if source_evaluation::exception_is_logged(command_index, execution, completed.warnings) {
+            continue;
+        }
         if let Some(mut failure) =
             source_execution_exit_failure(command_index, execution, SourcePresentation::Lean)
         {
@@ -15874,6 +15877,13 @@ fn render_lean_source_observation(
                     if let Err(error) = formatted_output.append(text, &mut stdout, messages) {
                         return error.failure(command_index, SourcePresentation::Lean);
                     }
+                }
+                if source_evaluation::exception_is_logged(
+                    command_index,
+                    execution,
+                    completed.warnings,
+                ) {
+                    continue;
                 }
                 let formatted = match source_evaluation::formatted(execution) {
                     Ok(formatted) => formatted,

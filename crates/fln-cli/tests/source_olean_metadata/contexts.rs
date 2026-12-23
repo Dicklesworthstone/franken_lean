@@ -15,18 +15,28 @@ fn limits() -> SourceModuleCheckLimits {
 
 fn imported(project: &Project) -> SourceOleanImport {
     let names = [n("Core"), n("A"), n("B")];
+    let read = |name: &str, part: &str| {
+        std::fs::read(project.0.join(format!("objects/{name}.olean{part}"))).unwrap()
+    };
+    let companion = |name: &str, part: &str| project.1.then(|| read(name, part));
     let bytes: Vec<_> = ["Core", "A", "B"]
         .iter()
-        .map(|name| std::fs::read(project.0.join(format!("objects/{name}.olean"))).unwrap())
+        .map(|name| {
+            (
+                read(name, ""),
+                companion(name, ".server"),
+                companion(name, ".private"),
+            )
+        })
         .collect();
     let inputs: Vec<_> = names
         .iter()
         .zip(&bytes)
-        .map(|(name, artifact)| OleanModuleInput {
+        .map(|(name, (artifact, server, private))| OleanModuleInput {
             name,
             artifact,
-            server_artifact: None,
-            private_artifact: None,
+            server_artifact: server.as_deref(),
+            private_artifact: private.as_deref(),
         })
         .collect();
     Engine::from_environment(Environment::new())
@@ -119,7 +129,7 @@ fn equal_external_sets_keep_each_modules_own_import_order() {
 
 #[test]
 fn public_source_imports_preserve_external_dictionary_order_and_private_boundaries() {
-    let p = fixture();
+    let p = module_fixture();
     p.module(
         "B",
         &[axiom("onlyB", c("Class"))],

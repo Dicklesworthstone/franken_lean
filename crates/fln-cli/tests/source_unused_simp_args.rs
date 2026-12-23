@@ -235,22 +235,30 @@ public theorem pub_unused (a : Nat) : a + 0 = a := by
     assert_eq!(ours, pinned, "module public theorem mismatch");
     assert_eq!(ours.matches("This simp argument is unused:").count(), 1);
 
-    // 4. Unmodeled recursive unfolding / eliminator goal: poisoned silently, zero refusal, exit 0.
-    let unmodeled_program = "\
+    // 4. Unfolding a recursive definition: the lemma beside it is unused, as the pin says.
+    let recursive = "\
 def countdown : Nat → Nat
   | 0 => 0
   | n + 1 => countdown n
 
-theorem unmodeled_rec : countdown 0 = 0 := by
+theorem unfolds_rec : countdown 0 = 0 := by
   simp [countdown, Nat.add_comm]
+";
+    let (ours, pinned) = outputs_under(&lib, &root, "recursive", HEADER, recursive);
+    assert_eq!(ours, pinned, "recursive unfolding mismatch");
+    assert_eq!(ours.matches("This simp argument is unused:").count(), 1);
 
+    // 5. A goal the lint does not follow (a `match` split by `cases`): it says nothing, where
+    //    the pin warns. A missing warning, never an invented one.
+    let unmodeled = "\
 theorem unmodeled_match (b : Bool) (p q : Prop) (hp : p) (hq : q) :
     match b with | true => p | false => q := by
   cases b <;> simp [hp, hq, Nat.add_comm]
 ";
-    let (ours, _pinned) = outputs_under(&lib, &root, "unmodeled_rec", HEADER, unmodeled_program);
+    let (ours, pinned) = outputs_under(&lib, &root, "unmodeled_match", HEADER, unmodeled);
     assert!(
         ours.is_empty(),
-        "poisoned unmodeled simp must stay silent rather than invent a warning:\n{ours}"
+        "a goal the lint does not follow must stay silent rather than invent a warning:\n{ours}"
     );
+    assert_eq!(pinned.matches("This simp argument is unused:").count(), 1);
 }

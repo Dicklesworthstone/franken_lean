@@ -1,6 +1,7 @@
 //! Module declaration visibility is selected before elaboration. Exposed public
 //! bodies and public data signatures must be elaborated in an exported world;
 //! these helpers describe that choice but grant no admission authority.
+use super::super::ComputeModifier;
 use super::*;
 
 fn refused(expected: &'static str) -> NatDefinitionElabError {
@@ -162,7 +163,11 @@ fn data_modifiers_inner(syntax: &Syntax, allow_ext: bool) -> Result<bool, NatDef
     }
     modifier(&parts[2])?;
     let is_protected = super::super::protected_slot(&parts[3])?;
-    for part in &parts[4..] {
+    super::super::meta_slot(
+        &parts[super::super::NONCOMPUTABLE_SLOT],
+        "absent unsupported data modifier",
+    )?;
+    for part in &parts[5..] {
         expect_empty_null(part, "absent unsupported data modifier")?;
     }
     Ok(is_protected)
@@ -202,9 +207,8 @@ impl SourceScope {
     /// The pin forwards these attributes to an ordinary meta definition. Other
     /// attributes require their own checked elaboration before this door can
     /// support them. Generated meta definitions inherit an expose section only
-    /// inside a meta section (`MutualDef.finishElab`); the supported source scopes
-    /// currently refuse meta sections. Exposure therefore requires an explicit
-    /// tag here. The returned scope does not change the section defaults.
+    /// inside a meta section (`MutualDef.finishElab`). Elsewhere exposure requires
+    /// an explicit tag. The returned scope does not change the section defaults.
     pub fn for_parser_attributes(&self, syntax: &Syntax) -> Result<Self, NatDefinitionElabError> {
         let exposure = ExposureAttributes::parse(syntax)?;
         if exposure.has_other {
@@ -213,7 +217,8 @@ impl SourceScope {
             ));
         }
         let mut effective = self.clone();
-        effective.expose_definitions = exposure.exposed(false);
+        effective.expose_definitions =
+            exposure.exposed(self.meta_declarations && self.expose_definitions);
         Ok(effective)
     }
 
@@ -289,6 +294,30 @@ impl SourceScope {
         }
         effective.expose_definitions = exposure.exposed(self.expose_definitions);
         let kind = declaration[1].kind();
+        let theorem = kind == Some(&parser_kind(&["Command", "theorem"]));
+        // `mkDefView` (vendored `src/Lean/Elab/DefView.lean:221`) and `elabDeclaration` apply a
+        // section's default to every declaration without a modifier but theorems and examples.
+        effective.meta_declarations = match super::super::compute_modifier_slot(
+            &modifiers[super::super::NONCOMPUTABLE_SLOT],
+        )? {
+            ComputeModifier::Meta => {
+                if theorem {
+                    return Err(NatDefinitionElabError::InvalidAttribute {
+                        message:
+                            "'meta' theorems are not allowed, 'meta' is a code generation directive"
+                                .into(),
+                        offset: simp::attribute_offset(&declaration[1]),
+                    });
+                }
+                true
+            }
+            ComputeModifier::Noncomputable => false,
+            ComputeModifier::Normal => {
+                self.meta_declarations
+                    && !theorem
+                    && kind != Some(&parser_kind(&["Command", "example"]))
+            }
+        };
         if kind == Some(&parser_kind(&["Command", "example"])) {
             if explicit == Some(true) && self.private_module.is_some() {
                 return Err(refused("private examples in module files"));
@@ -356,8 +385,10 @@ impl SourceScope {
         let mut inductive = true;
         let mut ordinary = true;
         let mut theorem = false;
+        let mut meta = 0;
         for member in members {
             let member_scope = self.for_declaration(member)?;
+            meta += usize::from(member_scope.meta_declarations);
             if member_scope.exports_declaration() {
                 exported += 1;
                 if member_scope.expose_definitions {
@@ -375,6 +406,15 @@ impl SourceScope {
                 || kind == Some(&parser_kind(&["Command", "classInductive"]));
             ordinary &= crate::source::partial::is_ordinary_group_member(member);
             theorem |= kind == Some(&parser_kind(&["Command", "theorem"]));
+        }
+        if meta != 0 && meta != members.len() {
+            // `elabInductives` (vendored `src/Lean/Elab/MutualInductive.lean:1746`).
+            if inductive {
+                return Err(NatDefinitionElabError::InvalidModifier {
+                    reason: "A mix of `meta` and non-`meta` declarations in the same `mutual` block is not supported",
+                });
+            }
+            return Err(refused("mutual definitions that are all `meta` or all not"));
         }
         if exported != 0 {
             if inductive {
@@ -404,6 +444,7 @@ impl SourceScope {
         // and full bodies in the private world, exporting only checked safe
         // signatures. Explicit private members override a public section.
         let mut effective = self.clone();
+        effective.meta_declarations = meta != 0;
         if effective.private_module.is_some() {
             effective.public_declarations = exported != 0;
             if exported != 0 && ordinary {

@@ -717,6 +717,7 @@ pub(super) fn run_collecting(
     } else {
         graph::Plan::new(modules, entry, base.imported_modules(), &mut meter)?
     };
+    contexts::check_module_imports(contexts, &plan, modules)?;
     if plan.headers.iter().any(|header| header.module_system)
         && contexts.map_or(
             !base.imported_modules().is_empty() || base.has_checked_runtime_imports(),

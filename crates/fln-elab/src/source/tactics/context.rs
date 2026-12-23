@@ -394,7 +394,10 @@ impl Context {
             }
             if removed.contains(&local.id) || !reads.is_disjoint(&removed) {
                 removed.insert(local.id.clone());
-                reverted.push(local.clone());
+                // The definition's own name is cleared, never reverted (`MVarId.revert`).
+                if !self.is_private_self(&local.id) {
+                    reverted.push(local.clone());
+                }
             } else {
                 eliminate::add_local(&mut retained, local);
             }

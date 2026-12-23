@@ -28,6 +28,7 @@ pub(super) fn rows(environment: &Environment) -> Vec<String> {
             "Array.get!Internal",
             "Array.set",
             "Array.pop",
+            "Array.replicate",
             "Array.modifyM",
             "Array.mapM",
         ],

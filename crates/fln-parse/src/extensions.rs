@@ -252,6 +252,7 @@ impl FileGrammar {
 }
 mod macro_rules;
 mod modules;
+mod pattern_choices;
 mod quotation;
 mod scoped_rules;
 pub use scoped_rules::{TemplateClauseOrder, TemplateSnapshot};
@@ -3052,15 +3053,14 @@ impl FileGrammar {
             let is_ambiguous_suffix = |cat_name: &Name| -> bool {
                 matches!(cat_name.leaf_view(), LeafView::Str(suffix) if suffix_counts.get(suffix).copied().unwrap_or(0) > 1)
             };
+            // The elaborator reads the structure instance `{}` as the empty collection itself.
             let empty_braces = Name::str(Name::anonymous(), "term{}");
-            let set_braces = Name::str(Name::anonymous(), "term{_}");
             let interp_s = Name::from_components(["termS!_"]);
             let mut cmd_decls: Vec<Arc<SyntaxDecl>> = self
                 .imported
                 .iter()
                 .filter(|decl| {
                     decl.decl != empty_braces
-                        && decl.decl != set_braces
                         && (decl.decl != interp_s || self.interpolation_kinds.contains(&decl.decl))
                 })
                 .cloned()
@@ -4199,10 +4199,17 @@ impl Expander {
             && self.scoped_expansion_kinds.is_empty()
             && !contains_debug_trace(syntax)
         {
-            return Ok(syntax.clone());
+            return Ok(if pattern_choices::contains(syntax) {
+                pattern_choices::resolve(syntax)
+            } else {
+                syntax.clone()
+            });
         }
         let mut expanded = self.expand_at(syntax, 0)?;
         atoms::anchor_preresolved(&mut expanded)?;
+        if pattern_choices::contains(&expanded) {
+            expanded = pattern_choices::resolve(&expanded);
+        }
         Ok(expanded)
     }
 
@@ -5718,11 +5725,12 @@ fn contains_debug_trace(syntax: &Syntax) -> bool {
     false
 }
 
-/// Expand the entered grammar's notations and builtin diagnostic syntax.
+/// Expand the entered grammar's notations and builtin diagnostic syntax, and settle `{a, b}` in
+/// patterns (`pattern_choices`).
 /// Builtins remain available to callers without a file grammar; all declaration
 /// lookup and type-class synthesis still occur in ordinary elaboration.
 pub fn expand_active(syntax: &Syntax) -> Result<Option<Syntax>, &'static str> {
-    let builtin = contains_debug_trace(syntax);
+    let builtin = contains_debug_trace(syntax) || pattern_choices::contains(syntax);
     if let Some(grammar) = active()
         && let Some(expander) = &grammar.expander
         && (builtin

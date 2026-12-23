@@ -1640,13 +1640,19 @@ pub(crate) fn unused_type_binders(command: &Syntax, options: &KVMap) -> Vec<Unus
             }
             Some(bindings)
         } else if is_kind(node, &["Term", "doFor"]) {
-            // `for x in xs do body`: `x` is bound in `body`.
-            let declaration = args(args(node).get(1)?).first()?;
-            if !is_kind(declaration, &["Term", "doForDecl"]) {
-                return None;
-            }
-            let name = args(declaration).get(1).and_then(ident)?;
-            Some(vec![(vec![name], args(node).get(5).into_iter().collect())])
+            // `for h : x in xs, y in ys do body`: each name is bound in `body`. A pattern in the
+            // place of a name is not read.
+            let names = args(args(node).get(1)?)
+                .iter()
+                .filter(|declaration| is_kind(declaration, &["Term", "doForDecl"]))
+                .flat_map(|declaration| {
+                    let witness = args(declaration).first().and_then(|w| args(w).first());
+                    [witness, args(declaration).get(1)]
+                })
+                .flatten()
+                .filter_map(ident)
+                .collect();
+            Some(vec![(names, args(node).get(5).into_iter().collect())])
         } else {
             None
         }

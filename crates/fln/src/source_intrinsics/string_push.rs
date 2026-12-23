@@ -29,9 +29,9 @@ pub(crate) fn char_of_nat_matches(
             kind: "Char.ofNatAux requires its exact dependency inventory",
         });
     }
-    use super::array_iteration::{Inventory, Selection, execution_inventory};
+    use super::array_iteration::{Selection, execution_inventory};
     let selection = execution_inventory(
-        Inventory::Exact(CHAR_OF_NAT_DEPENDENCIES),
+        CHAR_OF_NAT_DEPENDENCIES,
         environment,
         implementations,
         initializers,
@@ -42,10 +42,7 @@ pub(crate) fn char_of_nat_matches(
     let selection = if matches!(selection, Selection::DifferentModel) {
         let rows = inventory_section(SOURCE_TEXT, "@Char.ofNatAux", visited, limits)?;
         execution_inventory(
-            Inventory::Source {
-                rows,
-                borrowed: "d4303c55c9348b455db36ead8946b2731983ab88ce268117eae0c7f93680c28e",
-            },
+            rows,
             environment,
             implementations,
             initializers,

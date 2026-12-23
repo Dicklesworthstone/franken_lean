@@ -175,7 +175,7 @@ fn opening_init_repairs_a_failed_implicit_import_without_editing_the_module() {
         ),
         open(
             &init,
-            "prelude\ndef identity.{u} {A : Sort u} (x : A) : A := x",
+            "module\nprelude\n@[expose] public def identity.{u} {A : Sort u} (x : A) : A := x",
         ),
         wait(&main, 1, 173),
     ]);

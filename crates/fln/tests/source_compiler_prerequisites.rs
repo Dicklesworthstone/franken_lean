@@ -98,16 +98,17 @@ fn lean_module_checks_marker_references_before_any_evaluation() {
     assert!(tags.contains(&name("alias")));
     assert!(!tags.contains(&name("keep")));
     for visibility in ["private", "public"] {
-        for dependency in ["Badge.mk", "tag"] {
-            let source = format!("{base}{visibility} def leak : Badge := {dependency}");
-            let error = run(&source, limits()).expect_err("a runtime use of meta data must fail");
-            assert!(
-                error.to_string().contains(&format!(
-                    "Invalid definition `leak`, may not access declaration `{dependency}` marked as `meta`"
-                )),
-                "{source}\n{error:?}"
-            );
-        }
+        // A constructor of this module's own `meta` type has every phase
+        // (`getIRPhases`, `src/Lean/Compiler/MetaAttr.lean:75-97`): the pin accepts it.
+        accepted(&format!("{base}{visibility} def leak : Badge := Badge.mk"));
+        let source = format!("{base}{visibility} def leak : Badge := tag");
+        let error = run(&source, limits()).expect_err("a runtime use of meta data must fail");
+        assert!(
+            error.to_string().contains(
+                "Invalid definition `leak`, may not access declaration `tag` marked as `meta`"
+            ),
+            "{source}\n{error:?}"
+        );
     }
 }
 

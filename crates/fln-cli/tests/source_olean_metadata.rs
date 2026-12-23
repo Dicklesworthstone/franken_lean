@@ -60,9 +60,11 @@ fn instance(name: &str, priority: usize) -> Obj {
     Obj::mk_ctor(0, vec![row], &[])
 }
 fn encoded(
+    is_module: bool,
+    region: u64,
     constants: &[ConstantInfo],
     imports: &[&str],
-    extensions: Vec<(&str, Vec<Obj>)>,
+    extensions: &[(&str, Vec<Obj>)],
 ) -> Vec<u8> {
     let imports: Vec<_> = imports
         .iter()
@@ -81,7 +83,7 @@ fn encoded(
         .collect();
     encode_module_with_extensions(
         OleanModuleWriteInput {
-            is_module: false,
+            is_module,
             imports: &imports,
             constants,
             extra_const_names: &[],
@@ -92,16 +94,20 @@ fn encoded(
             flags: 1,
             lean_version: OLEAN_PIN_TAG.strip_prefix('v').unwrap(),
             githash: OLEAN_PIN_COMMIT,
-            base_addr: 2 * OLEAN_REGION_ALIGN as u64,
+            base_addr: region * OLEAN_REGION_ALIGN as u64,
         },
         OleanWriteBudget::default(),
     )
     .unwrap()
     .bytes
 }
-struct Project(PathBuf);
+/// The directory, and whether its artifacts belong to the `module` system.
+struct Project(PathBuf, bool);
 impl Project {
     fn new() -> Self {
+        Self::in_system(false)
+    }
+    fn in_system(is_module: bool) -> Self {
         let root = std::env::temp_dir().join(format!(
             "fln-cli-import-metadata-{}-{}",
             std::process::id(),
@@ -109,7 +115,7 @@ impl Project {
         ));
         std::fs::create_dir(&root).unwrap();
         std::fs::create_dir(root.join("objects")).unwrap();
-        Self(root)
+        Self(root, is_module)
     }
     fn write(&self, path: &str, bytes: impl AsRef<[u8]>) {
         let path = self.0.join(path);
@@ -123,10 +129,17 @@ impl Project {
         imports: &[&str],
         metadata: Vec<(&str, Vec<Obj>)>,
     ) {
-        self.write(
-            &format!("objects/{name}.olean"),
-            encoded(constants, imports, metadata),
-        );
+        let parts: &[(&str, u64)] = if self.1 {
+            &[("", 2), (".server", 3), (".private", 4)]
+        } else {
+            &[("", 2)]
+        };
+        for (part, region) in parts {
+            self.write(
+                &format!("objects/{name}.olean{part}"),
+                encoded(self.1, *region, constants, imports, &metadata),
+            );
+        }
     }
     fn run(&self) -> Output {
         Command::new(env!("CARGO_BIN_EXE_fln"))
@@ -155,15 +168,20 @@ fn success(output: Output) -> String {
     stdout
 }
 fn fixture() -> Project {
-    fixture_with(&[])
+    fixture_with(false, &[])
+}
+/// The same libraries as `module` files, the only kind a `module` file may import directly
+/// (`importModulesCore`, `src/Lean/Environment.lean:2480-2484`).
+fn module_fixture() -> Project {
+    fixture_with(true, &[])
 }
 /// Compiling `def use [d : Class] : Class := d` needs the compiler's marker for
 /// an abstract carrier, which Init.Prelude declares. Checking alone does not.
 fn compiled_fixture() -> Project {
-    fixture_with(&[axiom("lcAny", Expr::sort(Level::one()))])
+    fixture_with(false, &[axiom("lcAny", Expr::sort(Level::one()))])
 }
-fn fixture_with(extra: &[ConstantInfo]) -> Project {
-    let p = Project::new();
+fn fixture_with(is_module: bool, extra: &[ConstantInfo]) -> Project {
+    let p = Project::in_system(is_module);
     let family = Expr::forall_e(
         n("x"),
         c("Class"),

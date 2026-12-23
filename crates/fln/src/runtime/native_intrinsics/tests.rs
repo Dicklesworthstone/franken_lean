@@ -449,3 +449,57 @@ fn repeated_native_operations_keep_runtime_work_owned_results_and_canonical_repl
     }
     assert_eq!(engine.logical_root(&options), root);
 }
+
+#[test]
+fn a_second_name_for_a_native_row_forwards_to_the_first() {
+    let engine = engine();
+    let mut preparation = Preparation::new(engine.environment(), IngressLimits::default());
+    let known = preparation
+        .native_intrinsic_binding(&name("Nat.add"))
+        .unwrap()
+        .unwrap();
+    let mut second = known.clone();
+    second.name = name("_fln_private_add");
+    let catalog = [known.clone()];
+    let mut functions = Vec::new();
+
+    // A row the catalog does not hold yet is not an alias.
+    assert!(
+        !preparation
+            .native_row_alias(&second, &[], &mut functions)
+            .unwrap()
+    );
+    assert!(functions.is_empty());
+
+    assert!(
+        preparation
+            .native_row_alias(&second, &catalog, &mut functions)
+            .unwrap()
+    );
+    let [forward] = functions.as_slice() else {
+        panic!("{functions:?}");
+    };
+    assert_eq!(forward.name, second.name);
+    assert_eq!(forward.parameters, known.arguments);
+    assert_eq!(forward.parameter_ownership, known.argument_ownership);
+    assert_eq!(forward.result, known.result);
+    assert_eq!(
+        forward.body,
+        app(
+            c("Nat.add"),
+            [Expr::bvar(1).unwrap(), Expr::bvar(0).unwrap()]
+        ),
+        "the arguments keep their order"
+    );
+
+    // Two names that disagree about the row are not aliases: ingress refuses
+    // the duplicate row.
+    let mut different = second.clone();
+    different.argument_ownership[1] = fln_comp::flbc::ArgumentOwnership::Owned;
+    assert!(
+        !preparation
+            .native_row_alias(&different, &catalog, &mut functions)
+            .unwrap()
+    );
+    assert_eq!(functions.len(), 1);
+}

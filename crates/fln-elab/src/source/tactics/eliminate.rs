@@ -265,6 +265,21 @@ pub(in crate::source) fn add_local(context: &mut LocalContext, local: &LocalDecl
     }
 }
 impl Context {
+    /// The definition's own name is not a hypothesis: the pin never generalizes it
+    /// (`getFVarSetToGeneralize`), and clears it where its type reads what was eliminated.
+    /// `None` for every other local; otherwise whether this elimination clears it.
+    pub(super) fn elimination_clears_self(
+        &mut self,
+        local: &LocalDecl,
+        eliminated: &HashSet<FVarId>,
+    ) -> Result<Option<bool>, NatDefinitionElabError> {
+        if !self.is_private_self(&local.id) {
+            return Ok(None);
+        }
+        let reads = self.elimination_reads(&local.type_)?;
+        Ok(Some(!reads.is_disjoint(eliminated)))
+    }
+
     pub(in crate::source) fn elimination_reads(
         &mut self,
         expr: &Expr,
@@ -2038,9 +2053,16 @@ impl Context {
         // Local contexts are ordered telescopes: one forward pass computes the
         // transitive dependency cone once explicitly generalized locals are known.
         let mut seen_major = false;
+        let mut cleared_self: HashSet<FVarId> = HashSet::new();
         for local in goal.lctx.decls() {
             if local.id == major.id {
                 seen_major = true;
+                continue;
+            }
+            if let Some(cleared) = self.elimination_clears_self(local, &dependency_seeds)? {
+                if cleared {
+                    cleared_self.insert(local.id.clone());
+                }
                 continue;
             }
             if non_generalizing_match
@@ -2167,6 +2189,9 @@ impl Context {
         }
         let mut retained = LocalContext::new();
         for local in goal.lctx.decls() {
+            if cleared_self.contains(&local.id) {
+                continue;
+            }
             if !removed.contains(&local.id) {
                 add_local(&mut retained, local);
             } else if let EliminationSyntax::SplitMatch { original, .. } = input {

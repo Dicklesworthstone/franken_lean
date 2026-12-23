@@ -98,9 +98,13 @@ fn validate_group_member(syntax: &Syntax, kind: Kind) -> Result<(), NatDefinitio
     validate_unsafe_modifier(&modifiers[5])?;
     // The whole group must have the same safety. Unsupported attributes and
     // compute modifiers cannot be dropped by taking the group admission door.
-    for index in [1, PROTECTED_SLOT, NONCOMPUTABLE_SLOT, 6] {
+    for index in [1, PROTECTED_SLOT, 6] {
         expect_empty_null(&modifiers[index], "unattributed unsafe def without partial")?;
     }
+    meta_slot(
+        &modifiers[NONCOMPUTABLE_SLOT],
+        "unattributed unsafe def without partial",
+    )?;
     Ok(())
 }
 

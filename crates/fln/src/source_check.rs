@@ -298,9 +298,10 @@ pub fn classify(error: &EngineExecutionError) -> (&'static str, bool, u8) {
             ) => ("internal-fault", false, 4),
             SourceInferenceError::NativeEvaluation(_) => ("capability", false, 5),
             // elabTermForEval refuses proof and type values even when all
-            // printers are available. Missing printer support stays a gap.
+            // printers are available, and a type without an instance of any declared
+            // printer class. A world that lacks one of those classes stays a gap.
             SourceInferenceError::EvaluationPrinting(
-                PrintingError::Proof | PrintingError::Type,
+                PrintingError::Proof | PrintingError::Type | PrintingError::NoInstance(_),
             ) => ("elaboration", false, 1),
             SourceInferenceError::EvaluationPrinting(_)
             | SourceInferenceError::EquationTheorem(_)
@@ -1953,7 +1954,7 @@ impl Engine {
                         // A macro may change declaration modifiers. Choose the
                         // checking and export worlds from its exact result,
                         // with each world's own instance activation chronology.
-                        let mut scope = match parsed {
+                        let (mut scope, targets) = match parsed {
                             source_records::ScopedCommandSyntax::Deriving(syntax) => {
                                 fln_elab::source::deriving::prepare_existing(
                                     syntax,
@@ -1961,20 +1962,29 @@ impl Engine {
                                     limits.admission.kernel,
                                     &scopes.current,
                                 )
-                                .map(|request| request.scope)
+                                .map(|request| (request.scope, request.targets))
                             }
-                            source_records::ScopedCommandSyntax::Mutual(members) => {
-                                scopes.current.for_mutual_declarations(members)
-                            }
-                            source_records::ScopedCommandSyntax::Example(parsed) => {
-                                scopes.current.for_declaration(parsed.syntax())
-                            }
-                            source_records::ScopedCommandSyntax::Definition(parsed) => {
-                                scopes.current.for_declaration(parsed.syntax())
-                            }
+                            source_records::ScopedCommandSyntax::Mutual(members) => scopes
+                                .current
+                                .for_mutual_declarations(members)
+                                .map(|scope| (scope, Vec::new())),
+                            source_records::ScopedCommandSyntax::Example(parsed) => scopes
+                                .current
+                                .for_declaration(parsed.syntax())
+                                .map(|scope| (scope, Vec::new())),
+                            source_records::ScopedCommandSyntax::Definition(parsed) => scopes
+                                .current
+                                .for_declaration(parsed.syntax())
+                                .map(|scope| (scope, Vec::new())),
                         }
                         .map_err(DefinitionFrontendError::Elaborate)
                         .map_err(EngineExecutionError::Frontend)
+                        .map_err(|error| command_error(file, count, start, error))?;
+                        scope.meta_declarations |= modules::phase::derives_meta(
+                            engine.environment(),
+                            &targets,
+                            crate::IngressLimits::default(),
+                        )
                         .map_err(|error| command_error(file, count, start, error))?;
                         if scope.exports_declaration() {
                             scope.instance_scopes = scopes.public_scope().instance_scopes;
@@ -2009,7 +2019,11 @@ impl Engine {
                     }
                 }
                 let exported = scope.exports_declaration() && public.is_some();
-                let (mut next, admitted) = if let Some(parsed) = expanded {
+                let deriving = matches!(
+                    expanded,
+                    Some(source_records::ScopedCommandSyntax::Deriving(_))
+                );
+                let (mut next, mut admitted) = if let Some(parsed) = expanded {
                     let admitted = if let Some(public) = public.as_deref_mut() {
                         if exported {
                             public.admit_command_syntax(
@@ -2150,6 +2164,20 @@ impl Engine {
                         Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
                     }
                 };
+                match modules::phase::record_command(
+                    public.as_deref_mut(),
+                    &mut next,
+                    &mut admitted,
+                    deriving,
+                    &scope,
+                    options,
+                )
+                .map_err(|error| command_error(file, count, start, error))?
+                {
+                    Outcome::Complete(()) => {}
+                    Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                    Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                }
                 if check_compiler_prerequisites {
                     let noncomputable = crate::runtime::check_source_compiler_prerequisites(
                         next.environment(),

@@ -981,7 +981,8 @@ impl Context {
             }
         }
         if let Some(level) = universe {
-            body.type_ = Expr::sort(level);
+            // As `inferForallType` leaves it (`src/Lean/Meta/InferType.lean:185`).
+            body.type_ = Expr::sort(level.normalize());
         }
         self.txn.lctx = state.saved;
         self.finish_term(body, state.expected.as_ref())

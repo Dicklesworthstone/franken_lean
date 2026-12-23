@@ -6,15 +6,15 @@
 //! append-only receipt is replayed with that module's other native metadata.
 //! Compiled declMeta closure is deliberately excluded: it also contains ordinary
 //! runtime dependencies made available to the interpreter.
-use crate::source_records::ScopedCommandSyntax;
-use crate::{EngineExecutionError, Environment};
+use crate::{EngineExecutionError, Environment, KVMap, Outcome};
 use fln_core::expr::ExprNode;
 use fln_core::name::{LeafView, Name};
-use fln_env::constants::{DefinitionSafety, DefinitionVal};
+use fln_elab::source::scope::SourceScope;
+use fln_env::constants::{ConstantInfo, DefinitionSafety, DefinitionVal};
 use fln_env::extensions::{
     CheckpointSemantics, ExtensionDescriptor, MergeSemantics, PayloadProvenance,
 };
-use fln_syntax::tree::Syntax;
+use fln_kernel::Declaration;
 use std::collections::BTreeSet;
 
 const MAGIC: &[u8] = b"FLNIMPORTEDMETA\x01";
@@ -311,139 +311,139 @@ pub(super) fn read_with_local(
     })
 }
 
-pub(super) enum Marker {
-    Structure,
-    Value,
-    Unexpander,
-}
-
-fn has_app_unexpander_attr(attrs: &Syntax) -> bool {
-    let null = Name::from_components(["null"]);
-    let term_attrs = Name::from_components(["Lean", "Parser", "Term", "attributes"]);
-    let attr_instance = Name::from_components(["Lean", "Parser", "Term", "attrInstance"]);
-    let attr_simple = Name::from_components(["Lean", "Parser", "Attr", "simple"]);
-    let Syntax::Node { kind, args, .. } = attrs else {
-        return false;
-    };
-    if kind != &null {
-        return false;
-    }
-    let [
-        Syntax::Node {
-            kind: attrs_kind,
-            args: attrs_args,
-            ..
-        },
-    ] = args.as_slice()
-    else {
-        return false;
-    };
-    if attrs_kind != &term_attrs || attrs_args.len() != 3 {
-        return false;
-    }
-    let Syntax::Node {
-        kind: list_kind,
-        args: items,
-        ..
-    } = &attrs_args[1]
-    else {
-        return false;
-    };
-    if list_kind != &null {
-        return false;
-    }
-    items.iter().step_by(2).any(|item| {
-        let Syntax::Node {
-            kind: inst_kind,
-            args: inst_args,
-            ..
-        } = item
-        else {
-            return false;
+/// What the pin marks when a `meta` command declares `declarations`: every definition, type and
+/// constructor the source names, their `where` helpers and derived instances (`markMeta` in the
+/// vendored `src/Lean/Elab/{MutualDef,Inductive,Structure,Binders}.lean` and `Deriving/`) and a
+/// type's constructor index (`src/Lean/Meta/Constructions/CtorIdx.lean`). Theorems have no code.
+/// The eliminators, projections and other auxiliaries it generates stay unmarked: the compiler
+/// replaces them wherever they are used, so they belong to the phase of their user.
+fn declared<'a>(
+    declarations: impl Iterator<Item = &'a Declaration> + Clone,
+    environment: &Environment,
+    deriving: bool,
+) -> Vec<Name> {
+    let types: BTreeSet<&Name> = declarations
+        .clone()
+        .flat_map(|declaration| match declaration {
+            Declaration::Inductive(block) => block.types.as_slice(),
+            _ => &[],
+        })
+        .map(|type_| &type_.base.name)
+        .collect();
+    let generated = |name: &Name| {
+        let LeafView::Str(leaf) = name.leaf_view() else {
+            return true;
         };
-        if inst_kind != &attr_instance || inst_args.len() != 2 {
+        let parent = name.parent();
+        if leaf == "_autoParam"
+            || leaf == "ctorIdx" && types.contains(&parent)
+            || leaf == "_impl"
+                && parent.leaf_view() == LeafView::Str("ctorIdx")
+                && types.contains(&parent.parent())
+        {
             return false;
         }
-        matches!(
-            &inst_args[1],
-            Syntax::Node { kind, args, .. }
-                if kind == &attr_simple
-                    && matches!(args.first(), Some(Syntax::Ident { val, .. }) if *val == Name::from_components(["app_unexpander"]))
-        )
-    })
+        if leaf.starts_with('_') || fln_elab::source::matcher::journal::matcher_shaped(name) {
+            return true;
+        }
+        // `ofNat`, which `deriving DecidableEq` adds to an enumeration declared earlier.
+        if deriving && matches!(environment.find(&parent), Some(ConstantInfo::Induct(_))) {
+            return true;
+        }
+        let mut owner = parent;
+        while !owner.is_anonymous() {
+            if types.contains(&owner) {
+                return true;
+            }
+            owner = owner.parent();
+        }
+        false
+    };
+    let mut names = Vec::new();
+    for declaration in declarations {
+        match declaration {
+            Declaration::Inductive(block) => {
+                names.extend(block.types.iter().map(|type_| type_.base.name.clone()));
+                names.extend(block.ctors.iter().map(|ctor| ctor.base.name.clone()));
+            }
+            Declaration::Defn(value) if !generated(&value.base.name) => {
+                names.push(value.base.name.clone());
+            }
+            Declaration::Opaque(value) if !generated(&value.base.name) => {
+                names.push(value.base.name.clone());
+            }
+            Declaration::Mutual(values) => names.extend(
+                values
+                    .iter()
+                    .map(|value| &value.base.name)
+                    .filter(|name| !generated(name))
+                    .cloned(),
+            ),
+            _ => {}
+        }
+    }
+    names
 }
 
-fn marker_kind(syntax: &Syntax) -> Option<Marker> {
-    fn children<'a>(syntax: &'a Syntax, expected: &Name) -> Option<&'a [Syntax]> {
-        match syntax {
-            Syntax::Node { kind, args, .. } if kind == expected => Some(args),
-            _ => None,
-        }
+/// Record the phase of a checked `meta` command in every world that holds it, before anything
+/// is compiled. `deriving` is whether the command is a standalone `deriving instance`.
+pub(crate) fn record_command(
+    public: Option<&mut super::visibility::PublicWorld<'_>>,
+    engine: &mut crate::Engine,
+    admission: &mut crate::DeclarationBatchAdmission,
+    deriving: bool,
+    scope: &SourceScope,
+    options: &KVMap,
+) -> Result<Outcome<()>, EngineExecutionError> {
+    if !scope.meta_declarations || scope.private_module.is_none() {
+        return Ok(Outcome::Complete(()));
     }
-    let command = |leaf| Name::from_components(["Lean", "Parser", "Command", leaf]);
-    let null = Name::from_components(["null"]);
-    let empty = |s| matches!(children(s, &null), Some([]));
-    let [modifiers, body] = children(syntax, &command("declaration"))? else {
-        return None;
-    };
-    let [_, attrs, _, protected, phase, unsafe_, partial] =
-        children(modifiers, &command("declModifiers"))?
-    else {
-        return None;
-    };
-    let [meta] = children(phase, &null)? else {
-        return None;
-    };
-    if !matches!(children(meta, &command("meta"))?, [Syntax::Atom { val, .. }] if val == "meta")
-        || ![protected, unsafe_, partial].into_iter().all(empty)
-    {
-        return None;
+    let environment = engine.environment();
+    let mut names = declared(
+        admission.admissions.iter().map(|row| &row.declaration),
+        environment,
+        deriving,
+    );
+    // An example is checked and discarded.
+    names.retain(|name| environment.contains(name));
+    if names.is_empty() {
+        return Ok(Outcome::Complete(()));
     }
-    if body.kind() == Some(&command("definition")) {
-        if empty(attrs) {
-            return Some(Marker::Value);
-        }
-        if has_app_unexpander_attr(attrs) {
-            return Some(Marker::Unexpander);
-        }
-        return None;
-    }
-    if !empty(attrs) {
-        return None;
-    }
-    let [keyword, _, _, extends, fields, deriving] = children(body, &command("structure"))? else {
-        return None;
+    let Some(public) = public else {
+        return Err(EngineExecutionError::NotImplemented {
+            feature: "a meta declaration in a module file checked without its public world",
+        });
     };
-    let [derives] = children(deriving, &command("optDeriving"))? else {
-        return None;
+    let private = admission
+        .engine
+        .environment()
+        .has_same_snapshot(engine.environment());
+    match public.record_meta(engine, &names, scope, options)? {
+        Outcome::Complete(next) => *engine = next,
+        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+    }
+    admission.engine = if private {
+        engine.clone()
+    } else {
+        public.engine().clone()
     };
-    (keyword.kind() == Some(&command("structureTk"))
-        && [extends, fields, derives].into_iter().all(empty))
-    .then_some(Marker::Structure)
+    admission.result_logical_root = admission.engine.logical_root(options);
+    Ok(Outcome::Complete(()))
 }
 
-/// Only public module commands reach this path. Consume the exact modifier in
-/// the parsed tree so doc comments and original spans survive ordinary checking.
-/// The result cannot be published until its checked shape is validated.
-pub(super) fn prepare_marker(
-    command: ScopedCommandSyntax,
-) -> Result<(ScopedCommandSyntax, Option<Marker>), EngineExecutionError> {
-    let ScopedCommandSyntax::Definition(parsed) = command else {
-        return Ok((command, None));
-    };
-    let Some(marker) = marker_kind(parsed.syntax()) else {
-        return Ok((ScopedCommandSyntax::Definition(parsed), None));
-    };
-    let mut syntax = parsed.syntax().clone();
-    let Syntax::Node { args, .. } = &mut syntax else {
-        return Err(malformed());
-    };
-    let Syntax::Node { args, .. } = &mut args[0] else {
-        return Err(malformed());
-    };
-    args[4] = Syntax::node(Name::from_components(["null"]), vec![]);
-    let parsed = parsed.with_expanded_syntax(syntax).ok_or_else(malformed)?;
-    Ok((ScopedCommandSyntax::Definition(parsed), Some(marker)))
+/// Whether a standalone `deriving instance` for `targets` declares `meta` instances outside a
+/// `meta section`: exactly when every target is `meta` (`src/Lean/Elab/Deriving/Basic.lean:329`).
+pub(crate) fn derives_meta(
+    environment: &Environment,
+    targets: &[fln_elab::source::deriving::DerivingTarget],
+    limits: crate::IngressLimits,
+) -> Result<bool, EngineExecutionError> {
+    if targets.is_empty() || !super::has_meta_annotations(environment) {
+        return Ok(false);
+    }
+    let marked = read_metered(environment, limits.max_nodes, limits.max_literal_bytes)?.names;
+    Ok(targets.iter().all(|target| marked.contains(&target.name)))
 }
 
 pub(super) fn marker_constructor(env: &Environment, value: &DefinitionVal) -> Option<Name> {
@@ -500,51 +500,6 @@ pub(super) fn is_unexpander_def(value: &DefinitionVal) -> bool {
                 Name::from_components(["Lean", "PrettyPrinter", "Unexpander"]),
                 Vec::new(),
             )
-}
-
-pub(super) fn marker_names(
-    marker: Marker,
-    checked: &crate::DeclarationBatchAdmission,
-) -> Result<Vec<Name>, EngineExecutionError> {
-    use fln_kernel::Declaration;
-    let environment = checked.engine.environment();
-    let unsupported = || EngineExecutionError::NotImplemented {
-        feature: "public meta declarations other than empty structures and their constructor values",
-    };
-    let Some(first) = checked.admissions.first() else {
-        return Err(unsupported());
-    };
-    match (marker, &first.declaration) {
-        (Marker::Structure, Declaration::Inductive(block)) => {
-            let ([ty], [ctor]) = (block.types.as_slice(), block.ctors.as_slice()) else {
-                return Err(unsupported());
-            };
-            if !super::grammar::is_marker_type(environment, &ty.base.name, &ctor.base.name) {
-                return Err(unsupported());
-            }
-            let mut names = vec![ty.base.name.clone(), ctor.base.name.clone()];
-            for row in &checked.admissions[1..] {
-                if let Declaration::Defn(value) = &row.declaration
-                    && is_marker_index(value, &ty.base.name)
-                {
-                    names.push(value.base.name.clone());
-                }
-            }
-            Ok(names)
-        }
-        (Marker::Value, Declaration::Defn(value))
-            if checked.admissions.len() == 1
-                && marker_constructor(environment, value).is_some() =>
-        {
-            Ok(vec![value.base.name.clone()])
-        }
-        (Marker::Unexpander, Declaration::Defn(value))
-            if checked.admissions.len() == 1 && is_unexpander_def(value) =>
-        {
-            Ok(vec![value.base.name.clone()])
-        }
-        _ => Err(unsupported()),
-    }
 }
 
 #[cfg(test)]

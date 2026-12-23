@@ -43,8 +43,9 @@ fn complete(base: &Engine, files: &[(&str, &str)]) -> SourceModuleCheck {
         .unwrap()
 }
 
-const BASE: &str = "prelude\ninductive Bit where\n| off\n| on";
-const SECRET: &str = "prelude\nimport Base\ndef secret : Bit := Bit.on";
+const BASE: &str = "module\nprelude\n@[expose] public section\ninductive Bit where\n| off\n| on";
+const SECRET: &str =
+    "module\nprelude\npublic import Base\n@[expose] public section\ndef secret : Bit := Bit.on";
 const API: &str = "module\nprelude\npublic import Base\nimport Secret\ndef localValue : Bit := secret\npublic def chosen : Bit := localValue\npublic opaque sealed : Bit := localValue\ndef checkedInside (P : Bit -> Prop) (h : P Bit.on) : P chosen := h";
 
 #[test]
@@ -183,7 +184,7 @@ fn legacy_private_dependency_edits_and_import_modes_do_not_reuse_stale_bodies() 
             cold.checked.checked.result_logical_root
         );
         let mut changed = inputs;
-        changed[3].source = b"prelude\nimport Base\ndef secret : Bit := Bit.off";
+        changed[3].source = b"module\nprelude\npublic import Base\n@[expose] public section\ndef secret : Bit := Bit.off";
         assert!(matches!(
             session.check(&changed, &names[0]),
             Err(SourceModuleCheckError::Source { module, .. }) if module == names[0]
@@ -300,7 +301,7 @@ fn exposing_a_body_cannot_use_private_dependencies_and_hiding_does_not_make_it_r
 #[test]
 fn invalid_hidden_bodies_and_private_signature_dependencies_never_export_axioms() {
     let base = Engine::builder().build_empty();
-    let secret = "prelude\nimport Base\ninductive Secret where\n| make\ndef secret : Bit := Bit.on";
+    let secret = "module\nprelude\npublic import Base\n@[expose] public section\ninductive Secret where\n| make\ndef secret : Bit := Bit.on";
     for declaration in [
         "public def invalid (P Q : Prop) (h : P) : Q := h",
         "public opaque invalid (P Q : Prop) (h : P) : Q := h",
@@ -320,7 +321,7 @@ fn invalid_hidden_bodies_and_private_signature_dependencies_never_export_axioms(
 #[test]
 fn hidden_definition_headers_and_bodies_use_their_own_instance_histories() {
     let base = Engine::builder().build_empty();
-    let foundation = "prelude\ninductive Token where\n| left\n| right\nclass Pick where\n  value : Token\ndef selected [p : Pick] : Token := p.value";
+    let foundation = "module\nprelude\n@[expose] public section\ninductive Token where\n| left\n| right\nclass Pick where\n  value : Token\ndef selected [p : Pick] : Token := p.value";
     let api = "module\nprelude\npublic import Base\npublic instance visible : Pick := Pick.mk Token.left\nprivate instance hidden : Pick := Pick.mk Token.right\npublic def witness (P : Token -> Prop) (h : P Token.left) : P selected := h\npublic def chosen : Token := selected\ndef checkBody (P : Token -> Prop) (h : P Token.right) : P chosen := h";
     let main = "module\nprelude\npublic import Api\npublic theorem use (P : Token -> Prop) (h : P Token.left) : P selected := witness P h";
     let imported = complete(&base, &[("Main", main), ("Api", api), ("Base", foundation)]);
@@ -441,9 +442,8 @@ fn abbreviation_and_opaque_exposure_defaults_follow_declaration_kind() {
 #[test]
 fn hidden_data_instances_keep_private_dictionaries_but_export_real_search_entries() {
     let base = Engine::builder().build_empty();
-    let foundation =
-        "prelude\ninductive Bit where\n| off\n| on\nclass Pick (A : Type) where\n  value : A";
-    let secret = "prelude\nimport Base\ndef hiddenDictionary : Pick Bit := Pick.mk Bit.on";
+    let foundation = "module\nprelude\n@[expose] public section\ninductive Bit where\n| off\n| on\nclass Pick (A : Type) where\n  value : A";
+    let secret = "module\nprelude\npublic import Base\n@[expose] public section\ndef hiddenDictionary : Pick Bit := Pick.mk Bit.on";
     let api = "module\nprelude\npublic import Base\nimport Secret\n@[no_expose] public instance selected : Pick Bit := hiddenDictionary\ndef locally (P : Bit -> Prop) (h : P Bit.on) : P Pick.value := h";
     let main =
         "module\nprelude\npublic import Api\npublic noncomputable def client : Bit := Pick.value";
@@ -727,8 +727,7 @@ fn hidden_helpers_close_polymorphic_captures_without_changing_public_signatures(
 #[test]
 fn hidden_instance_helpers_do_not_duplicate_owner_metadata() {
     let base = Engine::builder().build_empty();
-    let foundation =
-        "prelude\ninductive Bit where\n| off\n| on\nclass Pick (A : Type) where\n  value : A";
+    let foundation = "module\nprelude\n@[expose] public section\ninductive Bit where\n| off\n| on\nclass Pick (A : Type) where\n  value : A";
     let api = "module\nprelude\npublic import Base\nimport Secret\n@[no_expose] public instance selected : Pick Bit :=\n  let rec dictionary : Pick Bit := Pick.mk secret\n  dictionary\ndef locally (P : Bit -> Prop) (h : P Bit.on) : P Pick.value := h";
     let local = complete(
         &base,
@@ -838,8 +837,8 @@ fn invalid_or_colliding_hidden_helpers_never_publish_a_partial_owner() {
 #[test]
 fn hidden_proof_instance_helpers_remain_private_checked_implementations() {
     let base = Engine::builder().build_empty();
-    let foundation = "prelude\ninductive Truth : Prop where\n| make\nclass Law (P : Prop) : Prop where\n  proof : P";
-    let secret = "prelude\nimport Base\ndef hiddenProof : Truth := Truth.make";
+    let foundation = "module\nprelude\n@[expose] public section\ninductive Truth : Prop where\n| make\nclass Law (P : Prop) : Prop where\n  proof : P";
+    let secret = "module\nprelude\npublic import Base\n@[expose] public section\ndef hiddenProof : Truth := Truth.make";
     let api = "module\nprelude\npublic import Base\nimport Secret\npublic instance selected : Law Truth := let rec helper : Law Truth := Law.mk hiddenProof; helper";
     let local = complete(
         &base,

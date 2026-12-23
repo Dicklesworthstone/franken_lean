@@ -312,22 +312,47 @@ fn inductive_universe_holes_become_level_parameters() {
     }
 }
 
-/// A universe hole only a constructor or a field mentions is not a parameter at the pin: it is
-/// fitted to the family's universe or defaulted (`inductive T | mk (β : Type _)` is `T : Type 1`,
-/// and `structure S where β : Type _` rejects `⟨Type⟩`). Generalizing it would accept that
-/// program, so it stays refused.
+/// A universe hole only a constructor or a field mentions is not a parameter: it is fitted to the
+/// family's universe or defaulted. Expectations are the pinned v4.36.0's `#check @c` under
+/// `pp.universes`; generalizing would accept the last program, which the pin refuses.
 #[test]
-fn a_universe_hole_no_header_mentions_is_refused() {
-    for source in [
-        "inductive T where\n  | mk (β : Type _) : T\n",
-        "inductive U (α : Type _) where\n  | mk (β : Sort _) (x : α) : U α\n",
-        "mutual\ninductive A where\n  | mk (β : Type _) : A\ninductive B where\n  | mk : A → B\nend\n",
-        "structure S where\n  β : Type _\n",
-        "structure S where\n  β : Type _\nexample : S := ⟨Type⟩\n",
+fn a_universe_hole_no_header_mentions_is_not_generalized() {
+    let engine = checked(
+        "inductive T where\n  | mk (β : Type _) : T\n\
+         inductive U (α : Type _) where\n  | mk (β : Sort _) (x : α) : U α\n\
+         mutual\ninductive A where\n  | mk (β : Type _) : A\n\
+         inductive B where\n  | mk : A → B\nend\n\
+         structure S where\n  β : Type _\n",
+    );
+    let environment = engine.environment();
+    let mut printer = fln::pretty::Printer::new(environment);
+    for (name, levels, type_) in [
+        ("T", "", "Type 1"),
+        ("T.mk", "", "Type → T"),
+        ("U", "u_1", "Type u_1 → Type u_1"),
+        ("U.mk", "u_1", "{α : Type u_1} → Sort u_1 → α → U α"),
+        ("A", "", "Type 1"),
+        ("B", "", "Type 1"),
+        ("A.mk", "", "Type → A"),
+        ("B.mk", "", "A → B"),
+        ("S", "", "Type 1"),
+        ("S.mk", "", "Type → S"),
+        ("S.β", "", "S → Type"),
     ] {
-        let error = refused(source);
-        assert!(error.contains("UnresolvedUniverses"), "{source}\n{error}");
+        let info = environment
+            .find(&Name::from_components(name.split('.')))
+            .unwrap_or_else(|| panic!("{name} not declared"))
+            .constant_val();
+        let declared: Vec<_> = info
+            .level_params
+            .iter()
+            .map(Name::to_display_string)
+            .collect();
+        assert_eq!(declared.join(" "), levels, "{name}");
+        assert_eq!(printer.expr(&info.type_, 0).unwrap(), type_, "{name}");
     }
+    let error = refused("structure S where\n  β : Type _\nexample : S := ⟨Type⟩\n");
+    assert!(error.contains("not_def_eq"), "{error}");
 }
 
 /// A structure or class parent keeps its parameters' universe holes until the record

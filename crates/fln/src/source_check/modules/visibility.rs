@@ -805,7 +805,6 @@ impl<'a> PublicWorld<'a> {
         if let Some(batch) = &private_equations {
             equations.private = batch.engine.clone();
         }
-        let (parsed, marker) = phase::prepare_marker(parsed)?;
         let mut staged = match equations.private.admit_public_scoped_command_syntax(
             &equations.public,
             source,
@@ -819,42 +818,6 @@ impl<'a> PublicWorld<'a> {
             Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
         };
-        if let Some(marker) = marker {
-            let names = phase::marker_names(
-                marker,
-                staged
-                    .private_implementation
-                    .as_ref()
-                    .unwrap_or(&staged.public),
-            )?;
-            // Ordinary hidden bodies receive the public suffix through replay.
-            // Independently complete successors need their own checked entry.
-            let mut register = |batch: &mut DeclarationBatchAdmission| {
-                let registered = phase::register_checked(
-                    batch.engine.environment(),
-                    &self.module,
-                    &names,
-                    self.meter.limits.max_work.saturating_sub(self.meter.work),
-                    self.meter
-                        .limits
-                        .max_extension_bytes
-                        .saturating_sub(self.meter.bytes),
-                )?;
-                self.meter.work(registered.work).map_err(execution_error)?;
-                self.meter
-                    .bytes(registered.bytes)
-                    .map_err(execution_error)?;
-                batch.engine.environment = registered.environment;
-                batch.result_logical_root = batch.engine.logical_root(options);
-                Ok::<_, EngineExecutionError>(())
-            };
-            register(&mut staged.public)?;
-            if staged.metadata_complete
-                && let Some(checked) = &mut staged.private_implementation
-            {
-                register(checked)?;
-            }
-        }
         let mut declarations = equations.declarations;
         declarations.extend(
             staged
@@ -1517,6 +1480,57 @@ impl<'a> PublicWorld<'a> {
         Ok(self
             .commit_public(next, complete.environment(), declarations, options)?
             .map_complete(|()| complete))
+    }
+
+    /// Mark `names`, which the command just checked declares, as `meta`: in the public world and
+    /// its replay into the private one, or in the private world alone.
+    pub(super) fn record_meta(
+        &mut self,
+        private: &Engine,
+        names: &[Name],
+        scope: &fln_elab::source::scope::SourceScope,
+        options: &KVMap,
+    ) -> Result<Outcome<Engine>, EngineExecutionError> {
+        let (public, hidden): (Vec<_>, Vec<_>) = names
+            .iter()
+            .cloned()
+            .partition(|name| self.engine.environment().contains(name));
+        let mut next = private.clone();
+        if !public.is_empty() {
+            let mut tagged = self.engine.clone();
+            tagged.environment = self.register_meta(tagged.environment(), &public)?;
+            next = match self.publish(private, tagged, Vec::new(), scope, options)? {
+                Outcome::Complete(engine) => engine,
+                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+            };
+        }
+        if !hidden.is_empty() {
+            next.environment = self.register_meta(next.environment(), &hidden)?;
+        }
+        Ok(Outcome::Complete(next))
+    }
+
+    fn register_meta(
+        &mut self,
+        environment: &Environment,
+        names: &[Name],
+    ) -> Result<Environment, EngineExecutionError> {
+        let registered = phase::register_checked(
+            environment,
+            &self.module,
+            names,
+            self.meter.limits.max_work.saturating_sub(self.meter.work),
+            self.meter
+                .limits
+                .max_extension_bytes
+                .saturating_sub(self.meter.bytes),
+        )?;
+        self.meter.work(registered.work).map_err(execution_error)?;
+        self.meter
+            .bytes(registered.bytes)
+            .map_err(execution_error)?;
+        Ok(registered.environment)
     }
 
     /// Generated theorems can arrive alongside exposed definitions or whole

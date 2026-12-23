@@ -55,6 +55,15 @@ pub(super) fn is_int_literal_pattern(mut syntax: &Syntax) -> Result<bool, NatDef
     is_neg_int_literal_pattern(syntax)
 }
 
+/// The test of a numeral pattern: its two candidate comparisons.
+fn numeral_test_kind() -> Name {
+    parser_kind(&["Term", "flnNumeralPatternTest"])
+}
+
+pub(in crate::source) fn is_numeral_pattern_test(syntax: &Syntax) -> bool {
+    syntax.kind() == Some(&numeral_test_kind())
+}
+
 fn literal_kind(kind: &Name) -> bool {
     ["num", "str", "char"]
         .iter()
@@ -1295,6 +1304,49 @@ impl Context {
         })
     }
 
+    /// The comparison of a numeral pattern's test node for its subject's type:
+    /// `Nat.beq` for a natural number, a decided equation for the other types
+    /// whose numerals are match values at the pin (`isMatchValue`,
+    /// `Lean/Meta/Match/Value.lean`).
+    pub(in crate::source) fn numeral_pattern_test<'s>(
+        &mut self,
+        syntax: &'s Syntax,
+    ) -> Result<Option<&'s Syntax>, NatDefinitionElabError> {
+        if !is_numeral_pattern_test(syntax) {
+            return Ok(None);
+        }
+        let [natural, decided] = expect_node(syntax, &numeral_test_kind(), 2, "numeral test")?
+        else {
+            return Err(invalid());
+        };
+        let parts = expect_node(natural, &parser_kind(&["Term", "app"]), 2, "numeral test")?;
+        let [Syntax::Ident { val: subject, .. }, _] =
+            expect_null_args(&parts[1], "numeral test operands")?
+        else {
+            return Err(invalid());
+        };
+        let Some(type_) = self
+            .txn
+            .lctx
+            .find_by_user_name(subject)
+            .map(|local| local.type_.clone())
+        else {
+            return Ok(Some(natural));
+        };
+        let type_ = self.whnf(&type_)?;
+        let mut head = &type_;
+        while let ExprNode::App { f, .. } = head.node() {
+            head = f;
+        }
+        let valued = matches!(head.node(), ExprNode::Const { name, .. }
+        if [
+            "Int", "Fin", "BitVec", "UInt8", "UInt16", "UInt32", "UInt64", "Float", "Float32",
+        ]
+        .iter()
+        .any(|valued| *name == Name::from_components([*valued])));
+        Ok(Some(if valued { decided } else { natural }))
+    }
+
     /// Either prepare one constructor layer in place, or return a typed Boolean
     /// decision's ordered hit/miss matrices. No branch is selected by evaluating
     /// a user discriminant during elaboration.
@@ -1462,21 +1514,25 @@ impl Context {
             vec![syntax],
         );
         let operands = vec![identifier(subject.clone()), syntax];
+        // CaseValues.caseValue at the pin uses decidable propositional
+        // equality. BEq need not agree with equality, and the synthetic
+        // seed's String.decEq has only an opaque Bool-valued signature.
+        // Neither justifies value-pattern semantics. Ordinary elaboration
+        // must synthesize Decidable (Eq x value) in the admitted environment;
+        // no instance or kernel rule is installed here. The globals cannot
+        // be captured by local or namespace binders.
+        let global = |leaf| identifier(Name::from_components(["_root_", leaf]));
+        let decided = application(
+            identifier(Name::from_components(["_root_", "Decidable", "decide"])),
+            vec![application(global("Eq"), operands.clone())],
+        );
         let test = if matches!(value, Value::Nat(_)) {
-            application(identifier(Name::from_components(["Nat", "beq"])), operands)
+            // A numeral's type is the subject's, which is known only when the
+            // match is elaborated: `numeral_pattern_test` chooses there.
+            let natural = application(identifier(Name::from_components(["Nat", "beq"])), operands);
+            Syntax::node(numeral_test_kind(), vec![natural, decided])
         } else {
-            // CaseValues.caseValue at the pin uses decidable propositional
-            // equality. BEq need not agree with equality, and the synthetic
-            // seed's String.decEq has only an opaque Bool-valued signature.
-            // Neither justifies value-pattern semantics. Ordinary elaboration
-            // must synthesize Decidable (Eq x value) in the admitted environment;
-            // no instance or kernel rule is installed here. The globals cannot
-            // be captured by local or namespace binders.
-            let global = |leaf| identifier(Name::from_components(["_root_", leaf]));
-            application(
-                identifier(Name::from_components(["_root_", "Decidable", "decide"])),
-                vec![application(global("Eq"), operands)],
-            )
+            decided
         };
         let mut miss_subjects = vec![subject.clone()];
         miss_subjects.extend(matrix.subjects.iter().cloned());

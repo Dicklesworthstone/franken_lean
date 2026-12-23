@@ -582,6 +582,113 @@ impl Context {
         self.capture_bound_metavars_with_lets(locals, outer, body, true)
     }
 
+    /// Before a `let` closes over `local`, move each unsolved inference hole and instance goal
+    /// of `body` that could still mention it out of its scope: `?n := ?m`, where `?m` stands in
+    /// `outer` and its type has the variable's value in place of the variable. A numeral's type
+    /// is often settled only after the `let` has closed, and the comparison that waits for it is
+    /// then solved outside. The pin's `mkLetFVars` does this through `elimMVarDeps`, whose new
+    /// metavariable is not applied to a `let` variable (`mkMVarApp`, vendored
+    /// src/Lean/MetavarContext.lean). A `have` is abstracted like a parameter instead
+    /// ([`Context::capture_bound_metavars`]).
+    pub(super) fn move_goals_past_let(
+        &mut self,
+        local: &LocalDecl,
+        value: &Expr,
+        outer: &LocalContext,
+        body: &mut Typed,
+    ) -> Result<(), NatDefinitionElabError> {
+        if !(body.value.has_expr_mvar() || body.type_.has_expr_mvar()) {
+            return Ok(());
+        }
+        let mut present = self.txn.mvars.collect_mvars(&body.value);
+        present.extend(self.txn.mvars.collect_mvars(&body.type_));
+        let mut moved = false;
+        let mut captured = false;
+        // Dependencies first: a goal's type may name another goal of the same scope.
+        for goal in self.source_capture_goal_order(&present)? {
+            self.tick()?;
+            if self.txn.mvars.is_assigned(&goal) {
+                continue;
+            }
+            let declaration = self
+                .txn
+                .mvars
+                .get_decl(&goal)
+                .cloned()
+                .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+            if declaration.lctx.find(&local.id).is_none() {
+                continue;
+            }
+            let instance = self.instance_goals.iter().position(|id| id == &goal);
+            if instance.is_none() && declaration.kind != MetavarKind::Natural {
+                captured |= self
+                    .bound_metavars
+                    .iter()
+                    .any(|bound| bound.abstracted == goal);
+                continue;
+            }
+            let type_ = self
+                .instantiate(&declaration.type_)?
+                .abstract_fvar(&local.id, 0)
+                .map_err(|_| failure(SourceInferenceError::Scope))?;
+            let type_ = self.substitute(&type_, value)?;
+            let name = self.fresh_name()?;
+            let outside = MVarId(name.clone());
+            self.txn.mvars.declare(
+                outside.clone(),
+                name,
+                type_,
+                outer.clone(),
+                declaration.kind,
+                0,
+                None,
+            );
+            if let Some(count) = declaration.scope_args {
+                self.txn
+                    .mvars
+                    .set_scope_args(&outside, count)
+                    .map_err(|error| {
+                        failure(SourceInferenceError::Unification(Box::new(
+                            UnificationError::Metavariable(error),
+                        )))
+                    })?;
+            }
+            if let Some(index) = instance {
+                self.instance_goals[index] = outside.clone();
+                if let Some(origin) = self.instance_origins.get(&goal).cloned() {
+                    self.instance_origins.insert(outside.clone(), origin);
+                }
+                if let Some(guarded) = &mut self.guarded_instance
+                    && guarded.target.as_ref() == Some(&goal)
+                {
+                    guarded.target = Some(outside.clone());
+                }
+            }
+            self.txn
+                .assign_mvar(
+                    goal,
+                    Expr::mvar(outside),
+                    AssignmentJustification::SyntheticHole,
+                )
+                .map_err(|error| {
+                    failure(SourceInferenceError::Unification(Box::new(
+                        UnificationError::Metavariable(error),
+                    )))
+                })?;
+            moved = true;
+        }
+        if moved {
+            body.value = self.instantiate(&body.value)?;
+            body.type_ = self.instantiate(&body.type_)?;
+        }
+        if captured {
+            // A goal under an inner binder already has a placeholder here; the value it gets
+            // later may mention this variable too.
+            self.capture_bound_metavars_with_lets(std::slice::from_ref(local), outer, body, true)?;
+        }
+        Ok(())
+    }
+
     fn capture_bound_metavars_with_lets(
         &mut self,
         locals: &[LocalDecl],
@@ -980,6 +1087,7 @@ impl Context {
                 explicit_synth: false,
                 lean_message: None,
                 recovery_goal: None,
+                waiting: false,
             })),
         )))
     }
@@ -1216,7 +1324,14 @@ impl Context {
                 .find(|id| !self.txn.mvars.is_assigned(id))
                 .cloned()
         {
-            return Err(self.instance_synthesis_failure(&id)?);
+            let mut problem = self.instance_synthesis_failure(&id)?;
+            if let NatDefinitionElabError::Inference(
+                SourceInferenceError::InstanceSynthesisRequired(Some(diagnostic)),
+            ) = &mut problem
+            {
+                diagnostic.waiting = true;
+            }
+            return Err(problem);
         }
         Ok(())
     }

@@ -82,7 +82,9 @@ fn public_native_decide_requires_its_syntax_import() {
     // An execution provider does not install syntax. This source-only module
     // must retain the ordinary missing-Init.Tactics boundary even when its
     // declaration has an otherwise valid direct proof.
-    const BASE: &str = "prelude
+    const BASE: &str = "module
+prelude
+@[expose] public section
 inductive False : Prop
 inductive Truth : Prop where
 | make

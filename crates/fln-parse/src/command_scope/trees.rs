@@ -134,7 +134,7 @@ fn section_parts(view: &SourceView, tokens: &[LexedToken]) -> Option<SectionPart
 /// are refused by the ordinary source-command path.
 pub(super) fn modified_section(view: &SourceView, tokens: &[LexedToken]) -> Option<ScopeCommand> {
     let parts = section_parts(view, tokens)?;
-    if parts.keyword == 0 || parts.slots[2].is_some() {
+    if parts.keyword == 0 {
         return None;
     }
     let name = parts.name.map(|at| match &tokens[at].kind {
@@ -146,6 +146,7 @@ pub(super) fn modified_section(view: &SourceView, tokens: &[LexedToken]) -> Opti
         public: parts.slots[0].is_some(),
         expose: parts.expose,
         noncomputable: parts.slots[1].is_some(),
+        meta: parts.slots[2].is_some(),
     })
 }
 
@@ -265,10 +266,19 @@ mod noncomputable_section_tests {
 
     #[test]
     fn section_flags_preserve_the_pin_tree_and_original_command_boundaries() {
-        for (source, public, expose) in [
-            ("noncomputable section", false, false),
-            ("public noncomputable section", true, false),
-            ("@[expose] public noncomputable section", true, true),
+        for (source, public, expose, meta) in [
+            ("noncomputable section", false, false, false),
+            ("public noncomputable section", true, false, false),
+            ("@[expose] public noncomputable section", true, true, false),
+            ("noncomputable meta section", false, false, true),
+            ("meta section", false, false, true),
+            ("public meta section", true, false, true),
+            (
+                "@[expose] public noncomputable meta section",
+                true,
+                true,
+                true,
+            ),
         ] {
             assert_eq!(
                 super::super::parse(source.as_bytes()).unwrap(),
@@ -276,7 +286,8 @@ mod noncomputable_section_tests {
                     name: None,
                     public,
                     expose,
-                    noncomputable: true,
+                    noncomputable: source.contains("noncomputable"),
+                    meta,
                 })
             );
             assert_eq!(
@@ -307,7 +318,8 @@ mod noncomputable_section_tests {
     fn escaped_and_unsupported_modifiers_do_not_acquire_section_authority() {
         for source in [
             "«noncomputable» section",
-            "noncomputable meta section",
+            "meta noncomputable section",
+            "meta public section",
             "noncomputable public section",
             "noncomputable noncomputable section",
         ] {

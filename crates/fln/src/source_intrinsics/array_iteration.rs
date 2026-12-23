@@ -103,7 +103,7 @@ pub(crate) fn matches_inventory(
     limits: IngressLimits,
 ) -> Result<(), IngressError> {
     match execution_inventory(
-        Inventory::Exact(inventory),
+        inventory,
         environment,
         implementations,
         initializers,
@@ -141,21 +141,10 @@ pub(crate) enum Selection {
     DifferentExtern,
 }
 
-pub(crate) enum Inventory<'a> {
-    Exact(&'a str),
-    /// The native elaborators share all names, ordering and dispatch columns.
-    /// The producer retaining borrowed annotations has a distinct fingerprint
-    /// over the entire ordered sequence of fixed-width declaration digests.
-    Source {
-        rows: &'a str,
-        borrowed: &'a str,
-    },
-}
-
 /// Compare journal entries without resolving them through another adapter.
 /// The extracted rows also cover the implementation bodies and companions.
 pub(crate) fn execution_inventory(
-    inventory: Inventory<'_>,
+    inventory: &str,
     environment: &Environment,
     implementations: &fln_elab::implemented_by::ImplementedByTable,
     initializers: Option<&BTreeSet<Name>>,
@@ -163,16 +152,6 @@ pub(crate) fn execution_inventory(
     visited: &mut usize,
     limits: IngressLimits,
 ) -> Result<Selection, IngressError> {
-    use fln_hash::domain::{Domain, DomainHasher};
-    let (inventory, mut alternate) = match inventory {
-        Inventory::Exact(rows) => (rows, None),
-        Inventory::Source { rows, borrowed } => {
-            let mut hasher = DomainHasher::new(Domain::ArtifactClosureComponent);
-            hasher.update(b"fln.native-prelude-execution/1\0");
-            (rows, Some((hasher, borrowed)))
-        }
-    };
-    let mut exact = true;
     if inventory.trim().is_empty() {
         return Err(IngressError::UnsupportedNode {
             kind: "empty executable dependency inventory",
@@ -200,12 +179,7 @@ pub(crate) fn execution_inventory(
         let Some(actual_digest) = environment.decl_digest(&dependency) else {
             return Ok(Selection::DifferentModel);
         };
-        let actual = actual_digest.to_hex();
-        exact &= actual == digest;
-        if let Some((hasher, _)) = &mut alternate {
-            charge_catalog_node(visited, limits)?;
-            hasher.update(actual.as_bytes());
-        } else if !exact {
+        if actual_digest.to_hex() != digest {
             return Ok(Selection::DifferentModel);
         }
         if initializers.is_some_and(|names| names.contains(&dependency)) {
@@ -246,9 +220,5 @@ pub(crate) fn execution_inventory(
             return Ok(Selection::DifferentExtern);
         }
     }
-    if exact || alternate.is_some_and(|(hasher, expected)| hasher.finalize().to_hex() == expected) {
-        Ok(Selection::Pinned)
-    } else {
-        Ok(Selection::DifferentModel)
-    }
+    Ok(Selection::Pinned)
 }

@@ -278,18 +278,46 @@ struct Candidate<'a> {
     no_index: bool,
 }
 
+/// A definition the call names whose value branches: it rewrites by its equation theorems
+/// (`mkSimpEntryOfDeclToUnfold`) and unfolds where they select a branch.
+struct MatchingDefinition<'a> {
+    name: Name,
+    /// Structural recursion unfolds only a selected branch (smart unfolding); any other
+    /// match unfolds at once, and its discriminants are simplified under the exposed match.
+    recursive: bool,
+    /// The value's binders and the arguments it matches on.
+    arity: usize,
+    discriminants: Vec<usize>,
+    equations: Vec<Candidate<'a>>,
+}
+
 struct SimpTraceCollector {
     rewrite: bool,
     discharge: bool,
     events: Vec<crate::source::trace::SimpTraceEvent>,
 }
 
+/// Where the first `covered` candidates can apply: under the head symbol of a registered rule's
+/// key, or anywhere.
+#[derive(Default)]
+struct CandidateHeads {
+    covered: usize,
+    keyed: HashMap<Name, Vec<usize>>,
+    open: Vec<usize>,
+}
+
 struct Simulation<'a> {
+    /// Only appended to once the first node is visited.
     candidates: Vec<Candidate<'a>>,
+    heads: CandidateHeads,
     /// The let variables the call names (`zetaDeltaSet`).
     zeta: Vec<FVarId>,
     /// Definitions unfolded by name (`toUnfold`).
     unfold: Vec<Name>,
+    /// Definitions unfolded by name whose value branches.
+    matching: Vec<Arc<MatchingDefinition<'a>>>,
+    /// The branch selection those are checked against, read once per call.
+    selection: Option<Arc<AutoUnfold>>,
     /// The hypothesis being simplified, whose `[*]` theorem the pin erases (`simpGoal`).
     excluded: Option<FVarId>,
     used: Vec<Used>,
@@ -956,7 +984,8 @@ impl Context {
         simulation.simp_arg_lints.clear();
         simulation.deprecated_uses.clear();
         simulation.traces = crate::source::trace::TraceLog::default();
-        let Ok((used_flags, expected)) = simulation.simp_lint_usage(goal, args, simp_all) else {
+        let usage = simulation.simp_lint_usage(goal, args, simp_all);
+        let Ok((used_flags, expected)) = usage else {
             self.simp_arg_lints.push(make_poisoned());
             return;
         };
@@ -969,10 +998,8 @@ impl Context {
         let mut verifier = self.clone();
         verifier.txn.budget.heartbeats_consumed = 0;
         verifier.txn.budget.max_heartbeats = 200_000;
-        if verifier
-            .check_simulated_outcome(goal, left.first(), &expected)
-            .is_err()
-        {
+        let outcome = verifier.check_simulated_outcome(goal, left.first(), &expected);
+        if outcome.is_err() {
             self.simp_arg_lints.push(make_poisoned());
             return;
         }
@@ -1290,8 +1317,11 @@ impl Context {
         };
         let mut simulation = Simulation {
             candidates: Vec::new(),
+            heads: CandidateHeads::default(),
             zeta: Vec::new(),
             unfold: Vec::new(),
+            matching: Vec::new(),
+            selection: None,
             excluded: None,
             used: Vec::new(),
             tracked: Vec::new(),
@@ -1431,6 +1461,9 @@ impl Context {
                     return Err(error(TacticError::MalformedScript));
                 };
                 let name = self.simp_erasure_name(val)?;
+                if simulation.matching.iter().any(|d| d.name == name) {
+                    return refuse("erasing a definition that the call also names");
+                }
                 simulation
                     .candidates
                     .retain(|c| !matches!(&c.origin, Used::Decl { name: n, .. } if *n == name));
@@ -1643,12 +1676,17 @@ impl Context {
                     keys.push(SimpArgKey::Decl { name, inv: reverse });
                 }
                 Some(ConstantInfo::Defn(_)) if !reverse => {
-                    if !self.simulated_simple_definition(&name)? {
-                        return refuse("unfolding a recursive or matching definition by name");
-                    }
+                    let simple = self.simulated_simple_definition(&name)?;
                     simulation
                         .candidates
                         .retain(|c| !matches!(&c.origin, Used::Decl { name: n, .. } if *n == name));
+                    if !simple {
+                        if !self.simulated_matching_definition(&mut simulation, &name, order)? {
+                            return refuse("unfolding a recursive or matching definition by name");
+                        }
+                        keys.push(SimpArgKey::Decl { name, inv: false });
+                        continue;
+                    }
                     if !simulation.unfold.contains(&name) {
                         simulation.unfold.push(name.clone());
                     }
@@ -1739,6 +1777,155 @@ impl Context {
             pending.extend(children(&term).into_iter().flatten().cloned());
         }
         Ok(true)
+    }
+
+    /// Record `name`'s equation theorems, in the pin's order and priorities, when its value
+    /// branches on its arguments and every equation is admitted. False leaves the call unread.
+    fn simulated_matching_definition<'a>(
+        &mut self,
+        simulation: &mut Simulation<'a>,
+        name: &Name,
+        order: usize,
+    ) -> Result<bool, NatDefinitionElabError> {
+        // `simp?` prints the used set in the pin's order, which a match's own rewrites enter.
+        if !simulation.for_linter || simulation.dsimp || simulation.trace.is_some() {
+            return Ok(false);
+        }
+        if simulation.matching.iter().any(|d| d.name == *name) {
+            return Ok(true);
+        }
+        let Some(ConstantInfo::Defn(definition)) = self.txn.env.find(name).cloned() else {
+            return Ok(false);
+        };
+        if definition.safety != DefinitionSafety::Safe
+            || self.simulated_projection(name).is_some()
+            || crate::source::equation_theorems::mentions_well_founded(&definition.value)
+        {
+            return Ok(false);
+        }
+        let table = crate::reducibility::table(&self.txn.env).map_err(|error| {
+            failure(SourceInferenceError::Unification(Box::new(
+                UnificationError::Reducibility(error),
+            )))
+        })?;
+        if table.status(name) == crate::reducibility::Reducibility::Irreducible {
+            return Ok(false);
+        }
+        let selection = match &simulation.selection {
+            Some(selection) => selection.clone(),
+            None => {
+                let read = Arc::new(self.simp_auto_unfold(HashSet::new())?);
+                simulation.selection = Some(read.clone());
+                read
+            }
+        };
+        let Some(record) = selection.matches.get(name) else {
+            return Ok(false);
+        };
+        let equations =
+            scope::simp::equations::admitted_patterns(&self.txn.env, name, self.kernel)?;
+        // Past one hundred equations the pin's priorities no longer order them.
+        if equations.is_empty() || equations.len() > 100 {
+            return Ok(false);
+        }
+        let mut rules = Vec::with_capacity(equations.len());
+        for (index, equation) in equations.into_iter().enumerate() {
+            self.tick()?;
+            let priority = 100 - index as u32;
+            rules.push(Candidate {
+                rule: SimpRule::Global(scope::simp::SimpEntry {
+                    declaration: equation.clone(),
+                    proof: None,
+                    priority,
+                    reverse: false,
+                    post: true,
+                    order,
+                }),
+                origin: Used::Decl {
+                    name: equation.clone(),
+                    inv: false,
+                },
+                trace_origin: crate::source::trace::SimpTraceOrigin::Decl {
+                    name: equation,
+                    post: true,
+                    inv: false,
+                },
+                priority,
+                order,
+                no_index: false,
+            });
+        }
+        let recursive = scope::structurally_recursive(&self.txn.env, name)
+            || self.txn.env.contains(&Name::str(name.clone(), "_sunfold"));
+        if recursive {
+            simulation.candidates.extend(rules.iter().cloned());
+        }
+        simulation.matching.push(Arc::new(MatchingDefinition {
+            name: name.clone(),
+            recursive,
+            arity: record.arity,
+            discriminants: record.discriminants.clone(),
+            equations: rules,
+        }));
+        Ok(true)
+    }
+
+    /// The branch an equation without side conditions selects at `expr`.
+    fn simulated_branch(
+        &mut self,
+        simulation: &mut Simulation<'_>,
+        definition: &MatchingDefinition<'_>,
+        expr: &Expr,
+    ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        for equation in &definition.equations {
+            self.tick()?;
+            let Some((result, premises, _, _)) = self.simulated_match(equation, expr)? else {
+                continue;
+            };
+            if !premises.is_empty() {
+                return refuse("an equation with side conditions");
+            }
+            simulation.record(Used::Decl {
+                name: definition.name.clone(),
+                inv: false,
+            });
+            return Ok(Some(result));
+        }
+        Ok(None)
+    }
+
+    /// `unfold?` at a definition whose value branches, then `simpMatch` on what it exposes.
+    fn simulated_matching_step(
+        &mut self,
+        simulation: &mut Simulation<'_>,
+        definition: &MatchingDefinition<'_>,
+        expr: &Expr,
+    ) -> Result<Option<Expr>, NatDefinitionElabError> {
+        if let Some(branch) = self.simulated_branch(simulation, definition, expr)? {
+            return Ok(Some(branch));
+        }
+        // The pin reduces the discriminants before it gives a match up as stuck.
+        if let Some(selection) = simulation.selection.clone()
+            && self.simp_auto_unfold_head(expr, &selection)? != *expr
+        {
+            return refuse("a branch that no equation shows");
+        }
+        let (head, args) = spine(expr);
+        if definition.recursive || args.len() < definition.arity {
+            return Ok(None);
+        }
+        let mut arguments: Vec<Expr> = args.into_iter().cloned().collect();
+        for &index in &definition.discriminants {
+            let Some(argument) = arguments.get(index).cloned() else {
+                return refuse("a match on more arguments than the call has");
+            };
+            arguments[index] = self.simulated_simp(simulation, &argument)?;
+        }
+        let exposed = arguments.into_iter().fold(head.clone(), Expr::app);
+        match self.simulated_branch(simulation, definition, &exposed)? {
+            Some(branch) => Ok(Some(branch)),
+            None => refuse("a match that stays stuck"),
+        }
     }
 
     /// A matcher, recursor or auxiliary eliminator, which `simpMatch`/`reduceRecMatcher?` reduce.
@@ -2060,6 +2247,10 @@ impl Context {
                         }
                     }
                     return Ok(None);
+                }
+                if let Some(definition) = simulation.matching.iter().find(|d| d.name == *name) {
+                    let definition = definition.clone();
+                    return self.simulated_matching_step(simulation, &definition, expr);
                 }
                 if !simulation.unfold.contains(name) {
                     return Ok(None);
@@ -2447,9 +2638,44 @@ impl Context {
         Ok(())
     }
 
-    /// `rewritePost` (`rewrite?`): the candidates that unify at `expr` and whose premises
-    /// discharge, the first by priority and discrimination-tree order; it records the
-    /// premises' rules, then itself.
+    /// The candidates to try at a node, in order. One left out is a registered rule whose key is
+    /// headed by a symbol that the node is not, which `simp_rule_admitted` would reject.
+    fn simulated_positions(
+        &mut self,
+        simulation: &mut Simulation<'_>,
+        index: Option<&SimpTargetIndex>,
+    ) -> Vec<usize> {
+        let count = simulation.candidates.len();
+        let Some(index) = index else {
+            return (0..count).collect();
+        };
+        let heads = &mut simulation.heads;
+        let uncovered = simulation.candidates.iter().enumerate().skip(heads.covered);
+        for (position, candidate) in uncovered {
+            let key = simp_rule_entry(&candidate.rule).and_then(|entry| {
+                self.with_simp_key(
+                    &entry,
+                    &index.environment,
+                    &index.table,
+                    SimpKeySide::Rewrite,
+                    |key| key.map(|key| key.head.clone()),
+                )
+            });
+            match key {
+                Some(head) => heads.keyed.entry(head).or_default().push(position),
+                None => heads.open.push(position),
+            }
+        }
+        heads.covered = count;
+        let mut positions = heads.open.clone();
+        for head in index.head_keys() {
+            positions.extend(heads.keyed.get(head).into_iter().flatten());
+        }
+        positions.sort_unstable();
+        positions.dedup();
+        positions
+    }
+
     /// `rewritePre`/`rewritePost` (`rewrite?`): the candidates matching `post` that unify at
     /// `expr` and whose premises discharge, in priority and discrimination-tree order. When
     /// tracing is active, tries matching candidates in exact pin trial order so rejected
@@ -2487,7 +2713,7 @@ impl Context {
         let saved = simulation.used.clone();
         // (candidate, result, `UsedSimps` after its discharge)
         let mut found: Vec<(usize, Expr, Vec<Used>)> = Vec::new();
-        for position in 0..simulation.candidates.len() {
+        for position in self.simulated_positions(simulation, index.as_ref()) {
             // As the simplifier's own loop, a rule the key filter rejects charges nothing: the
             // default set is thousands of rules at every node.
             let skipped = {
@@ -2591,7 +2817,7 @@ impl Context {
         use std::collections::BTreeMap;
 
         let mut by_priority: BTreeMap<Reverse<u32>, Vec<usize>> = BTreeMap::new();
-        for position in 0..simulation.candidates.len() {
+        for position in self.simulated_positions(simulation, index) {
             let candidate = &simulation.candidates[position];
             if candidate.rule.post() != post
                 || matches!((&candidate.rule, &simulation.excluded),

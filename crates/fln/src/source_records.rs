@@ -530,14 +530,7 @@ impl Engine {
     ) -> Result<Outcome<DeclarationBatchAdmission>, EngineExecutionError> {
         let mut current_scope = scope.clone();
         current_scope.computability = self.computability_provider();
-        self.admit_parsed_command_with_bound_scope(
-            source,
-            parsed,
-            options,
-            limits,
-            &current_scope,
-            None,
-        )
+        self.admit_parsed_command_with_bound_scope(source, parsed, options, limits, &current_scope)
     }
 
     /// The caller has bound compiler dependency analysis to these exact checked
@@ -550,7 +543,6 @@ impl Engine {
         options: &KVMap,
         limits: EngineAdmissionLimits,
         scope: &fln_elab::source::scope::SourceScope,
-        private_names: Option<&Environment>,
     ) -> Result<Outcome<DeclarationBatchAdmission>, EngineExecutionError> {
         let parsed = match parsed {
             ScopedCommandSyntax::Deriving(syntax) => {
@@ -640,7 +632,7 @@ impl Engine {
             }
             ScopedCommandSyntax::Definition(parsed) => parsed,
         };
-        self.admit_scoped_definition(source, parsed, options, limits, scope, private_names)
+        self.admit_scoped_definition(source, parsed, options, limits, scope)
     }
 
     /// Public proof headers are elaborated in the public predecessor; their
@@ -668,6 +660,7 @@ impl Engine {
         // including earlier local bodies hidden behind public axiom headers.
         let mut public_scope = public_scope.clone();
         public_scope.computability = Some(public.public_computability_provider(self));
+        public_scope.private_names = Some(self.environment().clone());
         let public_scope = &public_scope;
         let mut private_scope = private_scope.clone();
         private_scope.computability = self.computability_provider();
@@ -812,7 +805,6 @@ impl Engine {
                         options,
                         limits,
                         public_scope,
-                        Some(self.environment()),
                     )? {
                         Outcome::Complete(public) => Outcome::Complete(PublicSourceAdmission {
                             public,
@@ -2033,7 +2025,6 @@ impl Engine {
         options: &KVMap,
         limits: EngineAdmissionLimits,
         scope: &fln_elab::source::scope::SourceScope,
-        private_names: Option<&Environment>,
     ) -> Result<Outcome<DeclarationBatchAdmission>, EngineExecutionError> {
         if fln_elab::source::partial::is_partial(parsed.syntax()) {
             if !fln_elab::source::scope::simp::named::registrations(parsed.syntax())
@@ -2194,24 +2185,12 @@ impl Engine {
                             == fln_elab::source::scope::simp::named::AttributeScope::Local
                     })
             {
-                // Axioms have no private body, but their public headers must
-                // still distinguish an unknown binder from a private name.
-                let candidate = if let Some(private) = private_names {
-                    fln_elab::source::elaborate_definition_with_private_names(
-                        syntax,
-                        self.environment(),
-                        private,
-                        limits.kernel,
-                        scope,
-                    )
-                } else {
-                    fln_elab::elaborate_definition_with_effects_in_scope_with_budget(
-                        syntax,
-                        self.environment(),
-                        limits.kernel,
-                        scope,
-                    )
-                };
+                let candidate = fln_elab::elaborate_definition_with_effects_in_scope_with_budget(
+                    syntax,
+                    self.environment(),
+                    limits.kernel,
+                    scope,
+                );
                 let elaborated = match elaboration_outcome(candidate)? {
                     Outcome::Complete(declaration) => declaration,
                     Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),

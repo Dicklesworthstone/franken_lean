@@ -151,7 +151,7 @@ fn execute_wrapper(imported: bool) {
         .execute_source_modules(
             &[SourceModuleInput {
                 name: &main,
-                source: b"module\nprelude\npublic import Api\n#eval wrapper\n#eval (fun x : Token => x) wrapper\n",
+                source: b"module\nprelude\npublic import Api\npublic meta import Api\n#eval wrapper\n#eval (fun x : Token => x) wrapper\n",
             }],
             &main,
             &KVMap::new(),

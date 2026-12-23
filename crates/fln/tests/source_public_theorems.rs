@@ -49,7 +49,8 @@ fn complete(base: &Engine, files: &[(&str, &str)]) -> SourceModuleCheck {
         .unwrap()
 }
 
-const SECRET: &str = "prelude\ndef importedProof (P : Prop) (h : P) : P := h";
+const SECRET: &str =
+    "module\nprelude\n@[expose] public section\ndef importedProof (P : Prop) (h : P) : P := h";
 const API: &str = "module\nprelude\nimport Secret\nnamespace API\ndef localProof (P : Prop) (h : P) : P := importedProof P h\npublic theorem witness (P : Prop) (h : P) : P := localProof P h\nend API";
 const MAIN: &str = "module\nprelude\npublic import Api\npublic theorem client (P : Prop) (h : P) : P := API.witness P h";
 
@@ -156,7 +157,7 @@ fn execution_keeps_private_proof_admissions_and_replays_only_interfaces_to_clien
 #[test]
 fn public_headers_and_private_proofs_select_their_own_instance_histories() {
     let base = Engine::builder().build_empty();
-    let foundation = "prelude\ninductive Token where\n| left\n| right\nclass Pick (A : Type) where\n  value : A\ndef chosen {A : Type} [p : Pick A] : A := p.value";
+    let foundation = "module\nprelude\n@[expose] public section\ninductive Token where\n| left\n| right\nclass Pick (A : Type) where\n  value : A\ndef chosen {A : Type} [p : Pick A] : A := p.value";
     let api = "module\nprelude\npublic import Base\npublic instance visible : Pick Token := Pick.mk Token.left\nprivate instance hidden : Pick Token := Pick.mk Token.right\npublic theorem header (P : Token -> Prop) (h : P Token.left) : P chosen := h\npublic theorem body (P : Token -> Prop) (h : P Token.right) : P Token.right := by\n  have selected : P chosen := h\n  exact selected";
     let main = "module\nprelude\npublic import Api\npublic theorem publicHeader (P : Token -> Prop) (h : P Token.left) : P Token.left := header P h\npublic theorem privateBody (P : Token -> Prop) (h : P Token.right) : P Token.right := body P h";
     let imported = complete(&base, &[("Main", main), ("Api", api), ("Base", foundation)]);
@@ -215,7 +216,7 @@ fn public_sections_hide_proofs_even_under_inherited_exposure_and_restore_private
 #[test]
 fn private_types_bad_proofs_and_visibility_collisions_cannot_publish_interfaces() {
     let base = Engine::builder().build_empty();
-    let secret = "prelude\ninductive Secret : Prop where\n| make";
+    let secret = "module\nprelude\n@[expose] public section\ninductive Secret : Prop where\n| make";
     for declaration in [
         "public theorem leak : Secret := Secret.make",
         "public theorem notAProp : Type := Prop",
@@ -237,7 +238,8 @@ fn private_types_bad_proofs_and_visibility_collisions_cannot_publish_interfaces(
 #[test]
 fn header_universes_are_rigid_before_a_private_proof_starts() {
     let base = Engine::builder().build_empty();
-    let foundation = "prelude\ninductive Truth : Prop where\n| make";
+    let foundation =
+        "module\nprelude\n@[expose] public section\ninductive Truth : Prop where\n| make";
     let good = "module\nprelude\npublic import Base\npublic theorem polymorphic (x : Type _) : Truth := Truth.make";
     let checked = complete(&base, &[("Api", good), ("Base", foundation)]);
     assert_eq!(

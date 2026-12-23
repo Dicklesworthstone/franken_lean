@@ -16,29 +16,12 @@ const MODEL_POOL: &str = include_str!("../runtime/implemented_by_names.txt");
 
 // Reproduce from a native build of the vendored Init/Prelude.lean with
 // cargo run -p fln --example extract_text_equality -- SourcePrelude <Prelude.olean>
-// Each entry digest includes its declaration name, type, body and safety.
-// Original and borrowed-binder builds share the same closure size. Nested
-// proof abstraction can increase it. Bind the new count and digest together,
-// retaining every theorem in the walk and every extern check.
-type SourceModel = (usize, [&'static str; 2], Option<(usize, &'static str)>);
+// (stderr). A digest covers the name, type, body and safety of every declaration the
+// operation reaches, theorems included; the count is how many there are.
+type SourceModel = (usize, &'static str);
 const SOURCE_MIX: SourceModel = (
     103,
-    [
-        "d31268b6943aba7e3a191189618e2fbc752e8eb10a8a46bee5e4ff7a1ef03242",
-        "010f2d01a09f6290db097da9a4a01bad3635ea21fe8ebae68c5578b6b5811eec",
-    ],
-    None,
-);
-const SOURCE_STRING: SourceModel = (
-    272,
-    [
-        "d647b7dbb2259250bc46a4fb0d272ad21c61b6b67c4cbeef78cc6ce829537330",
-        "cdc4ea908608f90449f2cd4d4b3f107f57b843b5983ae1c4ae0ee5844f49a051",
-    ],
-    Some((
-        274,
-        "d5d1c68cc7d25df0df80c84035ed79ae6085090e3f9ac3e611cf4ab8b9198d1f",
-    )),
+    "40736b32e9c8a56be04be911818c5f34b6c579a1bb5e1f3e4e735db3420d1f81",
 );
 
 fn allocation(requested: usize) -> IngressError {
@@ -123,95 +106,52 @@ pub(super) fn source_scalar(
     limits: IngressLimits,
 ) -> Result<bool, IngressError> {
     use fln_core::name::LeafView;
-    let model = if requested == &Name::from_components(["String", "hash"]) {
-        SOURCE_STRING
-    } else if requested == &Name::from_components(["String", "utf8ByteSize"]) {
-        (
-            265,
-            [
-                "bf1fc000293346c07e73ee6219f419809b5375f6ae42407954f3f17e5aeda4b5",
-                "b3abea85c0fd73ba36f72979b672b5d898529aadcfbb3659bf57e126b84b773d",
-            ],
-            Some((
+    let space = requested.parent();
+    let model: SourceModel = if space == Name::from_components(["String"]) {
+        match requested.leaf_view() {
+            LeafView::Str("hash") => (
+                274,
+                "2a6bce67165ea9d31d0d61e9dd1bbd84a3df1222269328657ff83f613376d2a8",
+            ),
+            LeafView::Str("utf8ByteSize") => (
                 267,
-                "53a02f36512eb778f7be3ae18d7a88bd558572ee274fe015ea0ae917a9156ecf",
-            )),
-        )
-    } else if requested == &Name::from_components(["String", "ofList"]) {
-        (
-            260,
-            [
-                "8c43270192fdbb2b5c6430a92588f0b451707d3638d92a18a398b92aa7e6605d",
-                "fab0cb911ced6569019a490c12082963c6cfc263513d1d18ba5eeafb2e7dcde4",
-            ],
-            Some((
+                "764b7ee258aa77658f6a083716904093829ec33a39bfec786a6df6bef0ce29d6",
+            ),
+            LeafView::Str("ofList") => (
                 262,
-                "209156bf5105cdcaa23291cb3be5adba9ca199e838dbe96b3b03d4d54cc20908",
-            )),
-        )
-    } else if requested.parent() == Name::from_components(["Nat"]) {
+                "9b825b16f2da8da60d8457c0ed2164e9912960bc7496580cb34d07809ad0af10",
+            ),
+            _ => return Ok(false),
+        }
+    } else if space == Name::from_components(["Nat"]) {
         match requested.leaf_view() {
             LeafView::Str("beq") => (
                 16,
-                [
-                    "3868dca15836b6acf083e1486220dffa4d1000465619b1fffa0aaf00a11200ee",
-                    "63bf7aafbd75dd08d869eda9a8ffcb926e1fd81dcdeace67f9ca15a1b3498541",
-                ],
-                None,
+                "c806655b50cd470de19c770191c91a96c0f5d7c987fe4021b5824d900eb01a68",
             ),
             LeafView::Str("ble") => (
                 16,
-                [
-                    "27f59ed428f73a0c43fb12e093627fad81971f9807f307a9768806ffd3b55878",
-                    "019754e8dacd0d8686e3a905602b2ffa4141c553ff44c04a715b0c541648f0db",
-                ],
-                None,
+                "1910647b0575cc0728154e5ed159251fcbd191c2d8226710af714ee010120c0c",
             ),
             LeafView::Str("mul") => (
                 19,
-                [
-                    "3f7cdc48c8e88e736132fb03e8f0f16d647ada46b83790298180b37a258a327f",
-                    "7a0b2129c1ef8a93f08c98f88db47532b909d554fbe84fc7bd616e7bafc497d0",
-                ],
-                None,
+                "cfe37d23ccc9e2179fc75dd195c554dea10996b521a456499b5aec04e6e24738",
             ),
             LeafView::Str("sub") => (
                 18,
-                [
-                    "74a5b00ddec754458e3229dd1a961639ce4fc7df91a260383efe04e4927fd40a",
-                    "9fcfc639aeddc9e2cdcabd1894643552d7b03e876fe39be3e9ea1435386c7cff",
-                ],
-                None,
+                "cbfd1fdd362f8bd5e527fdfc0d68a341028c2db8b8b03ff2ad9ce2c2a7171550",
             ),
             LeafView::Str("pow") => (
                 21,
-                [
-                    "beaefa34d4dcb1886b7546aa28626911853310890692e9b1e295b9a4d0cc9100",
-                    "4a965f044d7c68bc8a2e53d33789780784d7a315bd7401d7219ae0b769d43675",
-                ],
-                None,
+                "4c5b9ccfcda1f19328aa5c3f0aa3e8605ccb9c804bca74f16971e66c3d8e837d",
             ),
             LeafView::Str("div") => (
-                125,
-                [
-                    "44a50557c928c889261f4d7d840cc0495318fe82565662b65c3332722dca8e9c",
-                    "40a5f50078646835741f6ac558de196c6b6e0f426f59330fe946827628cb5df6",
-                ],
-                Some((
-                    126,
-                    "758389c33e8a63ba4594b5e0f06d7724d79042b9d832d07d1241c74cbe46642b",
-                )),
+                126,
+                "6d943f322b49122b3c958fbe302e57dd0c56423600e9e891f00307c2953dc8f7",
             ),
             LeafView::Str("mod") => (
-                127,
-                [
-                    "3c1e22ae071a7894441aae178c18de18111b86dc6df1a0ebe0627627bd2e258f",
-                    "769baf5f5998bc772d62f18945f8f4cc49a8667de65217a14b85085a147f9c85",
-                ],
-                Some((
-                    128,
-                    "89f04d832c32bae94f4d5d5fda4561d95c23cb4ecde3845962c5f13cb73e454c",
-                )),
+                128,
+                "33f74582cffc626075ad2b6766771c960fbe2e1b32a60ffc467119d009099b93",
             ),
             _ => return Ok(false),
         }
@@ -239,14 +179,13 @@ fn closure_matches(
     visited: &mut usize,
     limits: IngressLimits,
     expected: Option<&HashMap<Name, &str>>,
-    (source_count, source_digests, proofs): SourceModel,
+    (source_count, source_digest): SourceModel,
 ) -> Result<bool, IngressError> {
-    let maximum = proofs.map_or(source_count, |(count, _)| source_count.max(count));
     let mut pinned = expected.is_some();
     let mut digests = Vec::new();
     digests
-        .try_reserve_exact(maximum)
-        .map_err(|_| allocation(maximum))?;
+        .try_reserve_exact(source_count)
+        .map_err(|_| allocation(source_count))?;
     let mut pending = Vec::new();
     push(&mut pending, requested.clone(), visited, limits)?;
     let mut complete = HashSet::new();
@@ -270,7 +209,7 @@ fn closure_matches(
                 .and_then(|rows| rows.get(&label))
                 .is_some_and(|expected_digest| digest.to_hex() == *expected_digest);
         }
-        if complete.len() <= maximum {
+        if complete.len() <= source_count {
             digests.push(digest);
         } else if !pinned {
             return Ok(false);
@@ -368,9 +307,7 @@ fn closure_matches(
             }
         }
     }
-    let count = complete.len();
-    let proof_digest = proofs.filter(|(size, _)| *size == count);
-    if pinned || (count != source_count && proof_digest.is_none()) {
+    if pinned || complete.len() != source_count {
         return Ok(pinned);
     }
     // Shared expression allocations can change the order of discovery.
@@ -382,9 +319,5 @@ fn closure_matches(
         charge_catalog_node(visited, limits)?;
         hasher.update(&digest.0);
     }
-    let digest = hasher.finalize().to_hex();
-    Ok(
-        (count == source_count && source_digests.contains(&digest.as_str()))
-            || proof_digest.is_some_and(|(_, expected)| digest == expected),
-    )
+    Ok(hasher.finalize().to_hex() == source_digest)
 }

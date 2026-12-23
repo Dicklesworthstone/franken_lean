@@ -33,6 +33,7 @@ mod native_intrinsics;
 mod noncomputable;
 mod partial;
 mod phases;
+pub(crate) use phases::source::{ImportPhase, ImportPhases, check_evaluation, check_example};
 mod projections;
 mod proofs;
 mod records;

@@ -1073,12 +1073,7 @@ fn imported_custom_commands_build_real_artifacts_without_native_preflight_reject
     let artifact = &product.artifacts[0];
     let mut inputs: Vec<_> = retained
         .iter()
-        .map(|(name, artifact)| crate::OleanModuleInput {
-            name,
-            artifact,
-            server_artifact: None,
-            private_artifact: None,
-        })
+        .map(|(name, parts)| batches::module_input(name, parts))
         .collect();
     inputs.push(crate::OleanModuleInput {
         name: &artifact.name,

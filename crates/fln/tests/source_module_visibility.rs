@@ -71,6 +71,11 @@ fn check_in_both_import_contexts(
 }
 
 const ID: &str = "def identity.{u} {A : Sort u} (x : A) : A := x";
+// A `module` file may import only `module` files, so its libraries say what they publish.
+const PUBLIC_ID: &str =
+    "module\nprelude\n@[expose] public def identity.{u} {A : Sort u} (x : A) : A := x";
+const PUBLIC_HIDDEN: &str =
+    "module\nprelude\n@[expose] public def hidden.{u} {A : Sort u} (x : A) : A := x";
 const PRIVATE_ID: &str = "module\nprelude\ndef identity.{u} {A : Sort u} (x : A) : A := x";
 
 #[test]
@@ -168,10 +173,17 @@ fn private_imports_are_checked_but_do_not_transitively_export_names() {
     let library =
         "module\nprelude\nimport A\ndef localUse.{u} {A : Sort u} (x : A) : A := identity x";
     let main = "module\nprelude\npublic import B\npublic def use.{u} {A : Sort u} (x : A) : A := identity x";
-    let error = check(&initial, &[("Main", main), ("B", library), ("A", ID)]).unwrap_err();
+    let error = check(
+        &initial,
+        &[("Main", main), ("B", library), ("A", PUBLIC_ID)],
+    )
+    .unwrap_err();
     assert!(matches!(error, SourceModuleCheckError::Source { module, .. } if module == n("Main")));
     let visible = "module\nprelude\npublic import B\npublic import A\npublic def use.{u} {A : Sort u} (x : A) : A := identity x";
-    let result = checked(&initial, &[("Main", visible), ("B", library), ("A", ID)]);
+    let result = checked(
+        &initial,
+        &[("Main", visible), ("B", library), ("A", PUBLIC_ID)],
+    );
     assert_eq!(result.module_order, [n("A"), n("B"), n("Main")]);
     assert!(result.checked.engine.environment().contains(&n("identity")));
     assert!(
@@ -182,17 +194,16 @@ fn private_imports_are_checked_but_do_not_transitively_export_names() {
             .contains(&private("B", "localUse"))
     );
     // Even an unused private dependency must pass checking before publication.
-    assert!(
-        check(
-            &initial,
-            &[
-                ("Main", "prelude\nimport B"),
-                ("B", "module\nprelude\nimport A"),
-                ("A", "def broken := absent")
-            ]
-        )
-        .is_err()
-    );
+    let error = check(
+        &initial,
+        &[
+            ("Main", "prelude\nimport B"),
+            ("B", "module\nprelude\nimport A"),
+            ("A", "module\nprelude\ndef broken := absent"),
+        ],
+    )
+    .unwrap_err();
+    assert!(matches!(error, SourceModuleCheckError::Source { module, .. } if module == n("A")));
 }
 
 #[test]
@@ -247,8 +258,8 @@ fn implicit_init_remains_exported_through_a_module_with_other_private_imports() 
     let sources = [
         "module\nprelude\npublic import Lib\npublic def use.{u} {A : Sort u} (x : A) : A := identity x",
         "module\nimport Secret\ndef localUse.{u} {A : Sort u} (x : A) : A := hidden (identity x)",
-        "prelude\ndef identity.{u} {A : Sort u} (x : A) : A := x",
-        "prelude\ndef hidden.{u} {A : Sort u} (x : A) : A := x",
+        PUBLIC_ID,
+        PUBLIC_HIDDEN,
     ];
     let inputs: Vec<_> = names
         .iter()
@@ -308,14 +319,8 @@ fn public_imports_reexport_transitively_without_exposing_private_dependencies_or
             "Wrapper",
             "module\nprelude\nimport Secret\npublic import Api\ndef localUse.{u} {A : Sort u} (x : A) : A := hidden (identity x)",
         ),
-        (
-            "Api",
-            "prelude\ndef identity.{u} {A : Sort u} (x : A) : A := x",
-        ),
-        (
-            "Secret",
-            "prelude\ndef hidden.{u} {A : Sort u} (x : A) : A := x",
-        ),
+        ("Api", PUBLIC_ID),
+        ("Secret", PUBLIC_HIDDEN),
     ];
     for result in check_in_both_import_contexts(&files) {
         let checked = result.unwrap().into_complete().unwrap();
@@ -371,15 +376,15 @@ fn public_import_row_order_controls_instances_independently_of_earlier_private_r
             ("Wrapper", wrapper.as_str()),
             (
                 "A",
-                "prelude\nimport Base\ninstance first : Pick := Pick.mk Token.left",
+                "module\nprelude\npublic import Base\n@[expose] public section\ninstance first : Pick := Pick.mk Token.left",
             ),
             (
                 "B",
-                "prelude\nimport Base\ninstance second : Pick := Pick.mk Token.right",
+                "module\nprelude\npublic import Base\n@[expose] public section\ninstance second : Pick := Pick.mk Token.right",
             ),
             (
                 "Base",
-                "prelude\ninductive Token where\n| left\n| right\nclass Pick where\n  value : Token",
+                "module\nprelude\n@[expose] public section\ninductive Token where\n| left\n| right\nclass Pick where\n  value : Token",
             ),
         ];
         for result in check_in_both_import_contexts(&files) {
@@ -440,7 +445,7 @@ fn changing_public_import_visibility_invalidates_cached_consumers_and_recovers()
         },
         SourceModuleInput {
             name: &names[2],
-            source: ID.as_bytes(),
+            source: PUBLIC_ID.as_bytes(),
         },
     ];
     let cold = session
@@ -507,9 +512,8 @@ fn public_data_and_exposed_definitions_export_checked_bodies_and_generated_membe
 
 #[test]
 fn public_signatures_bodies_and_section_variables_cannot_use_private_dependencies() {
-    let base = "prelude\ninductive Bit where\n| off\n| on";
-    let private_module =
-        "prelude\nimport Base\ninductive Secret where\n| make\ndef hiddenBit : Bit := Bit.on";
+    let base = "module\nprelude\npublic inductive Bit where\n| off\n| on";
+    let private_module = "module\nprelude\npublic import Base\npublic inductive Secret where\n| make\n@[expose] public def hiddenBit : Bit := Bit.on";
     for declaration in [
         "@[expose] public def stolen : Bit := hiddenBit",
         "@[expose] public def stolen : Secret := Secret.make",
@@ -669,11 +673,9 @@ fn public_declaration_visibility_changes_invalidate_cached_consumers_atomically(
 fn private_names_cannot_shadow_an_imported_public_declaration() {
     let initial = Engine::builder().build_empty();
     let source = format!("module\nprelude\nimport Lib\n{ID}");
-    let error = check(&initial, &[("Main", &source), ("Lib", ID)]).unwrap_err();
+    let error = check(&initial, &[("Main", &source), ("Lib", PUBLIC_ID)]).unwrap_err();
     assert!(
-        error
-            .to_string()
-            .contains("conflicts with an existing public declaration"),
+        error.to_string().contains("a non-private declaration"),
         "{error}"
     );
     assert!(initial.environment().is_empty());
@@ -697,7 +699,7 @@ fn cached_module_scopes_and_private_dependency_changes_keep_visibility() {
         },
         SourceModuleInput {
             name: &names[1],
-            source: ID.as_bytes(),
+            source: PUBLIC_ID.as_bytes(),
         },
     ];
     let cold = session
@@ -774,20 +776,18 @@ fn meta_imports_preserve_private_and_public_data_visibility() {
     for modifier in ["", "meta "] {
         let wrapper = format!(
             "module\nprelude\n{modifier}import Secret\npublic {modifier}import Api\n\
-             def localUse.{{u}} {{A : Sort u}} (x : A) : A := hidden (identity x)"
+             noncomputable def localUse.{{u}} {{A : Sort u}} (x : A) : A := hidden (identity x)"
         );
+        // Compiled code may not call what is imported only as `meta`; its types and proofs may.
         let files = [
             (
                 "Main",
                 "module\nprelude\npublic meta import Wrapper\n\
-                 public def use.{u} {A : Sort u} (x : A) : A := identity x",
+                 public noncomputable def use.{u} {A : Sort u} (x : A) : A := identity x",
             ),
             ("Wrapper", wrapper.as_str()),
-            ("Api", ID),
-            (
-                "Secret",
-                "prelude\ndef hidden.{u} {A : Sort u} (x : A) : A := x",
-            ),
+            ("Api", PUBLIC_ID),
+            ("Secret", PUBLIC_HIDDEN),
         ];
         for result in check_in_both_import_contexts(&files) {
             let checked = result.unwrap().into_complete().unwrap();
@@ -799,7 +799,7 @@ fn meta_imports_preserve_private_and_public_data_visibility() {
         }
         let mut forbidden = files;
         forbidden[0].1 = "module\nprelude\npublic meta import Wrapper\n\
-                         public def leak.{u} {A : Sort u} (x : A) : A := hidden x";
+                         public noncomputable def leak.{u} {A : Sort u} (x : A) : A := hidden x";
         for result in check_in_both_import_contexts(&forbidden) {
             assert!(
                 matches!(result, Err(SourceModuleCheckError::Source { module, .. })
@@ -830,7 +830,7 @@ fn module_system_artifacts_preserve_private_proofs_and_require_their_companions(
     let inputs = [
         SourceModuleInput {
             name: &markers,
-            source: b"prelude\naxiom lcAny : Type\naxiom lcErased : Type",
+            source: b"module\nprelude\npublic axiom lcAny : Type\npublic axiom lcErased : Type",
         },
         SourceModuleInput {
             name: &main,
@@ -851,11 +851,12 @@ fn module_system_artifacts_preserve_private_proofs_and_require_their_companions(
         .unwrap();
     assert_eq!(built.artifacts.len(), 2);
     assert_eq!(built.artifacts[0].name, markers);
+    let marker_parts = built.artifacts[0].companions.as_ref().unwrap();
     let predecessor = || OleanModuleInput {
         name: &markers,
         artifact: &built.artifacts[0].bytes,
-        server_artifact: None,
-        private_artifact: None,
+        server_artifact: Some(&marker_parts.server),
+        private_artifact: Some(&marker_parts.private),
     };
     let artifact = &built.artifacts[1];
     assert_eq!(artifact.name, main);
@@ -1138,8 +1139,7 @@ fn module_without_prelude_requires_its_real_implicit_init_dependency() {
         check(&initial, &[("Main", main)]),
         Err(SourceModuleCheckError::MissingModule { module, .. }) if module == n("Init")
     ));
-    let init = format!("prelude\n{ID}");
-    let result = checked(&initial, &[("Main", main), ("Init", &init)]);
+    let result = checked(&initial, &[("Main", main), ("Init", PUBLIC_ID)]);
     assert_eq!(result.module_order, [n("Init"), n("Main")]);
     assert!(
         result

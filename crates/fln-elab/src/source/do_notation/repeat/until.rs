@@ -142,7 +142,7 @@ mod tests {
         for _ in 0..1000 {
             tree = input(sequence(tree), named("outer"));
         }
-        let lowered = context().expand_while_loops(&tree).unwrap();
+        let lowered = context().expand_loop_macros(&tree).unwrap();
         assert_eq!(count(&lowered, "doFor"), 1001);
         assert_eq!(count(&lowered, "doRepeatUntil"), 0);
         assert_eq!(count(&lowered, "doNested"), 1001);
@@ -174,12 +174,12 @@ mod tests {
         let mut limited = context();
         limited.txn.budget.max_heartbeats = 1;
         assert!(matches!(
-            limited.expand_while_loops(&syntax),
+            limited.expand_loop_macros(&syntax),
             Err(NatDefinitionElabError::Inference(
                 SourceInferenceError::ResourceLimit
             ))
         ));
         assert_eq!(syntax, saved);
-        assert!(context().expand_while_loops(&syntax).is_ok());
+        assert!(context().expand_loop_macros(&syntax).is_ok());
     }
 }

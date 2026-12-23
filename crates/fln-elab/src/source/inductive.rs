@@ -5,6 +5,7 @@ use crate::inductive::{
     ConstructorSpec, InductiveError, InductiveSpec, inductive_with_promoted_parameters,
 };
 use crate::records::{Builder, RecordBudget};
+use fln_core::level::LevelView;
 
 mod mutual;
 pub(super) use mutual::{elaborate_mutual, elaborate_mutual_with_effects};
@@ -799,6 +800,7 @@ fn header<'a>(
     };
     context.txn.lctx = parameter_context;
     if let Some(level) = &explicit
+        && !level.has_mvar()
         && !check_resulting_universe(&scope, level)
     {
         return Err(failure(SourceInferenceError::Inductive(
@@ -937,15 +939,14 @@ fn elaborate_inductive_core(
         mut constructors,
         mut field_universes,
         annotations,
-        mut inferred,
     } = constructors;
     // An auto-bound implicit or a written `Type _` (including in a referenced `variable`
     // binder such as `variable {R : Type _}`) leaves a universe hole in the family's
     // header. Once the constructors have constrained it, it becomes a level parameter
     // `u_1`, `u_2`, … in order of first occurrence (the pin's `levelMVarToParamAtInductives`):
     // `inductive T (α : Type _)` is `T.{u_1} (α : Type u_1) : Type u_1`. A hole only a
-    // constructor mentions is not generalized at the pin (it is fitted to the family's
-    // universe, or defaulted), so it stays refused here.
+    // constructor mentions is not generalized at the pin: `propagate_universes` fits it to the
+    // family's universe, and it is refused when that leaves a choice.
     let mut section_roots: Vec<Expr> = parameters
         .iter()
         .chain(&indices)
@@ -962,29 +963,26 @@ fn elaborate_inductive_core(
         .chain(&indices)
         .map(|local| local.type_.clone())
         .collect();
-    context.generalize_declaration_universes(&universe_roots)?;
-    let (fixed, allows_prop) = constructor_universes(
-        &mut context,
-        &provisional,
-        &mut inferred,
-        &mut field_universes,
-        scope,
-    )?;
-    let result_level = if let Some(level) = fixed {
-        level
-    } else if allows_prop
+    let written = instantiate_level(&context, &provisional)?;
+    instantiate_levels(&context, &mut field_universes)?;
+    let proofs = is_hole(&written)
         && prop_candidate(
             &mut context,
             &[(&constructors, &field_universes)],
             std::slice::from_ref(&self_id),
-        )?
-    {
-        Level::zero()
-    } else {
-        // Use the pin's single normalization pass for the stored declaration.
-        inferred.normalize()
-    };
-    settle_result_sort(&mut context, &provisional, &result_level)?;
+        )?;
+    let result_level = settle_universes(
+        &mut context,
+        &written,
+        &universe_roots,
+        proofs,
+        &mut field_universes,
+    )?;
+    if !check_resulting_universe(scope, &result_level) {
+        return Err(failure(SourceInferenceError::Inductive(
+            InductiveError::UnsupportedSort,
+        )));
+    }
     for ctor in &mut constructors {
         for field in &mut ctor.fields {
             field.type_ = context.instantiate(&field.type_)?;
@@ -1160,61 +1158,283 @@ struct Bodies {
     constructors: Vec<ConstructorSpec>,
     field_universes: Vec<Vec<Level>>,
     annotations: Vec<(Expr, LocalContext)>,
-    inferred: Level,
 }
 
-// Recursive occurrences contribute the unknown result itself to the
-// maximum. Evaluate that lower bound at Type in a copy, leaving the real
-// hole available for the final sort (including the Prop heuristic).
-fn constructor_universes(
-    context: &mut Context,
-    provisional: &Level,
-    inferred: &mut Level,
+pub(super) fn instantiate_level(
+    context: &Context,
+    level: &Level,
+) -> Result<Level, NatDefinitionElabError> {
+    context
+        .txn
+        .universes
+        .instantiate(level)
+        .map_err(|error| failure(SourceInferenceError::Universe(error)))
+}
+
+fn instantiate_levels(
+    context: &Context,
     fields: &mut [Vec<Level>],
-    scope: &SourceScope,
-) -> Result<(Option<Level>, bool), NatDefinitionElabError> {
-    let mut store = context.txn.universes.clone();
-    let error = |err| failure(SourceInferenceError::Universe(err));
-    let actual = store.instantiate(provisional).map_err(error)?;
-    let allows_prop = !actual.is_never_zero();
-    let fixed = if let fln_core::level::LevelView::MVar(id) = actual.get_level_offset().view() {
-        // A nested field such as List Tree constrains Tree to Type ?u,
-        // i.e. Sort (succ ?u). Its least possible ?u is zero.
-        let offset = actual.get_offset();
-        let floor = if offset == 0 {
-            Level::one()
-        } else {
-            Level::zero()
-        };
-        store.assign_scoped(id.clone(), floor).map_err(|id| {
+) -> Result<(), NatDefinitionElabError> {
+    for level in fields.iter_mut().flatten() {
+        *level = instantiate_level(context, level)?;
+    }
+    Ok(())
+}
+
+pub(super) fn is_hole(level: &Level) -> bool {
+    matches!(level.normalize().view(), LevelView::MVar(_))
+}
+
+/// `level` as `r + k` for large values of what varies in it: its holes, and its parameters too
+/// unless `constant_parameters`. `r` is then a hole, a parameter or zero
+/// (`simplifyResultingUniverse`, `src/Lean/Elab/MutualInductive.lean:739-775`). `None` when
+/// several such terms remain, or when only comparing the two sides of an `imax` could tell.
+fn generic_part(level: &Level, constant_parameters: bool) -> Option<(Level, i64)> {
+    let mut terms: Vec<(Level, i64)> = Vec::new();
+    let mut pending = vec![(level.clone(), 0)];
+    while let Some((level, above)) = pending.pop() {
+        let offset = above + i64::from(level.get_offset());
+        let base = level.get_level_offset();
+        match base.view() {
+            LevelView::Max(a, b) => pending.extend([(a.clone(), offset), (b.clone(), offset)]),
+            LevelView::IMax(_, b) if b.is_always_zero() => pending.push((Level::zero(), offset)),
+            LevelView::IMax(a, b) if a.is_always_zero() || b.is_never_zero() => {
+                pending.extend([(a.clone(), offset), (b.clone(), offset)]);
+            }
+            LevelView::IMax(..) => return None,
+            _ => match terms.iter_mut().find(|(known, _)| known == base) {
+                Some((_, known)) => *known = offset.max(*known),
+                None => terms.push((base.clone(), offset)),
+            },
+        }
+    }
+    // What does not vary is below anything that grows without bound.
+    let varies = |base: &Level| base.has_mvar() || (!constant_parameters && !base.is_zero());
+    if terms.iter().any(|(base, _)| varies(base)) {
+        terms.retain(|(base, _)| varies(base));
+    }
+    match terms.as_slice() {
+        [term] => Some(term.clone()),
+        _ => None,
+    }
+}
+
+/// The hole `?r` and the offset `k` of a result universe that still has one, `?r + k` once its
+/// hole-free parts are set aside (`processResultingUniverseForInference`).
+fn result_hole(written: &Level) -> Result<Option<(Level, i64)>, NatDefinitionElabError> {
+    if !written.has_mvar() {
+        return Ok(None);
+    }
+    match generic_part(&written.normalize(), true) {
+        Some((hole, offset)) if hole.has_mvar() => Ok(Some((hole, offset))),
+        _ => Err(failure(SourceInferenceError::UnresolvedUniverses)),
+    }
+}
+
+/// The constraints `u ≤ ?r + k` a family's fields put on its result universe, each `u` a
+/// parameter or zero with its least `k` (`AccLevelState`, `accLevel`,
+/// `src/Lean/Elab/MutualInductive.lean:806-865`).
+#[derive(Default)]
+struct ResultBounds(Vec<(Level, i64)>);
+
+impl ResultBounds {
+    fn push(&mut self, level: Level, offset: i64) {
+        match self.0.iter_mut().find(|(known, _)| *known == level) {
+            Some((_, least)) => *least = offset.min(*least),
+            None => self.0.push((level, offset)),
+        }
+    }
+
+    /// Add the fields of one family, whose own result is `hole + own`, to a block whose result
+    /// is `?r + offset`. A hole only a constructor mentions counts as zero: it is fitted to the
+    /// result, not the reverse. Every other hole is a parameter by now.
+    fn collect(
+        &mut self,
+        context: &mut Context,
+        (hole, own): (&Level, i64),
+        offset: i64,
+        fields: &[Vec<Level>],
+    ) -> Result<(), NatDefinitionElabError> {
+        for field in fields.iter().flatten() {
+            let mut pending = vec![(instantiate_level(context, field)?.normalize(), offset)];
+            while let Some((level, offset_left)) = pending.pop() {
+                context.tick()?;
+                let left = offset_left - i64::from(level.get_offset());
+                let base = level.get_level_offset();
+                match base.view() {
+                    LevelView::Max(a, b) | LevelView::IMax(a, b) => {
+                        pending.extend([(b.clone(), left), (a.clone(), left)]);
+                    }
+                    LevelView::Param(_) => self.push(base.clone(), left),
+                    LevelView::MVar(_) if base == hole => {
+                        // The family above its own universe: no value of the hole will do.
+                        if left < offset - own {
+                            return Err(failure(SourceInferenceError::UnresolvedUniverses));
+                        }
+                    }
+                    _ if left < 0 => self.push(Level::zero(), left),
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The least `?r` for which `written`, `?r + offset` with its hole-free parts, is above
+    /// every constraint and above zero (`inferResultingUniverse`,
+    /// `src/Lean/Elab/MutualInductive.lean:953-1009`). A constraint `u ≤ ?r + k` with `k > 0`
+    /// has no least solution of that form; like the pin, `?r` is then `u`.
+    fn solve(mut self, written: &Level, offset: i64) -> Result<Level, NatDefinitionElabError> {
+        if offset == 0 {
+            self.push(Level::zero(), -1);
+        }
+        let mut least = Level::zero();
+        for (level, k) in &self.0 {
+            if !written.is_geq(&raise(level, offset - k)?) {
+                least = Level::max(least, raise(level, -k)?).map_err(|_| invalid())?;
+            }
+        }
+        Ok(least.normalize())
+    }
+}
+
+/// `level + by`, or `level` for a negative `by`.
+fn raise(level: &Level, by: i64) -> Result<Level, NatDefinitionElabError> {
+    let by = u32::try_from(by.max(0)).map_err(|_| invalid())?;
+    level.add_offset(by).map_err(|_| invalid())
+}
+
+fn assign_universe(
+    context: &mut Context,
+    hole: &Level,
+    value: Level,
+) -> Result<(), NatDefinitionElabError> {
+    let LevelView::MVar(id) = hole.view() else {
+        return Err(invalid());
+    };
+    context
+        .txn
+        .universes
+        .assign_scoped(id.clone(), value)
+        .map_err(|id| {
             failure(SourceInferenceError::Unification(Box::new(
                 UnificationError::Deferred(UnificationDeferred::ReadOnlyUniverse(id)),
             )))
         })?;
-        // A written Type (_ + n) contributes a lower bound of its own
-        // even if the constructor has no fields.
-        if offset > 1 {
-            *inferred = Level::max(inferred.clone(), store.instantiate(&actual).map_err(error)?)
-                .map_err(|_| invalid())?;
-        }
-        None
-    } else if actual.has_mvar() {
-        None
-    } else if check_resulting_universe(scope, &actual) {
-        Some(actual)
+    Ok(())
+}
+
+/// Settle one family's universes and return its result: holes in `header` become level
+/// parameters, a hole in `written` (`Type _`, or no written sort at all) takes the least value
+/// its fields allow, or zero for `proofs`, and a hole only a field mentions is fitted to the
+/// result. Any other hole is refused.
+pub(super) fn settle_universes(
+    context: &mut Context,
+    written: &Level,
+    header: &[Expr],
+    proofs: bool,
+    fields: &mut [Vec<Level>],
+) -> Result<Level, NatDefinitionElabError> {
+    let result = if let Some((hole, offset)) = result_hole(written)? {
+        context.generalize_declaration_universes(header)?;
+        let value = if proofs {
+            Level::zero()
+        } else {
+            let mut bounds = ResultBounds::default();
+            bounds.collect(context, (&hole, offset), offset, fields)?;
+            bounds.solve(written, offset)?
+        };
+        assign_universe(context, &hole, value)?;
+        // The sort stays as written around its hole, which alone holds a normalized level.
+        let result = instantiate_level(context, written)?;
+        propagate_universes(context, &result, fields)?;
+        result
     } else {
-        return Err(failure(SourceInferenceError::Inductive(
-            InductiveError::UnsupportedSort,
-        )));
+        propagate_universes(context, written, fields)?;
+        context.generalize_declaration_universes(header)?;
+        written.clone()
     };
-    for level in std::iter::once(inferred).chain(fields.iter_mut().flatten()) {
+    finish_field_universes(context, fields)?;
+    Ok(result)
+}
+
+fn finish_field_universes(
+    context: &mut Context,
+    fields: &mut [Vec<Level>],
+) -> Result<(), NatDefinitionElabError> {
+    instantiate_levels(context, fields)?;
+    for level in fields.iter().flatten() {
         context.tick()?;
-        *level = store.instantiate(level).map_err(error)?;
         if level.has_mvar() {
             return Err(failure(SourceInferenceError::UnresolvedUniverses));
         }
     }
-    Ok((fixed, allows_prop))
+    Ok(())
+}
+
+/// Give each universe hole in a constructor's fields the one value the family's result universe
+/// allows (the pin's `propagateUniversesToConstructors`,
+/// `src/Lean/Elab/MutualInductive.lean:1019-1102`): `α` is a `Type` in
+/// `inductive Any : Type 1 | mk {α} (a : α)`. A hole with a choice of values stays a hole, and
+/// so does one whose only value would make a field's type a proposition.
+fn propagate_universes(
+    context: &mut Context,
+    result: &Level,
+    fields: &[Vec<Level>],
+) -> Result<(), NatDefinitionElabError> {
+    let result = result.normalize();
+    if result.is_zero() {
+        return Ok(());
+    }
+    let Some((base, offset)) = generic_part(&result, false) else {
+        return Ok(());
+    };
+    // Each hole `v` with the least `k` of its constraints `v ≤ base + k`, and whether `v` must be
+    // at least 1, in the order the holes occur.
+    let mut constraints: Vec<(Level, i64, bool)> = Vec::new();
+    for field in fields.iter().flatten() {
+        let mut pending = vec![(instantiate_level(context, field)?.normalize(), offset, true)];
+        while let Some((level, offset, positive)) = pending.pop() {
+            context.tick()?;
+            if !level.has_mvar() {
+                continue;
+            }
+            match level.view() {
+                LevelView::Succ(_) => pending.push((
+                    level.get_level_offset().clone(),
+                    offset - i64::from(level.get_offset()),
+                    false,
+                )),
+                LevelView::Max(a, b) => {
+                    pending.extend([(b.clone(), offset, positive), (a.clone(), offset, positive)]);
+                }
+                LevelView::IMax(a, b) => {
+                    pending.push((b.clone(), offset, positive));
+                    if positive {
+                        pending.push((a.clone(), offset, positive));
+                    }
+                }
+                LevelView::MVar(_) if level != base => {
+                    match constraints.iter_mut().find(|(hole, ..)| *hole == level) {
+                        Some((_, least, must)) => {
+                            *least = offset.min(*least);
+                            *must |= positive;
+                        }
+                        None => constraints.push((level, offset, positive)),
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for (hole, offset, positive) in constraints {
+        if offset != i64::from(positive) {
+            continue;
+        }
+        let value = raise(&base, i64::from(positive))?;
+        assign_universe(context, &hole, value)?;
+    }
+    Ok(())
 }
 
 fn settle_result_sort(
@@ -1251,7 +1471,6 @@ fn bodies(
     let mut constructors = Vec::new();
     let mut field_universes = Vec::new();
     let mut annotations = Vec::new();
-    let mut inferred = Level::one();
     let mut count = parameters.len().saturating_add(indices.len());
     for ctor in ctors {
         context.tick()?;
@@ -1395,8 +1614,7 @@ fn bodies(
                 type_: ty,
             })?;
             let universe = context.sort_level(&completed)?;
-            universes.push(universe.clone());
-            inferred = Level::max(inferred, universe).map_err(|_| invalid())?;
+            universes.push(universe);
             // Replace only the provisional family identity. Parameter and field
             // locals stay available for the candidate builder to close exactly.
             field.type_ = completed.value;
@@ -1416,6 +1634,5 @@ fn bodies(
         constructors,
         field_universes,
         annotations,
-        inferred,
     })
 }

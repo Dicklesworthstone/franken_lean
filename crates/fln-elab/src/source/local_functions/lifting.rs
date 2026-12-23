@@ -53,10 +53,11 @@ pub(super) struct Closed {
 }
 
 impl Lifting {
-    pub fn roots(&self) -> impl Iterator<Item = Expr> + '_ {
+    /// Each lifted function's type and value.
+    pub fn roots(&self) -> impl Iterator<Item = [Expr; 2]> + '_ {
         self.closed
             .iter()
-            .flat_map(|closed| [closed.term.type_.clone(), closed.term.value.clone()])
+            .map(|closed| [closed.term.type_.clone(), closed.term.value.clone()])
     }
 }
 

@@ -53,6 +53,8 @@ fn build(
 // These import tests need exactly one logical declaration in each module.
 // A bare prelude has no lcAny/lcErased for executable polymorphism.
 const LIB: &str = "prelude\nnoncomputable def identity.{u} {A : Sort u} (x : A) : A := x";
+// The same declaration for importers that are `module` files themselves.
+const MODULE_LIB: &str = "module\nprelude\n@[expose] public noncomputable def identity.{u} {A : Sort u} (x : A) : A := x";
 const MAIN: &str = "prelude\nimport Lib\nimport Lib\nnoncomputable def use.{u} {A : Sort u} (x : A) : A := identity x";
 
 #[test]
@@ -365,9 +367,9 @@ fn explicit_import_phases_survive_export_and_fresh_checked_import() {
              meta import all Lib\nimport Lib\nmeta import Lib\n\
              public noncomputable def use.{{u}} {{A : Sort u}} (x : A) : A := identity x"
         );
-        let mut files = vec![("Main", main.as_str()), ("Lib", LIB)];
+        let mut files = vec![("Main", main.as_str()), ("Lib", MODULE_LIB)];
         if implicit_init {
-            files.push(("Init", "prelude\n"));
+            files.push(("Init", "module\nprelude\n"));
         }
         let built = build(&initial, &files, OleanWriteBudget::default())
             .unwrap()
@@ -463,7 +465,7 @@ fn changing_an_import_phase_invalidates_cached_artifacts() {
         },
         SourceModuleInput {
             name: &names[2],
-            source: LIB.as_bytes(),
+            source: MODULE_LIB.as_bytes(),
         },
     ];
     let cold = session

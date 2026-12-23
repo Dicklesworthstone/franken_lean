@@ -1,0 +1,2177 @@
+Small programs where two ordinary features meet, each written while a failure was being narrowed down.
+`source_ordinary_programs.rs` runs every one through our `lean` and through the pinned `lean`.
+Our exit code and output must be the pin's. `(refused)` marks a program both tools refuse where our
+message still differs; there only the refusal is compared.
+
+=== exposed_x1
+def ioExposedAction : Void IO.RealWorld → EST.Out IO.Error IO.RealWorld Nat :=
+  (pure 42 : IO Nat)
+#eval ioExposedAction
+=== exposed_x2
+def IoAct := IO Nat
+def a : IoAct := (pure 42 : IO Nat)
+#eval a
+=== exposed_x3
+abbrev IoAct := IO Nat
+def a : IoAct := (pure 42 : IO Nat)
+#eval a
+=== exposed_x4
+#eval (pure 42 : EIO IO.Error Nat)
+#eval (pure 42 : BaseIO Nat)
+#eval (pure 42 : EST IO.Error IO.RealWorld Nat)
+=== letnum_l1
+def g : Bool :=
+  let n := 5
+  if n > 3 then true else false
+#eval g
+=== letnum_l2
+def g : Bool :=
+  let n := 5
+  decide (n > 3)
+#eval g
+=== letnum_l3
+def g : Bool :=
+  have n := 5
+  if n > 3 then true else false
+#eval g
+=== letnum_l4
+def g : Bool := (fun n => if n > 3 then true else false) 5
+#eval g
+=== letnum_l5
+def g : Bool :=
+  let n := 5
+  if n = 5 ∧ n < 9 then true else false
+#eval g
+=== letnum_l6
+def g : Bool :=
+  let n := 5
+  let m := n + 1
+  if m > n then true else false
+#eval g
+=== letnum_l7
+def g : String :=
+  let n := 5
+  if n > 3 then s!"{n}" else ""
+#eval g
+=== letnum_l8
+def g : Bool :=
+  let n := 5
+  n > 3
+#eval g
+=== letnum_l9
+def g :=
+  let n := 5
+  (n : Int)
+set_option pp.coercions false
+#print g
+=== letnum_o1
+def g :=
+  let n := 5
+  let m : Int := n
+  m
+set_option pp.coercions false
+#print g
+=== letnum_o2
+def g : List Int :=
+  let n := 5
+  [n, 2]
+set_option pp.coercions false
+#print g
+=== letnum_o3
+def g : Bool :=
+  let xs := []
+  xs.length > 0 || (xs == [1])
+#eval g
+=== letnum_o4
+def g (x : Nat) : Bool :=
+  let n := 5
+  if n > x then true else false
+#eval g 3
+=== letnum_o5 (refused)
+def g : Bool :=
+  let n := 5
+  match n > 3 with
+  | true => true
+  | false => false
+#eval g
+=== loopbreak_w1
+def g : IO Unit := do
+  let mut n : Nat := 0
+  while n < 3 do
+    if n < 5 then
+      n := n + 1
+    else
+      break
+  IO.println n
+#eval g
+=== loopbreak_w2
+def g : IO Unit := do
+  let mut n : Nat := 0
+  while n < 9 do
+    if n = 5 then
+      break
+    n := n + 1
+  IO.println n
+#eval g
+=== loopbreak_w3
+def g : IO Unit := do
+  let mut n : Nat := 0
+  while n < 9 do
+    if n = 5 then break
+    else n := n + 1
+  IO.println n
+#eval g
+=== loopbreak_w4
+def g : IO Unit := do
+  let mut n : Nat := 0
+  while n < 9 do
+    if n < 5 then
+      n := n + 1
+      continue
+    break
+  IO.println n
+#eval g
+=== loopbreak_w5
+def g : IO Unit := do
+  let mut n : Nat := 0
+  while true do
+    n := n + 1
+    if n > 4 then break
+  IO.println n
+#eval g
+=== loopbreak_w6
+def g : IO Unit := do
+  let mut n : Nat := 0
+  repeat
+    if n < 5 then
+      n := n + 1
+    else
+      break
+  IO.println n
+#eval g
+=== loopbreak_f1
+def g : IO Unit := do
+  let mut n : Nat := 0
+  for _ in [1, 2, 3] do
+    if n < 2 then
+      n := n + 1
+    else
+      break
+  IO.println n
+#eval g
+=== loopbreak_f2
+def g : IO Unit := do
+  let mut n : Nat := 0
+  for i in [1, 2, 3] do
+    if i = 2 then continue
+    n := n + i
+  IO.println n
+#eval g
+=== loopbreak_f3
+def g : IO Unit := do
+  let mut n : Nat := 0
+  for i in [1, 2, 3] do
+    if n < 2 then
+      if i = 2 then
+        n := n + 5
+      else
+        break
+  IO.println n
+#eval g
+=== loopbreak_f4
+def g : IO Unit := do
+  let mut n : Nat := 0
+  for i in [1, 2, 3] do
+    if n < 9 then
+      if i = 2 then
+        n := n + 5
+      else
+        continue
+  IO.println n
+#eval g
+=== loopbreak_f5
+def g : IO Unit := do
+  let mut n : Nat := 0
+  for i in [1, 2, 3] do
+    if n < 9 then
+      if i = 2 then
+        n := n + 5
+      else
+        continue
+    n := n + 1
+  IO.println n
+#eval g
+=== loopbreak_f6
+def g : IO Unit := do
+  let mut n : Nat := 0
+  for i in [1, 2, 3] do
+    match i with
+    | 2 => break
+    | _ => n := n + i
+  IO.println n
+#eval g
+=== loopbreak_f7
+def g : IO Unit := do
+  let mut n : Nat := 0
+  for i in [1, 2, 3] do
+    if n < 9 then
+      match i with
+      | 2 => break
+      | _ => n := n + i
+  IO.println n
+#eval g
+=== loopbreak_f8
+def g : IO Unit := do
+  let mut n : Nat := 0
+  for i in [1, 2, 3] do
+    unless n > 9 do
+      if i = 3 then break
+      n := n + i
+  IO.println n
+#eval g
+=== loopbreak_f9
+def g : IO Unit := do
+  let mut n : Nat := 0
+  for i in [1, 2, 3] do
+    for j in [1, 2, 3] do
+      if j = 2 then
+        if i = 1 then
+          n := n + 1
+        else
+          break
+  IO.println n
+#eval g
+=== loopbreak_t1
+def g : IO Unit := do
+  let mut n : Nat := 0
+  for _ in [1, 2, 3] do
+    if n < 2 then
+      try
+        n := n + 1
+      catch _ => break
+  IO.println n
+#eval g
+=== loopbreak_t2
+def g : IO Unit := do
+  let mut n : Nat := 0
+  while n < 3 do
+    try
+      n := n + 1
+    catch _ => IO.println "c"
+  IO.println n
+#eval g
+=== loopbreak_r1
+def g : IO Nat := do
+  let mut n : Nat := 0
+  while n < 9 do
+    if n < 5 then
+      n := n + 1
+    else
+      return n
+  return 100
+#eval g
+=== loopbreak_r2
+def g : Id Nat := do
+  let mut n : Nat := 0
+  for i in [1, 2, 3] do
+    if i < 5 then
+      if i = 2 then
+        n := n + 5
+      else
+        break
+  return n
+#eval g.run
+=== trystate_c1
+def g : IO Unit := do
+  let mut n : Nat := 0
+  try
+    n := 4
+    return
+  catch _ => IO.println "x"
+  IO.println n
+#eval g
+=== trystate_c2
+def g : IO Unit := do
+  let mut n : Nat := 0
+  try
+    n := 4
+    throw <| IO.userError "z"
+  catch _ => IO.println n
+  IO.println n
+#eval g
+=== trystate_c3
+def g : IO Unit := do
+  let mut n : Nat := 0
+  try
+    n := 4
+  finally
+    n := 5
+  IO.println n
+#eval g
+=== trystate_c4
+def g : IO Unit := do
+  let mut n : Nat := 0
+  for i in [1, 2, 3] do
+    try
+      n := n + i
+      if i = 2 then throw <| IO.userError "z"
+    catch _ => IO.println s!"c{n}"
+  IO.println n
+#eval g
+=== trystate_c5
+def g : IO Unit := do
+  let mut n : Nat := 0
+  for i in [1, 2, 3] do
+    try
+      if i = 2 then continue
+      n := n + i
+    catch _ => IO.println s!"c{n}"
+  IO.println n
+#eval g
+=== trystate_c6
+def g : IO Unit := do
+  let mut n : Nat := 0
+  if n = 0 then
+    try
+      n := 4
+    catch _ => pure ()
+  IO.println n
+#eval g
+=== trystate_c7
+def g : IO Unit := do
+  let mut n : Nat := 0
+  try
+    let mut k := 1
+    k := k + 1
+    n := k
+  catch _ => pure ()
+  IO.println n
+#eval g
+=== trystate_c8
+def g : IO Unit := do
+  let mut n : Nat := 0
+  try
+    let mut k := 1
+    k := k + 1
+    IO.println k
+  catch _ => pure ()
+  IO.println n
+#eval g
+=== trystate_c9
+def g : IO Unit := do
+  let mut n : Nat := 0
+  try
+    n := 4
+    if n = 4 then return
+    n := 5
+  catch _ => IO.println "x"
+  IO.println n
+#eval g
+=== trystate_d1
+def g : IO Unit := do
+  let mut n : Nat := 0
+  try
+    n := 4
+    throw <| IO.userError "z"
+  catch
+    | .userError s => n := s.length
+    | _ => n := 9
+  IO.println n
+#eval g
+=== trystate_d2
+def g : IO Unit := do
+  let mut n : Nat := 0
+  let mut m := "a"
+  try
+    n := 4
+    m := "b"
+    throw <| IO.userError "z"
+  catch _ => m := m ++ "c"
+  IO.println s!"{n} {m}"
+#eval g
+=== trystate_d3
+def g : IO Unit := do
+  let mut n : Nat := 0
+  try
+    try
+      n := 1
+      throw <| IO.userError "z"
+    catch _ => n := n + 2
+    n := n + 10
+  catch _ => n := 100
+  IO.println n
+#eval g
+=== trystate_d4
+def g : IO Unit := do
+  let mut n : Nat := 0
+  try
+    for i in [1, 2] do
+      n := n + i
+  catch _ => pure ()
+  IO.println n
+#eval g
+=== trystate_d5
+def g : IO Unit := do
+  let mut n : Nat := 0
+  try
+    n ← (pure 7 : IO Nat)
+  catch _ => pure ()
+  IO.println n
+#eval g
+=== trystate_d6
+def g : IO Nat := do
+  let mut n : Nat := 0
+  try
+    n := 4
+    return n
+  catch _ => n := 1
+  return n + 10
+#eval g
+=== trystate_d7
+def g : ExceptT String (StateM Nat) Nat := do
+  let mut n : Nat := 0
+  try
+    n := 4
+    set 9
+    throw "e"
+  catch e => n := e.length + (← get)
+  return n
+#eval (g.run.run 0).1
+=== trystate_d8
+def g : IO Unit := do
+  let mut n : Nat := 0
+  while n < 3 do
+    try
+      n := n + 1
+    catch _ => break
+  IO.println n
+#eval g
+=== trystate_d9
+def g : IO Unit := do
+  let mut n : Nat := 0
+  try n := 4 catch _ => pure ()
+  IO.println n
+#eval g
+=== tryret_r1
+def g (c : Bool) : IO Nat := do
+  let x ← try
+      if c then return 5
+      pure 3
+    catch _ => pure 4
+  return x + 10
+#eval g true
+#eval g false
+=== tryret_r2
+def g (c : Bool) : IO Nat := do
+  let mut n := (1 : Nat)
+  let x ← try
+      if c then return n
+      pure 3
+    catch _ => pure 4
+  n := n + x
+  return n
+#eval g true
+#eval g false
+=== tryret_r4
+def g : IO Unit := do
+  let n := 0
+  if n = 0 then
+    IO.println "z"
+#eval g
+=== tryret_r5
+def g : Id Nat := do
+  let n := 0
+  if n = 0 then
+    return n
+  return 2
+#eval g.run
+=== tryret_r6
+def g : Nat :=
+  let n := 0
+  if n = 0 then n else 2
+#eval g
+=== tryret_r7
+def g : IO Unit :=
+  let n := 0
+  if n = 0 then IO.println n else IO.println "b"
+#eval g
+=== tryret_r8
+def g : IO Unit := do
+  let n := 5
+  if n > 3 then
+    IO.println "z"
+#eval g
+=== tryret_r9
+def g : IO Unit := do
+  let n := 5
+  if n > 3 then IO.println "z" else IO.println "y"
+#eval g
+=== trymut_m1
+def g : IO Unit := do
+  let mut n := 0
+  try
+    n := 4
+    throw <| IO.userError "three"
+  catch _ => IO.println "x"
+  IO.println n
+#eval g
+=== trymut_m2
+def g : IO Unit := do
+  let mut n := 0
+  try
+    n := 4
+    if n = 5 then throw <| IO.userError "three"
+  catch _ => IO.println "x"
+  IO.println n
+#eval g
+=== trymut_m3
+def g : IO Unit := do
+  let mut n := 0
+  try
+    n := 4
+  catch _ => IO.println "x"
+  IO.println n
+#eval g
+=== trymut_m4
+def g : IO Unit := do
+  let mut n := 0
+  if n = 0 then
+    n := 4
+    throw <| IO.userError "three"
+  IO.println n
+#eval g
+=== trymut_m5
+def g : IO Unit := do
+  let mut n := 0
+  try
+    n := 4
+    (throw <| IO.userError "three" : IO Unit)
+  catch _ => IO.println "x"
+  IO.println n
+#eval g
+=== trymut_m6
+def g : IO Unit := do
+  let mut n := 0
+  try
+    throw <| IO.userError "three"
+  catch _ => n := 7
+  IO.println n
+#eval g
+=== trymut_m7
+def g : IO Unit := do
+  let mut n := 0
+  for i in [1,2] do
+    n := i
+    throw <| IO.userError "three"
+  IO.println n
+#eval g
+=== trymut_m8
+def g (b : Bool) : ExceptT String Id Nat := do
+  let mut n := 0
+  if b then
+    n := 1
+    throw "e"
+  else
+    n := 2
+  return n
+#eval (g true).run
+#eval (g false).run
+=== trymut_m9
+def g : IO Unit := do
+  let mut n := 0
+  let mut m := 0
+  try
+    n := 4
+    m := n + 1
+    throw <| IO.userError "three"
+  catch _ => m := m + 10
+  IO.println s!"{n} {m}"
+#eval g
+=== trydo_s1
+def g : IO Unit := do
+  try
+    let _ ← (pure 3 : IO Nat)
+  catch _ => IO.println "x"
+#eval g
+=== trydo_s2
+def g : IO Unit := do
+  try
+    let _ ← (pure 3 : IO Nat)
+    pure ()
+  catch _ => IO.println "x"
+#eval g
+=== trydo_s3
+def g : IO Unit := do
+  let _ ← (pure 3 : IO Nat)
+#eval g
+=== trydo_s4
+def g : IO Unit := do
+  if true then
+    let _ ← (pure 3 : IO Nat)
+  IO.println "a"
+#eval g
+=== trydo_s5
+def g : IO Unit := do
+  for _ in [1] do
+    let _ ← (pure 3 : IO Nat)
+#eval g
+=== trydo_s6
+def g : IO Unit := do
+  try
+    let x := 3
+  catch _ => IO.println "x"
+#eval g
+=== trydo_s7
+def g : IO Unit := do
+  try
+    let x ← (pure 3 : IO Nat)
+    if x = 3 then throw <| IO.userError "three"
+  catch _ => IO.println "x"
+#eval g
+=== trydo_s9
+def g : IO Nat := do
+  try
+    let x ← (pure 3 : IO Nat)
+    return x
+  finally
+    IO.println "fin"
+#eval g
+=== trydo_s10
+def g : IO Unit := do
+  let x := 3
+#eval g
+=== trydo_s11
+def g : IO Unit := do
+  let mut x := 3
+  x := 4
+#eval g
+=== trydo_s12
+def g (b : Bool) : IO Unit := do
+  if b then
+    let _ ← (pure 3 : IO Nat)
+  else
+    IO.println "no"
+#eval g true
+#eval g false
+=== trydo_s13
+def g (o : Option Nat) : IO Unit := do
+  match o with
+  | some n => let _ ← (pure n : IO Nat)
+  | none => IO.println "none"
+#eval g none
+#eval g (some 1)
+=== trydo_s14
+def g : IO Unit := do
+  let x ← (pure 3 : IO Nat)
+#eval g
+=== trydo_s16
+def g : IO Unit := do
+  let mut x ← (pure 3 : IO Nat)
+  x ← pure 4
+#eval g
+=== trydo_s17
+def g : IO Unit := do
+  have h : 1 = 1 := rfl
+#eval g
+=== trydo_s18 (refused)
+example : IO Nat := do
+  let _ ← (pure 3 : IO Nat)
+=== trydo_s19
+def g : StateM Nat Unit := do
+  let _ ← get
+#eval (g.run 3).2
+=== trydo_t2
+def h : IO Unit := for x in [1, 2] do IO.println x
+#eval h
+=== trydo_t3
+def h : IO Unit := unless false do IO.println "u"
+#eval h
+=== trydo_t4
+def h : IO Nat := return 5
+#eval h
+=== trydo_t9
+def h : IO Nat := (return 5)
+#eval h
+=== mutty_p1
+def g : IO Unit := do
+  let mut n := 0
+  if n = 0 then
+    n := 4
+  let m : Int := n
+  IO.println m
+#eval g
+=== mutty_p2
+def g : IO Unit := do
+  let mut n := 0
+  if true then
+    n := 4
+  let m : Int := n
+  IO.println (m - 9)
+#eval g
+=== mutty_p3
+def g : IO Unit := do
+  let n := 0
+  if n = 0 then
+    IO.println "z"
+  let m : Int := n
+  IO.println (m - 9)
+#eval g
+=== mutty_p4
+def g : IO Unit := do
+  let mut n := 0
+  if n = 0 then
+    IO.println "z"
+  IO.println n
+#eval g
+=== mutty_p5
+def g : IO Unit := do
+  let n := 0
+  if n = 0 then
+    IO.println "z"
+  IO.println n
+#eval g
+=== mutty_p6
+def g : IO Unit := do
+  let mut n := 0
+  if n == 0 then
+    n := 4
+  IO.println n
+#eval g
+=== mutty_p7
+def g : IO Unit := do
+  let mut n := 0
+  if n < 3 then
+    n := n + 1
+  IO.println n
+#eval g
+=== mutty_p8
+def g : IO Unit := do
+  let mut n := 0
+  if n = 0 then
+    n := 4
+  let xs := [n, 2]
+  IO.println xs
+#eval g
+=== mutty_p9
+def g (k : Nat) : IO Unit := do
+  let mut n := 0
+  if n = k then
+    n := 4
+  IO.println n
+#eval g 0
+=== mutty_q1
+def g : IO Unit := do
+  let mut n := 0
+  unless n = 0 do
+    n := 4
+  IO.println n
+#eval g
+=== mutty_q2
+def g : IO Unit := do
+  let mut n := 0
+  while n < 3 do
+    n := n + 1
+  IO.println n
+#eval g
+=== mutty_q3
+def g : IO Unit := do
+  let mut n := 0
+  if n = 0 then
+    n := 4
+    IO.println n
+#eval g
+=== mutjoin_j1
+def g : IO Unit := do
+  let mut n : Nat := 0
+  try
+    n := 4
+  catch _ => IO.println "x"
+  IO.println n
+#eval g
+=== mutjoin_j2
+def g : IO Unit := do
+  let mut n := 0
+  if n = 0 then
+    n := 4
+  IO.println n
+#eval g
+=== mutjoin_j3
+def g : IO Unit := do
+  let mut n : Nat := 0
+  if n = 0 then
+    n := 4
+  IO.println n
+#eval g
+=== mutjoin_j4
+def g : IO Unit := do
+  let mut n := 0
+  if n = 0 then
+    n := 4
+  IO.println (n + 1)
+#eval g
+=== mutjoin_j5
+def g : IO Unit := do
+  let mut n := 0
+  if n = 0 then
+    n := 4
+  IO.println s!"{n}"
+#eval g
+=== mutjoin_j6
+def g : IO Unit := do
+  let mut n := 0
+  if true then
+    n := 4
+  let m : Nat := n
+  IO.println m
+#eval g
+=== mutjoin_j7
+def g : IO Nat := do
+  let mut n := 0
+  if true then
+    n := 4
+  return n
+#eval g
+=== mutjoin_j8
+def g : IO Unit := do
+  let mut n := 0
+  n := 4
+  IO.println n
+#eval g
+=== mutjoin_j9
+def g : IO Unit := do
+  let mut n := "a"
+  if true then
+    n := "b"
+  IO.println n
+#eval g
+=== mutjoin_k1
+def g : IO Unit := do
+  let mut n := (0 : Nat)
+  if true then
+    n := 4
+  IO.println n
+#eval g
+=== mutjoin_k2
+def g : IO Unit := do
+  let n := 0
+  if true then
+    IO.println "a"
+  IO.println n
+#eval g
+=== mutjoin_k3
+def g : IO Unit := do
+  let mut n := 0
+  for i in [1,2] do
+    n := n + i
+  IO.println n
+#eval g
+=== mutjoin2_a1
+def g : IO Unit := do
+  let mut n := 0
+  if true then
+    n := 4
+  let m : Nat := n
+  IO.println n
+#eval g
+=== mutjoin2_a2
+def g : IO Unit := do
+  let mut n := 0
+  if true then
+    n := 4
+  pure ()
+  IO.println (n : Nat)
+#eval g
+=== mutjoin2_a3
+def g : Id Nat := do
+  let mut n := 0
+  if true then
+    n := 4
+  let k := n + 1
+  return k
+#eval g.run
+=== mutjoin2_a4
+def g : IO Unit := do
+  let mut n := 0
+  if true then
+    n := 4
+  else
+    n := 5
+  IO.println n
+#eval g
+=== mutjoin2_a5
+def g : IO Unit := do
+  let mut n := 0
+  match true with
+  | true => n := 4
+  | false => n := 5
+  IO.println n
+#eval g
+=== mutjoin2_a6
+def g : IO Unit := do
+  let mut n : Nat := 0
+  try
+    n := 4
+  catch _ => pure ()
+  IO.println n
+#eval g
+=== mutjoin2_a7
+def g : IO Nat := do
+  let mut n : Nat := 0
+  try
+    n := 4
+  catch _ => pure ()
+  return n
+#eval g
+=== mutjoin2_a8
+def g : IO Unit := do
+  let mut n : Nat := 0
+  try
+    n := 4
+  catch _ => n := 5
+  IO.println n
+#eval g
+=== mutjoin2_a9
+def g : IO Unit := do
+  let mut n : Nat := 0
+  try
+    n := 4
+    pure ()
+  catch _ => pure ()
+  IO.println n
+#eval g
+=== mutjoin2_b1
+def g : IO Unit := do
+  let mut n : Nat := 0
+  try
+    n := 4
+    IO.println "y"
+  catch _ => pure ()
+  IO.println n
+#eval g
+=== mutjoin2_b2
+def g : IO Unit := do
+  let mut n : Nat := 0
+  try
+    IO.println "y"
+    n := 4
+  catch _ => pure ()
+  IO.println s!"{n}"
+#eval g
+=== mutjoin2_b3
+def g : IO Unit := do
+  let mut n : Nat := 0
+  try
+    IO.println "y"
+    n := 4
+  finally
+    IO.println "z"
+  IO.println s!"{n}"
+#eval g
+=== million_m1
+def g : IO Unit := do
+  let mut n : Nat := 0
+  while true do
+    if n < 1000000 then
+      n := n + 1
+    else
+      break
+  IO.println n
+#eval g
+=== million_m2
+def g : IO Unit := do
+  let mut n : Nat := 0
+  let mut k : Nat := 7
+  for i in [0:100000] do
+    if i % 2 = 0 then
+      if i > 50000 then
+        k := i
+        break
+      else
+        n := n + 1
+    k := k + 1
+  IO.println s!"{n} {k}"
+#eval g
+=== million_m3
+def g (stop : Nat) : IO Nat := do
+  let mut n : Nat := 0
+  while n < 10 do
+    if n = stop then
+      return n * 100
+    else
+      if n > 20 then
+        break
+      else
+        n := n + 1
+  return n
+#eval g 4
+#eval g 40
+=== million_m4
+def g : IO Unit := do
+  let mut n : Nat := 0
+  for i in [1, 2, 3] do
+    if i = 2 then
+      if n > 0 then
+        n := n + 10
+        continue
+      else
+        n := 100
+        break
+    n := n + i
+  IO.println n
+#eval g
+=== havehole_a1 (refused)
+protected theorem Lemmas.law {p q : Prop} : p ∧ q → q ∧ p := fun h => ⟨h.2, h.1⟩
+example : True ∧ True → True ∧ True := by
+  have h := Lemmas.law
+  exact h
+=== havehole_a2
+theorem law {p q : Prop} : p ∧ q → q ∧ p := fun h => ⟨h.2, h.1⟩
+example : True ∧ True → True ∧ True := by
+  have h := @law
+  exact h
+=== havehole_a3 (refused)
+theorem law {p q : Prop} : p ∧ q → q ∧ p := fun h => ⟨h.2, h.1⟩
+example : True ∧ True → True ∧ True := by
+  let h := law
+  exact h
+=== havehole_a4
+theorem law {p q : Prop} : p ∧ q → q ∧ p := fun h => ⟨h.2, h.1⟩
+example : True ∧ True → True ∧ True :=
+  have h := law
+  h
+=== havehole_a5
+theorem law {p q : Prop} : p ∧ q → q ∧ p := fun h => ⟨h.2, h.1⟩
+example : True ∧ True → True ∧ True :=
+  let h := law
+  h
+=== havehole_a6 (refused)
+theorem law {p q : Prop} : p ∧ q → q ∧ p := fun h => ⟨h.2, h.1⟩
+example : True ∧ True → True ∧ True := by
+  have h := @law _ _
+  exact h
+=== havehole_a8
+theorem law {p q : Prop} : p ∧ q → q ∧ p := fun h => ⟨h.2, h.1⟩
+example : True ∧ True → True ∧ True := by
+  have' h := law
+  exact h
+=== havehole_a9
+theorem law {p q : Prop} : p ∧ q → q ∧ p := fun h => ⟨h.2, h.1⟩
+example (a : True ∧ True) : True ∧ True := by
+  obtain ⟨x, y⟩ := law a
+  exact ⟨x, y⟩
+=== havehole_b1 (refused)
+theorem law {p q : Prop} : p ∧ q → q ∧ p := fun h => ⟨h.2, h.1⟩
+example (h : True) : True ∧ True → True ∧ True := by
+  replace h := law
+  exact h
+=== havehole_b2 (refused)
+theorem all {α : Type} : ∀ x : α, x = x := fun _ => rfl
+example : 1 = 1 := by
+  have h := all
+  exact h 1
+=== havehole_b3 (refused)
+theorem all {α : Type} (x : α) : x = x := rfl
+example : 1 = 1 := by
+  have h := all
+  exact h 1
+=== havehole_b4 (refused)
+example : ∃ n : Nat, n = n := by
+  have h := Eq.refl
+  exact ⟨1, rfl⟩
+=== havehole_b5 (refused)
+example : True := by
+  have h := []
+  trivial
+=== havehole_b6 (refused)
+example : True := by
+  have h := none
+  trivial
+=== havehole_b7 (refused)
+example : True := by
+  have h := id
+  trivial
+=== havehole_b8 (refused)
+example : True := by
+  have h := fun x => x
+  trivial
+=== havehole_b9 (refused)
+example : List Nat := by
+  have h := []
+  exact h
+=== havehole_c1 (refused)
+example : List Nat := by
+  let h := []
+  exact h
+=== havehole_c2 (refused)
+example (p q : Prop) (hp : p) : p ∨ q := by
+  have h := Or.inl hp
+  exact h
+=== havehole_c3
+example (p q : Prop) (hp : p) : p ∨ q :=
+  have h := Or.inl hp
+  h
+=== havehole_c4
+example (p q : Prop) (hp : p) : p ∨ q := by
+  have h := Or.inl (b := q) hp
+  exact h
+=== havehole_c5
+example : True := by
+  have h := 5
+  have k := h + 1
+  trivial
+=== havehole_c6 (refused)
+example (f : ∀ {n : Nat}, n = n) : 1 = 1 := by
+  have h := f
+  exact h
+=== havehole_c7
+example (f : ∀ {n : Nat}, n = n) : 1 = 1 := by
+  have h := @f
+  exact h
+=== havehole_c8 (refused)
+example (f : ∀ ⦃n : Nat⦄, n = n) : 1 = 1 := by
+  have h := f
+  exact h
+=== havehole_c9 (refused)
+example (f : ∀ n : Nat, n = n) : 1 = 1 := by
+  have h := f _
+  exact h
+=== havehole_d1 (refused)
+example (f : ∀ n : Nat, n = n) : 1 = 1 := by
+  specialize f _
+  exact f
+=== uintpat_u1
+def f : UInt32 → String
+  | 2 => "two"
+  | _ => "other"
+#eval (f 2, f 3)
+=== uintpat_u2
+def f : UInt8 × Nat → String
+  | (2, n) => s!"two {n}"
+  | _ => "other"
+#eval (f (2, 7), f (3, 7))
+=== uintpat_u3
+def f (e : IO.Error) : String :=
+  match e with
+  | .noFileOrDirectory f 2 _ => f
+  | _ => "other"
+#eval f (.noFileOrDirectory "x" 2 "y")
+=== uintpat_u4
+def f (e : IO.Error) : String :=
+  match e with
+  | .noFileOrDirectory f _ _ => f
+  | _ => "other"
+#eval f (.noFileOrDirectory "x" 2 "y")
+=== uintpat_u5
+structure P where
+  a : UInt32
+  b : String
+def f : P → String
+  | ⟨2, b⟩ => b
+  | _ => "other"
+#eval f ⟨2, "x"⟩
+#eval f ⟨3, "x"⟩
+=== uintpat_u6
+def f : Fin 5 → String
+  | 2 => "two"
+  | _ => "other"
+#eval (f 2, f 3)
+=== uintpat_u8
+def f : List UInt8 → String
+  | [0x7f, 2] => "a"
+  | 1 :: _ => "b"
+  | _ => "other"
+#eval (f [0x7f, 2], f [1, 9], f [])
+=== uintpat_u9
+def f : Char × UInt8 → Nat
+  | ('a', 1) => 1
+  | ('b', _) => 2
+  | _ => 3
+#eval (f ('a', 1), f ('b', 5), f ('a', 2))
+=== uintpat_v2
+def f : Except IO.Error Nat → Nat
+  | .ok n => n
+  | .error (.otherError 5 _) => 5
+  | .error _ => 0
+#eval (f (.ok 1), f (.error (.otherError 5 "")), f (.error (.userError "")))
+=== uintpat_v3
+def f (x : UInt64) : String := if let 2 := x then "two" else "no"
+#eval (f 2, f 3)
+=== uintpat_v4
+def f : Float × Nat → Nat
+  | (_, 2) => 1
+  | _ => 0
+#eval f (1.0, 2)
+=== fieldtext_a
+def g (f : Nat → Nat) := f.nope
+=== fieldtext_b
+def f (n : Nat) : Nat := n
+def g := (f).nope
+=== fieldtext_c
+structure Point where
+  x : Nat
+def point : Point := { x := 7 }
+def failure : Nat := point.unknown
+=== fieldtext_d
+structure S where
+  f : Nat → Nat
+set_option eval.derive.repr false in
+#eval (⟨id⟩ : S)
+=== fieldtext_e
+set_option eval.derive.repr false in
+structure Bare where
+  value : Nat
+set_option eval.derive.repr false in
+#eval Bare.mk 7
+=== fieldtext_f
+inductive U where
+  | value
+set_option eval.derive.repr false in
+#eval (show IO U from do
+  IO.println "must not print"
+  pure U.value)
+#eval 1
+=== evalmonad_e1
+#eval (throw "x" : EIO String Nat)
+#eval 2
+=== evalmonad_e2
+#eval (throw "x" : ExceptT String IO Nat)
+=== evalmonad_e3
+#eval (pure 3 : ExceptT String IO Nat)
+=== evalmonad_e4
+#eval (pure 3 : StateT Nat IO Nat)
+=== evalmonad_e5
+#eval (pure 3 : ReaderT Nat IO Nat)
+=== evalmonad_e6
+#eval (pure 3 : StateM Nat Nat)
+=== evalmonad_e7
+#eval (pure 3 : BaseIO Nat)
+#eval (pure 4 : EIO IO.Error Nat)
+#eval (pure 5 : IO Nat)
+=== evalmonad_e8
+#eval (pure 3 : Id Nat)
+#eval (pure 3 : Except String Nat)
+#eval (pure 3 : Option Nat)
+=== evalmonad_e9
+abbrev M := IO
+#eval (pure 3 : M Nat)
+def N := IO
+instance : Monad N := inferInstanceAs (Monad IO)
+#eval (pure 3 : N Nat)
+=== evalmonad_f1
+def T := IO Nat
+def t : T := (pure 3 : IO Nat)
+#eval t
+=== evalmonad_f2
+structure P where
+  f : Nat → Nat
+#eval (pure ⟨id⟩ : ExceptT String IO P)
+#eval (pure ⟨id⟩ : IO P)
+#eval (⟨id⟩ : P)
+=== evalmonad_f3
+#eval (pure 3 : OptionT IO Nat)
+#eval (pure 3 : OptionT Id Nat)
+=== evalmonad_f4
+def act : ExceptT String IO Nat := do
+  IO.println "a"
+  throw "bad"
+#eval act.run
+#eval act
+=== evalmonad_f6
+#eval (do let x ← get; set (x + 1); pure x : StateM Nat Nat).run 4
+=== evalmonad_f7
+#eval (throw (.permissionDenied none 13 "Permission denied") : IO Nat)
+#eval (throw (.invalidArgument none 22 "Bad") : IO Nat)
+#eval (throw (.interrupted "f" 4 "Int") : IO Nat)
+=== rtnew_p1
+#eval 1 ^ (2^70)
+#eval 0 ^ (2^70)
+def f (a b : Nat) : Nat := a ^ b
+#eval f 1 (2^80)
+#eval f 0 (2^80)
+=== rtnew_x1
+#eval "abc".rawEndPos
+#eval String.Pos.Raw.extract "abc" ⟨2^70⟩ ⟨2^71⟩
+#eval String.Pos.Raw.extract "abc" ⟨1⟩ ⟨2^71⟩
+#eval String.Pos.Raw.extract "abc" ⟨0⟩ ⟨2⟩
+=== rtnew_t1
+def f (s : String) : Nat := Id.run do
+  let mut n := 0
+  for _ in [0:1000] do
+    n := n + s.toUTF8.size
+  return n + s.length
+#eval f "héllo"
+#eval "héllo".toUTF8
+=== rtnew_u1
+#eval String.Pos.Raw.set "abc" ⟨1⟩ 'é'
+#eval String.Pos.Raw.set "héc" ⟨2⟩ 'x'
+#eval String.Pos.Raw.set "abc" ⟨7⟩ 'x'
+=== rtnew_e1
+#eval IO.FS.removeFile "/nonexistent/x"
+#eval IO.FS.readFile "/nonexistent/x"
+#eval IO.FS.removeDir "/usr"
+#eval IO.FS.createDir "/usr"
+#eval IO.FS.readFile "/usr"
+#eval IO.FS.writeFile "/proc/x" "a"
+#eval IO.FS.readFile "/a\x00b"
+=== var2_own1
+variable (n : Nat)
+theorem law : n = n := by
+  cases n
+  · rfl
+  · exact law
+=== var2_own2 (refused)
+variable (n : Nat)
+theorem law : n = n := by
+  induction n with
+  | zero => exact law
+  | succ k ih => rfl
+=== var2_own3
+variable (n : Nat)
+theorem law : ∀ m, n + m = n + m := by
+  cases n with
+  | zero => intro m; have := law m; rfl
+  | succ k => intro m; rfl
+=== var2_own4
+theorem law (n : Nat) : 0 + n = n := by
+  cases n with
+  | zero => rfl
+  | succ k => exact congrArg Nat.succ (law k)
+=== var2_own5
+theorem law (n : Nat) : 0 + n = n := by
+  match n with
+  | 0 => rfl
+  | k + 1 => exact congrArg Nat.succ (law k)
+=== var2_own6
+variable (b : Nat)
+def add' : Nat → Nat
+  | 0 => b
+  | n + 1 => add' n + 1
+theorem add'_eq (n : Nat) : add' b n = b + n := by
+  induction n with
+  | zero => rfl
+  | succ k ih => simp [add', ih, Nat.add_assoc]
+#eval add' 3 4
+=== var2_own7
+variable (b : Nat)
+def mul' (n : Nat) : Nat :=
+  match b, n with
+  | 0, _ => 0
+  | _, 0 => 0
+  | _ + 1, k + 1 => mul' k + b
+#eval mul' 3 4
+=== var2_own8
+variable (b : Nat)
+def g : Nat → Nat := fun n =>
+  match n with
+  | 0 => (match b with | 0 => 1 | k + 1 => k)
+  | n + 1 => g n + b
+#eval g 3 4
+=== var2_fi2
+inductive Ex where
+  | num (n : Nat)
+  | add (a b : Ex)
+def ev : Ex → Nat
+  | .num n => n
+  | .add a b => ev a + ev b
+def swap : Ex → Ex
+  | .num n => .num n
+  | .add a b => .add (swap b) (swap a)
+variable (e : Ex)
+theorem Ex.law : ev (swap e) = ev e := by
+  fun_induction swap e <;> simp only [ev] <;> omega
+=== var2_fi6
+inductive Ex where
+  | num (n : Nat)
+  | add (a b : Ex)
+def ev : Ex → Nat
+  | .num n => n
+  | .add a b => ev a + ev b
+def swap : Ex → Ex
+  | .num n => .num n
+  | .add a b => .add (swap b) (swap a)
+variable (e : Ex)
+theorem Ex.law : ev (swap e) = ev e := by
+  induction e with
+  | num n => rfl
+  | add a b iha ihb => simp only [ev, swap, iha, ihb]; omega
+=== var2_rc1
+variable (p q : Prop) (h : p ∧ q)
+include h in
+theorem t : q ∧ p := by
+  obtain ⟨a, b⟩ := h
+  exact ⟨b, a⟩
+=== var2_rc2
+variable (x : Nat × Nat)
+theorem t : (x.1, x.2) = x := by
+  rcases x with ⟨a, b⟩
+  rfl
+=== var2_rc3
+variable (xs : List Nat)
+theorem t : xs.reverse.reverse = xs := by
+  cases xs <;> simp
+=== var2_sb1
+variable (a b : Nat) (h : a = b)
+include h in
+theorem t : b = a := by
+  subst h
+  rfl
+=== var2_gn1
+variable (n : Nat)
+theorem t : n + 1 = n + 1 := by
+  generalize n + 1 = k
+  rfl
+=== var2_rv1
+variable (n : Nat)
+theorem t : n = n := by
+  revert n
+  intro m
+  rfl
+=== var2_sp1
+variable (n : Nat)
+theorem t : (if n = 0 then 1 else 1) = 1 := by
+  split <;> rfl
+=== var2_bc1
+variable (b : Bool)
+theorem t : (b || !b) = true := by
+  cases b <;> rfl
+=== var2_in1
+variable {α : Type} (xs ys : List α)
+theorem t : (xs ++ ys).length = xs.length + ys.length := by
+  induction xs with
+  | nil => simp
+  | cons x xs ih => simp [ih, Nat.add_right_comm]
+=== var2_cl1 (refused)
+variable (n : Nat)
+theorem t : 0 + n = n ∨ True := by
+  apply Or.inr
+  clear n
+  trivial
+=== var2_cl2
+variable (n : Nat)
+theorem t : n = n ∨ True := by
+  apply Or.inr
+  revert n
+  intro m
+  trivial
+=== var2_bt1
+variable (b c : Bool)
+theorem t : (b && c) = (c && b) := by
+  cases b <;> cases c <;> rfl
+=== var2_bt2
+variable (n : Nat)
+theorem t (h : n = 3) : n = 3 := by
+  cases h
+  rfl
+=== var2_fa1
+def len : List Nat → Nat := (fun
+  | [] => 0
+  | _ :: xs => len xs + 1)
+#eval len [1, 2]
+#print axioms len
+=== var2_fa2
+def zip' : List Nat → List Nat → List (Nat × Nat) := fun
+  | x :: xs, y :: ys => (x, y) :: zip' xs ys
+  | _, _ => []
+#eval zip' [1, 2] [3, 4]
+=== var2_fa3
+theorem z : ∀ n : Nat, 0 + n = n := fun
+  | 0 => rfl
+  | n + 1 => congrArg Nat.succ (z n)
+=== var2_fa4
+def log2 : Nat → Nat := fun
+  | 0 => 0
+  | n + 1 => log2 ((n + 1) / 2) + 1
+termination_by n => n
+decreasing_by omega
+#eval log2 9
+=== var2_fa6
+def len (k : Nat) : List Nat → Nat := fun
+  | [] => k
+  | _ :: xs => len k xs + 1
+theorem t (k : Nat) : len k [1, 2] = k + 2 := rfl
+#check @len.eq_1
+#check @len.eq_2
+=== var2_fa7
+def f : Nat → Nat := fun
+  | 0 => 1
+  | n => g n
+where
+  g : Nat → Nat := fun
+    | 0 => 0
+    | n + 1 => g n + 2
+#eval f 3
+=== var2_fa8 (refused)
+def bad : Nat → Nat := fun
+  | 0 => 0
+  | n => bad n
+=== var2_fa9
+partial def p : Nat → Nat := fun
+  | 0 => 0
+  | n => p (n / 2)
+#eval p 9
+=== for_pattern
+def g (xs : List (Nat × Nat)) : IO Nat := do
+  let mut n := 0
+  for (a, b) in xs do
+    n := n + a * b
+  return n
+#eval g [(1, 2), (3, 4)]
+def h (xs : List (Nat × Nat)) : IO Unit := do
+  for (a, b) in xs do
+    IO.println s!"{a} {b}"
+#eval h [(1, 2), (3, 4)]
+def k (xs : List (Nat × Nat)) : IO Unit := do
+  for h : (a, _) in xs do
+    IO.println s!"{a}"
+#eval k [(1, 2), (3, 4)]
+=== letelse
+def f1 (x : Bool) : StateM Nat Nat := do
+  let .true := x | return 3
+  get
+def f2 (x : Option Nat) : StateM Nat Nat := do
+  let some y := x | return 3
+  set y
+  let z ← get
+  return z + 1
+def f3 (x : Option Nat) : IO Nat := do
+  let some y := x | throw (IO.userError "none")
+  IO.println y
+  return y
+def f4 (x : IO (Option Nat)) : IO Nat := do
+  let some y ← x | return 3
+  return y
+def f5 (x : Option Nat) : IO Unit := do
+  let some y := x | return
+  IO.println y
+def f6 (x : Option Nat) : IO Unit := do
+  let some _ := x | IO.println "no"
+def f7 (xs : List (Option Nat)) : IO Nat := do
+  let mut n := 0
+  for x in xs do
+    let some y := x | continue
+    n := n + y
+  return n
+def f8 (xs : List (Option Nat)) : IO Nat := do
+  let mut n := 0
+  for x in xs do
+    let some y := x | break
+    let (a, b) := (y, y)
+    n := n + a + b
+  return n
+def f9 (x : Option (Option Nat)) : Option Nat := do
+  let some y := x | none
+  let some z := y | some 0
+  z
+#eval f1 true |>.run' 5
+#eval f1 false |>.run' 5
+#eval f2 (some 4) |>.run' 5
+#eval f2 none |>.run' 5
+#eval f3 (some 4)
+#eval f3 none
+#eval f4 (pure none)
+#eval f5 none
+#eval f5 (some 3)
+#eval f6 none
+#eval f6 (some 1)
+#eval f7 [some 1, none, some 3]
+#eval f8 [some 1, none, some 3]
+#eval (f9 none, f9 (some none), f9 (some (some 2)))
+=== loop_c1
+def f (xs : List (Option Nat)) : IO Nat := do
+  let mut n := 0
+  for x in xs do
+    let some y := x | continue
+    n := n + y
+  return n
+#eval f [some 1, none, some 3]
+#eval f []
+=== loop_c2
+def f (xs : List (Option Nat)) : IO Nat := do
+  for x in xs do
+    let some y := x | continue
+    IO.println y
+  return 0
+#eval f [some 1, none, some 3]
+#eval f []
+=== loop_c3
+def f (xs : List (Option Nat)) : IO Nat := do
+  let mut n := 0
+  for x in xs do
+    let some y := x | break
+    n := n + y
+  return n
+#eval f [some 1, none, some 3]
+#eval f []
+=== loop_c4
+def f (xs : List (Option Nat)) : IO Nat := do
+  let mut n := 0
+  for x in xs do
+    let some y := x | return 7
+    n := n + y
+  return n
+#eval f [some 1, none, some 3]
+#eval f []
+=== loop_c5
+def f (xs : List (Option Nat)) : IO Nat := do
+  let mut n := 0
+  for x in xs do
+    let some y ← pure x | continue
+    n := n + y
+  return n
+#eval f [some 1, none, some 3]
+#eval f []
+=== loop_c6
+def f (xs : List (Option Nat)) : IO Nat := do
+  let mut n := 0
+  for x in xs do
+    let some y := x | do n := n + 100; continue
+    n := n + y
+  return n
+#eval f [some 1, none, some 3]
+#eval f []
+=== loop_c7
+def f (xs : List (Option Nat)) : IO Nat := do
+  let mut n := 0
+  let some y := xs.head? | return 5
+  n := n + y.getD 1
+  return n
+#eval f [some 1, none, some 3]
+#eval f []
+=== loop_c8
+def f (xs : List (Option Nat)) : IO Nat := do
+  let mut n := 0
+  for x in xs do
+    if x.isNone then continue
+    n := n + 1
+  return n
+#eval f [some 1, none, some 3]
+#eval f []
+=== loop_c9
+def f (xs : List (Option Nat)) : IO Nat := do
+  let mut n := 0
+  for x in xs do
+    match x with
+    | some y => n := n + y
+    | none => continue
+  return n
+#eval f [some 1, none, some 3]
+#eval f []
+=== loop_d1
+def f (xs : List (Option Nat)) : IO Nat := do
+  let mut n := 0
+  let some y := xs.head? | n := 5; return n
+  n := n + y.getD 1
+  return n
+#eval f [some 1, none, some 3]
+#eval f []
+=== loop_d2
+def f (xs : List (Option Nat)) : IO Nat := do
+  let mut n := 0
+  let mut m := 0
+  for x in xs do
+    let some y := x | m := m + 1; continue
+    n := n + y
+  return n * 10 + m
+#eval f [some 1, none, some 3]
+#eval f []
+=== mut_e1
+def f (xs : List (Option Nat)) : IO Nat := do
+  let mut n := 0
+  for x in xs do
+    let some y := x | n := n + 100
+    n := n + y
+  return n
+#eval f [some 1, none, some 3]
+#eval f []
+#eval f [none]
+#eval f [some 4, some 5]
+=== mut_e2
+def f (xs : List (Option Nat)) : IO Nat := do
+  let mut i := 0
+  let some y := xs[i]? | return 9
+  i := i + 1
+  return i + y.getD 50
+#eval f [some 1, none, some 3]
+#eval f []
+#eval f [none]
+#eval f [some 4, some 5]
+=== mut_e3
+def f (xs : List (Option Nat)) : IO Nat := do
+  let mut n := 0
+  for x in xs do
+    if n < 100 then
+      let some y := x | continue
+      n := n + y
+    n := n + 1000
+  return n
+#eval f [some 1, none, some 3]
+#eval f []
+#eval f [none]
+#eval f [some 4, some 5]
+=== mut_f1
+def f (xs : List (Option Nat)) : IO Nat := do
+  let mut n := 0
+  while true do
+    let some x := xs[n]? | break
+    let some y := x | n := n + 1; continue
+    n := n + 1
+    if y > 4 then return y
+  return n + 100
+#eval f [some 1, none, some 3]
+#eval f []
+#eval f [none]
+#eval f [some 4, some 5]
+=== mut_f2
+def f (xs : List (Option Nat)) : IO Nat := do
+  let some x := xs.head? | return 3
+  let mut n := x.getD 6
+  n := n + 1
+  return n
+#eval f [some 1, none, some 3]
+#eval f []
+#eval f [none]
+#eval f [some 4, some 5]
+=== mut_f3
+def f (xs : List (Option Nat)) : IO Nat := do
+  let mut n := 0
+  for x in xs do
+    let some y := x | throw (IO.userError "bad")
+    n := n + y
+  return n
+#eval f [some 1, none, some 3]
+#eval f []
+#eval f [none]
+#eval f [some 4, some 5]
+=== mut_f6
+def f (xs : List (Option Nat)) : IO Nat := do
+  let mut acc : List Nat := []
+  for x in xs, i in [0, 1, 2] do
+    let some y := x | acc := i :: acc
+    acc := y :: acc
+  return acc.length * 100 + acc.foldl (· + ·) 0
+#eval f [some 1, none, some 3]
+#eval f []
+#eval f [none]
+#eval f [some 4, some 5]
+=== mut_f8
+def f (xs : List (Option Nat)) : IO Nat := do
+  let mut n := 0
+  for x in xs do
+    unless n > 100 do
+      let some y := x | continue
+      n := n + y
+    n := n + 1
+  return n
+#eval f [some 1, none, some 3]
+#eval f []
+#eval f [none]
+#eval f [some 4, some 5]
+=== mut_f9
+def f (xs : List (Option Nat)) : IO Nat := do
+  let mut n := 0
+  for x in xs do
+    let some y := x
+      | IO.println "skip"
+        continue
+    let (a, b) := (y, y + 1)
+    n := n + a * b
+  return n
+#eval f [some 1, none, some 3]
+#eval f []
+#eval f [none]
+#eval f [some 4, some 5]
+=== mut_g1
+def f (xs : List (Option Nat)) : IO Nat := do
+  let mut n := 0
+  for x in xs do
+    let (some y) : Option Nat ← pure x | continue
+    n := n + y
+  return n
+#eval f [some 1, none, some 3]
+#eval f []
+#eval f [none]
+#eval f [some 4, some 5]
+=== mut_g2
+def f (xs : List (Option Nat)) : IO Nat := do
+  let mut n := 0
+  for x in xs do
+    for y in xs do
+      let some a := x | break
+      let some b := y | continue
+      n := n + a * b
+  return n
+#eval f [some 1, none, some 3]
+#eval f []
+#eval f [none]
+#eval f [some 4, some 5]
+=== mut_g3
+def f (xs : List (Option Nat)) : IO Nat := do
+  let mut n := 0
+  let go (k : Nat) : Option Nat := do
+    let some z := xs[k]? | none
+    let mut w := 1
+    w := w + z.getD 0
+    return w
+  n := (go 0).getD 40
+  return n
+#eval f [some 1, none, some 3]
+#eval f []
+#eval f [none]
+#eval f [some 4, some 5]
+=== mut_g4
+def f (xs : List (Option Nat)) : IO Nat := do
+  let mut n := 0
+  let some y := (← pure xs.head?) | return 8
+  n := n + y.getD 1
+  return n
+#eval f [some 1, none, some 3]
+#eval f []
+#eval f [none]
+#eval f [some 4, some 5]
+=== names
+def a := ``Nat.succ
+#check a
+#check ``Nat
+#print a
+namespace Foo
+def bar := 1
+#check ``bar
+end Foo
+open Foo in
+#check ``bar
+#check ``nope
+open Nat in
+#check ``succ
+private def hid := 1
+#check ``hid
+#check (``Nat.add).toString
+#check id ``Nat
+def lcl (_Nat : Type) := ``Nat
+#print lcl
+#check fun x => x = ``Nat
+theorem same : ``Nat = `Nat := rfl
+#check [``Nat, `Nat]
+#check (``Nat, ``List.map)
+#check ``Nat.succ.inj
+#check ``id
+example (x : Lean.Name) : Bool := x == ``Nat
+=== nb2
+#eval `x == `x
+#eval `x == `y
+#eval `a.b == .str `a "b"
+=== nb4
+#eval if `a = `b then 1 else 2
+#eval [`a, `b].contains `b
+=== set_names
+class Coll (c : Type) where
+  one : Nat → c
+def insert (a b : Nat) := a + b
+def singleton (a : Nat) := a
+namespace My
+def insert (a b : Nat) := a * b
+instance : Singleton Nat (List Nat) := ⟨fun a => [a]⟩
+instance : Insert Nat (List Nat) := ⟨fun a s => a :: s⟩
+def t : List Nat := {1, 2 + 3, 4}
+#print t
+#eval t
+def u (singleton insert : Nat) : List Nat := {singleton, insert, 1}
+#eval u 7 8
+end My
+=== set_or_record
+structure P where
+  x : Nat
+  y : Nat
+  deriving Repr
+def mk (x y : Nat) : P := {x, y}
+#eval mk 3 4
+def swap (p : P) : P :=
+  let {x, y} := p
+  {x := y, y := x}
+#eval swap (mk 3 4)
+def total : P → Nat := fun {x, y} => x + y
+#eval total (mk 3 4)
+instance : Singleton Nat (List Nat) := ⟨fun a => [a]⟩
+instance : Insert Nat (List Nat) := ⟨fun a s => a :: s⟩
+def both (x y : Nat) : P × List Nat := ({x, y}, {x, y})
+#eval both 5 6
+def viaDo (x y : Nat) : IO P := do
+  let r : P := {x, y}
+  return r
+#eval viaDo 7 8
+=== set_proofs
+structure S where
+  l : List Nat
+instance : Singleton Nat S := ⟨fun a => ⟨[a]⟩⟩
+instance : Insert Nat S := ⟨fun a s => ⟨a :: s.l⟩⟩
+instance : Membership Nat S := ⟨fun s a => a ∈ s.l⟩
+theorem one_mem : 1 ∈ ({1, 2} : S) := by
+  show 1 ∈ [1, 2]
+  simp
+theorem same (a b : Nat) : ({a, b} : S) = insert a {b} := rfl
+#check same
+#print axioms same
+=== set_refused_comma (refused)
+example : List Nat := {}
+def bad (a b : Nat) : List Nat := {a, b,}
+=== set_refused_field (refused)
+structure P where
+  x : Nat
+def bad (y : Nat) : P := {y}
+=== set_refused_instance (refused)
+def bad : Nat := {1, 2}
+=== set_values
+structure S where
+  l : List Nat
+instance : Singleton Nat S := ⟨fun a => ⟨[a]⟩⟩
+instance : Insert Nat S := ⟨fun a s => ⟨a :: s.l⟩⟩
+instance : EmptyCollection S := ⟨⟨[]⟩⟩
+instance : Union S := ⟨fun a b => ⟨a.l ++ b.l⟩⟩
+instance : Membership Nat S := ⟨fun s a => a ∈ s.l⟩
+#eval ({1} : S).l
+#eval ({1, 2, 3} : S).l
+#eval ({1 + 1, 2 * 3} : S).l
+def f (a b : Nat) : S := {a, b}
+#eval (f 4 5).l
+def g (a : Nat) : S := {a}
+#eval (g 4).l
+def h (a : Nat) (k : Nat → Nat) : S := {k a, a, k (k a)}
+#eval (h 4 (· + 1)).l
+def u (a b : Nat) : S := {a} ∪ {b, a + b}
+#eval (u 4 5).l
+#check ({1, 2} : S)
+def e : S := {}
+#eval e.l
+#eval ({(1), (2)} : S).l
+def nested : List S := [{1}, {1, 2}, {}]
+#eval nested.map (·.l)
+def lam : S := (fun x => {x, x + 1}) 3
+#eval lam.l
+def big (x y : Nat) : S := { x,
+  y,
+  x * y }
+#eval (big 2 3).l
+def ifs (b : Bool) : S := {if b then 1 else 2, 3}
+#eval (ifs true).l
+#eval (id {7, 8} : S).l
+=== zip1
+def g (xs : List Nat) : IO Nat := do
+  let mut n := 0
+  for x in xs, i in [0, 1, 2] do
+    n := n + x * i
+  return n
+#eval g [1, 2, 3]
+=== zip3
+def g (xs : List Nat) : IO Nat := do
+  let mut n := 0
+  for x in xs, i in [0, 1, 2] do
+    match x with
+    | 2 => n := n + 100
+    | _ => n := i + n
+    n := n + x * i
+  return n
+#eval g [1, 2, 3]
+=== zip5
+def g (xs : List (Option Nat)) : IO Nat := do
+  let mut acc : List Nat := []
+  for x in xs, i in [0, 1, 2] do
+    match x with
+    | none => acc := i :: acc
+    | some y => acc := y :: acc
+  return acc.length
+#eval g [some 1, none, some 3]
+=== zipa
+def g (xs : List Nat) : IO Unit := do
+  for x in xs, i in [0, 1, 2] do
+    IO.println s!"{x} {i}"
+#eval g [1, 2, 3, 4]
+=== zipb
+def g (xs : List Nat) : IO Unit := do
+  for h : x in xs, i in [0, 1, 2], (a, b) in [(1, 2), (3, 4)] do
+    if i = 1 then continue
+    IO.println s!"{x} {i} {a} {b}"
+#eval g [1, 2, 3, 4]
+=== zipd
+def a (xs : List Nat) (ys : Array String) : List String := Id.run do
+  let mut out := []
+  for x in xs, y in ys do
+    out := s!"{x}{y}" :: out
+  return out.reverse
+#eval a [1, 2, 3] #["a", "b"]
+def b (xs ys zs : List Nat) : Nat := Id.run do
+  let mut n := 0
+  for x in xs, y in ys, z in zs do
+    if x = 2 then continue
+    if z = 9 then break
+    n := n + x * y * z
+  return n
+#eval b [1, 2, 3, 4] [5, 6, 7, 8] [1, 1, 2, 9]
+def c (xs : List Nat) : Option Nat := do
+  for x in xs, i in [0:10] do
+    if x = 7 then return i
+  none
+#eval c [5, 6, 7]
+#eval c [5, 6]
+def d (xs : List Nat) : IO Unit := do
+  for x in xs, i in [1:9] do
+    IO.println s!"{i}: {x}"
+#eval d [5, 6, 7]
+def e (xs : List (Nat × Nat)) (ys : List (Nat × Nat)) : IO Nat := do
+  let mut n := 0
+  for (a, b) in xs, (c, d) in ys do
+    n := n + a * b * c * d
+  return n
+#eval e [(1, 2), (3, 4)] [(1, 1), (2, 2), (3, 3)]
+def f (xs : List Nat) : IO Nat := do
+  let mut n := 0
+  for h : x in xs, y in xs.reverse do
+    have := h
+    n := n * 10 + x * y
+  return n
+#eval f [1, 2, 3]
+def g (xs : List Nat) : IO Nat := do
+  let mut n := 0
+  for x in xs, _ in xs do
+    for y in xs, z in xs do
+      n := n + x * y * z
+  return n
+#eval g [1, 2]
+=== zipe
+def early (xs ys : List Nat) : IO Nat := do
+  for x in xs, y in ys do
+    if x == y then return x
+  return 0
+#eval early [1, 2, 3] [3, 2, 1]
+#eval early [1, 2] [3, 4]
+def nested (xss : List (List Nat)) : IO Nat := do
+  let mut total := 0
+  for xs in xss, k in [10, 100] do
+    let mut row := 0
+    for x in xs, w in [1, 2, 3] do
+      row := row + x * w
+    total := total + k * row
+  return total
+#eval nested [[1, 2], [3, 4, 5], [6]]
+def inIf (b : Bool) (xs : List Nat) : IO Nat := do
+  let mut n := 0
+  if b then
+    for x in xs, i in [0:5] do n := n + x * i
+  else
+    for (a, c) in xs.zip xs do n := n + a * c
+  return n
+#eval inIf true [1, 2, 3]
+#eval inIf false [1, 2, 3]
+def stateful (xs : List Nat) : StateM Nat Unit := do
+  for x in xs, i in [0:10] do
+    modify (· + x * i)
+#eval (stateful [1, 2, 3]).run 5 |>.2
+def pats (xs : List (Nat × String × Bool)) : List String := Id.run do
+  let mut out := []
+  for (n, s, b) in xs do
+    unless b do continue
+    out := s!"{n}{s}" :: out
+  return out.reverse
+#eval pats [(1, "a", true), (2, "b", false), (3, "c", true)]
+def anon (xs : List (Nat × Nat)) : Nat := Id.run do
+  let mut n := 0
+  for ⟨a, b⟩ in xs do
+    n := n + a - b
+  return n
+#eval anon [(5, 2), (7, 3)]
+def tr (xs ys : List Nat) : ExceptT String Id Nat := do
+  let mut n := 0
+  for x in xs, y in ys do
+    if y == 0 then throw s!"zero under {x}"
+    n := n + x / y
+  return n
+#eval (tr [10, 20] [5, 4]).run
+#eval (tr [10, 20] [5, 0]).run
+=== braces
+structure P where
+  x : Nat
+  y : Nat
+deriving Repr
+def swap : P → P
+  | {x, y} => {x := y, y := x}
+#eval swap {x := 1, y := 2}
+def sum (p : P) : Nat := match p with
+  | {x, y} => x + y
+#eval sum {x := 1, y := 2}
+def letp (p : P) : Nat :=
+  let {x, y} := p
+  x * y
+#eval letp {x := 3, y := 2}
+def fn : P → Nat := fun {x, y} => x + 10 * y
+#eval fn {x := 3, y := 2}
+def pair (x y : Nat) : P × P := ({x, y}, {x := y, y})
+#eval pair 1 2
+def lst (x y : Nat) : List P := [{x, y}, {x, y := x}]
+#eval lst 1 2
+def app (f : P → Nat) (x y : Nat) : Nat := f {x, y}
+#eval app sum 4 5
+def opt (x y : Nat) : Option P := some {x, y}
+#eval opt 4 5
+def doit (x y : Nat) : IO P := do
+  let x := x + 1
+  return {x, y}
+#eval doit 4 5
+def ites (b : Bool) (x y : Nat) : P := if b then {x, y} else {x := y, y := x}
+#eval ites false 4 5
+def mat (n x y : Nat) : P := match n with
+  | 0 => {x, y}
+  | _ => {x := 0, y}
+#eval mat 0 4 5
+def lett (x y : Nat) : P :=
+  let q : P := {x, y}
+  q
+#eval lett 4 5
+theorem t (x y : Nat) : ({x, y} : P).x = x := rfl
+example (x y : Nat) : P := by exact {x, y}
+example (x y : Nat) (h : x = y) : ({x, y} : P) = {x, y := x} := by simp [h]
+example (x y : Nat) : ∃ p : P, p.x = x := ⟨{x, y}, rfl⟩
+structure Q extends P where
+  z : Nat
+deriving Repr
+def mk (x y z : Nat) : Q := {x, y, z}
+#eval mk 1 2 3
+def mk2 (p : P) (z : Nat) : Q := {p with z}
+#eval mk2 {x := 1, y := 2} 3
+structure W (α : Type) where
+  val : α
+deriving Repr
+def w (val : Nat) : W Nat := {val}
+#eval w 3
+def ws (val : Nat) := ({val} : W Nat)
+#eval ws 3
+#eval (fun val => ({val} : W Nat)) 3
+def wm (val : Nat) : Except String (W Nat) := .ok {val}
+#eval wm 3
+instance : Inhabited P where
+  default := let x := 1; let y := 2; {x, y}
+#eval (default : P)
+=== puns
+structure Point where
+  x : Nat
+  y : Nat
+def point (x y : Nat) : Point := { y, x }
+theorem point_ok : Point.x (point 4 5) = 4 := by rfl
+structure P1 where
+  x : Nat
+def takes (x : Nat) : P1 := { x }
+#check { x := 1 : P1 }
+=== dup
+theorem a (p : Prop) (h : p) : p := h
+theorem a (p : Prop) (h : p) : p := h
+def b := 1
+def b := 2
+inductive C | x
+inductive C | y
+structure S where
+  n : Nat
+structure S where
+  m : Nat
+instance foo : Inhabited C := ⟨.x⟩
+instance foo : Inhabited C := ⟨.x⟩
+axiom a : True
+opaque b : Nat
+#eval b
+#check a

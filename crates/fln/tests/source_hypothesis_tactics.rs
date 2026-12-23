@@ -329,3 +329,32 @@ fn tactic_have_let_and_replace_support_binders_and_patterns() {
     );
     assert_eq!(state, ["h : Nat → Nat\n⊢ Nat"]);
 }
+
+/// The pin elaborates `have h := e` as `have h : _ := e`: the implicit arguments of a bare name
+/// become holes, and a hole nothing determines is an error. `@name`, a written type and the term
+/// form keep the general statement.
+#[test]
+fn a_bare_name_after_have_let_or_replace_may_not_leave_its_arguments_open() {
+    let law = "theorem law {p q : Prop} (hp : p) (_hq : q) : p := hp\n";
+    let goal = "example (a b : Prop) (ha : a) (hb : b) : a := by\n";
+    for tactic in ["have h", "let h", "replace ha"] {
+        let name = tactic.rsplit(' ').next().unwrap();
+        let refused = refusal(&format!(
+            "{law}{goal}  {tactic} := law\n  exact ({name} ha hb)\n"
+        ));
+        assert!(
+            refused.contains("unresolved metavariables"),
+            "{tactic}: {refused}"
+        );
+        run(&format!(
+            "{law}{goal}  {} := @law\n  exact (h ha hb)\n",
+            tactic.replace("replace ha", "have h")
+        ))
+        .unwrap_or_else(|error| panic!("{tactic} := @law: {error}"));
+    }
+    let local = "example (a : Prop) (f : ∀ {n : Nat}, a) : a := by\n  have h := ";
+    refusal(&format!("{local}f\n  exact h\n"));
+    refusal(&format!("{local}(f)\n  exact h\n"));
+    run(&format!("{local}@f\n  exact (h (n := 0))\n")).unwrap();
+    run(&format!("{local}f (n := 0)\n  exact h\n")).unwrap();
+}

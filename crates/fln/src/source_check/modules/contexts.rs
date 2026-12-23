@@ -20,8 +20,8 @@ struct ExternalModule {
     is_module: bool,
     companion_parts_loaded: bool,
     entries: Vec<EnvironmentEntry>,
-    // Positions of subsumed proofs absent from the exact entry stream.
-    omitted_entries: Vec<usize>,
+    // Positions and names of subsumed proofs absent from the exact entry stream.
+    omitted_entries: Vec<(usize, Name)>,
     before: Environment,
     after: Environment,
     public: Option<PublicModule>,
@@ -397,6 +397,43 @@ fn order_in(
     Ok(selected)
 }
 
+/// A `module` file may import only `module` files directly (`importModulesCore`,
+/// `src/Lean/Environment.lean:2480-2484`); what those files import is their own affair.
+/// Dependencies are checked first, as separate builds of them would be.
+pub(super) fn check_module_imports(
+    contexts: Option<&ImportContexts>,
+    plan: &graph::Plan,
+    modules: &[SourceModuleInput<'_>],
+) -> Result<(), SourceModuleCheckError> {
+    let sources: BTreeMap<_, _> = modules
+        .iter()
+        .zip(&plan.headers)
+        .map(|(module, header)| (module.name, header.module_system))
+        .collect();
+    for &index in &plan.order {
+        let header = &plan.headers[index];
+        if !header.module_system {
+            continue;
+        }
+        for edge in source_imports(header) {
+            let is_module = sources.get(&edge.module).copied().or_else(|| {
+                contexts?
+                    .modules
+                    .get(&edge.module)
+                    .map(|module| module.is_module)
+            });
+            if is_module == Some(false) {
+                return Err(SourceModuleCheckError::NonModuleImport {
+                    module: modules[index].name.clone(),
+                    import: edge.module,
+                    at: header.module_at.unwrap_or(fln_parse::BytePos(0)),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// One run over a validated graph. Indices identify immutable source exports
 /// within this plan only. No prefix survives a session boundary or a new plan.
 pub(super) struct ImportReplay<'a> {
@@ -475,6 +512,177 @@ impl<'a> ImportReplay<'a> {
 
     pub(super) fn export(&self, index: usize) -> &replay::Export {
         &self.exports[&index]
+    }
+
+    /// The compiler phases module `index` imports each declaration for, as the fixed point of
+    /// `importModulesCore` gives them (`src/Lean/Environment.lean:2475-2570`): `meta import`
+    /// makes a module and everything it imports available to `meta` code, a plain import makes
+    /// a module available to ordinary code, and `import all` does both. Also whether importers of
+    /// this file see the module: only through `public import`s all the way down.
+    fn import_phases(
+        &self,
+        index: usize,
+        meter: &mut Meter,
+    ) -> Result<Option<crate::runtime::ImportPhases>, SourceModuleCheckError> {
+        #[derive(Clone, Copy, Default, PartialEq, Eq)]
+        struct Reach {
+            all: bool,
+            data: bool,
+            transitive: bool,
+            runtime: bool,
+            comptime: bool,
+            exported: bool,
+        }
+        impl Reach {
+            fn child(self, edge: &OleanModuleImport) -> Self {
+                let all = self.all && edge.import_all;
+                let data = self.data && (edge.is_exported || self.all);
+                let transitive = self.transitive || (data && edge.is_meta);
+                Self {
+                    all,
+                    data,
+                    transitive,
+                    runtime: all || !transitive,
+                    comptime: all || transitive,
+                    exported: self.exported && edge.is_exported,
+                }
+            }
+
+            fn join(self, other: Self) -> Self {
+                Self {
+                    all: self.all || other.all,
+                    data: self.data || other.data,
+                    transitive: self.transitive || other.transitive,
+                    runtime: self.runtime || other.runtime,
+                    comptime: self.comptime || other.comptime,
+                    exported: self.exported || other.exported,
+                }
+            }
+        }
+        let sources: BTreeMap<_, _> = self
+            .modules
+            .iter()
+            .enumerate()
+            .map(|(source, module)| (module.name, source))
+            .collect();
+        let root = Reach {
+            all: true,
+            data: true,
+            exported: true,
+            ..Reach::default()
+        };
+        // Depth first in import order. A module reached again passes on the flags of the new
+        // edge, not the joined ones: joined flags would lose the ordinary route to everything
+        // below a module that is also imported as `meta`, as `Init` always is.
+        let mut pending: Vec<_> = source_imports(&self.plan.headers[index])
+            .iter()
+            .rev()
+            .map(|edge| (edge.module.clone(), root.child(edge)))
+            .collect();
+        let mut reached = BTreeMap::<Name, Reach>::new();
+        while let Some((name, incoming)) = pending.pop() {
+            meter.work(1)?;
+            if !incoming.data && !incoming.transitive && !incoming.all {
+                continue;
+            }
+            let known = reached.get(&name).copied();
+            let merged = known.unwrap_or_default().join(incoming);
+            if known == Some(merged) {
+                continue;
+            }
+            let imports = match (sources.get(&name), self.contexts) {
+                (Some(&source), _) => source_imports(&self.plan.headers[source]),
+                (None, Some(contexts)) => contexts
+                    .modules
+                    .get(&name)
+                    .map(|module| module.import_specs.clone())
+                    .unwrap_or_default(),
+                (None, None) => Vec::new(),
+            };
+            pending.extend(
+                imports
+                    .iter()
+                    .rev()
+                    .map(|edge| (edge.module.clone(), incoming.child(edge))),
+            );
+            reached.insert(name, merged);
+        }
+        // A phase belongs to compiled code. The complete private declarations say which names
+        // have it: to an importer, a definition that is not exposed looks like an axiom.
+        let has_code = |declaration: &ConstantInfo| {
+            matches!(
+                declaration,
+                ConstantInfo::Defn(_) | ConstantInfo::Opaque(_) | ConstantInfo::Ctor(_)
+            )
+        };
+        let mut phases = crate::runtime::ImportPhases::default();
+        for (module, reach) in &reached {
+            if !reach.data || (reach.runtime && reach.comptime && reach.exported) {
+                continue;
+            }
+            let import = crate::runtime::ImportPhase {
+                module: module.clone(),
+                runtime: reach.runtime,
+                comptime: reach.comptime,
+                exported: reach.exported,
+            };
+            let mut restrict = |name: &Name, code: bool| {
+                if code {
+                    phases.restrict(name, &import);
+                } else if !import.exported {
+                    phases.hide(name, module);
+                }
+            };
+            let export = sources
+                .get(module)
+                .and_then(|source| self.exports.get(source));
+            if let Some(export) = export {
+                for declaration in &export.for_import(true).declarations {
+                    match declaration {
+                        Declaration::Defn(value) => restrict(&value.base.name, true),
+                        Declaration::Opaque(value) => restrict(&value.base.name, true),
+                        Declaration::Mutual(values) => {
+                            values
+                                .iter()
+                                .for_each(|value| restrict(&value.base.name, true));
+                        }
+                        Declaration::Inductive(block) => {
+                            block
+                                .ctors
+                                .iter()
+                                .for_each(|value| restrict(&value.base.name, true));
+                            block
+                                .types
+                                .iter()
+                                .for_each(|value| restrict(&value.base.name, false));
+                        }
+                        Declaration::Axiom(value) => restrict(&value.base.name, false),
+                        Declaration::Thm(value) => restrict(&value.base.name, false),
+                        Declaration::Quotient(_) => {}
+                    }
+                }
+            } else if let Some(contexts) = self.contexts {
+                if let Some(checked) = contexts.modules.get(module) {
+                    for entry in &checked.entries {
+                        let declaration = entry.declaration();
+                        restrict(declaration.name(), has_code(declaration));
+                    }
+                }
+                if let Some(names) = contexts
+                    .image_replay
+                    .as_ref()
+                    .and_then(|image| image.owners.get(module))
+                {
+                    let complete = contexts.complete.environment();
+                    for name in names {
+                        if let Some(declaration) = complete.find(name) {
+                            restrict(name, has_code(declaration));
+                        }
+                    }
+                }
+            }
+        }
+        Ok((!phases.is_empty()).then_some(phases))
     }
 
     /// Replay in graph postorder, after external projection and before any
@@ -591,6 +799,9 @@ pub(super) fn finish_imports(
 ) -> Result<Outcome<Engine>, SourceModuleCheckError> {
     if !request.plan.headers[index].module_system {
         return Ok(Outcome::Complete(logical));
+    }
+    if !exported_roots {
+        logical.import_phases = request.import_phases(index, meter)?.map(Arc::new);
     }
     let steps = order_in(
         request.contexts,
@@ -981,10 +1192,16 @@ impl ImportContexts {
         )
     }
 
-    pub(super) fn omitted_entries(&self, name: &Name) -> Result<&[usize], String> {
+    pub(super) fn omitted_entries(&self, name: &Name) -> Result<Vec<usize>, String> {
         self.modules
             .get(name)
-            .map(|module| module.omitted_entries.as_slice())
+            .map(|module| {
+                module
+                    .omitted_entries
+                    .iter()
+                    .map(|(index, _)| *index)
+                    .collect()
+            })
             .ok_or_else(|| "missing checked owner module".to_owned())
     }
 
@@ -1028,7 +1245,7 @@ impl ImportContexts {
                         Some(entry) if entry.declaration() == constant => entries.push(entry),
                         // A subsuming repeat can have a different proof. Never take
                         // an unrelated module's proof just because its name agrees.
-                        _ => omitted_entries.push(index),
+                        _ => omitted_entries.push((index, constant.name().clone())),
                     }
                 }
                 let (before, after) = journals
@@ -2427,6 +2644,7 @@ impl ImportContexts {
             || engine.imported_environment.as_ref() == Some(&engine.environment);
         let mut imported = (*engine.imported_modules).clone();
         let mut dependencies = (*engine.imported_module_dependencies).clone();
+        let mut repeated = Vec::new();
         // Declaration readiness follows the checked dependency order. Journal
         // replay separately retains first discovery even after an all-upgrade.
         for name in &self.declaration_order {
@@ -2497,12 +2715,7 @@ impl ImportContexts {
                         },
                     };
             } else {
-                if !module.omitted_entries.is_empty() {
-                    return Err(unavailable(
-                        name,
-                        "an exact checked declaration snapshot for this import is unavailable",
-                    ));
-                }
+                repeated.extend(module.omitted_entries.iter().map(|(_, copy)| (name, copy)));
                 for entry in &module.entries {
                     meter.work(1)?;
                     if cancelled(meter.work) {
@@ -2521,6 +2734,19 @@ impl ImportContexts {
             }
             imported.insert(name.clone());
             dependencies.insert(name.clone(), module.imports.clone());
+        }
+        // Several modules may store the same realized theorem, each with its own proof, and
+        // admission keeps one of them (`subsumesInfo`, `src/Lean/Environment.lean:2633`). A
+        // module whose copy was not kept is complete here only if the kept copy came along
+        // with another selected module; no unchecked proof can stand in for it.
+        for (module, copy) in repeated {
+            meter.work(1)?;
+            if !engine.environment.contains(copy) {
+                return Err(unavailable(
+                    module,
+                    "an exact checked declaration snapshot for this import is unavailable",
+                ));
+            }
         }
         engine.imported_modules = Arc::new(imported);
         engine.imported_module_dependencies = Arc::new(dependencies);

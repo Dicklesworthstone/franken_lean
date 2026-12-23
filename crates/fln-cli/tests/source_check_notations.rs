@@ -9,6 +9,9 @@
 //! The program was run through the pinned `lean` v4.32.0 with the same header first (2026-10-21),
 //! and its output is compared with the pinned binary's again when that is present.
 #![forbid(unsafe_code)]
+#[path = "source_check_notations/programs.rs"]
+mod programs;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -227,6 +230,30 @@ fn applications_print_through_the_files_notations_as_at_the_pin() {
     assert_eq!(stdout, EXPECTED);
     if let Some((code, stdout)) = pinned(&lib, &root.join("Notations.lean")) {
         assert_eq!((code, stdout.as_str()), (0, EXPECTED), "the pin moved");
+    }
+}
+
+#[test]
+fn init_notations_universes_and_unnamed_locals_print_as_at_the_pin() {
+    let Some(lib) = pinned_lib() else { return };
+    let root = workspace();
+    for (name, program, expected) in programs::PROGRAMS {
+        let entry = root.join("Notations.lean").display().to_string();
+        let (code, stdout, stderr) = ours(&lib, &root, program);
+        assert_eq!(code, Some(0), "{name}: {stdout}{stderr}");
+        let stdout = stdout.replace(&entry, "Notations.lean");
+        for (line, (found, wanted)) in stdout.lines().zip(expected.lines()).enumerate() {
+            assert_eq!(found, wanted, "{name}, output line {}", line + 1);
+        }
+        assert_eq!(&stdout, expected, "{name}");
+        if let Some((code, stdout)) = pinned(&lib, &root.join("Notations.lean")) {
+            let stdout = stdout.replace(&entry, "Notations.lean");
+            assert_eq!(
+                (code, stdout.as_str()),
+                (0, *expected),
+                "{name}: the pin moved"
+            );
+        }
     }
 }
 

@@ -432,9 +432,13 @@ fn validate(syntax: &Syntax) -> Result<(), NatDefinitionElabError> {
     )?;
     // Attribute effects need a separate checked registration path. Do not
     // silently discard them or publish a noncomputable body as executable.
-    for &index in &[1_usize, PROTECTED_SLOT, NONCOMPUTABLE_SLOT, 5] {
+    for &index in &[1_usize, PROTECTED_SLOT, 5] {
         expect_empty_null(&modifiers[index], "unattributed safe partial definition")?;
     }
+    meta_slot(
+        &modifiers[NONCOMPUTABLE_SLOT],
+        "unattributed safe partial definition",
+    )?;
     Ok(())
 }
 

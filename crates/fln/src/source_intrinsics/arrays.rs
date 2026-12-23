@@ -8,7 +8,7 @@
 //! checked separately, because declaration digests do not contain journals.
 //!
 //! `arrays/*.txt` adds missing declarations and execution metadata for the
-//! actual Push/Set/Pop/modifyM closure. It includes rows formerly carrying only
+//! actual Push/Set/Pop/Replicate/modifyM closure. It includes rows formerly carrying only
 //! a text-model hash, so companion presence and explicit replacements stay
 //! bound. To reproduce all raw rows from the independent decoded pin fixture:
 //! `FLN_DUMP_NATIVE_ARRAY_CONTRACTS=1 cargo test -p fln --lib
@@ -33,10 +33,11 @@ pub(crate) enum Operation {
     GetDefault,
     Set,
     Pop,
+    Replicate,
 }
 
 impl Operation {
-    pub(crate) const ALL: [Self; 10] = [
+    pub(crate) const ALL: [Self; 11] = [
         Self::FromList,
         Self::ToList,
         Self::Empty,
@@ -47,6 +48,7 @@ impl Operation {
         Self::GetDefault,
         Self::Set,
         Self::Pop,
+        Self::Replicate,
     ];
 
     pub(crate) fn label(self) -> &'static str {
@@ -61,6 +63,7 @@ impl Operation {
             Self::GetDefault => "Array.get!Internal",
             Self::Set => "Array.set",
             Self::Pop => "Array.pop",
+            Self::Replicate => "Array.replicate",
         }
     }
 
@@ -82,7 +85,7 @@ impl Operation {
             | Self::MkEmpty
             | Self::Size
             | Self::Pop => 2,
-            Self::Push => 3,
+            Self::Push | Self::Replicate => 3,
             Self::Get | Self::GetDefault => 4,
             Self::Set => 5,
         }
@@ -110,6 +113,7 @@ fn inventory() -> &'static BTreeMap<&'static str, Expected> {
             include_str!("arrays/dependencies.txt"),
             include_str!("arrays/modify_dependencies.txt"),
             include_str!("arrays/map_dependencies.txt"),
+            include_str!("arrays/replicate_dependencies.txt"),
         ] {
             for line in text.lines() {
                 let fields: Vec<_> = line.split('\t').collect();

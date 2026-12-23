@@ -561,6 +561,7 @@ impl imported::SourceOleanImport {
                 reason: "modern artifact imports require a retained SourceOleanImport receipt from an unambiguous import origin",
             }.into());
         }
+        contexts::check_module_imports(Some(&self.contexts), &plan, modules)?;
         if let Some(session) = macros.as_deref() {
             let indices: BTreeMap<_, _> = modules
                 .iter()

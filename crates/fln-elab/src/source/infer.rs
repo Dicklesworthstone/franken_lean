@@ -232,10 +232,13 @@ impl Context {
                         let ExprNode::Sort { level: body_level } = body_type.node() else {
                             return Ok(None);
                         };
-                        Expr::sort(
-                            Level::try_smart_imax(level, body_level.clone())
-                                .map_err(|_| failure(SourceInferenceError::Scope))?,
-                        )
+                        let level = Level::try_smart_imax(level, body_level.clone())
+                            .map_err(|_| failure(SourceInferenceError::Scope))?;
+                        // The pin normalizes once, for a whole telescope (`inferForallType`,
+                        // `src/Lean/Meta/InferType.lean:178-185`).
+                        let inner =
+                            matches!(tasks.last(), Some(Task::BinderBody { lambda: false, .. }));
+                        Expr::sort(if inner { level } else { level.normalize() })
                     };
                     self.txn.lctx.truncate(checkpoint);
                     types.push(type_);

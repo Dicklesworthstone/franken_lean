@@ -105,7 +105,8 @@ fn reassigned_name(element: &Syntax) -> Option<Name> {
 
 /// What the do elements of one element do, not counting nested `do` blocks: the names it
 /// reassigns, whether it returns, and whether it leaves an enclosing loop (`break`/`continue`
-/// outside its own loops). `try` is reported too: its handlers are not rewritten here.
+/// outside its own loops). `try` is reported too. A `finally` body has no way out: it may not
+/// jump, and what it reassigns ends with it (`enterFinally`, vendored src/Lean/Elab/Do/Basic.lean).
 #[derive(Default)]
 struct Facts {
     reassigned: Vec<Name>,
@@ -118,7 +119,7 @@ fn facts(element: &Syntax) -> Facts {
     let mut facts = Facts::default();
     let mut pending = vec![(element, false)];
     while let Some((syntax, looped)) = pending.pop() {
-        if is_block(syntax) {
+        if is_block(syntax) || is(syntax, "doFinally") {
             continue;
         }
         if (is(syntax, "doReassign") || is(syntax, "doReassignArrow"))
@@ -158,7 +159,8 @@ fn last_element(sequence: &Syntax) -> Option<&Syntax> {
 }
 
 /// The branch sequences of a branch statement: an `if`'s then, else-if and else sequences, a
-/// `match`'s alternatives, and the sequence of a nested `do` or of an `unless` body.
+/// `match`'s alternatives, the protected and handler sequences of a `try`, and the sequence of a
+/// nested `do` or of an `unless` body.
 fn branch_sequences(element: &Syntax) -> Vec<&Syntax> {
     fn last(syntax: &Syntax) -> Option<&Syntax> {
         match syntax {
@@ -184,6 +186,19 @@ fn branch_sequences(element: &Syntax) -> Vec<&Syntax> {
         {
             sequences.extend(rows.iter().filter_map(last));
         }
+    } else if is(element, "doTry") {
+        sequences.extend(args.get(1));
+        if let Some(Syntax::Node { args: catches, .. }) = args.get(2) {
+            for handler in catches {
+                if is(handler, "doCatchMatch") {
+                    if let Some(Syntax::Node { args: rows, .. }) = last(handler).and_then(last) {
+                        sequences.extend(rows.iter().filter_map(last));
+                    }
+                } else {
+                    sequences.extend(last(handler));
+                }
+            }
+        }
     } else {
         sequences.extend(args.last());
     }
@@ -198,10 +213,21 @@ fn jumps_out_with(element: &Syntax, state: &[Name]) -> bool {
             .reassigned
             .iter()
             .any(|name| state.contains(name))
-            || last_element(sequence).is_some_and(|last| {
-                is(last, "doReturn") || is(last, "doBreak") || is(last, "doContinue")
-            })
+            || last_element(sequence).is_some_and(is_jump_out)
     })
+}
+
+/// The element of the last statement of `statements`.
+fn last_item(statements: &[Syntax]) -> Option<&Syntax> {
+    match statements.last() {
+        Some(Syntax::Node { args, .. }) => args.first(),
+        _ => None,
+    }
+}
+
+/// A statement that leaves its sequence: nothing after it runs.
+fn is_jump_out(element: &Syntax) -> bool {
+    is(element, "doReturn") || is(element, "doBreak") || is(element, "doContinue")
 }
 
 /// A loop body's branch statement that reassigns, jumps in one branch and falls through in
@@ -219,16 +245,23 @@ fn jumps_out_with(element: &Syntax, state: &[Name]) -> bool {
 /// elaboration budget.
 ///
 /// `None` when the statement is not of that kind, or when a branch binds a name that `rest` reads:
-/// the copy in that branch would capture it.
+/// the copy in that branch would capture it. A `try` qualifies only when at most a `continue` or
+/// `break` follows it in a loop: those throw nothing, while any other statement moved inside would
+/// run under the handlers.
 fn close_over_rest(
     element: &Syntax,
     muts: &[Name],
     rest: &[Syntax],
     looped: bool,
 ) -> Result<Option<Syntax>, NatDefinitionElabError> {
-    if !["doIf", "doMatch", "doUnless", "doNested"]
+    let protects = is(element, "doTry");
+    if !(["doIf", "doMatch", "doUnless", "doNested"]
         .iter()
         .any(|kind| is(element, kind))
+        || (protects
+            && looped
+            && rest.len() <= 1
+            && last_item(rest).is_none_or(|last| is(last, "doBreak") || is(last, "doContinue"))))
     {
         return Ok(None);
     }
@@ -238,7 +271,7 @@ fn close_over_rest(
         .filter(|name| facts.reassigned.contains(name))
         .cloned()
         .collect();
-    if state.is_empty() || facts.handles {
+    if state.is_empty() {
         return Ok(None);
     }
     let kind = if looped {
@@ -252,7 +285,7 @@ fn close_over_rest(
     }
     // What ends a branch that falls through: `rest`, then, in a loop body, `continue`.
     let mut tail = rest.to_vec();
-    if looped {
+    if looped && !last_item(rest).is_some_and(is_jump_out) {
         tail.push(term("doSeqItem", vec![continue_element(), null(vec![])]));
     }
     let mut read = Vec::new();
@@ -266,9 +299,7 @@ fn close_over_rest(
     };
     let close =
         |sequence: Syntax, bound: Vec<Name>| -> Result<Option<Syntax>, NatDefinitionElabError> {
-            if last_element(&sequence).is_some_and(|last| {
-                is(last, "doBreak") || is(last, "doContinue") || is(last, "doReturn")
-            }) {
+            if last_element(&sequence).is_some_and(is_jump_out) {
                 return Ok(Some(sequence));
             }
             let Some(mut bound) = sequence_binders(&sequence, bound) else {
@@ -283,6 +314,46 @@ fn close_over_rest(
             items.extend(tail.iter().cloned());
             Ok(Some(items_sequence(items, bracketed)))
         };
+    if protects {
+        let mut parts = node(element, "doTry", 4)?;
+        let body = std::mem::replace(&mut parts[1], Syntax::Missing);
+        let Some(body) = close(body, Vec::new())? else {
+            return Ok(None);
+        };
+        parts[1] = body;
+        let catches = children(std::mem::replace(&mut parts[2], Syntax::Missing))?;
+        let mut rebuilt = Vec::with_capacity(catches.len());
+        for handler in catches {
+            if is(&handler, "doCatchMatch") {
+                let mut handler = node(handler, "doCatchMatch", 2)?;
+                let mut alternatives =
+                    node(handler.pop().expect("catch alternatives"), "matchAlts", 1)?;
+                let rows = children(alternatives.pop().expect("catch rows"))?;
+                let mut rebuilt_rows = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let mut row = node(row, "matchAlt", 4)?;
+                    let body = row.pop().expect("catch alternative body");
+                    let Some(body) = close(body, Vec::new())? else {
+                        return Ok(None);
+                    };
+                    row.push(body);
+                    rebuilt_rows.push(term("matchAlt", row));
+                }
+                handler.push(term("matchAlts", vec![null(rebuilt_rows)]));
+                rebuilt.push(term("doCatchMatch", handler));
+            } else {
+                let mut handler = node(handler, "doCatch", 5)?;
+                let body = handler.pop().expect("catch body");
+                let Some(body) = close(body, Vec::new())? else {
+                    return Ok(None);
+                };
+                handler.push(body);
+                rebuilt.push(term("doCatch", handler));
+            }
+        }
+        parts[2] = null(rebuilt);
+        return Ok(Some(term("doTry", parts)));
+    }
     if is(&element, "doNested") {
         let mut parts = node(element, "doNested", 2)?;
         let sequence = parts.pop().expect("nested sequence");
@@ -356,7 +427,7 @@ fn close_over_rest(
 
 /// The names a branch sequence binds for the statements after its end: `bound` (its condition's
 /// or pattern's names) and its top-level `let`, `have` and `←` binders. `None` for a binding form
-/// this does not read (`let … | else`, `let rec`, a pattern bind with a fallback).
+/// this does not read (`let … | …`, already a `match` in this pass).
 fn sequence_binders(sequence: &Syntax, mut bound: Vec<Name>) -> Option<Vec<Name>> {
     let items = match sequence {
         Syntax::Node { args, .. } if is(sequence, "doSeqBracketed") => args.get(1),
@@ -681,9 +752,71 @@ impl Context {
 
     fn mutable_block(&mut self, block: Syntax) -> Result<Syntax, NatDefinitionElabError> {
         let mut parts = node(block, "do", 2)?;
-        let sequence = parts.pop().expect("do sequence");
+        let sequence = self.fallbacks_as_matches(&parts.pop().expect("do sequence"))?;
         parts.push(self.mutable_sequence(sequence, &[], None, false, false)?);
         Ok(term("do", parts))
+    }
+
+    /// `sequence` with each `let p := e | s` and `let p ← e | s` of this block as the `match` it
+    /// stands for (`fallback_match`). Its two arms, the rest of the block and `s`, then join, jump
+    /// and carry the loop's state as the arms of any other branch statement.
+    fn fallbacks_as_matches(
+        &mut self,
+        sequence: &Syntax,
+    ) -> Result<Syntax, NatDefinitionElabError> {
+        enum Task<'a> {
+            Visit(&'a Syntax),
+            Build(&'a Syntax, usize),
+        }
+        let mut tasks = vec![Task::Visit(sequence)];
+        let mut built: Vec<Syntax> = Vec::new();
+        while let Some(task) = tasks.pop() {
+            self.tick()?;
+            match task {
+                // Another block's bindings are its own, already rewritten where that was needed.
+                Task::Visit(node)
+                    if is_block(node) || overload::syntax_alternatives(node).is_some() =>
+                {
+                    built.push(self.copy_pattern_syntax(node)?);
+                }
+                Task::Visit(node @ Syntax::Node { args, .. }) => {
+                    tasks.push(Task::Build(node, built.len()));
+                    tasks.extend(args.iter().rev().map(Task::Visit));
+                }
+                Task::Visit(leaf) => built.push(leaf.clone()),
+                Task::Build(Syntax::Node { info, kind, .. }, start) => {
+                    let node = Syntax::Node {
+                        info: *info,
+                        kind: kind.clone(),
+                        args: built.split_off(start),
+                    };
+                    let bracketed = is(&node, "doSeqBracketed");
+                    if !bracketed && !is(&node, "doSeqIndent") {
+                        built.push(node);
+                        continue;
+                    }
+                    let mut items = Vec::new();
+                    for item in sequence_items(node)? {
+                        self.tick()?;
+                        if matches!(&item, Syntax::Node { args, .. }
+                            if args.first().is_some_and(fallback::is_binding))
+                        {
+                            let elements = self.fallback_match(sequence_element(item)?)?;
+                            items.extend(
+                                elements
+                                    .into_iter()
+                                    .map(|element| term("doSeqItem", vec![element, null(vec![])])),
+                            );
+                        } else {
+                            items.push(item);
+                        }
+                    }
+                    built.push(items_sequence(items, bracketed));
+                }
+                Task::Build(..) => unreachable!("only nodes are built"),
+            }
+        }
+        built.pop().ok_or_else(invalid)
     }
 
     /// One sequence with the `mut` variables `muts` in scope. `tail`: the variables its end yields
@@ -704,8 +837,12 @@ impl Context {
         let count = statements.len();
         let mut muts = muts.to_vec();
         let mut elements = Vec::with_capacity(count);
-        // The body of a loop that carries state: falling off its end is `continue`.
-        let loop_body = looped && continues && tail.is_none();
+        // The body of a loop that carries state: falling off its end is `continue`. A branch in
+        // it that ends in a jump is closed the same way, by that jump: `while c do s` is
+        // `repeat if c then s else break`, so every statement of `s` is in such a branch.
+        let loop_body = looped
+            && tail.is_none()
+            && (continues || last_item(&statements).is_some_and(is_jump_out));
         // Outside a loop, a sequence whose end is the end of its block: nothing after it reads
         // this block's variables, and no join waits for their values.
         let ends_block = !looped && !continues && tail.is_none();
@@ -733,7 +870,9 @@ impl Context {
             self.mutable_element(element, &mut muts, continues, looped, &mut elements)?;
             index += 1;
         }
-        if let Some(state) = tail {
+        if let Some(state) = tail
+            && !elements.last().is_some_and(is_jump_out)
+        {
             let state: Vec<Syntax> = state.iter().map(named).collect();
             elements.push(term("doExpr", vec![call(false, vec![state_tuple(&state)])]));
         }
@@ -865,6 +1004,7 @@ impl Context {
             || is(&element, "doMatch")
             || is(&element, "doUnless")
             || is(&element, "doNested")
+            || is(&element, "doTry")
         {
             let facts = facts(&element);
             let state: Vec<Name> = muts
@@ -877,10 +1017,9 @@ impl Context {
                 out.push(self.mutable_branches(element, muts, None, looped)?);
                 return Ok(());
             }
-            if facts.handles {
-                return Err(refused());
-            }
-            if facts.returns || facts.jumps {
+            // A bound `try` forwards a `return` past its handlers (`expand_returning_try`).
+            let forwards = is(&element, "doTry") && !looped && !facts.jumps;
+            if (facts.returns || facts.jumps) && !forwards {
                 // Every reassigning branch exits with its current values. A nonlocal return
                 // carries the enclosing result, while loop exits carry their current state.
                 // No reassignment falls through, so this statement needs no state join.
@@ -890,7 +1029,7 @@ impl Context {
                 out.push(self.mutable_branches(element, muts, None, looped)?);
                 return Ok(());
             }
-            let branches = if looped {
+            let branches = if looped && !is(&element, "doTry") {
                 term(
                     "doExpr",
                     vec![self.stateful_term(element, muts, Some(&state))?],
@@ -932,7 +1071,11 @@ impl Context {
         looped: bool,
     ) -> Result<Syntax, NatDefinitionElabError> {
         if is(&value, "doTry") {
-            return self.mutable_exception_action(value, muts, looped);
+            let facts = facts(&value);
+            if muts.iter().any(|name| facts.reassigned.contains(name)) {
+                return Err(refused());
+            }
+            return self.mutable_exception_action(value, muts, None, looped);
         }
         if !(is(&value, "doIf")
             || is(&value, "doMatch")
@@ -954,14 +1097,16 @@ impl Context {
         self.mutable_branches(value, muts, None, false)
     }
 
-    /// A bound exception region keeps the surrounding mutable names in scope. Check each
-    /// handler binder and rewrite its local declarations independently, without treating
-    /// ordinary reads of an outer variable as shadowing. Transporting changed outer state
-    /// through an exception remains outside this pass's supported joins.
+    /// An exception region keeps the surrounding mutable names in scope. Check each handler
+    /// binder and rewrite each sequence independently, without treating ordinary reads of an
+    /// outer variable as shadowing. The protected sequence and every handler yield `tail`, so an
+    /// exception discards what the protected sequence reassigned, as the pin's packed effects do
+    /// (`elabDoTry`, vendored src/Lean/Elab/BuiltinDo/TryCatch.lean); `finally` yields nothing.
     fn mutable_exception_action(
         &mut self,
         value: Syntax,
         muts: &[Name],
+        tail: Option<&[Name]>,
         looped: bool,
     ) -> Result<Syntax, NatDefinitionElabError> {
         self.tick()?;
@@ -969,7 +1114,7 @@ impl Context {
             .budget
             .enter_rec()
             .map_err(|_| failure(SourceInferenceError::ResourceLimit))?;
-        let result = self.mutable_exception_action_inner(value, muts, looped);
+        let result = self.mutable_exception_action_inner(value, muts, tail, looped);
         self.txn.budget.exit_rec();
         result
     }
@@ -978,15 +1123,12 @@ impl Context {
         &mut self,
         value: Syntax,
         muts: &[Name],
+        tail: Option<&[Name]>,
         looped: bool,
     ) -> Result<Syntax, NatDefinitionElabError> {
-        let facts = facts(&value);
-        if muts.iter().any(|name| facts.reassigned.contains(name)) {
-            return Err(refused());
-        }
         let mut parts = node(value, "doTry", 4)?;
         let body = std::mem::replace(&mut parts[1], Syntax::Missing);
-        parts[1] = self.mutable_sequence(body, muts, None, false, looped)?;
+        parts[1] = self.mutable_sequence(body, muts, tail, false, looped)?;
         let catches = children(std::mem::replace(&mut parts[2], Syntax::Missing))?;
         let mut rebuilt = Vec::with_capacity(catches.len());
         for handler in catches {
@@ -1004,7 +1146,7 @@ impl Context {
                         return Err(refused());
                     }
                     let body = row.pop().expect("catch alternative body");
-                    row.push(self.mutable_sequence(body, muts, None, false, looped)?);
+                    row.push(self.mutable_sequence(body, muts, tail, false, looped)?);
                     rebuilt_rows.push(term("matchAlt", row));
                 }
                 handler.push(term("matchAlts", vec![null(rebuilt_rows)]));
@@ -1015,7 +1157,7 @@ impl Context {
                     return Err(refused());
                 }
                 let body = handler.pop().expect("catch body");
-                handler.push(self.mutable_sequence(body, muts, None, false, looped)?);
+                handler.push(self.mutable_sequence(body, muts, tail, false, looped)?);
                 rebuilt.push(term("doCatch", handler));
             }
         }
@@ -1068,6 +1210,9 @@ impl Context {
         if is(&element, "doUnless") {
             // `unless c do s` is `if c then pure () else s` (`unless::expand`).
             return self.mutable_branches(unless::expand(element)?, muts, tail, looped);
+        }
+        if is(&element, "doTry") {
+            return self.mutable_exception_action(element, muts, tail, looped);
         }
         if is(&element, "doNested") {
             let mut parts = node(element, "doNested", 2)?;

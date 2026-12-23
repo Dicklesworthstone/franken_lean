@@ -13,7 +13,7 @@ use fln_env::constants::{ConstantInfo, DefinitionVal};
 
 pub(in crate::source) struct AutoUnfold {
     erased: HashSet<Name>,
-    matches: HashMap<Name, Record>,
+    pub(super) matches: HashMap<Name, Record>,
     reducibility: Arc<crate::reducibility::ReducibilityTable>,
 }
 

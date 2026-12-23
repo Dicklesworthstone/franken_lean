@@ -232,7 +232,7 @@ impl Context {
                 if state.is_empty()
                     || state.iter().any(|name| {
                         !matches!(name, Syntax::Ident { val, .. }
-                    if !val.is_anonymous() && val.parent().is_anonymous())
+                    if !val.is_anonymous() && val.erase_macro_scopes().parent().is_anonymous())
                     })
                 {
                     return Err(invalid());

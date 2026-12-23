@@ -189,7 +189,7 @@ end Tier7Box
     )
     .expect_err("a `Nat` has no `stepDown`");
     assert!(
-        refusal.contains("RecordTerm(ExpectedRecordType)"),
+        refusal.contains("InvalidFieldType(") && refusal.contains("\"stepDown\""),
         "refused for another reason: {refusal}"
     );
 }

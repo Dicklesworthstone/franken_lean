@@ -787,23 +787,12 @@ impl Context {
         declaration: Declaration,
     ) -> Result<(), NatDefinitionElabError> {
         let base = self.txn.env.clone();
-        let added = match &declaration {
-            Declaration::Axiom(v) => Some(v.base.name.clone()),
-            Declaration::Defn(v) => Some(v.base.name.clone()),
-            Declaration::Thm(v) => Some(v.base.name.clone()),
-            Declaration::Opaque(v) => Some(v.base.name.clone()),
-            Declaration::Mutual(_) | Declaration::Inductive(_) | Declaration::Quotient(_) => None,
-        };
         let next = self.admit_auxiliary_into_env(&base, declaration.clone())?;
         self.registry_cache
             .advance_for_new_declaration(&base, &next);
         self.txn
             .registry_cache
             .advance_for_new_declaration(&base, &next);
-        if let Some(added) = &added {
-            self.simp_key_cache
-                .advance_for_new_declaration(&base, &next, added);
-        }
         if base.has_same_extensions(&next)
             && base.has_same_metadata_validation(&next)
             && next.len() > base.len()

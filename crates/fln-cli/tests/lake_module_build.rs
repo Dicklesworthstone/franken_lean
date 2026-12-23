@@ -3283,9 +3283,12 @@ def sizeChars (a b : Nat) : Nat :=
         "2",
         "6",
     ];
+    // In a `module`, `#eval` runs only what a `meta` import makes available.
     client.write(
         "Exercise.lean",
-        format!("module\nprelude\npublic import Init.Prelude\npublic section\n{program}"),
+        format!(
+            "module\nprelude\npublic import Init.Prelude\npublic meta import Init.Prelude\npublic section\n{program}"
+        ),
     );
     let report = success(
         &Command::new(env!("CARGO_BIN_EXE_fln"))

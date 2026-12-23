@@ -11,6 +11,7 @@ mod simplification_tests;
 
 use fln_core::expr::{Expr, ExprNode};
 use fln_core::level::{LMVarId, Level, LevelTooDeep, LevelView};
+use fln_core::name::Name;
 use std::collections::{HashMap, HashSet};
 
 /// Default work bound for one universe-instantiation request. Callers with a
@@ -291,6 +292,9 @@ pub struct UniverseStore {
     /// Temporary scopes may assign only universe holes allocated inside them.
     /// Unlike the assignment map, this includes fresh, still-unassigned holes.
     assignment_scope: Option<HashSet<LMVarId>>,
+    /// The parameters that generalization gave to holes left unsolved. The pin rebuilds a level
+    /// containing one with `Level.updateMax!`, not with the kernel's `update_max`.
+    generalized: HashSet<Name>,
     /// Operational O(delta) undo log active only during speculative unifier trials.
     undo: UniverseUndoTrail,
 }
@@ -298,6 +302,40 @@ pub struct UniverseStore {
 impl UniverseStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Record that `name` is a parameter `levelMVarToParam` made from an unsolved hole.
+    pub(crate) fn note_generalized(&mut self, name: Name) {
+        self.generalized.insert(name);
+    }
+
+    /// Whether `level` mentions a parameter generalization introduced.
+    fn mentions_generalized(
+        &self,
+        level: &Level,
+        remaining: &mut usize,
+        limit: usize,
+    ) -> Result<bool, UniverseInstantiationError> {
+        if self.generalized.is_empty() {
+            return Ok(false);
+        }
+        let mut visited = HashSet::new();
+        let mut pending = vec![level];
+        while let Some(level) = pending.pop() {
+            if !level.has_param() || !visited.insert(std::ptr::from_ref(level)) {
+                continue;
+            }
+            visit(remaining, limit)?;
+            match level.view() {
+                LevelView::Param(name) if self.generalized.contains(name) => return Ok(true),
+                LevelView::Succ(inner) => pending.push(inner),
+                LevelView::Max(left, right) | LevelView::IMax(left, right) => {
+                    pending.extend([right, left]);
+                }
+                _ => {}
+            }
+        }
+        Ok(false)
     }
 
     pub(crate) fn begin_trial(&mut self) -> usize {
@@ -526,6 +564,16 @@ impl UniverseStore {
                         && equal_levels(&new_right, right, remaining, limit)?
                     {
                         current.clone()
+                    } else if self.mentions_generalized(&new_left, remaining, limit)?
+                        || self.mentions_generalized(&new_right, remaining, limit)?
+                    {
+                        // `levelMVarToParam` rebuilds with `updateMax!`/`updateIMax!`
+                        // (vendored `Lean/Level.lean:573-594`): `max 1 (?u+1)` is `u_1+1`.
+                        if matches!(current.view(), LevelView::Max(..)) {
+                            Level::try_smart_max(new_left, new_right)?
+                        } else {
+                            Level::try_smart_imax(new_left, new_right)?
+                        }
                     } else if matches!(current.view(), LevelView::Max(..)) {
                         pin_mk_max(new_left, new_right, remaining, limit)?
                     } else {

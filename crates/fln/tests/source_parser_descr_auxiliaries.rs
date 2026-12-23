@@ -958,7 +958,7 @@ end
             ("Main", source),
             ("Forward", MODULE_PARSER_FORWARDER),
             ("Library", MODULE_PARSERS),
-            ("Init", "prelude\nimport Init.Prelude"),
+            ("Init", "module\nprelude\npublic import Init.Prelude"),
         ];
 
         // The mixed source door must admit the same interfaces and retain the
@@ -971,7 +971,7 @@ end
                 ("Main", &executable),
                 ("Forward", MODULE_PARSER_FORWARDER),
                 ("Library", MODULE_PARSERS),
-                ("Init", "prelude\nimport Init.Prelude"),
+                ("Init", "module\nprelude\npublic import Init.Prelude"),
             ],
             |inputs, entry| {
                 imported.execute_lean_source_modules(
@@ -1027,7 +1027,7 @@ end
                 ("Main", &escaped),
                 ("Forward", MODULE_PARSER_FORWARDER),
                 ("Library", MODULE_PARSERS),
-                ("Init", "prelude\nimport Init.Prelude"),
+                ("Init", "module\nprelude\npublic import Init.Prelude"),
             ],
         ) else {
             panic!("the scoped parser and local expansion must expire at section end");

@@ -330,3 +330,41 @@ fn runtime_exhaustion_is_not_a_catchable_error_and_retry_is_deterministic() {
     );
     assert_eq!(engine.logical_root(&options), root);
 }
+
+/// What a protected body reassigns is kept when it ends and discarded when it throws; a handler
+/// starts from the values before the `try`, and its own reassignments reach the statements after.
+#[test]
+fn mutable_variables_follow_the_path_taken_through_try_and_catch() {
+    // An early `return` inside `try` travels as the right side of a `Sum`.
+    let engine = checked(
+        &environment(),
+        "inductive Sum (α : Type u) (β : Type v) where | inl (val : α) | inr (val : β)",
+    );
+    executed_with(
+        &engine,
+        r#"
+def fail : Rescue PUnit := Rescue.error Failure.missing
+def path (b : Bool) : Rescue Nat := do
+  let mut n := 1
+  try
+    n := 40
+    if b then fail
+    n := n + 2
+  catch _ =>
+    n := n + 6
+  return n
+def leaves (b : Bool) : Rescue Nat := do
+  let mut n := 1
+  try
+    n := 5
+    if b then return n + 100
+  catch _ => fail
+  return n
+#eval observe (path false)
+#eval observe (path true)
+#eval observe (leaves true)
+#eval observe (leaves false)
+"#,
+        &["42", "7", "105", "5"],
+    );
+}

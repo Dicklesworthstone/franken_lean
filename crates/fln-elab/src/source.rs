@@ -97,13 +97,15 @@ pub struct FieldReceiverRefusal {
     pub locals: crate::lctx::LocalContext,
 }
 
-/// What the pin's `lean.invalidField` diagnostic prints when field projection
-/// is applied to a receiver whose type is not of the form `C ...` (`resolveLValAux`,
-/// vendored `Lean/Elab/App.lean`).
+/// What the pin's `lean.invalidField` diagnostic prints when a field access has no meaning
+/// (`resolveLValAux`, vendored `Lean/Elab/App.lean`): the receiver's type is not of the form
+/// `C ...`, or `C` has no such field or method.
 #[derive(Debug, Clone, PartialEq)]
 pub struct InvalidFieldTypeRefusal {
     pub receiver: Expr,
     pub receiver_type: Expr,
+    /// The field and the full name nothing declares; `None` when the type has the wrong form.
+    pub absent: Option<(Name, Name)>,
     pub locals: crate::lctx::LocalContext,
     pub offset: Option<BytePos>,
     pub lean_message: Option<String>,
@@ -129,6 +131,9 @@ pub struct InstanceSynthesisFailure {
     pub explicit_synth: bool,
     pub lean_message: Option<String>,
     recovery_goal: Option<MVarId>,
+    /// The search was still waiting for an input when elaboration ended, rather than finished
+    /// without an answer. The pin can postpone such a goal.
+    waiting: bool,
 }
 
 /// The pin's explanatory Note appended to `lean.unknownIdentifier` diagnostics
@@ -138,7 +143,13 @@ pub struct InstanceSynthesisFailure {
 pub enum UnknownIdentifierNote {
     AutoImplicitDisabled,
     RelaxedAutoImplicitDisabled,
-    PrivateDeclaration { imported_from: Option<Name> },
+    PrivateDeclaration {
+        imported_from: Option<Name>,
+    },
+    /// A public declaration of `module`, which this file imports without `public`.
+    PrivatelyImported {
+        module: Name,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -471,6 +482,10 @@ impl SourceInferenceError {
                             "{base}\n\nNote: A private declaration `{displayed}` (from {owner}) exists but would need to be public to access here."
                         )
                     }
+                    Some(UnknownIdentifierNote::PrivatelyImported { module }) => format!(
+                        "{base}\n\nNote: A public declaration `{displayed}` exists but is imported privately; consider adding `public import {}`.",
+                        module.to_display_string()
+                    ),
                 })
             }
             Self::UnknownMemberConstant(name) | Self::UnknownMemberConstantAt { name, .. } => {
@@ -597,6 +612,13 @@ impl std::fmt::Display for SourceInferenceError {
             Self::InvalidFieldType(refusal) => {
                 if let Some(message) = &refusal.lean_message {
                     f.write_str(message)
+                } else if let Some((field, full_name)) = &refusal.absent {
+                    write!(
+                        f,
+                        "Invalid field `{}`: The environment does not contain `{}`",
+                        field.to_display_string(),
+                        full_name.to_display_string()
+                    )
                 } else {
                     f.write_str(
                         "Invalid field notation: Field projection operates on types of the form \
@@ -675,7 +697,7 @@ impl std::fmt::Display for SourceInferenceError {
             Self::NoncomputableDependency(name) => write!(
                 f,
                 "failed to compile definition, consider marking it as 'noncomputable' because it depends on '{}', which is 'noncomputable'",
-                name.to_display_string()
+                scope::SourceScope::private_to_user_name(name).to_display_string()
             ),
             Self::InvalidMainType { .. } => write!(
                 f,
@@ -1440,7 +1462,7 @@ impl Context {
             deprecated_uses: Vec::new(),
             simp_arg_lints: Vec::new(),
             check_deprecated: true,
-            simp_key_cache: tactics::SimpKeyCache::default(),
+            simp_key_cache: tactics::SimpKeyCache::of_this_thread(),
             simp_reach_limit: None,
             protected_declarations: Vec::new(),
             refinements: Vec::new(),
@@ -1634,6 +1656,15 @@ impl Context {
         Ok(Name::num(hyg, id))
     }
 
+    /// The binder of a `let` or `have`: `name`, or for `_` the `x✝` that `mkFreshIdent` makes
+    /// (vendored `Lean/Elab/Binders.lean:900`).
+    fn local_binder_name(&mut self, name: Option<Name>) -> Result<Name, NatDefinitionElabError> {
+        match name {
+            Some(name) => Ok(name),
+            None => self.fresh_inaccessible(&Name::from_components(["x"])),
+        }
+    }
+
     fn level(&mut self) -> Result<Level, NatDefinitionElabError> {
         let id = LMVarId(self.fresh_name()?);
         self.txn.universes.register_fresh(id.clone());
@@ -1713,14 +1744,19 @@ impl Context {
     /// when `source_site` is available).
     pub(super) fn syntax_original_offset(&self, syntax: &Syntax) -> Option<BytePos> {
         let (start, _) = deprecated::syntax_span(syntax)?;
+        Some(self.original_offset(start))
+    }
+
+    /// [`Self::syntax_original_offset`] for a normalized command-local byte.
+    fn original_offset(&self, start: usize) -> BytePos {
         let local = BytePos(start);
-        Some(match &self.source_scope.source_site {
+        match &self.source_scope.source_site {
             Some(site) => site
                 .syntax_offset(local)
                 .map(|norm| BytePos(site.view.to_original(norm).0.saturating_sub(site.offset.0)))
                 .unwrap_or(local),
             None => local,
-        })
+        }
     }
 
     pub(super) fn with_syntax_offset(
@@ -1934,6 +1970,9 @@ impl Context {
             }
             if kind == &parser_kind(&["Term", "quotedName"]) {
                 return self.quoted_name(args);
+            }
+            if kind == &parser_kind(&["Term", "doubleQuotedName"]) {
+                return self.double_quoted_name(args);
             }
             if kind == &parser_kind(&["Term", "syntheticHole"]) {
                 let [question, label] = args.as_slice() else {
@@ -2222,11 +2261,8 @@ impl Context {
         self.whnf_with_transparency(expr, transparency, true)
     }
 
-    /// `` `a.b `` (`Term.quotedName`): the pin's `elabQuotedName` is `toExpr` of the literal's name
-    /// (`Name.toExprAux`, vendored Lean/ToExpr.lean). That is `Lean.Name.mkStrN "a" "b"` for one to
-    /// eight components, otherwise `Lean.Name.str` from `Lean.Name.anonymous`. A name literal's
-    /// components are all strings (`String.toName`). `«…»` escapes a component. A double backtick
-    /// (`doubleQuotedName`, which resolves a constant) is refused here.
+    /// `` `a.b `` (`Term.quotedName`): the pin's `elabQuotedName` is `toExpr` of the literal's
+    /// name. A name literal's components are all strings (`String.toName`); `«…»` escapes one.
     fn quoted_name(&mut self, args: &[Syntax]) -> Result<Typed, NatDefinitionElabError> {
         let [literal] = args else {
             return Err(failure(SourceInferenceError::Scope));
@@ -2240,7 +2276,7 @@ impl Context {
         let Syntax::Atom { val, .. } = &parts[0] else {
             return Err(failure(SourceInferenceError::Scope));
         };
-        let Some(body) = val.strip_prefix('`').filter(|body| !body.starts_with('`')) else {
+        let Some(body) = val.strip_prefix('`') else {
             return Err(failure(SourceInferenceError::Scope));
         };
         let mut components = Vec::new();
@@ -2258,26 +2294,96 @@ impl Context {
         if escaped || components.iter().any(String::is_empty) {
             return Err(failure(SourceInferenceError::Scope));
         }
-        let name = |label: &str| Name::from_components(["Lean", "Name", label]);
-        let value = if components.len() <= 8 {
-            let mut value = self
-                .constant(&name(&format!("mkStr{}", components.len())))?
-                .value;
-            for component in components {
-                value = Expr::app(value, Expr::lit(Literal::Str(component)));
-            }
-            value
-        } else {
-            let mut value = self.constant(&name("anonymous"))?.value;
-            let str_ = self.constant(&name("str"))?.value;
-            for component in components {
-                value = Expr::app(
-                    Expr::app(str_.clone(), value),
-                    Expr::lit(Literal::Str(component)),
-                );
-            }
-            value
+        self.name_value(&Name::from_components(
+            components.iter().map(String::as_str),
+        ))
+    }
+
+    /// ``` ``c ``` (`Term.doubleQuotedName`): `toExpr` of the one constant `c` names here, looking
+    /// past locals and allowing private ones (`elabDoubleQuotedName`, vendored
+    /// Lean/Elab/BuiltinTerm.lean:258-263).
+    fn double_quoted_name(&mut self, args: &[Syntax]) -> Result<Typed, NatDefinitionElabError> {
+        let [first, second, id @ Syntax::Ident { val, .. }] = args else {
+            return Err(failure(SourceInferenceError::Scope));
         };
+        expect_atom(first, "`", "double-quoted name")?;
+        expect_atom(second, "`", "double-quoted name")?;
+        let resolved = match self.resolve_global_source_candidates(val)? {
+            Ok(resolved) => resolved.unwrap_or_else(|| val.clone()),
+            Err(candidates) => {
+                return Err(self.with_syntax_offset(
+                    failure(SourceInferenceError::NameScope(
+                        scope::ScopeError::Ambiguous(val.clone(), candidates),
+                    )),
+                    id,
+                ));
+            }
+        };
+        let resolved = scope::strip_root_prefix(&resolved).unwrap_or(resolved);
+        if !self.txn.env.contains(&resolved) {
+            return Err(self.with_syntax_offset(
+                failure(SourceInferenceError::UnknownMemberConstant(resolved)),
+                id,
+            ));
+        }
+        self.name_value(&resolved)
+    }
+
+    /// `toExpr` of a name (`Name.toExprAux`, vendored Lean/ToExpr.lean): `Lean.Name.mkStrN "a" "b"`
+    /// for one to eight string components, otherwise `Lean.Name.str` and `Lean.Name.num` from
+    /// `Lean.Name.anonymous`.
+    fn name_value(&mut self, name: &Name) -> Result<Typed, NatDefinitionElabError> {
+        let constant = |label: &str| Name::from_components(["Lean", "Name", label]);
+        let mut parts = Vec::new();
+        let mut rest = name;
+        while let Some(parent) = rest.parent_ref() {
+            self.tick()?;
+            parts.push(rest);
+            rest = parent;
+        }
+        parts.reverse();
+        let simple = (1..=8).contains(&parts.len())
+            && parts
+                .iter()
+                .all(|part| matches!(part.leaf_view(), fln_core::name::LeafView::Str(_)));
+        let mut value = if simple {
+            self.constant(&constant(&format!("mkStr{}", parts.len())))?
+                .value
+        } else {
+            self.constant(&constant("anonymous"))?.value
+        };
+        for part in parts {
+            let (function, component) = match part.leaf_view() {
+                fln_core::name::LeafView::Str(text) => {
+                    ("str", Expr::lit(Literal::Str(text.to_owned())))
+                }
+                fln_core::name::LeafView::Num(number) if !part.component_overflowed() => {
+                    // `toExpr` of a `Nat` is `OfNat.ofNat Nat n (instOfNatNat n)`.
+                    let literal = Expr::lit(Literal::Nat(fln_core::expr::NatLit::from_u64(number)));
+                    let nat = Expr::const_(Name::from_components(["Nat"]), Vec::new());
+                    let instance = Expr::app(
+                        self.constant(&Name::from_components(["instOfNatNat"]))?
+                            .value,
+                        literal.clone(),
+                    );
+                    let numeral = Expr::const_(
+                        Name::from_components(["OfNat", "ofNat"]),
+                        vec![Level::zero()],
+                    );
+                    let numeral = [nat, literal, instance]
+                        .into_iter()
+                        .fold(numeral, Expr::app);
+                    ("num", numeral)
+                }
+                _ => return Err(failure(SourceInferenceError::Scope)),
+            };
+            value = if simple {
+                Expr::app(value, component)
+            } else {
+                let function = self.constant(&constant(function))?.value;
+                Expr::app(Expr::app(function, value), component)
+            };
+        }
         Ok(Typed {
             value,
             type_: Expr::const_(Name::from_components(["Lean", "Name"]), Vec::new()),
@@ -2951,7 +3057,7 @@ impl Context {
             }
             let mut acc = initial;
             for leaf in leaves {
-                acc = Level::max(acc, leaf)
+                acc = Level::try_smart_max(acc, leaf)
                     .map_err(|_| failure(SourceInferenceError::ResourceLimit))?;
             }
             Ok(acc)
@@ -3454,6 +3560,15 @@ impl Context {
 
     /// Explicit application is a property of this syntactic head, not of a
     /// value or its binder types. It must not leak into argument elaboration.
+    /// Whether `syntax` is a name alone, perhaps in parentheses or with universe levels, and
+    /// not under `@`.
+    fn is_bare_name(&mut self, syntax: &Syntax) -> Result<bool, NatDefinitionElabError> {
+        let (head, explicit) = self.explicit_application_head(syntax)?;
+        Ok(!explicit
+            && (matches!(head, Syntax::Ident { .. })
+                || head.kind() == Some(&parser_kind(&["Term", "explicitUniv"]))))
+    }
+
     fn explicit_application_head<'a>(
         &mut self,
         mut syntax: &'a Syntax,
@@ -4670,6 +4785,13 @@ impl Context {
                                             tasks.push(Task::Observe(syntax, locals));
                                         }
                                         tasks.push(Task::Elaborate(literal, expected, finish));
+                                        continue;
+                                    }
+                                    if let Some(test) = self.numeral_pattern_test(syntax)? {
+                                        if let Some(locals) = locals {
+                                            tasks.push(Task::Observe(syntax, locals));
+                                        }
+                                        tasks.push(Task::Visit(test, expected, finish));
                                         continue;
                                     }
                                     return Ok(Step::ExpandTerm {
@@ -6762,10 +6884,15 @@ impl Context {
                                             tactic_start,
                                             saved_tactic_base,
                                         ));
+                                        // The pin elaborates `have h := e` as `have h : _ := e`, so
+                                        // the implicit arguments of a bare name become holes that
+                                        // this tactic must close; without an expected type a name
+                                        // keeps its closed telescope here.
                                         let value_expected = if value.kind()
                                             == Some(&parser_kind(&["Term", "byTactic"]))
                                             || value.kind()
                                                 == Some(&parser_kind(&["Term", "byTactic'"]))
+                                            || self.is_bare_name(value)?
                                         {
                                             let sort = self.type_expected()?;
                                             Some(self.hole(sort)?)
@@ -7844,6 +7971,13 @@ impl Context {
                                 let v = self.sort_level(&right)?;
                                 let level = Level::try_smart_imax(u, v)
                                     .map_err(|_| failure(SourceInferenceError::Scope))?;
+                                // `inferForallType` folds a whole telescope, then normalizes
+                                // its sort once (vendored `Lean/Meta/InferType.lean:178-185`).
+                                let level = if matches!(tasks.last(), Some(Task::Arrow(_))) {
+                                    level
+                                } else {
+                                    level.normalize()
+                                };
                                 let body = right
                                     .value
                                     .lift_loose(0, 1)
@@ -8628,6 +8762,28 @@ impl Context {
                                 let mut body = values.pop().expect("let body visit");
                                 body.value = self.instantiate(&body.value)?;
                                 body.type_ = self.instantiate(&body.type_)?;
+                                if !matches!(binding_kind, LetKind::LetRec)
+                                    && let Some(local) = self.txn.lctx.find(&id).cloned()
+                                {
+                                    // The pin's hole for a waiting coercion is opaque, so it
+                                    // is applied to a `let` variable too (`mkMVarApp`).
+                                    let local = [local];
+                                    if self.capture_bound_coercions(&local, &saved, &body)? {
+                                        body.value = self.instantiate(&body.value)?;
+                                        body.type_ = self.instantiate(&body.type_)?;
+                                    }
+                                    let [local] = local;
+                                    if binding_kind.opaque() {
+                                        self.capture_bound_metavars(&[local], &saved, &mut body)?;
+                                    } else {
+                                        self.move_goals_past_let(
+                                            &local,
+                                            &value.value,
+                                            &saved,
+                                            &mut body,
+                                        )?;
+                                    }
+                                }
                                 let abstract_body = body
                                     .value
                                     .abstract_fvar(&id, 0)
@@ -9276,6 +9432,8 @@ impl Context {
         )?;
         let name = if let Syntax::Ident { val: name, .. } = &id[0] {
             name.clone()
+        } else if !recursive && id[0].kind() == Some(&parser_kind(&["Term", "hole"])) {
+            self.local_binder_name(None)?
         } else if !recursive {
             // The pin's letIdLhs uses hygieneInfo for every omitted name,
             // including `let : T := ...` and `letI : C := ...`.
@@ -9421,6 +9579,7 @@ impl Context {
         for (index, id) in order.into_iter().enumerate() {
             let parameter = Name::str(Name::anonymous(), format!("u_{}", index + 1));
             self.assign_level(id, Level::param(parameter.clone()))?;
+            self.txn.universes.note_generalized(parameter.clone());
             parameters.push(parameter);
         }
         Ok(parameters)
@@ -10183,7 +10342,7 @@ fn definition_scoped(
     scope: &SourceScope,
 ) -> Result<Declaration, NatDefinitionElabError> {
     // The declaration alone is returned, so no auxiliary effect may be added.
-    definition_scoped_elaboration(syntax, environment, kernel, scope, false, None, None)
+    definition_scoped_elaboration(syntax, environment, kernel, scope, false, None)
         .map(|elaborated| elaborated.declaration)
 }
 
@@ -10194,19 +10353,7 @@ fn definition_scoped_with_effects(
     scope: &SourceScope,
 ) -> Result<ElaboratedDeclaration, NatDefinitionElabError> {
     // The result carries every auxiliary candidate on to ordinary admission.
-    definition_scoped_elaboration(syntax, environment, kernel, scope, true, None, None)
-}
-
-/// Elaborate an exported declaration in the public predecessor. The complete
-/// predecessor can only veto an implicit binder for an inaccessible name.
-pub fn elaborate_definition_with_private_names(
-    syntax: &Syntax,
-    public: &Environment,
-    private: &Environment,
-    kernel: Budget,
-    scope: &SourceScope,
-) -> Result<ElaboratedDeclaration, NatDefinitionElabError> {
-    definition_scoped_elaboration(syntax, public, kernel, scope, true, Some(private), None)
+    definition_scoped_elaboration(syntax, environment, kernel, scope, true, None)
 }
 
 /// Elaborate a guarded declaration, returning its recovered body diagnostic
@@ -10230,7 +10377,6 @@ pub fn elaborate_guarded_recovery_definition(
         kernel,
         scope,
         true,
-        None,
         Some((site, &mut recovered)),
     )?;
     Ok((elaborated, recovered))
@@ -10256,7 +10402,6 @@ pub fn elaborate_definition_with_body_recovery(
         kernel,
         scope,
         true,
-        None,
         Some((GuardedRecoverySite::AnyBody(&can_recover), &mut recovered)),
     ) {
         Ok(elaborated) => Ok((elaborated, recovered)),
@@ -10270,12 +10415,10 @@ fn definition_scoped_elaboration(
     kernel: Budget,
     scope: &SourceScope,
     native: bool,
-    private_names: Option<&Environment>,
     recovery: Option<(GuardedRecoverySite<'_>, &mut Option<NatDefinitionElabError>)>,
 ) -> Result<ElaboratedDeclaration, NatDefinitionElabError> {
     let scope = scope.for_declaration(syntax)?;
     let mut context = Context::scoped(environment, kernel, &scope)?;
-    context.auto_bound_private_names = private_names.cloned();
     context.allow_auxiliary_declarations = native;
     context.allow_inline_matchers = native
         && !(context.source_scope.exports_declaration()
@@ -10501,6 +10644,12 @@ impl Context {
             &protected,
         ) {
             Ok(Some(resolved)) => {
+                if !SourceScope::is_private_name(&resolved)
+                    && let Some(imports) = &self.source_scope.private_imports
+                    && let Some(module) = (imports.0)(&resolved)
+                {
+                    return Ok(Some(UnknownIdentifierNote::PrivatelyImported { module }));
+                }
                 let imported_from = SourceScope::private_module_of(&resolved)
                     .filter(|module| Some(module) != self.source_scope.private_identity());
                 Ok(Some(UnknownIdentifierNote::PrivateDeclaration {
@@ -10916,7 +11065,10 @@ impl Context {
                             _ => unreachable!(),
                         };
                         let note = match existing_note {
-                            Some(UnknownIdentifierNote::PrivateDeclaration { .. }) => existing_note,
+                            Some(
+                                UnknownIdentifierNote::PrivateDeclaration { .. }
+                                | UnknownIdentifierNote::PrivatelyImported { .. },
+                            ) => existing_note,
                             _ => self.auto_bound_private_note(&found)?.or(existing_note),
                         };
                         let local = own_names.contains(&found)
@@ -10924,7 +11076,10 @@ impl Context {
                         if local
                             || matches!(
                                 note,
-                                Some(UnknownIdentifierNote::PrivateDeclaration { .. })
+                                Some(
+                                    UnknownIdentifierNote::PrivateDeclaration { .. }
+                                        | UnknownIdentifierNote::PrivatelyImported { .. }
+                                )
                             )
                             || !auto_bound_name(&found, &self.txn.options)
                         {
@@ -11421,20 +11576,8 @@ fn definition_elaboration(
             NONCOMPUTABLE_SLOT => match compute_modifier_slot(modifier)? {
                 ComputeModifier::Normal => is_noncomputable = false,
                 ComputeModifier::Noncomputable => is_noncomputable = true,
-                ComputeModifier::Meta => {
-                    if context.source_scope.private_module.is_some()
-                        || !context.txn.env.contains(&Name::from_components([
-                            "Lean",
-                            "PrettyPrinter",
-                            "Unexpander",
-                        ]))
-                    {
-                        return Err(NatDefinitionElabError::UnexpectedSyntax {
-                            expected: "noncomputable modifier",
-                        });
-                    }
-                    is_noncomputable = false;
-                }
+                // A phase of compilation, not of elaboration: see `meta_slot`.
+                ComputeModifier::Meta => is_noncomputable = false,
             },
             5 => match expect_null_args(modifier, "unsafe modifier")? {
                 [] => {}
@@ -11961,6 +12104,9 @@ fn definition_elaboration(
         generated = syntax;
         expected = Some(result_type);
         &generated
+    } else if let Some(syntax) = context.open_recursive_pattern_function(body, name)? {
+        generated = syntax;
+        &generated
     } else {
         body
     };
@@ -12221,17 +12367,24 @@ fn definition_elaboration(
         .iter()
         .map(|parameter| parameter.type_.clone())
         .collect();
-    universe_roots.extend([term.type_.clone(), term.value.clone()]);
+    let mut headers = universe_roots.clone();
+    let mut bodies = Vec::new();
+    let mut group = vec![[term.type_.clone(), term.value.clone()]];
     if let Some(executable) = &context.well_founded_executable {
-        universe_roots.extend([
+        group.push([
             executable.factory.type_.clone(),
             executable.factory.value.clone(),
         ]);
     }
-    universe_roots.extend(context.local_function_lifting.roots());
-    universe_roots.extend(context.partial_local_roots());
-    universe_roots.extend(context.well_founded_local_roots());
-    context.generalize_declaration_universes(&universe_roots)?;
+    group.extend(context.local_function_lifting.roots());
+    group.extend(context.partial_local_roots());
+    group.extend(context.well_founded_local_roots());
+    for [type_, value] in group {
+        headers.push(type_.clone());
+        bodies.push(value.clone());
+        universe_roots.extend([type_, value]);
+    }
+    context.generalize_header_universes(&headers, &bodies)?;
     context.publish_well_founded_locals(&universe_roots)?;
     context.close_partial_local_references(&mut term, &parameters, &partial_captures)?;
     let mut term = context.finish(term)?;
@@ -13352,13 +13505,15 @@ fn protected_slot(slot: &Syntax) -> Result<bool, NatDefinitionElabError> {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ComputeModifier {
+pub(super) enum ComputeModifier {
     Normal,
     Noncomputable,
     Meta,
 }
 
-fn compute_modifier_slot(slot: &Syntax) -> Result<ComputeModifier, NatDefinitionElabError> {
+pub(super) fn compute_modifier_slot(
+    slot: &Syntax,
+) -> Result<ComputeModifier, NatDefinitionElabError> {
     match expect_null_args(slot, "noncomputable modifier")? {
         [] => Ok(ComputeModifier::Normal),
         [modifier] => {
@@ -13384,6 +13539,20 @@ fn compute_modifier_slot(slot: &Syntax) -> Result<ComputeModifier, NatDefinition
         _ => Err(NatDefinitionElabError::UnexpectedSyntax {
             expected: "one noncomputable modifier",
         }),
+    }
+}
+
+/// The slot of a declaration that may be `meta` but not `noncomputable`. `meta` is no elaboration
+/// rule: [`scope::SourceScope::for_declaration`] reports it to the caller that records it.
+pub(super) fn meta_slot(
+    slot: &Syntax,
+    expected: &'static str,
+) -> Result<(), NatDefinitionElabError> {
+    match compute_modifier_slot(slot)? {
+        ComputeModifier::Normal | ComputeModifier::Meta => Ok(()),
+        ComputeModifier::Noncomputable => {
+            Err(NatDefinitionElabError::UnexpectedSyntax { expected })
+        }
     }
 }
 
@@ -13528,7 +13697,7 @@ pub use inductive::{
 /// A source record/class expands to a block and projections, not one definition.
 /// These are untrusted candidates. The caller must admit the whole sequence
 /// before registering the class or exposing any successor.
-pub use record::{SourceRecord, elaborate_record, elaborate_record_with_private_names, is_record};
+pub use record::{SourceRecord, elaborate_record, is_record};
 
 #[cfg(test)]
 mod conversion_tests;

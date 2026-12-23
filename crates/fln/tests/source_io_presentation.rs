@@ -268,7 +268,6 @@ fn admitted_io_payloads_use_actual_printers_once_and_replay_without_exporting_ca
             ("payload alias instance", "#eval (pure (show IoPayloadAlias from (42 : Nat)) : IO IoPayloadAlias)", "aliased IO payload"),
             ("action alias", "#eval (show IoActionAlias from (pure (42 : Nat) : IO Nat))", "42"),
             ("canonical EIO functor", "#eval (pure 42 : EIO IO.Error Nat)", "42"),
-            ("exposed world arrow", "#eval ioExposedAction", "42"),
         ] {
             eprintln!("checked IO presentation: {label}");
             let result = run(engine, source);
@@ -444,8 +443,11 @@ fn admitted_io_printing_refuses_before_effects_and_skips_printers_on_exceptions(
             source.as_bytes(), &KVMap::new(), limits(), EvaluationPresentation::Lean,
         ).unwrap_err();
         let missing = refused(&format!("set_option eval.derive.repr false in\n{}", action("IoMissingPrinter", "IoMissingPrinter.mk")));
-        assert!(matches!(reason(&missing), SourceInferenceError::EvaluationPrinting(PrintingError::MissingPrinter)), "{missing:?}");
+        assert!(matches!(reason(&missing), SourceInferenceError::EvaluationPrinting(PrintingError::NoInstance(_))), "{missing:?}");
         assert_eq!(std::fs::read(&sentinel).unwrap(), b"unchanged\n");
+        // An action's own function type is not `m α`, so the pin looks for a printer for it.
+        let exposed = refused("#eval ioExposedAction");
+        assert!(matches!(reason(&exposed), SourceInferenceError::EvaluationPrinting(PrintingError::NoInstance(missing)) if !missing.monadic), "{exposed:?}");
         let unresolved = refused(&action("Nat", "ioNeeds"));
         assert!(matches!(reason(&unresolved), SourceInferenceError::InstanceSynthesisRequired(_)), "{unresolved:?}");
         assert_eq!(std::fs::read(&sentinel).unwrap(), b"unchanged\n");
@@ -577,7 +579,7 @@ fn admitted_io_printing_refuses_before_effects_and_skips_printers_on_exceptions(
         assert_eq!(std::fs::read(&sentinel).unwrap(), b"unchanged\n");
         assert_eq!(foreign.logical_root(&KVMap::new()), foreign_root);
         let failed_batch = refused("def IoMustNotEscape := 7\n#eval (pure 42 : IO Nat)\nset_option eval.derive.repr false in\n#eval (pure IoMissingPrinter.mk : IO IoMissingPrinter)");
-        assert!(matches!(reason(&failed_batch), SourceInferenceError::EvaluationPrinting(PrintingError::MissingPrinter)));
+        assert!(matches!(reason(&failed_batch), SourceInferenceError::EvaluationPrinting(PrintingError::NoInstance(_))));
         assert!(!engine.environment().contains(&name("IoMustNotEscape")));
         assert_eq!(engine.logical_root(&KVMap::new()), original);
 

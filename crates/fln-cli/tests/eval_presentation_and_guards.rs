@@ -259,7 +259,7 @@ fn acceptance_1_overlapping_printers_and_absent_printer_cli() {
         assert_eq!(String::from_utf8_lossy(&output.stdout), "");
         assert!(output.stderr.is_empty(), "{output:?}");
 
-        // Absent printer produces an explicit non-zero capability refusal in the imported world.
+        // With the pin's printing classes imported, a missing printer is the pin's own error.
         let absent_imported = concat!(
             "prelude\n",
             "import Init.Data.Repr\n",
@@ -270,10 +270,15 @@ fn acceptance_1_overlapping_printers_and_absent_printer_cli() {
         );
         let absent_imp_path = write_temp_lean("at1-absent-imported", absent_imported);
         let absent_imp = run_native(&absent_imp_path, Some(&lib));
-        assert_eq!(absent_imp.status.code(), Some(5), "{absent_imp:?}");
-        assert!(absent_imp.stdout.is_empty());
-        let stderr = String::from_utf8_lossy(&absent_imp.stderr);
-        assert!(stderr.contains("capability"), "{stderr}");
+        assert_eq!(absent_imp.status.code(), Some(1), "{absent_imp:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&absent_imp.stdout),
+            format!(
+                "{}:6:0: error: could not synthesize a `Repr` or `ToString` instance for type\n  NoPrinter\n",
+                absent_imp_path.display()
+            )
+        );
+        assert!(absent_imp.stderr.is_empty(), "{absent_imp:?}");
     }
 
     // Absent printer also refuses explicitly in an isolated `prelude` world (no `.olean` needed).

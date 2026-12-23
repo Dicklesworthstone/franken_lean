@@ -22,6 +22,8 @@ pub enum RecordTermError {
     UnknownField(Name),
     DuplicateField(Name),
     MissingField(Name),
+    /// A field with no value whose label is not one identifier: `{1}`, `{a.1}`.
+    FieldAbbreviation,
     /// `e.i` with `i` past the structure's field count (`fields` of them).
     ProjectionIndex {
         index: u64,
@@ -47,6 +49,10 @@ impl std::fmt::Display for RecordTermError {
             Self::MissingField(name) => {
                 write!(f, "missing record field {}", name.to_display_string())
             }
+            // The pin's message (`expandStructInstField`, `Lean/Elab/StructInst.lean`).
+            Self::FieldAbbreviation => f.write_str(
+                "unsupported structure instance field abbreviation, expecting identifier",
+            ),
             // The pin's messages' first lines (`Lean/Elab/App.lean`, `resolveLValAux`).
             Self::ProjectionIndex { index, fields } => write!(
                 f,
@@ -1490,6 +1496,7 @@ impl Context {
                         super::InvalidFieldTypeRefusal {
                             receiver: receiver_value,
                             receiver_type,
+                            absent: None,
                             locals: self.txn.lctx.clone(),
                             offset: at.and_then(|syntax| self.syntax_original_offset(syntax)),
                             lean_message: None,
@@ -1505,11 +1512,11 @@ impl Context {
                 // `resolveLValAux` (`Lean/Elab/App.lean:1580-1588`): when the
                 // receiver is a constant of function type and `Function.<field>`
                 // is absent, a dotted identifier reports `Unknown constant`.
-                failure(SourceInferenceError::UnknownConstant(
+                Some(failure(SourceInferenceError::UnknownConstant(
                     constant.append_core(suffix),
-                ))
+                )))
             } else {
-                error(RecordTermError::UnknownField(field.clone()))
+                None
             };
             if matches!(definition, Some(ConstantInfo::Induct(_))) {
                 let mut trial = self.clone();
@@ -1520,14 +1527,9 @@ impl Context {
                         *self = trial;
                         return Ok(FieldResolution::Value(value));
                     }
-                    Err(
-                        reason @ NatDefinitionElabError::Inference(
-                            SourceInferenceError::RecordTerm(
-                                RecordTermError::ExpectedRecordType
-                                | RecordTermError::UnknownField(_),
-                            ),
-                        ),
-                    ) => missing = reason,
+                    Err(NatDefinitionElabError::Inference(SourceInferenceError::RecordTerm(
+                        RecordTermError::ExpectedRecordType | RecordTermError::UnknownField(_),
+                    ))) => {}
                     Err(reason) => return Err(reason),
                 }
             }
@@ -1696,19 +1698,25 @@ impl Context {
                 // including ambiguous exports, but never retries an unusable
                 // receiver on a method that lookup successfully selected.
                 Err(reason @ scope::ScopeError::Ambiguous(_, _)) => {
-                    missing = failure(SourceInferenceError::NameScope(reason));
+                    missing = Some(failure(SourceInferenceError::NameScope(reason)));
                 }
                 Err(reason) => return Err(failure(SourceInferenceError::NameScope(reason))),
                 Ok(None) => {}
             }
-            let Some(ConstantInfo::Defn(definition)) = definition else {
-                return Err(missing);
-            };
-            if definition.safety != DefinitionSafety::Safe {
-                return Err(missing);
-            }
-            let ExprNode::Const { levels, .. } = head.node() else {
-                return Err(missing);
+            let (
+                Some(ConstantInfo::Defn(
+                    definition @ DefinitionVal {
+                        safety: DefinitionSafety::Safe,
+                        ..
+                    },
+                )),
+                ExprNode::Const { levels, .. },
+            ) = (definition, head.node())
+            else {
+                return Err(match missing {
+                    Some(reason) => reason,
+                    None => self.absent_field(&receiver, &base, field, span)?,
+                });
             };
             let mut unfolded =
                 self.instantiate_params(&definition.value, &definition.base.level_params, levels)?;
@@ -1718,6 +1726,29 @@ impl Context {
             }
             receiver.type_ = unfolded;
         }
+    }
+
+    /// `resolveLValAux`'s `throwInvalidFieldAt`, reported at the field itself.
+    fn absent_field(
+        &mut self,
+        receiver: &Typed,
+        base: &Name,
+        field: &Name,
+        span: Option<(usize, usize)>,
+    ) -> Result<NatDefinitionElabError, NatDefinitionElabError> {
+        Ok(failure(SourceInferenceError::InvalidFieldType(Box::new(
+            super::InvalidFieldTypeRefusal {
+                receiver: self.instantiate(&receiver.value)?,
+                receiver_type: self.instantiate(&receiver.type_)?,
+                absent: Some((
+                    field.clone(),
+                    self.source_scope.user_name(base).append_core(field),
+                )),
+                locals: self.txn.lctx.clone(),
+                offset: span.map(|(start, _)| self.original_offset(start)),
+                lean_message: None,
+            },
+        ))))
     }
 
     fn field_value(
@@ -2090,6 +2121,11 @@ impl Context {
                 2,
                 "field label",
             )?;
+            let suffixes = expect_null_args(&label[1], "record field path")?;
+            let named = matches!(&label[0], Syntax::Ident { .. }) && suffixes.is_empty();
+            if !named && expect_null_args(&field[1], "field value")?.is_empty() {
+                return Err(error(RecordTermError::FieldAbbreviation));
+            }
             let Syntax::Ident { val: name, .. } = &label[0] else {
                 return Err(failure(SourceInferenceError::Scope));
             };
@@ -2097,7 +2133,6 @@ impl Context {
             // the pin. Structural components preserve an escaped `«a.b»` as
             // one field, while `a.b` remains a two-field path.
             let mut name = name.erase_macro_scopes();
-            let suffixes = expect_null_args(&label[1], "record field path")?;
             for suffix in suffixes {
                 self.tick()?;
                 let suffix = expect_node(
@@ -2125,12 +2160,7 @@ impl Context {
                 return Err(error(RecordTermError::DuplicateField(name)));
             }
             let value = match expect_null_args(&field[1], "field value")? {
-                [] if suffixes.is_empty() => &label[0],
-                [] => {
-                    return Err(NatDefinitionElabError::UnexpectedSyntax {
-                        expected: "an identifier for a record field abbreviation",
-                    });
-                }
+                [] => &label[0],
                 [binders, annotation, value] => {
                     expect_empty_null(binders, "unsupported field method binders")?;
                     expect_empty_null(annotation, "unsupported field value annotation")?;

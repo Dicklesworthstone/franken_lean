@@ -136,11 +136,13 @@ fn member(syntax: &Syntax, computed: bool) -> Result<(&Syntax, bool), NatDefinit
             }
         }
         scope::visibility::modifier(&modifiers[2])?;
-        for modifier in &modifiers[3..] {
-            expect_empty_null(
-                modifier,
-                "ordinary mutual declaration without unsupported modifiers",
-            )?;
+        for (index, modifier) in modifiers.iter().enumerate().skip(3) {
+            let expected = "ordinary mutual declaration without unsupported modifiers";
+            if index == NONCOMPUTABLE_SLOT {
+                meta_slot(modifier, expected)?;
+            } else {
+                expect_empty_null(modifier, expected)?;
+            }
         }
     }
     let theorem = declaration[1].kind() == Some(&parser_kind(&["Command", "theorem"]));

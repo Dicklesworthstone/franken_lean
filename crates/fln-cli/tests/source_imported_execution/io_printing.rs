@@ -14,12 +14,6 @@ instance : Repr PrintedIO where
   reprPrec value _ := Std.Format.text value.message
 "#;
 
-fn assert_capability(run: &Run) {
-    assert_eq!(run.code, 5, "{run:?}");
-    assert!(run.stdout.is_empty(), "refused action ran: {run:?}");
-    assert!(run.stderr.starts_with("lean: capability: "), "{run:?}");
-}
-
 fn lean_io(workspace: &Workspace, entry: &Path, lib: &Path) -> Run {
     // IO imports the full FilePath closure. Retain the same executable-bound
     // record store for all cases, with normal scheduling and execution limits.
@@ -139,14 +133,14 @@ def ignore (unused : Nat) : Nat := 0
     let exception = lean_io(&workspace, &raised, &lib);
     assert_eq!(exception.code, 1, "{exception:?}");
     assert_eq!(
-        exception.stdout, "Nat : Type\nbefore-exception\n",
+        exception.stdout,
+        format!(
+            "Nat : Type\nbefore-exception\n{}:9:0: error: prefix failure\n99\n",
+            raised.display()
+        ),
         "{exception:?}"
     );
-    assert!(
-        exception.stderr.starts_with("lean: io-exception:"),
-        "{exception:?}"
-    );
-    assert!(exception.stderr.contains("prefix failure"), "{exception:?}");
+    assert!(exception.stderr.is_empty(), "{exception:?}");
 }
 
 #[test]
@@ -196,12 +190,15 @@ def savedUnit : IO Unit := IO.println "unit-effect λ"
     );
     let raised = lean_io(&workspace, &exception, &lib);
     assert_eq!(raised.code, 1, "{raised:?}");
-    assert_eq!(raised.stdout, "before-exception\n", "{raised:?}");
-    assert!(
-        raised.stderr.starts_with("lean: io-exception: ")
-            && raised.stderr.contains("expected exception λ"),
+    assert_eq!(
+        raised.stdout,
+        format!(
+            "before-exception\n{}:8:0: error: expected exception λ\n",
+            exception.display()
+        ),
         "{raised:?}"
     );
+    assert!(raised.stderr.is_empty(), "{raised:?}");
     let output = Command::new(env!("CARGO_BIN_EXE_fln"))
         .args(["run", "--json"])
         .arg(&exception)
@@ -237,12 +234,14 @@ set_option eval.derive.repr false in
         ),
     );
     let missing = lean_io(&workspace, &missing, &lib);
-    assert_capability(&missing);
-    assert!(
-        missing
-            .stderr
-            .contains("could not synthesize a Repr or ToString instance"),
-        "{missing:?}"
+    assert_eq!(missing.code, 1, "{missing:?}");
+    assert!(missing.stderr.is_empty(), "{missing:?}");
+    // The message is the whole output: the action never ran.
+    let (position, message) = missing.stdout.split_once(": error: ").expect("an error");
+    assert!(position.contains("MissingPrinter.lean:"), "{missing:?}");
+    assert_eq!(
+        message,
+        "could not synthesize a `Repr` or `ToString` instance for type\n  UnprintedIO\n"
     );
     assert_eq!(std::fs::read(&sentinel).unwrap(), b"preserved");
 

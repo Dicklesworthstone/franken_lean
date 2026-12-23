@@ -98,5 +98,35 @@ pub(super) fn flatten_bare_nested(
         }
         pending.push(prefix.into_iter());
     }
+    finish_last_binding(items);
     Ok(syntax)
+}
+
+/// A sequence that ends in a declaration goes on with `PUnit.unit`: the pin's elaborators for
+/// these elements run their continuation, which after the last element is `pure` of that value
+/// (`DoElemCont.continueWithUnit`, vendored `Lean/Elab/Do/Basic.lean`). Writing the action here
+/// gives every branch, handler and loop body the same ending as a whole block. A binding with a
+/// failure branch (`let p := e | s`) already holds the rest of its sequence, so it is always the
+/// last element and that rest ends the sequence.
+fn finish_last_binding(items: &mut Vec<Syntax>) {
+    let binds = matches!(items.last(), Some(Syntax::Node { args, .. })
+    if args.first().is_some_and(|element| {
+        !fallback::is_binding(element)
+            && ["doLet", "doLetArrow", "doLetRec", "doHave"]
+                .iter()
+                .any(|form| element.kind() == Some(&parser_kind(&["Term", form])))
+    }));
+    if binds {
+        let unit = ident(Name::from_components(["_root_", "PUnit", "unit"]));
+        items.push(Syntax::node(
+            parser_kind(&["Term", "doSeqItem"]),
+            vec![
+                Syntax::node(
+                    parser_kind(&["Term", "doExpr"]),
+                    vec![call(false, vec![unit])],
+                ),
+                null(vec![]),
+            ],
+        ));
+    }
 }

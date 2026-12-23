@@ -431,3 +431,27 @@ def runNat (x : Id Nat) : Nat := x
     );
     assert_eq!(base.logical_root(&KVMap::new()), root);
 }
+
+/// A block that ends in a binding returns the unit value after it (`elabDoLet` continues with
+/// `PUnit.unit`), so its type is that action and nothing else.
+#[test]
+fn a_block_that_ends_in_a_binding_returns_unit() {
+    let base = engine();
+    for binding in ["let _x := n", "let mut _x := n", "have _h : n = n := rfl"] {
+        let block = format!("do\n  {binding}\n");
+        checked(
+            &base,
+            &format!(
+                "def last (n : Nat) : Id PUnit := {block}theorem last_unit : last 3 = PUnit.unit := by rfl\n"
+            ),
+        );
+        let source = format!("def last (n : Nat) : Id Nat := {block}");
+        assert!(
+            !matches!(
+                base.check_source_files(&[source.as_bytes()], &KVMap::new(), limits()),
+                Ok(fln::Outcome::Complete(_))
+            ),
+            "{source}"
+        );
+    }
+}
