@@ -137,6 +137,12 @@
       "expiry": "2027-01-02T00:00:00Z"
     },
     {
+      "id": "fln-60kjw",
+      "class": "implementation",
+      "workstream": "W5",
+      "gate": "G2"
+    },
+    {
       "id": "fln-6cu2",
       "class": "adoption",
       "workstream": "adoption",
@@ -1109,6 +1115,12 @@
       "expiry": "2027-01-02T00:00:00Z"
     },
     {
+      "id": "fln-tv81v",
+      "class": "implementation",
+      "workstream": "W2",
+      "gate": "G3"
+    },
+    {
       "id": "fln-ubs-stage-no-complete-verdict-z5kt",
       "class": "verification",
       "workstream": "W1",
@@ -1137,6 +1149,12 @@
       "class": "adoption",
       "workstream": "adoption",
       "expiry": "2027-01-02T00:00:00Z"
+    },
+    {
+      "id": "fln-vc3kj",
+      "class": "implementation",
+      "workstream": "W5",
+      "gate": "G2"
     },
     {
       "id": "fln-workflow-python-isolation-1gl3",
