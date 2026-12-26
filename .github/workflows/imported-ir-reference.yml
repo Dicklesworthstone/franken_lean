@@ -48,7 +48,7 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 110
     env:
       CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: '0'

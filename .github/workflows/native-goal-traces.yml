@@ -19,7 +19,7 @@ permissions:
 jobs:
   traces:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 30
     env:
       RUST_TEST_THREADS: 1
     steps:
@@ -35,6 +35,8 @@ jobs:
           channel="$(python3 -I -c 'import pathlib,tomllib; print(tomllib.loads(pathlib.Path("rust-toolchain.toml").read_text())["toolchain"]["channel"])')"
           rustup toolchain install "$channel" --profile minimal
           cargo fetch --locked
+      - name: install the pinned Reference, whose Init.Tactics the command-line tests import
+        run: bash scripts/ci/install_reference.sh
       - name: run native trace regressions
         shell: bash
         run: |

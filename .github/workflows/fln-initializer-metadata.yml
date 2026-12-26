@@ -37,36 +37,7 @@ jobs:
           rustc -Vv
           git rev-parse HEAD
       - name: Install the pinned Reference, whose Prelude the codec tests read
-        shell: bash
-        run: |
-          set -euo pipefail
-          tool_root="$RUNNER_TEMP/runtime-elan-bin"
-          archive="$RUNNER_TEMP/runtime-elan.tar.gz"
-          mkdir -p "$tool_root"
-          curl --user-agent 'franken_lean-agent (+https://github.com/Dicklesworthstone/franken_lean)' \
-            --fail --location --retry 3 --output "$archive" \
-            https://github.com/leanprover/elan/releases/download/v4.2.1/elan-x86_64-unknown-linux-gnu.tar.gz
-          printf '%s  %s\n' \
-            4e717523217af592fa2d7b9c479410a31816c065d66ccbf0c2149337cfec0f5c \
-            "$archive" | sha256sum --check
-          tar -xzf "$archive" -C "$tool_root"
-          export ELAN_HOME="$RUNNER_TEMP/runtime-elan-home"
-          "$tool_root/elan-init" -y --no-modify-path --default-toolchain none
-          export PATH="$ELAN_HOME/bin:$PATH"
-          mapfile -t reference_rows < <(grep -E '^reference ' SUITE.lock)
-          test "${#reference_rows[@]}" -eq 1
-          pin_tag="$(sed -nE 's/.* tag=([^ ]+).*/\1/p' <<<"${reference_rows[0]}")"
-          pin_commit="$(sed -nE 's/.* commit=([0-9a-f]{40}).*/\1/p' <<<"${reference_rows[0]}")"
-          [[ "$pin_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]]
-          test -n "$pin_commit"
-          elan toolchain install "leanprover/lean4:$pin_tag"
-          toolchain_root="$ELAN_HOME/toolchains/leanprover--lean4---$pin_tag"
-          test "$("$toolchain_root/bin/lean" --githash)" = "$pin_commit"
-          for suffix in olean olean.server olean.private; do
-            test -s "$toolchain_root/lib/lean/Init/Prelude.$suffix"
-          done
-          printf 'FLN_REFERENCE_LIB=%s/lib/lean\nFLN_REFERENCE_LEAN=%s/bin/lean\nFLN_REQUIRE_REFERENCE=1\n' \
-            "$toolchain_root" "$toolchain_root" >> "$GITHUB_ENV"
+        run: bash scripts/ci/install_reference.sh
       - name: Verify extracted contracts and native codec
         shell: bash
         run: |

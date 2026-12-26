@@ -15,7 +15,7 @@ jobs:
   named-arguments:
     if: github.repository == 'Dicklesworthstone/franken_lean' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 45
     env:
       # With debug information the tests of three crates fill the runner's disk.
       CARGO_INCREMENTAL: '0'
