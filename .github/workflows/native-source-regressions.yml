@@ -81,22 +81,36 @@ jobs:
       - name: Check quotation expansion through the native elaborator and kernel
         run: cargo test --locked -p fln --test source_quoted_capture_kinds --test source_quotation_repetitions --no-fail-fast
       - name: Install the pinned Reference for compiler parity
+        shell: bash
         run: |
           set -euo pipefail
-          pin_commit="$(sed -nE 's/^reference leanprover\/lean4 .*commit=([0-9a-f]{40}).*/\1/p' SUITE.lock)"
-          test "$pin_commit" = 8c9756b28d64dab099da31a4c09229a9e6a2ef35
-          archive="$RUNNER_TEMP/lean-4.32.0-linux.tar.zst"
-          curl --fail --location --retry 3 --output "$archive" \
-            https://github.com/leanprover/lean4/releases/download/v4.32.0/lean-4.32.0-linux.tar.zst
-          printf '%s  %s\n' fca846f3588724a38ad19ee40292c67cb7438d7555903372e3308eef795ba516 "$archive" | sha256sum --check
-          tar --zstd --no-same-owner -xf "$archive" -C "$RUNNER_TEMP"
-          reference_root="$RUNNER_TEMP/lean-4.32.0-linux"
-          test "$("$reference_root/bin/lean" --githash)" = "$pin_commit"
+          tool_root="$RUNNER_TEMP/runtime-elan-bin"
+          archive="$RUNNER_TEMP/runtime-elan.tar.gz"
+          mkdir -p "$tool_root"
+          curl --user-agent 'franken_lean-agent (+https://github.com/Dicklesworthstone/franken_lean)' \
+            --fail --location --retry 3 --output "$archive" \
+            https://github.com/leanprover/elan/releases/download/v4.2.1/elan-x86_64-unknown-linux-gnu.tar.gz
+          printf '%s  %s\n' \
+            4e717523217af592fa2d7b9c479410a31816c065d66ccbf0c2149337cfec0f5c \
+            "$archive" | sha256sum --check
+          tar -xzf "$archive" -C "$tool_root"
+          export ELAN_HOME="$RUNNER_TEMP/runtime-elan-home"
+          "$tool_root/elan-init" -y --no-modify-path --default-toolchain none
+          export PATH="$ELAN_HOME/bin:$PATH"
+          mapfile -t reference_rows < <(grep -E '^reference ' SUITE.lock)
+          test "${#reference_rows[@]}" -eq 1
+          pin_tag="$(sed -nE 's/.* tag=([^ ]+).*/\1/p' <<<"${reference_rows[0]}")"
+          pin_commit="$(sed -nE 's/.* commit=([0-9a-f]{40}).*/\1/p' <<<"${reference_rows[0]}")"
+          [[ "$pin_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]]
+          test -n "$pin_commit"
+          elan toolchain install "leanprover/lean4:$pin_tag"
+          toolchain_root="$ELAN_HOME/toolchains/leanprover--lean4---$pin_tag"
+          test "$("$toolchain_root/bin/lean" --githash)" = "$pin_commit"
           for suffix in olean olean.server olean.private; do
-            test -s "$reference_root/lib/lean/Init/Prelude.$suffix"
+            test -s "$toolchain_root/lib/lean/Init/Prelude.$suffix"
           done
           printf 'FLN_REFERENCE_LIB=%s/lib/lean\nFLN_REFERENCE_LEAN=%s/bin/lean\nFLN_REQUIRE_REFERENCE=1\n' \
-            "$reference_root" "$reference_root" >> "$GITHUB_ENV"
+            "$toolchain_root" "$toolchain_root" >> "$GITHUB_ENV"
       - name: Check the installed Lean compiler against the Reference
         run: cargo test --locked -p fln-cli --test source_compiler_prerequisites --no-fail-fast -- --test-threads=1
       - name: Check changed source formatting

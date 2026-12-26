@@ -128,6 +128,8 @@ jobs:
           subprocess.run(['git', 'diff', '--check'], check=True)
           print('SOURCE_BASE=' + os.environ['CANDIDATE_BASE'], flush=True)
           print('SOURCE_CHANGES=' + json.dumps(changes, sort_keys=True), flush=True)
+      - name: Provision the locked suite dependency
+        run: bash scripts/ci/checkout_asupersync.sh
       - name: Install the repository-pinned Rust toolchain
         run: rustup show active-toolchain
       - name: Install and verify the SUITE.lock Reference

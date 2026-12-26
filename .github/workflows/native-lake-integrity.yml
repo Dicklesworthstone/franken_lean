@@ -89,7 +89,7 @@ jobs:
           rustup toolchain install "$channel" --profile minimal --component clippy,rustfmt
           rustc -Vv
       - name: Check formatting
-        run: cargo fmt --all --check
+        run: cargo fmt --check
       - name: Check recursive source export and arithmetic ABI rules
         if: ${{ !cancelled() }}
         run: |
@@ -166,7 +166,7 @@ jobs:
             "$ELAN_HOME" "$toolchain_root" "$toolchain_root" >> "$GITHUB_ENV"
           printf '%s\n' "$ELAN_HOME/bin" >> "$GITHUB_PATH"
       - name: Check formatting
-        run: cargo fmt --all --check
+        run: cargo fmt --check
       - name: Check captured identifiers in notation output
         if: ${{ !cancelled() }}
         run: |

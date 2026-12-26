@@ -41,6 +41,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+      - name: Provision the locked suite dependency
+        run: bash scripts/ci/checkout_asupersync.sh
       # Preserve the exact inputs for reproducing projection/layout failures
       # when concurrent source changes make a later checkout differ from CI.
       - name: Retain exact reproduction inputs

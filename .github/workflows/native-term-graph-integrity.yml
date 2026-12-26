@@ -28,14 +28,20 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 20
     env:
-      RUSTUP_TOOLCHAIN: nightly-2026-08-31
       CARGO_TERM_COLOR: never
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
+      - name: Provision the locked suite dependency
+        run: bash scripts/ci/checkout_asupersync.sh
       - name: Install the pinned Rust toolchain
-        run: rustup toolchain install nightly-2026-08-31 --profile minimal --component rustfmt --component clippy
+        shell: bash
+        run: |
+          set -euo pipefail
+          channel="$(python3 -I -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("rust-toolchain.toml").read_text())["toolchain"]["channel"])')"
+          rustup toolchain install "$channel" --profile minimal --component rustfmt,clippy
+          rustc --version
       - name: Check core formatting
         run: cargo fmt --check -p fln-core
       - name: Test core graphs and pinned observables

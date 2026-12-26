@@ -21,6 +21,8 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Provision the locked suite dependency
+        run: bash scripts/ci/checkout_asupersync.sh
       - name: Assemble native source integration
         env:
           GH_TOKEN: ${{ github.token }}
