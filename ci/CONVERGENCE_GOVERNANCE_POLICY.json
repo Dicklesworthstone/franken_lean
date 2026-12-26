@@ -101,6 +101,12 @@
       "expiry": "2027-01-02T00:00:00Z"
     },
     {
+      "id": "fln-1pbj7",
+      "class": "implementation",
+      "workstream": "W2",
+      "gate": "G3"
+    },
+    {
       "id": "fln-1ygn",
       "class": "adoption",
       "workstream": "adoption",
