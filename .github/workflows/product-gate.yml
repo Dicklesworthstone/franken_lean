@@ -448,7 +448,7 @@ jobs:
 
   test-fln-0:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 240
     outputs:
       binaries: ${{ steps.tally.outputs.binaries }}
       passed: ${{ steps.tally.outputs.passed }}
@@ -516,6 +516,14 @@ jobs:
       - name: test shard (fln 0/4)
         env:
           CARGO_BUILD_JOBS: '3'
+          # Many of these tests import `Init`; unoptimized, a shard needs the whole two hours. The
+          # invariant and overflow checks stay on.
+          CARGO_PROFILE_DEV_OPT_LEVEL: '1'
+          CARGO_PROFILE_TEST_OPT_LEVEL: '1'
+          CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: 'true'
+          CARGO_PROFILE_TEST_DEBUG_ASSERTIONS: 'true'
+          CARGO_PROFILE_DEV_OVERFLOW_CHECKS: 'true'
+          CARGO_PROFILE_TEST_OVERFLOW_CHECKS: 'true'
           SHARD_PKG: fln
           SHARD_INDEX: '0'
           SHARD_TOTAL: '4'
@@ -559,7 +567,7 @@ jobs:
 
   test-fln-1:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 240
     outputs:
       binaries: ${{ steps.tally.outputs.binaries }}
       passed: ${{ steps.tally.outputs.passed }}
@@ -627,6 +635,14 @@ jobs:
       - name: test shard (fln 1/4)
         env:
           CARGO_BUILD_JOBS: '3'
+          # Many of these tests import `Init`; unoptimized, a shard needs the whole two hours. The
+          # invariant and overflow checks stay on.
+          CARGO_PROFILE_DEV_OPT_LEVEL: '1'
+          CARGO_PROFILE_TEST_OPT_LEVEL: '1'
+          CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: 'true'
+          CARGO_PROFILE_TEST_DEBUG_ASSERTIONS: 'true'
+          CARGO_PROFILE_DEV_OVERFLOW_CHECKS: 'true'
+          CARGO_PROFILE_TEST_OVERFLOW_CHECKS: 'true'
           SHARD_PKG: fln
           SHARD_INDEX: '1'
           SHARD_TOTAL: '4'
@@ -668,7 +684,7 @@ jobs:
 
   test-fln-2:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 240
     outputs:
       binaries: ${{ steps.tally.outputs.binaries }}
       passed: ${{ steps.tally.outputs.passed }}
@@ -736,6 +752,14 @@ jobs:
       - name: test shard (fln 2/4)
         env:
           CARGO_BUILD_JOBS: '3'
+          # Many of these tests import `Init`; unoptimized, a shard needs the whole two hours. The
+          # invariant and overflow checks stay on.
+          CARGO_PROFILE_DEV_OPT_LEVEL: '1'
+          CARGO_PROFILE_TEST_OPT_LEVEL: '1'
+          CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: 'true'
+          CARGO_PROFILE_TEST_DEBUG_ASSERTIONS: 'true'
+          CARGO_PROFILE_DEV_OVERFLOW_CHECKS: 'true'
+          CARGO_PROFILE_TEST_OVERFLOW_CHECKS: 'true'
           SHARD_PKG: fln
           SHARD_INDEX: '2'
           SHARD_TOTAL: '4'
@@ -777,7 +801,7 @@ jobs:
 
   test-fln-3:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 240
     outputs:
       binaries: ${{ steps.tally.outputs.binaries }}
       passed: ${{ steps.tally.outputs.passed }}
@@ -845,6 +869,14 @@ jobs:
       - name: test shard (fln 3/4)
         env:
           CARGO_BUILD_JOBS: '3'
+          # Many of these tests import `Init`; unoptimized, a shard needs the whole two hours. The
+          # invariant and overflow checks stay on.
+          CARGO_PROFILE_DEV_OPT_LEVEL: '1'
+          CARGO_PROFILE_TEST_OPT_LEVEL: '1'
+          CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: 'true'
+          CARGO_PROFILE_TEST_DEBUG_ASSERTIONS: 'true'
+          CARGO_PROFILE_DEV_OVERFLOW_CHECKS: 'true'
+          CARGO_PROFILE_TEST_OVERFLOW_CHECKS: 'true'
           SHARD_PKG: fln
           SHARD_INDEX: '3'
           SHARD_TOTAL: '4'
