@@ -978,7 +978,7 @@ jobs:
 
   test-cli-0:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 240
     outputs:
       binaries: ${{ steps.tally.outputs.binaries }}
       passed: ${{ steps.tally.outputs.passed }}
@@ -1046,6 +1046,14 @@ jobs:
       - name: test shard (fln-cli 0/4)
         env:
           CARGO_BUILD_JOBS: '3'
+          # These tests run `lean` and `lake` themselves; unoptimized, a shard does not end within
+          # two hours. The invariant and overflow checks stay on.
+          CARGO_PROFILE_DEV_OPT_LEVEL: '1'
+          CARGO_PROFILE_TEST_OPT_LEVEL: '1'
+          CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: 'true'
+          CARGO_PROFILE_TEST_DEBUG_ASSERTIONS: 'true'
+          CARGO_PROFILE_DEV_OVERFLOW_CHECKS: 'true'
+          CARGO_PROFILE_TEST_OVERFLOW_CHECKS: 'true'
           SHARD_PKG: fln-cli
           SHARD_INDEX: '0'
           SHARD_TOTAL: '4'
@@ -1087,7 +1095,7 @@ jobs:
 
   test-cli-1:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 240
     outputs:
       binaries: ${{ steps.tally.outputs.binaries }}
       passed: ${{ steps.tally.outputs.passed }}
@@ -1155,6 +1163,14 @@ jobs:
       - name: test shard (fln-cli 1/4)
         env:
           CARGO_BUILD_JOBS: '3'
+          # These tests run `lean` and `lake` themselves; unoptimized, a shard does not end within
+          # two hours. The invariant and overflow checks stay on.
+          CARGO_PROFILE_DEV_OPT_LEVEL: '1'
+          CARGO_PROFILE_TEST_OPT_LEVEL: '1'
+          CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: 'true'
+          CARGO_PROFILE_TEST_DEBUG_ASSERTIONS: 'true'
+          CARGO_PROFILE_DEV_OVERFLOW_CHECKS: 'true'
+          CARGO_PROFILE_TEST_OVERFLOW_CHECKS: 'true'
           SHARD_PKG: fln-cli
           SHARD_INDEX: '1'
           SHARD_TOTAL: '4'
@@ -1196,7 +1212,7 @@ jobs:
 
   test-cli-2:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 240
     outputs:
       binaries: ${{ steps.tally.outputs.binaries }}
       passed: ${{ steps.tally.outputs.passed }}
@@ -1264,6 +1280,14 @@ jobs:
       - name: test shard (fln-cli 2/4)
         env:
           CARGO_BUILD_JOBS: '3'
+          # These tests run `lean` and `lake` themselves; unoptimized, a shard does not end within
+          # two hours. The invariant and overflow checks stay on.
+          CARGO_PROFILE_DEV_OPT_LEVEL: '1'
+          CARGO_PROFILE_TEST_OPT_LEVEL: '1'
+          CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: 'true'
+          CARGO_PROFILE_TEST_DEBUG_ASSERTIONS: 'true'
+          CARGO_PROFILE_DEV_OVERFLOW_CHECKS: 'true'
+          CARGO_PROFILE_TEST_OVERFLOW_CHECKS: 'true'
           SHARD_PKG: fln-cli
           SHARD_INDEX: '2'
           SHARD_TOTAL: '4'
@@ -1305,7 +1329,7 @@ jobs:
 
   test-cli-3:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 240
     outputs:
       binaries: ${{ steps.tally.outputs.binaries }}
       passed: ${{ steps.tally.outputs.passed }}
@@ -1373,6 +1397,14 @@ jobs:
       - name: test shard (fln-cli 3/4)
         env:
           CARGO_BUILD_JOBS: '3'
+          # These tests run `lean` and `lake` themselves; unoptimized, a shard does not end within
+          # two hours. The invariant and overflow checks stay on.
+          CARGO_PROFILE_DEV_OPT_LEVEL: '1'
+          CARGO_PROFILE_TEST_OPT_LEVEL: '1'
+          CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: 'true'
+          CARGO_PROFILE_TEST_DEBUG_ASSERTIONS: 'true'
+          CARGO_PROFILE_DEV_OVERFLOW_CHECKS: 'true'
+          CARGO_PROFILE_TEST_OVERFLOW_CHECKS: 'true'
           SHARD_PKG: fln-cli
           SHARD_INDEX: '3'
           SHARD_TOTAL: '4'
@@ -1428,14 +1460,15 @@ jobs:
         run: bash scripts/ci/checkout_asupersync.sh
       - name: make the lock's suite path reach these checkouts
         # SUITE.lock binds each suite checkout by absolute path; structure-guard reads its commit
-        # there. The runner's checkouts sit beside the repository, so the parent folder is linked.
+        # there. The runner's checkouts sit beside the repository, so the parent folder is mounted there.
         run: |
           suite_parent=$(sed -n 's|^suite .* path=\(/.*/franken_lean-suite\)/[^/ ]*.*|\1|p' SUITE.lock | sort -u)
           test "$(printf '%s\n' "$suite_parent" | wc -l)" -eq 1
           test -n "$suite_parent"
           if [ ! -e "$suite_parent" ]; then
-            sudo mkdir -p "$(dirname "$suite_parent")"
-            sudo ln -s "$(dirname "$GITHUB_WORKSPACE")/franken_lean-suite" "$suite_parent"
+            # Not a symlink: the guard refuses a path of the lock that names another folder.
+            sudo mkdir -p "$suite_parent"
+            sudo mount --bind "$(dirname "$GITHUB_WORKSPACE")/franken_lean-suite" "$suite_parent"
           fi
           ls -d "$suite_parent"/*/.git
       - name: reclaim runner disk space

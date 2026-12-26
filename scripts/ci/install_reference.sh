@@ -17,7 +17,9 @@ printf '%s  %s\n' \
   4e717523217af592fa2d7b9c479410a31816c065d66ccbf0c2149337cfec0f5c \
   "$archive" | sha256sum --check
 tar -xzf "$archive" -C "$tool_root"
-export ELAN_HOME="$RUNNER_TEMP/reference-elan-home"
+# elan's own place, where scripts/extract/census_materialize.sh looks for the Reference.
+export ELAN_HOME="$HOME/.elan"
+test ! -e "$ELAN_HOME"
 "$tool_root/elan-init" -y --no-modify-path --default-toolchain none
 
 mapfile -t rows < <(grep -E '^reference ' SUITE.lock)

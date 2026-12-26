@@ -637,6 +637,7 @@ dependencies = [
  "fln-mcp",
  "fln-olean",
  "fln-parse",
+ "fln-rt",
  "fln-server",
  "fln-syntax",
  "fln-trace",

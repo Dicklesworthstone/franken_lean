@@ -225,32 +225,18 @@ fn metadata_sources_rebuild_logical_records_and_full_timestamp_values() {
                 .set_modified(UNIX_EPOCH + Duration::new(2_200_000_000, 123_456_789)),
         )
         .unwrap();
-    for (operation, path, expected, kind) in [
-        (
-            Operation::Metadata,
-            &file,
-            std::fs::metadata(&file).unwrap(),
-            1,
-        ),
-        (
-            Operation::Metadata,
-            &root,
-            std::fs::metadata(&root).unwrap(),
-            0,
-        ),
-        (
-            Operation::Metadata,
-            &link,
-            std::fs::metadata(&link).unwrap(),
-            1,
-        ),
-        (
-            Operation::SymlinkMetadata,
-            &link,
-            std::fs::symlink_metadata(&link).unwrap(),
-            2,
-        ),
+    for (operation, path, kind) in [
+        (Operation::Metadata, &file, 1),
+        (Operation::Metadata, &root, 0),
+        (Operation::Metadata, &link, 1),
+        (Operation::SymlinkMetadata, &link, 2),
     ] {
+        // Observed now, because following the link may have changed its access time.
+        let expected = if operation == Operation::SymlinkMetadata {
+            std::fs::symlink_metadata(path).unwrap()
+        } else {
+            std::fs::metadata(path).unwrap()
+        };
         let batch = run(
             &engine,
             &format!(

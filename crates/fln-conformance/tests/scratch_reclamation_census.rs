@@ -431,7 +431,6 @@ const UNROUTED_CLI_PRODUCERS: &[&str] = &[
     "crates/fln-cli/tests/source_simpa.rs",
     "crates/fln-cli/tests/source_singleton_inference.rs",
     "crates/fln-cli/tests/source_stateful_loops.rs",
-    "crates/fln-cli/tests/source_syntax_worlds.rs",
     "crates/fln-cli/tests/source_tactic_match_letrec.rs",
     "crates/fln-cli/tests/source_tactic_match_numerals.rs",
     "crates/fln-cli/tests/source_term_binders.rs",

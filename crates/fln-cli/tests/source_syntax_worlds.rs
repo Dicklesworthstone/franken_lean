@@ -33,17 +33,8 @@ fn pinned_lib() -> Option<PathBuf> {
     lib
 }
 
-fn workspace() -> PathBuf {
-    let path = std::env::temp_dir().join(format!(
-        "fln-syntax-worlds-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos(),
-    ));
-    std::fs::create_dir(&path).unwrap();
-    path
+fn workspace() -> fln_core::scratch::ScratchRoot {
+    fln_core::scratch::ScratchRoot::suite("syntax-worlds").unwrap()
 }
 
 /// The drop-in `lean` on `header` + `program`: its exit code.

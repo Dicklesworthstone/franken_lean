@@ -23,9 +23,6 @@ on:
 env:
   CARGO_TERM_COLOR: always
   CARGO_TARGET_DIR: ${{ github.workspace }}/target/cargo
-  # Reduce full-gate artifacts after hosted-runner ENOSPC. Assertions stay on.
-  CARGO_PROFILE_DEV_DEBUG: '0'
-  CARGO_PROFILE_TEST_DEBUG: '0'
   FLN_REQUIRE_UBS: 1
   FLN_UBS_SCOPE: all-tracked
 
@@ -132,15 +129,16 @@ jobs:
 
       - name: make the lock's suite path reach these checkouts
         # SUITE.lock binds each suite checkout by absolute path; structure-guard reads its commit
-        # there. The runner's checkouts sit beside the repository, so the parent folder is linked.
+        # there. The runner's checkouts sit beside the repository, so the parent folder is mounted there.
         shell: bash
         run: |
           suite_parent=$(sed -n 's|^suite .* path=\(/.*/franken_lean-suite\)/[^/ ]*.*|\1|p' SUITE.lock | sort -u)
           test "$(printf '%s\n' "$suite_parent" | wc -l)" -eq 1
           test -n "$suite_parent"
           if [ ! -e "$suite_parent" ]; then
-            sudo mkdir -p "$(dirname "$suite_parent")"
-            sudo ln -s "$(dirname "$GITHUB_WORKSPACE")/franken_lean-suite" "$suite_parent"
+            # Not a symlink: the guard refuses a path of the lock that names another folder.
+            sudo mkdir -p "$suite_parent"
+            sudo mount --bind "$(dirname "$GITHUB_WORKSPACE")/franken_lean-suite" "$suite_parent"
           fi
           ls -d "$suite_parent"/*/.git
 
@@ -546,6 +544,9 @@ jobs:
         shell: bash
         run: |
           ./scripts/check.sh --tribunal-manifest-inventory
+          # Fewer artifacts after a hosted runner ran out of disk. Only here: the gate and the
+          # e2e lanes seal the compiler's environment and refuse every CARGO_PROFILE_ variable.
+          export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
           cargo test --locked --manifest-path tribunal/epoch-lab/Cargo.toml
           cargo run --locked --manifest-path tribunal/epoch-lab/Cargo.toml -- verify v4.36.0
 
