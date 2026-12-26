@@ -327,17 +327,21 @@ fn parser_kind(components: &[&str]) -> Name {
     // written in the program, so the address of a label picks the slot without reading its text.
     // The text decides whether the slot holds the asked kind: a label built at run time can lie
     // where another one was. Keep at most 32 KiB of leaf text per thread. TLS can be unavailable
-    // during teardown.
+    // during teardown. The slots live on the heap: glibc takes TLS out of the stack a thread asked
+    // for, so 8 KiB of slots there would be missing from every small stack.
     const SLOTS: usize = 512;
     thread_local! {
-        static KINDS: std::cell::RefCell<[Option<Name>; SLOTS]> =
-            const { std::cell::RefCell::new([const { None }; SLOTS]) };
+        static KINDS: std::cell::RefCell<Vec<Option<Name>>> =
+            const { std::cell::RefCell::new(Vec::new()) };
     }
     if components.len() == 2
         && let [leaf] = suffix
         && leaf.len() <= 64
         && let Ok(Some(kind)) = KINDS.try_with(|table| {
             let mut table = table.try_borrow_mut().ok()?;
+            if table.is_empty() {
+                table.resize_with(SLOTS, || None);
+            }
             let slot = &mut table[(leaf.as_ptr().addr() ^ prefix.hash() as usize) % SLOTS];
             if let Some(kind) = slot
                 && kind.parent_ref() == Some(prefix)

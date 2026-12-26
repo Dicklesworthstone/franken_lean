@@ -582,6 +582,227 @@ impl<'a> Preparation<'a> {
         self.expression_worklist(input)
     }
 
+    // The next three belong to `expression_worklist`. An unoptimized build has a slot in the frame
+    // for every temporary of a function, and that frame lies below all that the traversal calls.
+
+    /// The value of a call that this engine has an operation of its own for.
+    fn builtin_call(&mut self, head: &Expr, args: &[Expr]) -> Result<Option<Expr>, IngressError> {
+        if let Some(value) = self.char_of_nat_call(head, args)? {
+            return Ok(Some(value));
+        }
+        if let Some(value) = self.array_call(head, args)? {
+            return Ok(Some(value));
+        }
+        if let Some(value) = self.array_access_call(head, args)? {
+            return Ok(Some(value));
+        }
+        if let Some(value) = self.diagnostic_call(head, args)? {
+            return Ok(Some(value));
+        }
+        if let Some(value) = self.thunk_call(head, args)? {
+            return Ok(Some(value));
+        }
+        if let Some(value) = self.task_call(head, args)? {
+            return Ok(Some(value));
+        }
+        if let Some(value) = self.word_call(head, args)? {
+            return Ok(Some(value));
+        }
+        if let Some(decision) = self.nat_equality_decision(head, args)? {
+            return Ok(Some(decision));
+        }
+        if let Some(action) = self.st_call(head, args)? {
+            return Ok(Some(action));
+        }
+        if let Some(action) = self.io_call(head, args)? {
+            return Ok(Some(action));
+        }
+        if let Some(action) = self.fs_call(head, args)? {
+            return Ok(Some(action));
+        }
+        if let Some(value) = self.imported_float_call(head, args)? {
+            return Ok(Some(value));
+        }
+        if let Some(action) = self.stdout_call(head, args)? {
+            return Ok(Some(action));
+        }
+        if let Some(value) = self.string_from_list_call(head, args)? {
+            return Ok(Some(value));
+        }
+        if let Some(value) = self.string_push_call(head, args)? {
+            return Ok(Some(value));
+        }
+        if let Some(value) = self.string_bootstrap_call(head, args)? {
+            return Ok(Some(value));
+        }
+        if let Some(value) = self.string_bytes_call(head, args)? {
+            return Ok(Some(value));
+        }
+        Ok(None)
+    }
+
+    /// The tasks for `Bool.rec` applied to `args`.
+    fn schedule_bool_case(
+        &mut self,
+        args: &[Expr],
+        tasks: &mut Vec<Task>,
+    ) -> Result<(), IngressError> {
+        self.check_bool_recursor()?;
+        let motive = self
+            .indexed_motive(&args[0], &[], &Expr::const_(name("Bool"), vec![]))?
+            .ok_or_else(|| unsupported("dependent Boolean motive"))?;
+        let applied = &args[4..];
+        let (result_type, result) = if applied.is_empty() {
+            let result = self
+                .value_type(&motive)?
+                .ok_or_else(|| unsupported("dependent Boolean motive"))?;
+            (motive.clone(), result)
+        } else {
+            self.variant_application_type(&motive, applied.len())?
+                .ok_or_else(|| unsupported("dependent Boolean motive"))?
+        };
+        let case = self.branch_name(result, ValueType::Bool)?;
+        let yes = if applied.is_empty() {
+            self.typed_callable_result(args[2].clone(), motive.clone(), result)?
+        } else {
+            let body = self
+                .apply_producer(args[2].clone(), motive.clone(), applied, 0)?
+                .ok_or_else(|| unsupported("dependent Boolean recursor application"))?;
+            self.typed_callable_result(body, result_type.clone(), result)?
+        };
+        let no = if applied.is_empty() {
+            self.typed_callable_result(args[1].clone(), motive.clone(), result)?
+        } else {
+            let body = self
+                .apply_producer(args[1].clone(), motive.clone(), applied, 0)?
+                .ok_or_else(|| unsupported("dependent Boolean recursor application"))?;
+            self.typed_callable_result(body, result_type.clone(), result)?
+        };
+        tasks.push(Task::Case {
+            name: case,
+            parameter: ValueType::Bool,
+            result,
+        });
+        tasks.push(Task::VisitFixedLambdas {
+            value: self.thunk(&yes, ValueType::Bool)?,
+            remaining: 1,
+            boxed_result: false,
+        });
+        tasks.push(Task::VisitFixedLambdas {
+            value: self.thunk(&no, ValueType::Bool)?,
+            remaining: 1,
+            boxed_result: false,
+        });
+        tasks.push(Task::Visit(args[3].clone()));
+        Ok(())
+    }
+
+    /// The constant `expr`, without arguments.
+    fn visit_constant(
+        &mut self,
+        expr: &Expr,
+        name: &Name,
+        levels: &[Level],
+        tasks: &mut Vec<Task>,
+        values: &mut Vec<Expr>,
+    ) -> Result<(), IngressError> {
+        if let Some(value) = self.array_call(expr, &[])? {
+            tasks.push(Task::Visit(value));
+            return Ok(());
+        }
+        if let Some(value) = self.array_access_call(expr, &[])? {
+            tasks.push(Task::Visit(value));
+            return Ok(());
+        }
+        if let Some(decision) = self.native_natural_decision_call(expr, &[])? {
+            tasks.push(Task::Visit(decision));
+            return Ok(());
+        }
+        if let Some(value) = self.char_of_nat_call(expr, &[])? {
+            tasks.push(Task::Visit(value));
+            return Ok(());
+        }
+        if let Some(value) = self.word_call(expr, &[])? {
+            tasks.push(Task::Visit(value));
+            return Ok(());
+        }
+        // No source or private callable means no constructor,
+        // producer or partial-application transformation can
+        // apply. Preserve the unresolved name for ingress to
+        // diagnose, rather than repeat those catalog searches.
+        if !self.environment.contains(name) && !self.has_private_callable(name) {
+            values.push(expr.clone());
+            return Ok(());
+        }
+        if let Some(successor) = self.nat_successor_call(expr, &[])? {
+            tasks.push(Task::Visit(successor));
+            return Ok(());
+        }
+        if let Some(action) = self.io_call(expr, &[])? {
+            tasks.push(Task::Visit(action));
+            return Ok(());
+        }
+        if let Some(action) = self.fs_call(expr, &[])? {
+            tasks.push(Task::Visit(action));
+            return Ok(());
+        }
+        if let Some(value) = self.imported_float_call(expr, &[])? {
+            tasks.push(Task::Visit(value));
+            return Ok(());
+        }
+        if let Some(action) = self.stdout_call(expr, &[])? {
+            tasks.push(Task::Visit(action));
+            return Ok(());
+        }
+        if let Some(value) = self.string_from_list_call(expr, &[])? {
+            tasks.push(Task::Visit(value));
+            return Ok(());
+        }
+        if let Some(value) = self.string_push_call(expr, &[])? {
+            tasks.push(Task::Visit(value));
+            return Ok(());
+        }
+        if let Some(value) = self.string_bootstrap_call(expr, &[])? {
+            tasks.push(Task::Visit(value));
+            return Ok(());
+        }
+        if let Some(value) = self.string_bytes_call(expr, &[])? {
+            tasks.push(Task::Visit(value));
+            return Ok(());
+        }
+        if let Some(constructor) = self.specialize_constructor(expr, &[])? {
+            tasks.push(Task::Visit(constructor));
+            return Ok(());
+        }
+        // Ground universes are static arguments even when no
+        // term argument is supplied. Use the ordinary checked
+        // specialization cache before deriving a callable or
+        // collecting this value's executable dependencies.
+        if !levels.is_empty()
+            && let Some(specialized) = self.specialize_call(expr, &[])?
+        {
+            tasks.push(Task::Visit(specialized));
+            return Ok(());
+        }
+        if let Some(plan) = self.partial_stage_plan(expr, &[])? {
+            let (continuation, operand) = self.next_partial_stage(plan)?;
+            tasks.push(continuation);
+            tasks.push(Task::Visit(operand));
+            return Ok(());
+        }
+        if let Some(producer) = self.global_producer(expr, &[])? {
+            tasks.push(Task::Visit(producer));
+            return Ok(());
+        }
+        if let Some(partial) = self.partial_call(expr, &[])? {
+            tasks.push(Task::Visit(partial));
+            return Ok(());
+        }
+        self.constructor(name)?;
+        values.push(expr.clone());
+        Ok(())
+    }
+
     fn expression_worklist(&mut self, input: Expr) -> Result<Expr, IngressError> {
         let prof_on = std::env::var_os("FLN_DIAG_PROF").is_some();
         let prof_start = self.visited;
@@ -689,71 +910,7 @@ impl<'a> Preparation<'a> {
                             tasks.push(Task::Visit(decision));
                             continue;
                         }
-                        if let Some(value) = self.char_of_nat_call(&head, &args)? {
-                            tasks.push(Task::Visit(value));
-                            continue;
-                        }
-                        if let Some(value) = self.array_call(&head, &args)? {
-                            tasks.push(Task::Visit(value));
-                            continue;
-                        }
-                        if let Some(value) = self.array_access_call(&head, &args)? {
-                            tasks.push(Task::Visit(value));
-                            continue;
-                        }
-                        if let Some(value) = self.diagnostic_call(&head, &args)? {
-                            tasks.push(Task::Visit(value));
-                            continue;
-                        }
-                        if let Some(value) = self.thunk_call(&head, &args)? {
-                            tasks.push(Task::Visit(value));
-                            continue;
-                        }
-                        if let Some(value) = self.task_call(&head, &args)? {
-                            tasks.push(Task::Visit(value));
-                            continue;
-                        }
-                        if let Some(value) = self.word_call(&head, &args)? {
-                            tasks.push(Task::Visit(value));
-                            continue;
-                        }
-                        if let Some(decision) = self.nat_equality_decision(&head, &args)? {
-                            tasks.push(Task::Visit(decision));
-                            continue;
-                        }
-                        if let Some(action) = self.st_call(&head, &args)? {
-                            tasks.push(Task::Visit(action));
-                            continue;
-                        }
-                        if let Some(action) = self.io_call(&head, &args)? {
-                            tasks.push(Task::Visit(action));
-                            continue;
-                        }
-                        if let Some(action) = self.fs_call(&head, &args)? {
-                            tasks.push(Task::Visit(action));
-                            continue;
-                        }
-                        if let Some(value) = self.imported_float_call(&head, &args)? {
-                            tasks.push(Task::Visit(value));
-                            continue;
-                        }
-                        if let Some(action) = self.stdout_call(&head, &args)? {
-                            tasks.push(Task::Visit(action));
-                            continue;
-                        }
-                        if let Some(value) = self.string_from_list_call(&head, &args)? {
-                            tasks.push(Task::Visit(value));
-                            continue;
-                        }
-                        if let Some(value) = self.string_push_call(&head, &args)? {
-                            tasks.push(Task::Visit(value));
-                            continue;
-                        }
-                        if let Some(value) = self.string_bootstrap_call(&head, &args)? {
-                            tasks.push(Task::Visit(value));
-                            continue;
-                        }
-                        if let Some(value) = self.string_bytes_call(&head, &args)? {
+                        if let Some(value) = self.builtin_call(&head, &args)? {
                             tasks.push(Task::Visit(value));
                             continue;
                         }
@@ -835,57 +992,7 @@ impl<'a> Preparation<'a> {
                             if n == &name("Bool.rec") && levels.len() == 1)
                             && args.len() >= 4
                         {
-                            self.check_bool_recursor()?;
-                            let motive = self
-                                .indexed_motive(&args[0], &[], &Expr::const_(name("Bool"), vec![]))?
-                                .ok_or_else(|| unsupported("dependent Boolean motive"))?;
-                            let applied = &args[4..];
-                            let (result_type, result) = if applied.is_empty() {
-                                let result = self
-                                    .value_type(&motive)?
-                                    .ok_or_else(|| unsupported("dependent Boolean motive"))?;
-                                (motive.clone(), result)
-                            } else {
-                                self.variant_application_type(&motive, applied.len())?
-                                    .ok_or_else(|| unsupported("dependent Boolean motive"))?
-                            };
-                            let case = self.branch_name(result, ValueType::Bool)?;
-                            let yes = if applied.is_empty() {
-                                self.typed_callable_result(args[2].clone(), motive.clone(), result)?
-                            } else {
-                                let body = self
-                                    .apply_producer(args[2].clone(), motive.clone(), applied, 0)?
-                                    .ok_or_else(|| {
-                                        unsupported("dependent Boolean recursor application")
-                                    })?;
-                                self.typed_callable_result(body, result_type.clone(), result)?
-                            };
-                            let no = if applied.is_empty() {
-                                self.typed_callable_result(args[1].clone(), motive.clone(), result)?
-                            } else {
-                                let body = self
-                                    .apply_producer(args[1].clone(), motive.clone(), applied, 0)?
-                                    .ok_or_else(|| {
-                                        unsupported("dependent Boolean recursor application")
-                                    })?;
-                                self.typed_callable_result(body, result_type.clone(), result)?
-                            };
-                            tasks.push(Task::Case {
-                                name: case,
-                                parameter: ValueType::Bool,
-                                result,
-                            });
-                            tasks.push(Task::VisitFixedLambdas {
-                                value: self.thunk(&yes, ValueType::Bool)?,
-                                remaining: 1,
-                                boxed_result: false,
-                            });
-                            tasks.push(Task::VisitFixedLambdas {
-                                value: self.thunk(&no, ValueType::Bool)?,
-                                remaining: 1,
-                                boxed_result: false,
-                            });
-                            tasks.push(Task::Visit(args[3].clone()));
+                            self.schedule_bool_case(&args, &mut tasks)?;
                             continue;
                         }
                         if matches!(head.node(), ExprNode::Const { name: n, levels }
@@ -1136,101 +1243,7 @@ impl<'a> Preparation<'a> {
                             tasks.push(Task::Visit(expr.clone()));
                         }
                         ExprNode::Const { name, levels } => {
-                            if let Some(value) = self.array_call(&expr, &[])? {
-                                tasks.push(Task::Visit(value));
-                                continue;
-                            }
-                            if let Some(value) = self.array_access_call(&expr, &[])? {
-                                tasks.push(Task::Visit(value));
-                                continue;
-                            }
-                            if let Some(decision) = self.native_natural_decision_call(&expr, &[])? {
-                                tasks.push(Task::Visit(decision));
-                                continue;
-                            }
-                            if let Some(value) = self.char_of_nat_call(&expr, &[])? {
-                                tasks.push(Task::Visit(value));
-                                continue;
-                            }
-                            if let Some(value) = self.word_call(&expr, &[])? {
-                                tasks.push(Task::Visit(value));
-                                continue;
-                            }
-                            // No source or private callable means no constructor,
-                            // producer or partial-application transformation can
-                            // apply. Preserve the unresolved name for ingress to
-                            // diagnose, rather than repeat those catalog searches.
-                            if !self.environment.contains(name) && !self.has_private_callable(name)
-                            {
-                                values.push(expr.clone());
-                                continue;
-                            }
-                            if let Some(successor) = self.nat_successor_call(&expr, &[])? {
-                                tasks.push(Task::Visit(successor));
-                                continue;
-                            }
-                            if let Some(action) = self.io_call(&expr, &[])? {
-                                tasks.push(Task::Visit(action));
-                                continue;
-                            }
-                            if let Some(action) = self.fs_call(&expr, &[])? {
-                                tasks.push(Task::Visit(action));
-                                continue;
-                            }
-                            if let Some(value) = self.imported_float_call(&expr, &[])? {
-                                tasks.push(Task::Visit(value));
-                                continue;
-                            }
-                            if let Some(action) = self.stdout_call(&expr, &[])? {
-                                tasks.push(Task::Visit(action));
-                                continue;
-                            }
-                            if let Some(value) = self.string_from_list_call(&expr, &[])? {
-                                tasks.push(Task::Visit(value));
-                                continue;
-                            }
-                            if let Some(value) = self.string_push_call(&expr, &[])? {
-                                tasks.push(Task::Visit(value));
-                                continue;
-                            }
-                            if let Some(value) = self.string_bootstrap_call(&expr, &[])? {
-                                tasks.push(Task::Visit(value));
-                                continue;
-                            }
-                            if let Some(value) = self.string_bytes_call(&expr, &[])? {
-                                tasks.push(Task::Visit(value));
-                                continue;
-                            }
-                            if let Some(constructor) = self.specialize_constructor(&expr, &[])? {
-                                tasks.push(Task::Visit(constructor));
-                                continue;
-                            }
-                            // Ground universes are static arguments even when no
-                            // term argument is supplied. Use the ordinary checked
-                            // specialization cache before deriving a callable or
-                            // collecting this value's executable dependencies.
-                            if !levels.is_empty()
-                                && let Some(specialized) = self.specialize_call(&expr, &[])?
-                            {
-                                tasks.push(Task::Visit(specialized));
-                                continue;
-                            }
-                            if let Some(plan) = self.partial_stage_plan(&expr, &[])? {
-                                let (continuation, operand) = self.next_partial_stage(plan)?;
-                                tasks.push(continuation);
-                                tasks.push(Task::Visit(operand));
-                                continue;
-                            }
-                            if let Some(producer) = self.global_producer(&expr, &[])? {
-                                tasks.push(Task::Visit(producer));
-                                continue;
-                            }
-                            if let Some(partial) = self.partial_call(&expr, &[])? {
-                                tasks.push(Task::Visit(partial));
-                                continue;
-                            }
-                            self.constructor(name)?;
-                            values.push(expr.clone());
+                            self.visit_constant(&expr, name, levels, &mut tasks, &mut values)?;
                         }
                         _ => values.push(expr.clone()),
                     }
