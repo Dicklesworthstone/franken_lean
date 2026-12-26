@@ -32,11 +32,14 @@ permissions:
 jobs:
   records:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 60
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
+      # An unoptimized `lean` takes longer to import the whole of `Init` than this job may.
+      CARGO_PROFILE_DEV_OPT_LEVEL: '1'
+      CARGO_PROFILE_TEST_OPT_LEVEL: '1'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -68,8 +71,14 @@ jobs:
           cargo test --locked -p fln --test runtime_mutual_data --test runtime_mutual_recursion
           cargo test --locked -p fln --test runtime_function_children --test source_higher_order_recursion
           cargo test --locked -p fln --test runtime_closure_data --test runtime_record_projection --test runtime_parameterized_data --test runtime_records --test runtime_specialization --test runtime_higher_order
+      - name: Install the pinned Reference, whose Init the command-line tests import
+        run: bash scripts/ci/install_reference.sh
+      - name: Test the installed command line
+        run: |
           cargo test --locked -p fln-cli --test source_mutual_data --test source_proof_runtime
           cargo test --locked -p fln-cli --test source_closure_data --test source_ground_projections --test source_collections
+      - name: Lint, and compile everything else
+        run: |
           cargo clippy --locked -p fln --all-targets -- -D warnings
           cargo clippy --locked -p fln-cli --test source_closure_data --test source_ground_projections -- -D warnings
           cargo check --locked --workspace --all-targets

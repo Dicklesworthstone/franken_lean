@@ -19,11 +19,14 @@ permissions:
 jobs:
   dependent:
     runs-on: ubuntu-22.04
-    timeout-minutes: 20
+    timeout-minutes: 60
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
+      # An unoptimized `lean` takes longer to import the whole of `Init` than this job may.
+      CARGO_PROFILE_DEV_OPT_LEVEL: '1'
+      CARGO_PROFILE_TEST_OPT_LEVEL: '1'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -39,6 +42,12 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked -p fln --lib --test runtime_dependent_programs --test runtime_indexed_function_children --test runtime_impossible_patterns --test runtime_indexed_data --test runtime_equality_transport --test runtime_empty_elimination --test runtime_proof_data
-          cargo test --locked -p fln-cli --test source_dependent_programs --test source_indexed_function_children --test source_empty_runtime --test source_indexed_runtime
+      - name: Install the pinned Reference, whose Init the command-line tests import
+        run: bash scripts/ci/install_reference.sh
+      - name: Test the installed command line
+        run: cargo test --locked -p fln-cli --test source_dependent_programs --test source_indexed_function_children --test source_empty_runtime --test source_indexed_runtime
+      - name: Lint, and compile everything else
+        run: |
+          set -euo pipefail
           cargo clippy --locked -p fln --all-targets -- -D warnings
           cargo check --locked --workspace --all-targets

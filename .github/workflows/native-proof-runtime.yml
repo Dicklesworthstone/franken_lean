@@ -23,11 +23,14 @@ permissions:
 jobs:
   proofs:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 75
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
+      # An unoptimized `lean` takes longer to import the whole of `Init` than this job may.
+      CARGO_PROFILE_DEV_OPT_LEVEL: '1'
+      CARGO_PROFILE_TEST_OPT_LEVEL: '1'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -47,24 +50,7 @@ jobs:
       - name: Install the pinned Reference for import tests
         id: reference
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
-        run: |
-          grep -Fxq 'reference leanprover/lean4 tag=v4.32.0 commit=8c9756b28d64dab099da31a4c09229a9e6a2ef35 tree=15bccb750e9d73cd2a40f488bec389504a87896c' SUITE.lock
-          lean_archive="$RUNNER_TEMP/lean-4.32.0-linux.tar.zst"
-          curl --fail --location --retry 3 --silent --show-error \
-            --user-agent 'franken_lean-agent (+https://github.com/Dicklesworthstone/franken_lean)' \
-            --output "$lean_archive" \
-            https://github.com/leanprover/lean4/releases/download/v4.32.0/lean-4.32.0-linux.tar.zst
-          printf '%s  %s\n' 'fca846f3588724a38ad19ee40292c67cb7438d7555903372e3308eef795ba516' "$lean_archive" | sha256sum --check --strict
-          tar --zstd --no-same-owner -xf "$lean_archive" -C "$RUNNER_TEMP"
-          lean_toolchain="$RUNNER_TEMP/lean-4.32.0-linux"
-          reference_commit=$("$lean_toolchain/bin/lean" --githash)
-          printf 'Pinned Reference commit: %s\n' "$reference_commit"
-          test "$reference_commit" = 8c9756b28d64dab099da31a4c09229a9e6a2ef35
-          for suffix in olean olean.server olean.private; do
-            test -s "$lean_toolchain/lib/lean/Init/Prelude.$suffix"
-          done
-          printf 'FLN_REFERENCE_LIB=%s\n' "$lean_toolchain/lib/lean" >> "$GITHUB_ENV"
-          printf 'FLN_REFERENCE_LEAN=%s\n' "$lean_toolchain/bin/lean" >> "$GITHUB_ENV"
+        run: bash scripts/ci/install_reference.sh
       - name: Test execution from the required pinned Prelude
         if: ${{ !cancelled() && steps.reference.outcome == 'success' }}
         env:
