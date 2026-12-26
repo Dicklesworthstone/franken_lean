@@ -90,8 +90,8 @@
 //! `gii` requires this crate to bring "its OWN decoder over Grimoire canonical
 //! wire objects". The graph enforces that by prohibiting `fln-olean` — but
 //! `fln-hash` is *permitted*, and `fln-hash::canon` carries
-//! `impl Canonical for Expr` (`canon.rs:1408`) whose trait supplies
-//! `to_canonical_bytes` / `from_canonical_bytes` (`canon.rs:897-926`). A
+//! `impl Canonical for Expr` (`canon.rs:1414`) whose trait supplies
+//! `to_canonical_bytes` / `from_canonical_bytes` (`canon.rs:903-932`). A
 //! checker can therefore read canonical bytes, call `Expr::from_canonical_bytes`,
 //! and share the decode path with the rest of the workspace **while satisfying
 //! every prohibition structure-guard currently enforces**. The "own decoder"
@@ -411,8 +411,8 @@
 //! cite crates/fln-kernel/src/tc.rs:3147 :: e.loose_bvar_range() <= k @@ fn instantiate
 //! cite crates/fln-kernel/src/tc.rs:7262 :: !e.has_fvar() || active == 0
 //! cite crates/fln-kernel/src/tc.rs:7469 :: if s1 >= e.loose_bvar_range() {
-//! cite crates/fln-hash/src/canon.rs:1408 :: impl Canonical for Expr
-//! cite crates/fln-hash/src/canon.rs:897 :: pub trait Canonical: Sized
+//! cite crates/fln-hash/src/canon.rs:1414 :: impl Canonical for Expr
+//! cite crates/fln-hash/src/canon.rs:903 :: pub trait Canonical: Sized
 //! cite crates/fln-core/src/expr.rs:517 :: impl PartialEq for Expr
 //! cite crates/fln-conformance/src/witness.rs:585 :: id: "B3-INDEPENDENT-CHECKER"
 //! cite tools/structure-guard/src/checks.rs:1140 :: code: "FLN-STRUCT-037"

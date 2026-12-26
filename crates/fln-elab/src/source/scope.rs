@@ -202,6 +202,14 @@ pub struct SourceScope {
 
 impl PartialEq for SourceScope {
     fn eq(&self, other: &Self) -> bool {
+        self.eq_but_for_computability(other) && self.computability == other.computability
+    }
+}
+
+impl SourceScope {
+    /// Equality, except that each scope can have its own provider of computability. Providers are
+    /// only the same if they are one object, and each environment has one.
+    pub fn eq_but_for_computability(&self, other: &Self) -> bool {
         // Destructure every field so adding a semantic scope effect requires an
         // explicit equality decision. A location alone must not change admission
         // dispatch through the existing `scope == SourceScope::default()` checks.
@@ -239,7 +247,7 @@ impl PartialEq for SourceScope {
             grind_hook: _,
             subsumption_index: _,
             synod_faithful: _,
-            computability,
+            computability: _,
             // The evaluator `native_decide` reaches is per-command plumbing the lean door
             // supplies, never a scope effect: two scopes differing only by it are equal.
             native: _,
@@ -272,7 +280,6 @@ impl PartialEq for SourceScope {
             && local_reducibility == &other.local_reducibility
             && frontier_recursors == &other.frontier_recursors
             && arithmetic == &other.arithmetic
-            && computability == &other.computability
             && options == &other.options
     }
 }

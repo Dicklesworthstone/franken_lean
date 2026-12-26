@@ -825,38 +825,42 @@ impl Engine {
         };
         let is_theorem = fln_elab::source::is_theorem(parsed.syntax());
         let is_instance = fln_elab::source::is_instance(parsed.syntax());
-        let candidate = if is_theorem {
-            fln_elab::source::elaborate_public_theorem(parsed.syntax(), &worlds, limits.kernel)
-                .map(|theorem| (theorem, true, true))
+        let here = crate::look_ahead::draft::Here {
+            engine: self,
+            scope: private_scope,
+            public: Some((public, public_scope)),
+            hides_body: false,
+            options,
+            limits,
+            recovery: false,
+        };
+        let known = crate::look_ahead::draft::known(parsed.syntax(), &here);
+        let candidate = if let Some(known) = known {
+            Ok(known)
         } else if is_instance {
             fln_elab::source::elaborate_public_instance(parsed.syntax(), &worlds, limits.kernel)
-                .map(|instance| {
-                    let proof_valued = instance.proof_valued;
-                    let hidden_body = instance.hidden_body;
-                    (
-                        fln_elab::source::ElaboratedDeclaration {
-                            declaration: instance.declaration,
-                            auxiliary_declarations: instance.auxiliary_declarations,
-                            auxiliary_visibility: instance.auxiliary_visibility,
-                            equation_info: instance.equation_info,
-                            matchers: instance.matchers,
-                            compiled_value: instance.compiled_value,
-                            compiled_sunfold: instance.compiled_sunfold,
-                            local_functions: instance.local_functions,
-                            local_function_reducibilities: instance.local_function_reducibilities,
-                            local_function_equations: instance.local_function_equations,
-                            irreducible: instance.irreducible,
-                            noncomputable: instance.noncomputable,
-                        },
-                        proof_valued,
-                        hidden_body,
-                    )
-                })
+                .map(crate::look_ahead::Candidate::from)
+        } else if is_theorem {
+            fln_elab::source::elaborate_public_theorem(parsed.syntax(), &worlds, limits.kernel).map(
+                |elaborated| crate::look_ahead::Candidate {
+                    elaborated,
+                    proof_valued: true,
+                    hidden_body: true,
+                },
+            )
         } else {
             fln_elab::source::elaborate_public_definition(parsed.syntax(), &worlds, limits.kernel)
-                .map(|definition| (definition, false, false))
+                .map(|elaborated| crate::look_ahead::Candidate {
+                    elaborated,
+                    proof_valued: false,
+                    hidden_body: false,
+                })
         };
-        let (candidate, proof_valued, hidden_body) = match elaboration_outcome(candidate)? {
+        let crate::look_ahead::Candidate {
+            elaborated: candidate,
+            proof_valued,
+            hidden_body,
+        } = match elaboration_outcome(candidate)? {
             Outcome::Complete(candidate) => candidate,
             Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
@@ -2185,12 +2189,24 @@ impl Engine {
                             == fln_elab::source::scope::simp::named::AttributeScope::Local
                     })
             {
-                let candidate = fln_elab::elaborate_definition_with_effects_in_scope_with_budget(
-                    syntax,
-                    self.environment(),
-                    limits.kernel,
+                let here = crate::look_ahead::draft::Here {
+                    engine: self,
                     scope,
-                );
+                    public: None,
+                    hides_body: false,
+                    options,
+                    limits,
+                    recovery: false,
+                };
+                let candidate = match crate::look_ahead::draft::known(syntax, &here) {
+                    Some(known) => Ok(known.elaborated),
+                    None => fln_elab::elaborate_definition_with_effects_in_scope_with_budget(
+                        syntax,
+                        self.environment(),
+                        limits.kernel,
+                        scope,
+                    ),
+                };
                 let elaborated = match elaboration_outcome(candidate)? {
                     Outcome::Complete(declaration) => declaration,
                     Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),

@@ -3,6 +3,7 @@
 //! at replay, so a serialized entry cannot supply an arbitrary implementation.
 
 use crate::instances::{InstanceRegistryError, read_name, write_name};
+use crate::journal_memo::{self, JournalMemo, Memos};
 use fln_core::{expr::ExprNode, level::LevelView, name::Name};
 use fln_env::environment::Environment;
 use fln_env::extensions::{
@@ -222,23 +223,14 @@ pub fn bind_body(
     Ok(result)
 }
 
-#[derive(Clone)]
-struct CachedRules {
-    base_env: Environment,
-    last_env: Environment,
-    hidden_names: std::collections::BTreeSet<Name>,
-    rules: std::sync::Arc<Rules>,
-}
-
 thread_local! {
-    static CSIMP_CACHE: std::cell::RefCell<[Option<CachedRules>; 2]> =
-        const { std::cell::RefCell::new([None, None]) };
+    static CSIMP: Memos<std::sync::Arc<Rules>, 2> =
+        const { [const { std::cell::RefCell::new(JournalMemo::new()) }; 2] };
 }
 
 /// What this thread has kept, for the threads that call the result ([`crate::warm`]).
 pub(crate) fn hand_over() -> crate::warm::Installer {
-    let kept = CSIMP_CACHE.with_borrow(Clone::clone);
-    Box::new(move || CSIMP_CACHE.set(kept.clone()))
+    journal_memo::hand_over(&CSIMP)
 }
 
 pub fn read(env: &Environment) -> Result<Rules, Error> {
@@ -263,40 +255,12 @@ fn read_from_cached(
     journal: &Name,
     expected: &ExtensionDescriptor,
 ) -> Result<std::sync::Arc<Rules>, Error> {
-    let exts = [journal];
-    if let Some(hit) = CSIMP_CACHE
-        .try_with(|cell| {
-            let mut borrow = cell.borrow_mut();
-            let cached = borrow[slot].as_mut()?;
-            if cached.last_env.has_same_snapshot(env) {
-                return Some(std::sync::Arc::clone(&cached.rules));
-            }
-            let matches_anchor = |anchor: &Environment| {
-                env.preserves_extensions_from(anchor, &exts)
-                    && env.hidden_names_still_absent(anchor, &cached.hidden_names)
-            };
-            if !matches_anchor(&cached.last_env) && !matches_anchor(&cached.base_env) {
-                return None;
-            }
-            cached.last_env = env.clone();
-            Some(std::sync::Arc::clone(&cached.rules))
+    CSIMP.with(|memos| {
+        journal_memo::read(&memos[slot], env, &[journal], || {
+            let (rules, hidden) = read_from(env, journal, expected)?;
+            Ok((std::sync::Arc::new(rules), hidden))
         })
-        .ok()
-        .flatten()
-    {
-        return Ok(hit);
-    }
-    let (rules, hidden_names) = read_from(env, journal, expected)?;
-    let rules = std::sync::Arc::new(rules);
-    let _ = CSIMP_CACHE.try_with(|cell| {
-        cell.borrow_mut()[slot] = Some(CachedRules {
-            base_env: env.clone(),
-            last_env: env.clone(),
-            hidden_names,
-            rules: std::sync::Arc::clone(&rules),
-        });
-    });
-    Ok(rules)
+    })
 }
 
 fn read_from(

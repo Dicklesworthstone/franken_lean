@@ -14,6 +14,7 @@
 //! [`Environment::observed`]: crate::environment::Environment::observed
 //! [`Environment::answers_as`]: crate::environment::Environment::answers_as
 //! [`Environment::has_same_snapshot`]: crate::environment::Environment::has_same_snapshot
+use crate::environment::draft;
 use fln_core::fast_map::FastSet;
 use fln_core::name::Name;
 use std::collections::BTreeSet;
@@ -62,6 +63,8 @@ struct Seen {
     journals: FastSet<Name>,
     every_journal: bool,
     every_constant: bool,
+    /// Whether a proof was looked at that a draft does not have ([`crate::environment::draft`]).
+    unknown_proof: bool,
     /// The records of earlier computations whose results were used again.
     parts: Vec<Arc<Observations>>,
 }
@@ -73,6 +76,7 @@ impl Seen {
 
     fn add_absent(&mut self, name: &Name) {
         if !self.was_absent(name) {
+            self.unknown_proof |= draft::is_unknown_proof(name);
             self.marks.mark(name);
             self.absent.insert(name.clone());
         }
@@ -120,6 +124,16 @@ impl Observations {
         self.seen().every_constant = true;
     }
 
+    pub(crate) fn unknown_proof(&self) {
+        self.seen().unknown_proof = true;
+    }
+
+    /// Whether the proof of a theorem was looked at in a draft that does not have it.
+    pub(crate) fn needs_unknown_proof(&self) -> bool {
+        let seen = self.seen();
+        seen.unknown_proof || seen.parts.iter().any(|part| part.needs_unknown_proof())
+    }
+
     /// The record as it is now, to keep beside a finished result. Tables that some cache decoded
     /// during the computation still report to the original when they are compared later.
     #[must_use]
@@ -132,6 +146,7 @@ impl Observations {
                 journals: seen.journals.clone(),
                 every_journal: seen.every_journal,
                 every_constant: seen.every_constant,
+                unknown_proof: seen.unknown_proof,
                 parts: seen.parts.clone(),
             }),
         })
@@ -161,6 +176,20 @@ impl Observations {
         let seen = self.seen();
         names.iter().any(|name| seen.was_absent(name))
             || seen.parts.iter().any(|part| part.any_was_absent(names))
+    }
+
+    /// Whether any name of `present` was looked up and not found. For a set that can be larger than
+    /// what one computation looks for.
+    pub(crate) fn any_was_absent_of(&self, present: &FastSet<Name>) -> bool {
+        let seen = self.seen();
+        (if present.len() < seen.absent.len() {
+            present.iter().any(|name| seen.was_absent(name))
+        } else {
+            seen.absent.iter().any(|name| present.contains(name))
+        }) || seen
+            .parts
+            .iter()
+            .any(|part| part.any_was_absent_of(present))
     }
 
     /// Whether every journal the record depends on is one that `unchanged` accepts. `None` asks

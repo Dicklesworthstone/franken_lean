@@ -17,6 +17,7 @@ use super::super::contexts::Step;
 use super::*;
 use crate::EngineAdmissionLimits;
 use fln_hash::domain::{Domain, DomainHasher};
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
 
@@ -71,14 +72,14 @@ pub(in crate::source_check::modules) struct Worlds {
     store: WorldStore,
     needed: Vec<WorldKey>,
     known: Mutex<Vec<World>>,
-    validated: Option<Validated>,
+    validated: Vec<Validated>,
 }
 
 /// Worlds opened before anyone asks for them.
 #[derive(Debug, Default)]
 pub(in crate::source_check::modules) struct Opened {
     pub(in crate::source_check::modules) worlds: Vec<World>,
-    pub(in crate::source_check::modules) validated: Option<Validated>,
+    pub(in crate::source_check::modules) validated: Vec<Validated>,
 }
 
 /// `interface` with its imported journals validated against `implementation`. What is read from
@@ -92,25 +93,41 @@ pub(in crate::source_check::modules) struct Validated {
 }
 
 impl Validated {
-    /// For the file that `worlds` are for. The first of them is the one it is elaborated in. Its
-    /// code is compiled in one of whole modules, or in the `complete` import.
+    /// For the file that `worlds` are for: the world it is elaborated in, and the one its
+    /// importers will see it in. The code of each is compiled in a world of whole modules that has
+    /// all of its modules, or in the `complete` import. Which one that is was not written down, so
+    /// this is a guess, and [`Worlds::validated`] uses it only where it is right.
     pub(in crate::source_check::modules) fn of(
         worlds: &[World],
         complete: &Environment,
-    ) -> Option<Self> {
-        let (first, others) = worlds.split_first()?;
-        let whole = |world: &&World| world.steps.iter().all(|(_, private)| *private);
-        let interface = first.engine.environment().clone();
-        let implementation = others
-            .iter()
-            .find(whole)
-            .map_or(complete, |world| world.engine.environment())
-            .clone();
-        Some(Self {
-            result: interface.with_imported_metadata_validation(&implementation),
-            interface,
-            implementation,
-        })
+    ) -> Vec<Self> {
+        let is_whole = |world: &World| world.steps.iter().all(|(_, private)| *private);
+        let (whole, interfaces): (Vec<_>, Vec<_>) =
+            worlds.iter().partition(|world| is_whole(world));
+        let modules = |world: &World| -> BTreeSet<Name> {
+            world.steps.iter().map(|(name, _)| name.clone()).collect()
+        };
+        let whole: Vec<_> = whole
+            .into_iter()
+            .map(|world| (modules(world), world.engine.environment()))
+            .collect();
+        interfaces
+            .into_iter()
+            .map(|world| {
+                let needed = modules(world);
+                let interface = world.engine.environment().clone();
+                let implementation = whole
+                    .iter()
+                    .find(|(modules, _)| modules.is_superset(&needed))
+                    .map_or(complete, |(_, environment)| *environment)
+                    .clone();
+                Self {
+                    result: interface.with_imported_metadata_validation(&implementation),
+                    interface,
+                    implementation,
+                }
+            })
+            .collect()
     }
 }
 
@@ -327,7 +344,7 @@ impl Worlds {
             needed: needed.iter().map(|steps| store.key(steps)).collect(),
             store,
             known: Mutex::default(),
-            validated: None,
+            validated: Vec::new(),
         }
     }
 
@@ -338,10 +355,11 @@ impl Worlds {
         interface: &Environment,
         implementation: &Environment,
     ) -> Option<Environment> {
-        let known = self.validated.as_ref()?;
-        (known.interface.has_same_snapshot(interface)
-            && known.implementation.has_same_snapshot(implementation))
-        .then(|| known.result.clone())
+        let known = self.validated.iter().find(|known| {
+            known.interface.has_same_snapshot(interface)
+                && known.implementation.has_same_snapshot(implementation)
+        })?;
+        Some(known.result.clone())
     }
 
     /// The world of `steps`, if it is there for these bounds.

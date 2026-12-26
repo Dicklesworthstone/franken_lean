@@ -52,6 +52,7 @@ mod well_founded;
 mod words;
 
 use super::*;
+use crate::spelled::is;
 use fln_comp::ingress::{
     BoolCaseBinding, CallableBindings, ConstructorCaseBinding, NatCaseBinding,
 };

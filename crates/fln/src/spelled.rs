@@ -1,5 +1,5 @@
 //! Names this crate spells out, and what they select, each built once.
-use fln_core::name::Name;
+use fln_core::name::{LeafView, Name};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -23,6 +23,25 @@ pub(crate) fn name(label: &str) -> Name {
         }
         name
     })
+}
+
+/// Whether `requested` is [`name`] of `label`. Nearly always the last component tells.
+pub(crate) fn is(requested: &Name, label: &str) -> bool {
+    let (mut at, mut left) = (requested, Some(label));
+    while let Some(label) = left {
+        let (before, last) = match label.rsplit_once('.') {
+            Some((before, last)) => (Some(before), last),
+            None => (None, label),
+        };
+        let (LeafView::Str(component), Some(parent)) = (at.leaf_view(), at.parent_ref()) else {
+            return false;
+        };
+        if component != last {
+            return false;
+        }
+        (at, left) = (parent, before);
+    }
+    at.is_anonymous()
 }
 
 /// Which item of a fixed list has a given name.
@@ -57,6 +76,34 @@ mod tests {
             assert_eq!(name(label), built);
             assert_eq!(name(label), built);
         }
+    }
+
+    #[test]
+    fn a_name_is_the_label_it_was_made_from_and_no_other() {
+        let labels = [
+            "Nat",
+            "Nat.add",
+            "Int.add",
+            "a.Nat.add",
+            "a..b",
+            "a.b",
+            "",
+            ".",
+            "é.x1",
+        ];
+        for label in labels {
+            for other in labels {
+                assert_eq!(
+                    is(&name(label), other),
+                    label == other,
+                    "{label:?} {other:?}"
+                );
+            }
+            assert!(!is(&Name::anonymous(), label), "{label:?}");
+            assert!(!is(&Name::num(name(label), 1), label), "{label:?}");
+        }
+        // One component with a dot in it is not two components.
+        assert!(!is(&Name::str(Name::anonymous(), "Nat.add"), "Nat.add"));
     }
 
     #[test]

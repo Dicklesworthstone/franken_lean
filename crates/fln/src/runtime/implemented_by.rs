@@ -30,7 +30,7 @@ impl Preparation<'_> {
     ) -> Result<(bool, usize, usize), IngressError> {
         if !NAME_OPERATIONS[..3]
             .iter()
-            .any(|label| requested == &name(label))
+            .any(|label| is(requested, label))
             || !matches!(self.environment.find(requested), Some(ConstantInfo::Ctor(value))
                 if !value.is_unsafe && value.induct == name("Lean.Name"))
         {
@@ -158,10 +158,7 @@ impl Preparation<'_> {
     /// Select that representation only for the complete pinned implementation
     /// model; an arbitrary implemented_by edge is never a body fallback.
     fn logical_name_implementation(&mut self, requested: &Name) -> Result<bool, IngressError> {
-        if !NAME_OPERATIONS
-            .iter()
-            .any(|label| requested == &name(label))
-        {
+        if !NAME_OPERATIONS.iter().any(|label| is(requested, label)) {
             return Ok(false);
         }
         // Native source computed fields carry a regenerated implementation
@@ -504,11 +501,11 @@ impl Preparation<'_> {
         &mut self,
         requested: &Name,
     ) -> Result<Option<Name>, IngressError> {
-        let (target_label, thm_label, binary) = if requested == &name("Bool.and") {
+        let (target_label, thm_label, binary) = if is(requested, "Bool.and") {
             ("Bool.Internal.and", "Bool.and_eq_internalAnd", true)
-        } else if requested == &name("Bool.or") {
+        } else if is(requested, "Bool.or") {
             ("Bool.Internal.or", "Bool.or_eq_internalOr", true)
-        } else if requested == &name("Bool.not") {
+        } else if is(requested, "Bool.not") {
             ("Bool.Internal.not", "Bool.not_eq_internalNot", false)
         } else {
             return Ok(None);

@@ -296,21 +296,68 @@ fn generated(seed: u64) -> String {
     source
 }
 
+/// The same file with the module system. Either all of it is public or only what says so. A public
+/// theorem is elaborated both for those who import it and for the file itself, and the two see
+/// different constants.
+fn as_module(source: &str, seed: u64) -> String {
+    let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    for _ in 0..8 {
+        random.below(2);
+    }
+    let mut module = String::from("module\nprelude\n");
+    let all = random.one_in(2);
+    if all {
+        module.push_str("public section\n");
+    }
+    for line in source.strip_prefix("prelude\n").unwrap().lines() {
+        let is_public = match line.split(' ').next() {
+            Some("inductive" | "axiom") => true,
+            Some("theorem" | "protected" | "def") => random.one_in(2),
+            _ => false,
+        };
+        if is_public && !all {
+            module.push_str("public ");
+        }
+        writeln!(module, "{line}").unwrap();
+    }
+    module
+}
+
 #[test]
 fn files_of_interdependent_theorems_show_the_same_at_every_thread_count() {
     let _alone = alone();
     let before = fln::look_ahead::used();
+    compare_generated(generated);
+    // Workers did prepare some.
+    let used = fln::look_ahead::used() - before;
+    assert!(used >= 200, "{used} theorems prepared");
+}
+
+#[test]
+fn modules_of_interdependent_theorems_show_the_same_at_every_thread_count() {
+    let _alone = alone();
+    let before = fln::look_ahead::used();
+    let file = |seed| as_module(&generated(seed), seed);
+    compare_generated(file);
+    // These theorems are so short that the loop is often as fast as the draft ahead of it.
+    let used = (0..200).any(|seed| {
+        run(&file(seed), 8);
+        fln::look_ahead::used() > before
+    });
+    assert!(used, "no theorem of a module was prepared");
+}
+
+fn compare_generated(file: impl Fn(u64) -> String) {
     let (mut admitted, mut errors) = (0, 0);
     for seed in 0..60 {
-        let shown = agree(&format!("seed {seed}"), &generated(seed));
+        let shown = agree(&format!("seed {seed}"), &file(seed));
         admitted += shown.result.map_or(0, |admissions| admissions.len());
         errors += shown.messages.matches("CommandError").count();
     }
-    // The files are worth comparing: theorems of both kinds occur, and workers did prepare some.
-    let used = fln::look_ahead::used() - before;
+    // The files are worth comparing: theorems of both kinds occur.
     assert!(
-        admitted >= 500 && errors >= 200 && used >= 200,
-        "{admitted} admissions, {errors} errors, {used} theorems prepared"
+        admitted >= 500 && errors >= 200,
+        "{admitted} admissions, {errors} errors"
     );
 }
 
@@ -370,8 +417,75 @@ fn what_an_earlier_theorem_changes_is_seen() {
             true,
         ),
     ] {
-        let shown = agree(label, &format!("{WORLD}{file}"));
+        let file = format!("{WORLD}{file}");
+        let shown = agree(label, &file);
         assert_eq!(shown.is_accepted(), accepted, "{label}: {shown:#?}");
+        let module = file.replacen("prelude\n", "module\nprelude\npublic section\n", 1);
+        let shown = agree(label, &module);
+        assert_eq!(
+            shown.is_accepted(),
+            accepted,
+            "{label}, a module: {shown:#?}"
+        );
+    }
+}
+
+/// The workers ahead of a draft take it that an attribute is of no concern to what comes after it.
+/// Here it is: from there on another instance is the one that is found.
+#[test]
+fn an_attribute_that_changes_what_comes_after_it_is_seen() {
+    let _alone = alone();
+    let world = "inductive And (a b : Prop) : Prop where
+  | intro (left : a) (right : b) : And a b
+class Has (a : Prop) : Type where
+  out : Prop
+instance first (a : Prop) : Has a := Has.mk a
+def second (a : Prop) : Has a := Has.mk (And a a)
+def third (a : Prop) : Has a := Has.mk (And a (And a a))
+";
+    let filler = (0..3).map(|index| {
+        format!("theorem filler{index} (p : Prop) (h : p) : Has.out p := (fun (x : p) => x) h\n")
+    });
+    let filler: String = filler.collect();
+    // The workers begin when `first` is the only instance. The wrong uses are right there.
+    for (label, uses, accepted) in [
+        (
+            "what they mean",
+            [
+                "And p p := stated p h",
+                "defined p := And.intro h (And.intro h h)",
+            ],
+            true,
+        ),
+        (
+            "what the draft guesses",
+            ["p := stated p h", "defined p := h"],
+            false,
+        ),
+    ] {
+        let [of_statement, of_definition] = uses;
+        let file = format!(
+            "{MATCHERS}{world}{filler}attribute [instance] second
+theorem stated (p : Prop) (h : p) : Has.out p := And.intro h h
+theorem after_stated (p : Prop) (h : p) : {of_statement}
+attribute [instance] third
+def defined (p : Prop) : Prop := Has.out p
+theorem after_defined (p : Prop) (h : p) : {of_definition}
+"
+        );
+        let module = file.replacen("prelude\n", "module\nprelude\npublic section\n", 1);
+        let exposed = module.replace("\ndef ", "\n@[expose] def ");
+        for (form, source) in [
+            ("alone", &file),
+            ("a module", &module),
+            ("exposed", &exposed),
+        ] {
+            // Now and then the draft is too slow to have a guess.
+            for _ in 0..8 {
+                let shown = agree(label, source);
+                assert_eq!(shown.is_accepted(), accepted, "{label}, {form}: {shown:#?}");
+            }
+        }
     }
 }
 

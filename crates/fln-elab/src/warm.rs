@@ -9,8 +9,9 @@
 //! the elaborating thread reads it itself, at the point where it needs it, and reports the error.
 use crate::source::{CommonTables, ReplayAhead};
 use crate::{
-    aux_recursors, csimp, eliminator_tags, externs, implemented_by, instances, macro_inline,
-    protected_names, records, reducibility,
+    aliases, aux_recursors, csimp, deprecations, eliminator_tags, externs, grind_patterns,
+    implemented_by, instances, macro_inline, noncomputable, protected_names, records, reducibility,
+    symm,
 };
 use fln_env::environment::Environment;
 use std::cell::Cell;
@@ -36,23 +37,37 @@ fn reader<'scope>(
         .ok()
 }
 
+/// An environment that commands are elaborated in. Their code is compiled in the same one, or in
+/// one that has the bodies this one hides.
+#[derive(Clone, Copy)]
+pub struct View<'a> {
+    pub environment: &'a Environment,
+    pub compiled_in: &'a Environment,
+}
+
+impl<'a> View<'a> {
+    fn whole(environment: &'a Environment) -> Self {
+        Self {
+            environment,
+            compiled_in: environment,
+        }
+    }
+}
+
 #[derive(Clone)]
 #[must_use]
 pub struct Tables(Vec<Arc<dyn Fn() + Send + Sync>>);
 
 impl Tables {
     pub fn read(env: &Environment) -> Self {
-        Self::read_views(env, None, None)
+        Self::read_views(&[View::whole(env)], None)
     }
 
-    /// The tables of `env`, and of the environment that its code is compiled in if that is another.
-    fn read_views(
-        env: &Environment,
-        implementation: Option<&Environment>,
-        ahead: Option<&Ahead>,
-    ) -> Self {
+    /// The tables of `views`, the first of which is asked most.
+    fn read_views(views: &[View<'_>], ahead: Option<&Ahead>) -> Self {
+        let first = views.first().copied();
         // The tables of the last one read are found first.
-        let views = move || implementation.into_iter().chain(std::iter::once(env));
+        let views = move || views.iter().rev().map(|view| view.environment);
         // Instances and reducibility read the same fold of the instance journals.
         let (instances_read, instances_for_reducibility) = std::sync::mpsc::channel();
         let instances = move || {
@@ -66,10 +81,8 @@ impl Tables {
                 if !sent.get() {
                     let _ = instances_read.send(None);
                 }
-                if std::ptr::eq(view, env)
-                    && let Some((ahead, registry)) = ahead.zip(registry)
-                {
-                    ahead.spawn(env, move |env| {
+                if let Some((ahead, registry)) = ahead.zip(registry) {
+                    ahead.spawn(view, move |env| {
                         let _ = registry.search_index(env);
                     });
                 }
@@ -89,18 +102,22 @@ impl Tables {
                     let _ = instances_for_reducibility.recv();
                 }
                 if read {
-                    let _ = eliminator_tags::read_arc(view, eliminator_tags::TagKind::ElabAsElim);
+                    use eliminator_tags::TagKind::{ElabAsElim, SparseCasesOn};
+                    for kind in [ElabAsElim, SparseCasesOn] {
+                        let _ = eliminator_tags::read_arc(view, kind);
+                    }
                 }
             }
             vec![reducibility::hand_over(), eliminator_tags::hand_over()]
         };
         let compiler = move || {
-            let compiled = implementation.unwrap_or(env);
-            let _ = csimp::read_arc(compiled);
-            let _ = csimp::read_imported_arc(compiled);
-            let _ = implemented_by::ImplementedByTable::read(compiled);
-            let _ = externs::ExternTable::read(compiled);
-            let _ = macro_inline::read_kind_arc(compiled, macro_inline::Kind::MacroInline);
+            if let Some(View { compiled_in, .. }) = first {
+                let _ = csimp::read_arc(compiled_in);
+                let _ = csimp::read_imported_arc(compiled_in);
+                let _ = implemented_by::ImplementedByTable::read(compiled_in);
+                let _ = externs::ExternTable::read(compiled_in);
+                let _ = macro_inline::read_kind_arc(compiled_in, macro_inline::Kind::MacroInline);
+            }
             vec![
                 csimp::hand_over(),
                 implemented_by::hand_over(),
@@ -109,15 +126,34 @@ impl Tables {
             ]
         };
         let names = move || {
-            let _ = protected_names::ProtectedNames::read(env);
-            let _ = aux_recursors::AuxRecursors::read(env);
-            let _ = aux_recursors::AuxRecursors::read_no_confusion(env);
-            vec![protected_names::hand_over(), aux_recursors::hand_over()]
+            for view in views() {
+                let _ = protected_names::ProtectedNames::read(view);
+                let _ = aux_recursors::AuxRecursors::read(view);
+                let _ = aux_recursors::AuxRecursors::read_no_confusion(view);
+                let _ = aliases::AliasTable::read(view);
+                let _ = deprecations::Deprecations::read_arc(view);
+                let _ = noncomputable::read_arc(view);
+            }
+            vec![
+                protected_names::hand_over(),
+                aux_recursors::hand_over(),
+                aliases::hand_over(),
+                deprecations::hand_over(),
+                noncomputable::hand_over(),
+            ]
         };
         let structures = move || {
-            let _ = records::imported::ImportedStructures::read(env);
-            let _ = records::inheritance::RecordParents::read(env);
+            for view in views() {
+                let _ = records::imported::ImportedStructures::read(view);
+                let _ = records::inheritance::RecordParents::read(view);
+            }
             vec![records::imported::hand_over()]
+        };
+        let relations = move || {
+            for view in views() {
+                let _ = symm::read(view);
+            }
+            vec![symm::hand_over()]
         };
         std::thread::scope(|scope| {
             let readers = [
@@ -126,6 +162,7 @@ impl Tables {
                 reader(scope, compiler),
                 reader(scope, names),
                 reader(scope, structures),
+                reader(scope, relations),
             ];
             Self(
                 readers
@@ -139,22 +176,21 @@ impl Tables {
         })
     }
 
-    /// [`Self::read`], also for the environment that the code of `env` is compiled in if that is
-    /// another. With `ahead`, begin to read those tables too that take longer than the others, and
-    /// do not wait for them.
-    pub fn read_with(
-        env: &Environment,
-        implementation: Option<&Environment>,
-        ahead: Option<&Ahead>,
-    ) -> Self {
+    /// [`Self::read`] for the environments that the commands of a file ask in: `views`, the one
+    /// they are elaborated in first, or `env` if there are none. With `ahead`, begin to read those
+    /// tables too that take longer than the others, and do not wait for them.
+    pub fn read_with(env: &Environment, views: &[View<'_>], ahead: Option<&Ahead>) -> Self {
+        let alone = [View::whole(env)];
+        let views = if views.is_empty() { &alone } else { views };
+        let env = views[0].environment;
         let Some((ahead, replay)) = ahead.and_then(|ahead| Some((ahead, ahead.rules.as_ref()?)))
         else {
-            return Self::read_views(env, implementation, ahead);
+            return Self::read_views(views, ahead);
         };
         let Some(simp) = &ahead.simp else {
             let rules = replay.clone();
             ahead.spawn(env, move |env| rules.read(env));
-            let mut read = Self::read_views(env, implementation, Some(ahead));
+            let mut read = Self::read_views(views, Some(ahead));
             read.0.push(Arc::from(replay.hand_over()));
             return read;
         };
@@ -170,7 +206,7 @@ impl Tables {
         let (tables, rules) = (simp.clone(), replay.clone());
         ahead.spawn(env, move |env| tables.read_default_set(&rules, env));
         spawn(CommonTables::read_original_kinds, None);
-        let mut read = Self::read_views(env, implementation, Some(ahead));
+        let mut read = Self::read_views(views, Some(ahead));
         read.0.push(Arc::from(simp.hand_over()));
         spawn(CommonTables::build_rule_index, Some(read.clone()));
         spawn(CommonTables::build_candidates, Some(read.clone()));
@@ -193,6 +229,12 @@ impl Tables {
             protected_names::hand_over(),
             aux_recursors::hand_over(),
             records::imported::hand_over(),
+            aliases::hand_over(),
+            deprecations::hand_over(),
+            noncomputable::hand_over(),
+            grind_patterns::hand_over(),
+            symm::hand_over(),
+            crate::source::scope::simp::defeq::hand_over(),
             crate::source::simp_tables(),
         ];
         Self(kept.into_iter().map(Arc::from).collect())
@@ -309,7 +351,7 @@ mod tests {
     fn tables_read_side_by_side_are_kept_by_the_thread_that_installs_them() {
         let env = Environment::new();
         let tables = Tables::read(&env);
-        assert_eq!(tables.0.len(), 10);
+        assert_eq!(tables.0.len(), 14);
         let [first, second] = [(); 2].map(|()| {
             on_a_new_thread(|| {
                 tables.install();
@@ -320,28 +362,29 @@ mod tests {
     }
 
     #[test]
-    fn the_tables_of_both_views_are_kept_together() {
-        let name = fln_core::name::Name::from_components(["a"]);
-        let env = Environment::new();
-        let axiom = fln_env::constants::ConstantInfo::Axiom(fln_env::constants::AxiomVal {
-            base: fln_env::constants::ConstantVal {
-                name: name.clone(),
-                level_params: Vec::new(),
-                type_: fln_core::expr::Expr::sort(fln_core::level::Level::one()),
-            },
-            is_unsafe: false,
-        });
-        let implementation = env.add_decl(axiom).unwrap();
-        let implementation = reducibility::register(
-            &implementation,
-            &name,
-            reducibility::Reducibility::Reducible,
-        )
-        .unwrap();
-        let both = Tables::read_with(&env, Some(&implementation), None);
+    fn the_tables_of_all_views_are_kept_together() {
+        let axiom_named = |label: &str| {
+            fln_env::constants::ConstantInfo::Axiom(fln_env::constants::AxiomVal {
+                base: fln_env::constants::ConstantVal {
+                    name: fln_core::name::Name::from_components([label]),
+                    level_params: Vec::new(),
+                    type_: fln_core::expr::Expr::sort(fln_core::level::Level::one()),
+                },
+                is_unsafe: false,
+            })
+        };
+        let (env, axiom) = (Environment::new(), axiom_named("a"));
+        let name = axiom.name().clone();
+        let other = env.add_decl(axiom).unwrap();
+        let other =
+            reducibility::register(&other, &name, reducibility::Reducibility::Reducible).unwrap();
+        let views = [View::whole(&env), View::whole(&other)];
+        // The environment that has no views of its own is not looked at.
+        let alone = env.add_decl(axiom_named("b")).unwrap();
+        let both = Tables::read_with(&alone, &views, None);
         let read = || {
             both.install();
-            [&env, &implementation].map(|view| reducibility::table(view).unwrap())
+            [&env, &other].map(|view| reducibility::table(view).unwrap())
         };
         let (first, second) = (on_a_new_thread(read), on_a_new_thread(read));
         for (first, second) in first.iter().zip(&second) {
@@ -354,8 +397,8 @@ mod tests {
     fn what_simp_reads_is_read_beside_the_others_and_handed_over_with_them() {
         let env = Environment::new();
         let ahead = Ahead::new(true, false);
-        let tables = Tables::read_with(&env, None, Some(&ahead));
-        assert_eq!(tables.0.len(), 12);
+        let tables = Tables::read_with(&env, &[], Some(&ahead));
+        assert_eq!(tables.0.len(), 16);
         let [first, second] = [(); 2].map(|()| {
             on_a_new_thread(|| {
                 tables.install();
@@ -363,9 +406,9 @@ mod tests {
             })
         });
         assert_eq!(are_the_same(&first, &second), [true; 3]);
-        let tables = |registers| Tables::read_with(&env, None, Some(&Ahead::new(false, registers)));
-        assert_eq!(tables(false).0.len(), 10);
-        assert_eq!(tables(true).0.len(), 11);
+        let tables = |registers| Tables::read_with(&env, &[], Some(&Ahead::new(false, registers)));
+        assert_eq!(tables(false).0.len(), 14);
+        assert_eq!(tables(true).0.len(), 15);
     }
 
     #[test]

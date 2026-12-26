@@ -11,6 +11,8 @@ pub(crate) use captured::{ground_pattern, is_wildcard, mark_ground, wildcard};
 mod tests;
 
 use crate::instances::InstanceRegistryError;
+use crate::journal_memo::{self, JournalMemo, Memos};
+use crate::ordered::OrdMap;
 use fln_core::expr::{Expr, ExprNode};
 use fln_core::level::{Level, LevelView};
 use fln_core::name::Name;
@@ -19,7 +21,9 @@ use fln_env::environment::Environment;
 use fln_env::extensions::{
     CheckpointSemantics, ExtensionDescriptor, MergeSemantics, PayloadProvenance,
 };
+use std::cell::RefCell;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 pub const MAX_PARAMETERS: u32 = 16;
 pub const MAX_PATTERNS: usize = 32;
@@ -382,10 +386,15 @@ pub(crate) fn validate_capture(
 /// Append completely compiled rows as one transaction. Neither a failed
 /// compilation nor an encoding/validation cutoff publishes a partial batch.
 pub fn register(env: &Environment, rows: &[GrindPattern]) -> Result<Environment, Error> {
-    Activation::default().register(env, rows)
+    let known = Rows::read(env)?;
+    let next = append(env, rows, known.read, known.budget.bytes)?;
+    // Only push_extension_entry can extend this prefix. Decode the actual new payloads: sharing
+    // in the input expressions need not survive encoding.
+    Rows::read(&next)?;
+    Ok(next)
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ReadBudget {
     remaining: usize,
     bytes: usize,
@@ -425,15 +434,13 @@ impl Activation {
             Some(budget) => budget,
             None => {
                 let mut budget = ReadBudget::default();
-                read_entries(env, 0, &mut budget, |_| {})?;
+                read_entries(env, 0, &mut budget, &mut |_, _| {})?;
                 budget
             }
         };
         let previous = env.extension(&name).map_or(0, |extension| extension.len());
         let next = append(env, rows, previous, budget.bytes)?;
-        // Only push_extension_entry can extend this prefix. Decode the actual
-        // new payloads: sharing in the input expressions need not survive encoding.
-        read_entries(&next, previous, &mut budget, |_| {})?;
+        read_entries(&next, previous, &mut budget, &mut |_, _| {})?;
         self.0 = Some((next.clone(), budget));
         Ok(next)
     }
@@ -481,16 +488,84 @@ fn append(
 /// omits targets that are themselves hidden, but cannot silently discard a
 /// visible theorem's pattern just because one of its symbols is unavailable.
 pub fn read(env: &Environment) -> Result<Vec<GrindPattern>, Error> {
-    let mut rows = Vec::new();
-    read_entries(env, 0, &mut ReadBudget::default(), |row| rows.push(row))?;
-    Ok(rows)
+    Ok(Rows::read(env)?.iter().cloned().collect())
 }
 
+/// The rows that [`read`] presents. Copies share them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Rows {
+    /// By their places in the journal.
+    visible: OrdMap<usize, Arc<GrindPattern>>,
+    /// How many rows the journal has, visible or not.
+    read: usize,
+    /// What is left after reading them.
+    budget: ReadBudget,
+}
+
+thread_local! {
+    static ROWS: Memos<Rows, 1> = const { [RefCell::new(JournalMemo::new())] };
+}
+
+/// What this thread has kept, for the threads that call the result ([`crate::warm`]).
+pub(crate) fn hand_over() -> crate::warm::Installer {
+    journal_memo::hand_over(&ROWS)
+}
+
+impl Rows {
+    /// A file registers a row or two at a time, so this goes on from what the thread has read.
+    pub fn read(env: &Environment) -> Result<Self, Error> {
+        let journal = journal_name();
+        if let Some(rows) = ROWS.with(|[memo]| memo.borrow_mut().get(env, &[&journal])) {
+            return Ok(rows);
+        }
+        let earlier = ROWS.with(|[memo]| memo.borrow().prefix(env, [&journal]));
+        let (mut hidden, mut rows) = match earlier {
+            Some(earlier) => (earlier.hidden, earlier.table),
+            None => Default::default(),
+        };
+        let start = rows.read;
+        let Self {
+            visible,
+            read,
+            budget,
+        } = &mut rows;
+        read_entries(env, start, budget, &mut |place, row| {
+            *read = place + 1;
+            match row {
+                Ok(row) => {
+                    visible.insert(place, Arc::new(row));
+                }
+                Err(declaration) => {
+                    Arc::make_mut(&mut hidden).insert(declaration);
+                }
+            }
+        })?;
+        ROWS.with(|[memo]| memo.borrow_mut().set(env, hidden, rows.clone()));
+        Ok(rows)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &GrindPattern> {
+        self.visible.values().map(AsRef::as_ref)
+    }
+
+    /// The rows after those of `earlier`, if these begin with those.
+    pub fn after<'a>(&'a self, earlier: &'a Self) -> Option<Vec<&'a GrindPattern>> {
+        let changes = self.visible.changes(&earlier.visible);
+        changes
+            .map(|(place, before, now)| {
+                now.filter(|_| before.is_none() && *place >= earlier.read)
+                    .map(AsRef::as_ref)
+            })
+            .collect()
+    }
+}
+
+/// `seen` learns the place of each row, and the row, or its declaration if that is not visible.
 fn read_entries(
     env: &Environment,
     start: usize,
     budget: &mut ReadBudget,
-    mut visible: impl FnMut(GrindPattern),
+    seen: &mut dyn FnMut(usize, Result<GrindPattern, Name>),
 ) -> Result<(), Error> {
     let name = journal_name();
     let Some(extension) = env.extension(&name) else {
@@ -502,7 +577,8 @@ fn read_entries(
     if extension.len() > MAX_ROWS {
         return Err(Error::Limit);
     }
-    for (entry, validation) in env.metadata_validation_entries(&name).skip(start) {
+    let entries = env.metadata_validation_entries(&name).enumerate();
+    for (place, (entry, validation)) in entries.skip(start) {
         budget.bytes = budget
             .bytes
             .checked_add(entry.payload.len())
@@ -514,7 +590,9 @@ fn read_entries(
         validate_with(validation, &row, &mut budget.remaining)?;
         if env.contains(&row.declaration) {
             validate_with(env, &row, &mut budget.remaining)?;
-            visible(row);
+            seen(place, Ok(row));
+        } else {
+            seen(place, Err(row.declaration));
         }
     }
     Ok(())

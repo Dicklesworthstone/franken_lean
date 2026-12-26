@@ -919,9 +919,9 @@ impl Context {
                 });
             let goal = self.instantiate(&goal)?;
             let type_ = if arm.fields.is_empty() {
-                let unit = self.fresh_inaccessible(&name("x"))?;
+                // `mkSimpleThunkType`.
                 Expr::forall_e(
-                    unit,
+                    Name::from_components(["_"]),
                     constant("Unit", Vec::new()),
                     goal,
                     BinderInfo::Default,
@@ -1140,13 +1140,10 @@ impl Context {
         // In module mode, a public definition cannot reuse a private matcher
         // (`Match.lean:1101-1107`). Outside module mode, private matchers are
         // visible in the same file, so `pv.match_1` can be shared by later defs.
-        // The pin elaborates a theorem's proof apart from the file, so what other
-        // proofs declared is not there to be shared; what its statement declared is.
         let shared = journal::read_local(&self.txn.env)?.into_iter().find(|row| {
             row.key == key
                 && row.compile == compile
-                && (row.matcher.parent() == *owner_name
-                    || !journal::declared_in_a_proof(&row.matcher))
+                && row.is_shared_with(owner_name)
                 && !(self.source_scope.private_module.is_some()
                     && !is_private_def
                     && row.matcher.to_display_string().starts_with("_private"))
@@ -2837,7 +2834,7 @@ impl Context {
         let imported_sentinel = journal::imported_key();
         let mut local_sparse_candidates: Vec<Name> = Vec::new();
         for row in journal::read_local(&self.txn.env)? {
-            if row.key == imported_sentinel {
+            if row.key == imported_sentinel || !row.is_shared_with(plan.owner_name) {
                 continue;
             }
             let mut stack = vec![&row.key];

@@ -10,7 +10,7 @@
 //! * everything the worker read of the environment reads the same now, and no name it looked for
 //!   in vain has been declared since ([`fln_env::observation`]);
 //! * each declaration's admission holds in the environment it is published in, which
-//!   [`SnapshotAdmissions`] decides.
+//!   [`CheckedBefore`] decides.
 //!
 //! In every other case, and whenever the worker had anything but a clean success to report, the
 //! loop does the work itself as if there had been no look-ahead. So neither the number of workers
@@ -19,31 +19,38 @@
 //! The loop itself looks only at the first tokens of a theorem to hand it out, and at its words to
 //! guess which earlier theorems it uses. A wrong guess costs time, not a different result.
 //!
-//! Files checked with imported macros, `module` files and traced runs are left to the loop alone.
+//! That is how files without the module system are done; for `module` files see [`draft`]. Files
+//! checked with imported macros and traced runs are left to the loop alone.
 #![forbid(unsafe_code)]
+
+pub(crate) mod draft;
 
 use crate::source_check::grammar::{SourceGrammar, resolver};
 use crate::source_check::scopes::Scopes;
 use crate::source_records::may_name_equation_theorems;
-use crate::{DefinitionFrontendError, Engine, EngineExecutionError, EngineExecutionLimits};
-use fln_admission::snapshot::SnapshotAdmissions;
+use crate::{Budget, DefinitionFrontendError, Engine, EngineExecutionError, EngineExecutionLimits};
+use fln_admission::EngineAdmissionLimits;
+use fln_admission::snapshot::{CheckedBefore, SnapshotAdmission};
 use fln_core::name::{LeafView, Name};
 use fln_core::options::KVMap;
-use fln_core::outcome::InternalFault;
+use fln_core::outcome::{InternalFault, Outcome};
 use fln_elab::deprecations::{DeprecatedUse, UseSink};
 use fln_elab::native::{NativeEvaluation, NativeEvaluator, NativeProvider};
-use fln_elab::source::ElaboratedDeclaration;
 use fln_elab::source::scope::SourceScope;
 use fln_elab::source::scope::simp::lint::{SimpArgLintSink, SimpCallLint};
-use fln_env::constants::DefinitionVal;
+use fln_elab::source::{ElaboratedDeclaration, PublicInstance, TheoremStatement, TheoremWorlds};
+use fln_env::constants::{AxiomVal, DefinitionSafety, DefinitionVal};
 use fln_env::environment::Environment;
+use fln_env::environment::draft::Correspondence;
 use fln_env::observation::Observations;
 use fln_kernel::Declaration;
-use fln_parse::extensions::{ActiveGrammar, is_active_command_macro};
+use fln_parse::extensions::{ActiveGrammar, FileHistory, is_active_command_macro};
 use fln_parse::{BytePos, ParsedSourceCommand};
 use fln_syntax::tree::Syntax;
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
@@ -69,10 +76,81 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// What both seats have accepted of the command that this thread's loop is at, and how the
+/// environment they saw relates to the loop's.
+struct Checked {
+    admissions: Vec<SnapshotAdmission>,
+    both: Rc<Correspondence>,
+}
+
+thread_local! {
+    /// One for each world that the command declares something in.
+    static CHECKED: RefCell<Vec<Checked>> = const { RefCell::new(Vec::new()) };
+}
+
+/// `admit`, given what both seats have accepted of the command at hand. That it is of this command
+/// is not relied on: [`CheckedBefore`] publishes nothing but the declarations it was made for.
+pub(crate) fn with_checked<R>(admit: impl FnOnce(&[CheckedBefore<'_>]) -> R) -> R {
+    CHECKED.with_borrow(|checked| {
+        let before = checked.iter().map(|checked| CheckedBefore {
+            admissions: &checked.admissions,
+            both: &checked.both,
+        });
+        admit(&before.collect::<Vec<_>>())
+    })
+}
+
+/// A declaration as it was elaborated, and how the importers of a `module` file see it.
+#[derive(Clone)]
+pub(crate) struct Candidate {
+    pub(crate) elaborated: ElaboratedDeclaration,
+    pub(crate) proof_valued: bool,
+    /// Whether they see nothing but the statement.
+    pub(crate) hidden_body: bool,
+}
+
+impl From<PublicInstance> for Candidate {
+    fn from(instance: PublicInstance) -> Self {
+        Self {
+            proof_valued: instance.proof_valued,
+            hidden_body: instance.hidden_body,
+            elaborated: ElaboratedDeclaration {
+                declaration: instance.declaration,
+                auxiliary_declarations: instance.auxiliary_declarations,
+                auxiliary_visibility: instance.auxiliary_visibility,
+                equation_info: instance.equation_info,
+                matchers: instance.matchers,
+                compiled_value: instance.compiled_value,
+                compiled_sunfold: instance.compiled_sunfold,
+                local_functions: instance.local_functions,
+                local_function_reducibilities: instance.local_function_reducibilities,
+                local_function_equations: instance.local_function_equations,
+                irreducible: instance.irreducible,
+                noncomputable: instance.noncomputable,
+            },
+        }
+    }
+}
+
+/// What the loop is going to have admitted for a command, in order.
+#[derive(Default)]
+struct Declarations {
+    own: Vec<Declaration>,
+    /// In the world that importers see, and whether it is there for what comes after it. A proof
+    /// is only checked there.
+    exposed: Vec<(Declaration, bool)>,
+}
+
+/// The admissions of [`Declarations`], as far as both seats accepted them.
+#[derive(Default)]
+struct Admissions {
+    own: Vec<SnapshotAdmission>,
+    exposed: Vec<SnapshotAdmission>,
+}
+
 /// What the loop publishes a theorem from.
 pub(crate) struct Ready {
     pub(crate) elaborated: ElaboratedDeclaration,
-    pub(crate) admissions: Option<SnapshotAdmissions>,
     /// Whether the declaration mentions `sorryAx`. `None` if that could not be found out.
     pub(crate) uses_sorry: Option<bool>,
 }
@@ -97,9 +175,11 @@ impl Read {
     }
 }
 
-/// A theorem elaborated without an error, and what that reported besides its result.
+/// A declaration elaborated without an error, and what that reported besides its result.
 struct Elaborated {
-    ready: Ready,
+    candidate: Candidate,
+    /// See [`Ready::uses_sorry`].
+    uses_sorry: Option<bool>,
     deprecations: Vec<Vec<DeprecatedUse>>,
     lint: Vec<SimpCallLint>,
 }
@@ -107,7 +187,7 @@ struct Elaborated {
 /// What a worker found out about one theorem, and what it read of the environment for it.
 struct Prepared {
     read: Read,
-    elaborated: Option<Elaborated>,
+    elaborated: Option<(Elaborated, Admissions)>,
     /// Whether it was only read because it was not to be elaborated yet.
     unfinished: bool,
     snapshot: Environment,
@@ -122,10 +202,21 @@ struct Work {
     last_scope: Option<u64>,
     /// Whether to go on once it is read. Otherwise that tells how many macro scopes it takes.
     elaborate: bool,
-    scope: Arc<SourceScope>,
+    place: Place,
+}
+
+/// Where a theorem is elaborated.
+struct Place {
     engine: Engine,
+    scope: Arc<SourceScope>,
+    /// Where its statement is elaborated if that is another place: for a public theorem of a
+    /// `module` file, the world that importers see.
+    public: Option<(Engine, Arc<SourceScope>)>,
+    /// Whether importers only see the type of what is defined here.
+    hides_body: bool,
     options: KVMap,
-    limits: EngineExecutionLimits,
+    limits: EngineAdmissionLimits,
+    /// Whether the loop recovers from an error in the proof.
     recovery: bool,
 }
 
@@ -141,6 +232,11 @@ impl NativeEvaluator for NotHere {
             "native evaluation ahead of its command",
         ))
     }
+}
+
+/// The evaluator of whoever only works ahead.
+pub(crate) fn not_here() -> NativeProvider {
+    NativeProvider(Arc::new(NotHere(AtomicBool::new(false))))
 }
 
 impl Work {
@@ -165,15 +261,15 @@ impl Work {
                     .is_some_and(|kind| self.deprecated.contains_key(kind));
                 !uses_deprecated
             });
+        let scope = &self.place.scope;
         let expanded =
-            SourceGrammar::expand_command(written.clone(), resolver(environment, &self.scope))
-                .ok()?;
+            SourceGrammar::expand_command(written.clone(), resolver(environment, scope)).ok()?;
         let names_equations = may_name_equation_theorems(&self.source)
             && !fln_elab::source::equation_theorems::requests(
                 &[expanded.syntax()],
                 environment,
-                &self.scope,
-                self.limits.admission().kernel,
+                scope,
+                self.place.limits.kernel,
             )
             .is_ok_and(|requests| requests.is_empty());
         fln_elab::source::is_theorem(expanded.syntax()).then_some(Read {
@@ -187,7 +283,7 @@ impl Work {
 
     /// `None` if the theorem cannot even be read. `taken` learns how many macro scopes it takes.
     fn run(&self, taken: &OnceLock<u64>) -> Option<Box<Prepared>> {
-        let (environment, observations) = self.engine.environment.observed();
+        let (environment, observations) = self.place.engine.environment.observed();
         let last = self.last_scope.unwrap_or(0);
         let (read, after) = self.grammar.rehearse(last, || self.read(&environment));
         let mut read = read?;
@@ -196,11 +292,15 @@ impl Work {
         let syntax = read.expanded.syntax();
         // These take another route through the loop than a theorem that is only published.
         let is_plain = !fln_elab::source::scope::simp::defeq::direct_rfl(syntax)
-            && !fln_elab::source::trace::may_emit_trace(syntax, &self.scope.options);
+            && !fln_elab::source::trace::may_emit_trace(syntax, &self.place.scope.options);
         // Without its numbers an expansion that has numbers is not the loop's.
         let goes_on = self.elaborate && (after == last || self.last_scope.is_some());
         let elaborated = if is_plain && goes_on {
-            self.elaborate(syntax, environment)
+            let elaborated = self.place.elaborate(syntax, environment, None);
+            elaborated.map(|elaborated| {
+                let declarations = self.place.declarations(&elaborated.candidate);
+                (elaborated, self.place.check(declarations))
+            })
         } else {
             None
         };
@@ -208,30 +308,126 @@ impl Work {
             read,
             elaborated,
             unfinished: is_plain && !goes_on,
-            snapshot: self.engine.environment.clone(),
+            snapshot: self.place.engine.environment.clone(),
             observations,
         }))
     }
+}
 
-    /// `None` for everything but a clean success.
-    fn elaborate(&self, syntax: &Syntax, environment: Environment) -> Option<Elaborated> {
-        let mut observed = self.engine.clone();
-        observed.environment = environment;
+/// The engines and scopes of a [`Place`] for one elaboration.
+struct Worlds {
+    private: (Engine, SourceScope),
+    public: Option<(Engine, SourceScope)>,
+    native: Arc<NotHere>,
+    lint: SimpArgLintSink,
+}
+
+impl Worlds {
+    /// Whether the elaboration wanted to run a program.
+    fn asks_for_a_run(&self) -> bool {
+        self.native.0.load(Ordering::Relaxed)
+    }
+}
+
+/// What the theorem `syntax` states, if there is no error in that. With a `public` world it is a
+/// theorem of a `module` file that importers see.
+fn state(
+    syntax: &Syntax,
+    (environment, scope): (&Environment, &SourceScope),
+    public: Option<(&Environment, &SourceScope)>,
+    kernel: Budget,
+) -> Option<TheoremStatement> {
+    let statement = match public {
+        Some((public, public_scope)) => fln_elab::source::public_theorem_statement(
+            syntax,
+            &TheoremWorlds {
+                public,
+                private: environment,
+                public_scope,
+                private_scope: scope,
+            },
+            kernel,
+        ),
+        None => fln_elab::source::theorem_statement(syntax, environment, kernel, scope),
+    };
+    statement.ok()
+}
+
+impl Place {
+    /// The environments are those of the engines, each recording what is read of it. `None` if
+    /// there is not one for each engine.
+    fn worlds(&self, environment: Environment, public: Option<Environment>) -> Option<Worlds> {
         let native = Arc::new(NotHere(AtomicBool::new(false)));
         let lint = SimpArgLintSink::new();
-        let mut scope = SourceScope::clone(&self.scope);
+        let prepare = |scope: &SourceScope| {
+            let mut scope = scope.clone();
+            scope.native = Some(NativeProvider(native.clone()));
+            if scope.simp_arg_lint.is_some() {
+                scope.simp_arg_lint = Some(lint.clone());
+            }
+            scope
+        };
+        let mut observed = self.engine.clone();
+        observed.environment = environment;
+        let mut scope = prepare(&self.scope);
         scope.computability = observed.computability_provider();
-        scope.native = Some(NativeProvider(native.clone()));
-        if scope.simp_arg_lint.is_some() {
-            scope.simp_arg_lint = Some(lint.clone());
-        }
+        let public = match (&self.public, public) {
+            (None, None) => None,
+            (Some((engine, scope)), Some(environment)) => {
+                let mut engine = engine.clone();
+                engine.environment = environment;
+                let mut scope = prepare(scope);
+                scope.computability = Some(engine.public_computability_provider(&observed));
+                scope.private_names = Some(observed.environment.clone());
+                Some((engine, scope))
+            }
+            _ => return None,
+        };
+        Some(Worlds {
+            private: (observed, scope),
+            public,
+            native,
+            lint,
+        })
+    }
+
+    /// `None` for everything but a clean success. The environments are as for [`Self::worlds`].
+    fn elaborate(
+        &self,
+        syntax: &Syntax,
+        environment: Environment,
+        public: Option<Environment>,
+    ) -> Option<Elaborated> {
+        let worlds_here = self.worlds(environment, public)?;
+        let (observed, scope) = &worlds_here.private;
         let deprecations = UseSink::install();
-        let elaborated = if self.recovery {
+        let (mut proof_valued, mut hidden_body) = (false, self.hides_body);
+        let elaborated = if let Some((public, public_scope)) = &worlds_here.public {
+            use fln_elab::source as elab;
+            let worlds = TheoremWorlds {
+                public: public.environment(),
+                private: observed.environment(),
+                public_scope,
+                private_scope: scope,
+            };
+            let kernel = self.limits.kernel;
+            if elab::is_theorem(syntax) {
+                (proof_valued, hidden_body) = (true, true);
+                elab::elaborate_public_theorem(syntax, &worlds, kernel).ok()?
+            } else if elab::is_instance(syntax) {
+                let instance = elab::elaborate_public_instance(syntax, &worlds, kernel).ok()?;
+                let instance = Candidate::from(instance);
+                (proof_valued, hidden_body) = (instance.proof_valued, instance.hidden_body);
+                instance.elaborated
+            } else {
+                elab::elaborate_public_definition(syntax, &worlds, kernel).ok()?
+            }
+        } else if self.recovery {
             match fln_elab::source::elaborate_definition_with_body_recovery(
                 syntax,
                 observed.environment(),
                 self.limits.kernel,
-                &scope,
+                scope,
                 recovers,
             ) {
                 Ok((elaborated, None)) => elaborated,
@@ -242,40 +438,134 @@ impl Work {
                 syntax,
                 observed.environment(),
                 self.limits.kernel,
-                &scope,
+                scope,
             )
             .ok()?
         };
-        if native.0.load(Ordering::Relaxed) {
+        if worlds_here.asks_for_a_run() {
             return None;
         }
-        let matchers = elaborated.matchers.iter().flat_map(|matcher| {
-            matcher
-                .sparse_cases
-                .iter()
-                .chain(&matcher.declaration)
-                .cloned()
-                .map(Declaration::Defn)
-        });
-        let declarations = matchers
-            .chain(elaborated.auxiliary_declarations.iter().cloned())
-            .chain(std::iter::once(elaborated.declaration.clone()));
-        let admissions = SnapshotAdmissions::check(
-            &self.engine.admitted(),
-            declarations,
-            &self.options,
-            self.limits.admission(),
-        );
         Some(Elaborated {
-            ready: Ready {
-                admissions,
-                uses_sorry: crate::source_execution::uses_sorry(&elaborated.declaration).ok(),
+            uses_sorry: crate::source_execution::uses_sorry(&elaborated.declaration).ok(),
+            candidate: Candidate {
                 elaborated,
+                proof_valued,
+                hidden_body,
             },
             deprecations: deprecations.take_published(),
-            lint: lint.take(),
+            lint: worlds_here.lint.take(),
         })
     }
+
+    /// What the loop is going to have admitted for `candidate`. Where this guess is wrong, the
+    /// loop has the declaration checked itself.
+    fn declarations(&self, candidate: &Candidate) -> Declarations {
+        let is_hidden_data =
+            self.public.is_some() && candidate.hidden_body && !candidate.proof_valued;
+        let hidden = is_hidden_data.then(|| candidate.elaborated.clone().without_matchers());
+        let elaborated = hidden.as_ref().unwrap_or(&candidate.elaborated);
+        let matchers = elaborated.matchers.iter().flat_map(|matcher| {
+            let definitions = matcher.sparse_cases.iter().chain(&matcher.declaration);
+            definitions.cloned().map(Declaration::Defn)
+        });
+        let matchers: Vec<_> = matchers.collect();
+        let auxiliaries = &elaborated.auxiliary_declarations;
+        let owner = &elaborated.declaration;
+        let exposed = if self.public.is_none() || candidate.proof_valued && !candidate.hidden_body {
+            Vec::new()
+        } else if candidate.hidden_body {
+            interface(owner)
+                .map(|owner| (owner, true))
+                .into_iter()
+                .collect()
+        } else {
+            let matchers = matchers.iter().map(|matcher| (matcher.clone(), true));
+            let auxiliaries = auxiliaries.iter().flat_map(|part| match part {
+                Declaration::Defn(_) => [Some((part.clone(), true)), None],
+                proof => {
+                    let interface = interface(proof).map(|interface| (interface, true));
+                    [Some((proof.clone(), false)), interface]
+                }
+            });
+            matchers
+                .chain(auxiliaries.flatten())
+                .chain([(owner.clone(), true)])
+                .collect()
+        };
+        let own = matchers.into_iter().chain(auxiliaries.iter().cloned());
+        Declarations {
+            own: own.chain([owner.clone()]).collect(),
+            exposed,
+        }
+    }
+
+    /// Have both seats look at `declarations`, each in the world where the loop declares it.
+    fn check(&self, declarations: Declarations) -> Admissions {
+        let Declarations { own, exposed } = declarations;
+        let own = own.into_iter().map(|declaration| (declaration, true));
+        Admissions {
+            own: self.admissions(&self.engine, own),
+            exposed: self.public.as_ref().map_or_else(Vec::new, |(public, _)| {
+                self.admissions(public, exposed.into_iter())
+            }),
+        }
+    }
+
+    /// The admissions of `declarations`, one after the other, up to the first that has none. Each
+    /// is there for the ones after it if it says so.
+    fn admissions(
+        &self,
+        engine: &Engine,
+        declarations: impl Iterator<Item = (Declaration, bool)>,
+    ) -> Vec<SnapshotAdmission> {
+        let mut engine = engine.admitted();
+        let mut admissions = Vec::new();
+        let mut declarations = declarations.peekable();
+        while let Some((declaration, stays)) = declarations.next() {
+            let again = (stays && declarations.peek().is_some()).then(|| declaration.clone());
+            let Some(admission) =
+                SnapshotAdmission::check(&engine, declaration, &self.options, self.limits)
+            else {
+                break;
+            };
+            admissions.push(admission);
+            let Some(declaration) = again else {
+                continue;
+            };
+            let before = CheckedBefore {
+                admissions: admissions.last().map_or(&[], std::slice::from_ref),
+                both: &Correspondence::new(&engine.environment),
+            };
+            let Ok(Outcome::Complete(published)) = engine.admit_declaration_checked_before(
+                declaration,
+                &self.options,
+                self.limits,
+                &[before],
+            ) else {
+                break;
+            };
+            engine = published.engine;
+        }
+        admissions
+    }
+}
+
+/// What importers see of `declaration` if its value is hidden from them.
+fn interface(declaration: &Declaration) -> Option<Declaration> {
+    let (base, is_unsafe) = match declaration {
+        Declaration::Thm(theorem) => (&theorem.base, false),
+        Declaration::Axiom(axiom) => (&axiom.base, axiom.is_unsafe),
+        Declaration::Opaque(opaque) => (&opaque.base, opaque.is_unsafe),
+        Declaration::Defn(definition) if definition.safety != DefinitionSafety::Partial => (
+            &definition.base,
+            definition.safety == DefinitionSafety::Unsafe,
+        ),
+        _ => return None,
+    };
+    Some(Declaration::Axiom(AxiomVal {
+        base: base.clone(),
+        is_unsafe,
+    }))
 }
 
 /// The errors after which the loop replaces a declaration's body and goes on.
@@ -286,15 +576,105 @@ pub(crate) fn recovers(error: &fln_elab::NatDefinitionElabError) -> bool {
     .2 == 1
 }
 
-enum JobState {
-    Waiting(Box<Work>),
+enum TaskState<W, R> {
+    Waiting(Box<W>),
     Running,
-    Done(Option<Box<Prepared>>),
+    Done(Option<Box<R>>),
+}
+
+/// Something one worker does, unless it is taken back before anybody has begun.
+struct Task<W, R> {
+    state: Mutex<TaskState<W, R>>,
+    done: Condvar,
+}
+
+impl<W, R> Task<W, R> {
+    /// Without `work` it is done, and there is no result.
+    fn of(work: Option<Box<W>>) -> Self {
+        Self {
+            state: Mutex::new(work.map_or(TaskState::Done(None), TaskState::Waiting)),
+            done: Condvar::new(),
+        }
+    }
+
+    /// It is already done.
+    fn finished(result: R) -> Self {
+        Self {
+            state: Mutex::new(TaskState::Done(Some(Box::new(result)))),
+            done: Condvar::new(),
+        }
+    }
+
+    /// `then` sees the result before anybody else does.
+    fn run(&self, make: impl FnOnce(W) -> Option<Box<R>>, then: impl FnOnce(Option<&R>)) {
+        let work = {
+            let mut state = lock(&self.state);
+            match std::mem::replace(&mut *state, TaskState::Running) {
+                TaskState::Waiting(work) => work,
+                other => {
+                    *state = other;
+                    return;
+                }
+            }
+        };
+        // The loop meets the same panic when it does the work itself.
+        let result = catch_unwind(AssertUnwindSafe(|| make(*work))).unwrap_or(None);
+        then(result.as_deref());
+        *lock(&self.state) = TaskState::Done(result);
+        self.done.notify_all();
+    }
+
+    /// What `see` makes of the result, waiting for it if a worker is at it. There is none if
+    /// nobody has begun, or if [`Self::finish`] has taken it.
+    fn look<T>(&self, see: impl FnOnce(Option<&R>) -> T) -> T {
+        let mut state = lock(&self.state);
+        while matches!(&*state, TaskState::Running) {
+            state = self
+                .done
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        match &*state {
+            TaskState::Done(result) => see(result.as_deref()),
+            TaskState::Waiting(_) | TaskState::Running => see(None),
+        }
+    }
+
+    /// Nobody wants the result any more.
+    fn withdraw(&self) {
+        let mut state = lock(&self.state);
+        if matches!(&*state, TaskState::Waiting(_)) {
+            *state = TaskState::Done(None);
+        }
+    }
+
+    /// The result, waiting for it if a worker is at it. Work nobody has begun is taken back: the
+    /// loop would only wait for a worker to start on what it can do now.
+    fn finish(&self) -> Option<Box<R>> {
+        let mut state = lock(&self.state);
+        loop {
+            match std::mem::replace(&mut *state, TaskState::Done(None)) {
+                TaskState::Waiting(_) => return None,
+                TaskState::Done(result) => return result,
+                TaskState::Running => {
+                    *state = TaskState::Running;
+                    state = self
+                        .done
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+            }
+        }
+    }
+}
+
+/// What a worker takes from the queue.
+trait Run: Send + Sync {
+    fn run(&self);
 }
 
 struct Job {
-    state: Mutex<JobState>,
-    done: Condvar,
+    task: Task<Work, Prepared>,
     /// [`Work::last_scope`].
     last_scope: Option<u64>,
     /// How many macro scopes the theorem takes, once it has been read.
@@ -309,36 +689,11 @@ impl Job {
     fn of(work: Option<Box<Work>>) -> Self {
         Self {
             last_scope: work.as_ref().and_then(|work| work.last_scope),
-            state: Mutex::new(work.map_or(JobState::Done(None), JobState::Waiting)),
-            done: Condvar::new(),
+            task: Task::of(work),
             taken: OnceLock::new(),
             unfinished: AtomicBool::new(false),
             finished: AtomicBool::new(false),
         }
-    }
-
-    fn run(&self) {
-        let work = {
-            let mut state = lock(&self.state);
-            match std::mem::replace(&mut *state, JobState::Running) {
-                JobState::Waiting(work) => work,
-                other => {
-                    *state = other;
-                    return;
-                }
-            }
-        };
-        // The loop meets the same panic when it does the work itself.
-        let prepared = catch_unwind(AssertUnwindSafe(|| work.run(&self.taken))).unwrap_or(None);
-        if prepared
-            .as_ref()
-            .is_some_and(|prepared| prepared.unfinished)
-        {
-            self.unfinished.store(true, Ordering::Release);
-        }
-        self.finished.store(true, Ordering::Release);
-        *lock(&self.state) = JobState::Done(prepared);
-        self.done.notify_all();
     }
 
     /// Whether another job would get further, now that `last` is the last macro scope before the
@@ -361,38 +716,25 @@ impl Job {
             && !self.unfinished.load(Ordering::Acquire)
             && self.taken.get().is_none_or(|&taken| taken == 0)
     }
+}
 
-    /// Nobody wants the result any more.
-    fn withdraw(&self) {
-        let mut state = lock(&self.state);
-        if matches!(&*state, JobState::Waiting(_)) {
-            *state = JobState::Done(None);
-        }
-    }
-
-    /// The result, waiting for it if a worker is at it. A job nobody has begun is taken back: the
-    /// loop would only wait for a worker to start on what it can do now.
-    fn finish(&self) -> Option<Box<Prepared>> {
-        let mut state = lock(&self.state);
-        loop {
-            match std::mem::replace(&mut *state, JobState::Done(None)) {
-                JobState::Waiting(_) => return None,
-                JobState::Done(prepared) => return prepared,
-                JobState::Running => {
-                    *state = JobState::Running;
-                    state = self
-                        .done
-                        .wait(state)
-                        .unwrap_or_else(PoisonError::into_inner);
+impl Run for Job {
+    fn run(&self) {
+        self.task.run(
+            |work| work.run(&self.taken),
+            |prepared| {
+                if prepared.is_some_and(|prepared| prepared.unfinished) {
+                    self.unfinished.store(true, Ordering::Release);
                 }
-            }
-        }
+                self.finished.store(true, Ordering::Release);
+            },
+        );
     }
 }
 
 #[derive(Default)]
 struct Queue {
-    jobs: VecDeque<Arc<Job>>,
+    jobs: VecDeque<Arc<dyn Run>>,
     /// What the loop has no more use for. The next worker that takes a job frees it first.
     spent: Vec<Box<dyn Send>>,
     idle: usize,
@@ -440,7 +782,7 @@ struct Pool {
     threads: Vec<JoinHandle<()>>,
     most: usize,
     /// What the command loop's thread had read when the first of them started.
-    tables: Option<Arc<fln_elab::warm::Tables>>,
+    known: Option<Arc<(fln_elab::warm::Tables, FileHistory)>>,
 }
 
 /// A value that a worker frees once the loop has no more use for it. What a worker has built is in
@@ -484,30 +826,51 @@ impl<T: Send + 'static> Drop for FreedLater<T> {
 }
 
 impl Pool {
+    fn new(most: usize) -> Self {
+        Self {
+            shared: Arc::default(),
+            threads: Vec::new(),
+            most,
+            known: None,
+        }
+    }
+
     fn free_later(&self, spent: impl Send + 'static) {
         self.shared.free_later(spent);
     }
 
-    fn submit(&mut self, job: Arc<Job>) {
+    fn submit(&mut self, job: Arc<dyn Run>) {
+        self.add(|jobs| jobs.push_back(job));
+    }
+
+    /// The same, but before everything that nobody has begun.
+    fn submit_first(&mut self, job: Arc<dyn Run>) {
+        self.add(|jobs| jobs.push_front(job));
+    }
+
+    fn add(&mut self, add: impl FnOnce(&mut VecDeque<Arc<dyn Run>>)) {
         let waiting = {
             let mut queue = lock(&self.shared.queue);
-            queue.jobs.push_back(job);
+            add(&mut queue.jobs);
             queue.jobs.len() > queue.idle
         };
         self.shared.ready.notify_one();
         if waiting && self.threads.len() < self.most {
             let shared = Arc::clone(&self.shared);
-            let tables = Arc::clone(
-                self.tables
-                    .get_or_insert_with(|| Arc::new(fln_elab::warm::Tables::of_this_thread())),
-            );
+            let known = Arc::clone(self.known.get_or_insert_with(|| {
+                Arc::new((
+                    fln_elab::warm::Tables::of_this_thread(),
+                    FileHistory::of_this_thread(),
+                ))
+            }));
             // Without a thread the job waits for another one, or the loop takes it back.
             if let Ok(thread) = std::thread::Builder::new()
                 .name("fln-ahead".to_owned())
                 .stack_size(WORKER_STACK_BYTES)
                 .spawn(move || {
+                    let (tables, history) = &*known;
                     tables.install();
-                    shared.work();
+                    history.enter(|| shared.work());
                 })
             {
                 self.threads.push(thread);
@@ -549,7 +912,7 @@ struct Entry {
 impl Drop for Entry {
     fn drop(&mut self) {
         if let Some(job) = &self.job {
-            job.withdraw();
+            job.task.withdraw();
         }
     }
 }
@@ -570,7 +933,7 @@ struct Current {
     index: usize,
     recovery: bool,
     scope: Arc<SourceScope>,
-    elaborated: Elaborated,
+    elaborated: (Elaborated, Admissions),
     snapshot: Environment,
     observations: Arc<Observations>,
     /// Where they were found to hold.
@@ -604,12 +967,7 @@ impl LookAhead {
     /// `None` without workers.
     pub(crate) fn new(workers: usize) -> Option<Self> {
         (workers > 0).then(|| Self {
-            pool: Pool {
-                shared: Arc::default(),
-                threads: Vec::new(),
-                most: workers,
-                tables: None,
-            },
+            pool: Pool::new(workers),
             run: VecDeque::new(),
             grammar: None,
             declared: HashMap::new(),
@@ -627,6 +985,9 @@ impl LookAhead {
         commands: impl Iterator<Item = (usize, BytePos, &'s [u8])>,
         at: &Position<'_>,
     ) -> Option<Read> {
+        for checked in CHECKED.take() {
+            self.pool.free_later(checked.admissions);
+        }
         self.extend(index, commands, at);
         self.read(index, at)
     }
@@ -770,11 +1131,15 @@ impl LookAhead {
             deprecated: Arc::clone(&grammar.deprecated),
             last_scope,
             elaborate: free,
-            scope: Arc::clone(&entry.scope),
-            engine: at.engine.clone(),
-            options: at.options.clone(),
-            limits: at.limits,
-            recovery: entry.recovery,
+            place: Place {
+                engine: at.engine.clone(),
+                scope: Arc::clone(&entry.scope),
+                public: None,
+                hides_body: false,
+                options: at.options.clone(),
+                limits: at.limits.admission(),
+                recovery: entry.recovery,
+            },
         }))));
         entry.job = Some(Arc::clone(&job));
         self.pool.submit(job);
@@ -795,7 +1160,7 @@ impl LookAhead {
         let job = entry.job.take()?;
         let (scope, now) = (&*entry.scope, &at.scopes.current);
         if *scope != *now || scope.source_site != now.source_site {
-            job.withdraw();
+            job.task.withdraw();
             return None;
         }
         let Prepared {
@@ -804,7 +1169,7 @@ impl LookAhead {
             unfinished: _,
             snapshot,
             observations,
-        } = *job.finish()?;
+        } = *job.task.finish()?;
         let environment = at.engine.environment();
         let (last, after) = read.scopes;
         if (last != after && last != at.grammar.last_macro_scope())
@@ -852,11 +1217,17 @@ impl LookAhead {
         let same_scope = *current.scope == *scope
             && current.scope.source_site == scope.source_site
             && current.scope.simp_arg_lint.is_some() == scope.simp_arg_lint.is_some();
+        let (elaborated, admissions) = current.elaborated;
         let Elaborated {
-            ready,
+            candidate,
+            uses_sorry,
             deprecations,
             lint,
-        } = current.elaborated;
+        } = elaborated;
+        let checked = Checked {
+            admissions: admissions.own,
+            both: Rc::new(Correspondence::new(&current.snapshot)),
+        };
         self.pool
             .free_later((current.snapshot, current.observations, current.holds_in));
         // Past here the theorem counts as elaborated on this thread.
@@ -866,8 +1237,18 @@ impl LookAhead {
         if let Some(sink) = &scope.simp_arg_lint {
             sink.record_all(&lint);
         }
+        CHECKED.set(vec![checked]);
         USED.fetch_add(1, Ordering::Relaxed);
-        Some(ready)
+        Some(Ready {
+            elaborated: candidate.elaborated,
+            uses_sorry,
+        })
+    }
+}
+
+impl Drop for LookAhead {
+    fn drop(&mut self) {
+        CHECKED.take();
     }
 }
 
@@ -1036,28 +1417,61 @@ mod tests {
     }
 
     #[test]
-    fn a_job_is_run_once_or_taken_back() {
-        let job = |state| Job {
-            state: Mutex::new(state),
-            ..Job::of(None)
+    fn a_task_is_run_once_or_taken_back() {
+        let task = || Task::<u8, u8>::of(Some(Box::new(3)));
+        let run = |task: &Task<u8, u8>| {
+            let mut seen = Vec::new();
+            task.run(
+                |work| Some(Box::new(work + 1)),
+                |result| seen.push(result.copied()),
+            );
+            seen
         };
+        let done = task();
+        assert_eq!(run(&done), [Some(4)]);
+        assert_eq!(run(&done), []);
+        assert_eq!(done.finish(), Some(Box::new(4)));
+        assert_eq!(done.finish(), None);
+        let done = Task::<u8, u8>::finished(5);
+        assert_eq!(run(&done), []);
+        assert_eq!(done.finish(), Some(Box::new(5)));
         // Finished without a result, and finished for good.
-        let done = job(JobState::Done(None));
-        assert!(done.finish().is_none());
+        let done = Task::<u8, u8>::of(None);
+        assert_eq!(done.finish(), None);
         done.withdraw();
-        done.run();
-        assert!(matches!(&*lock(&done.state), JobState::Done(None)));
-        // The loop waits for a running job, however late it ends.
-        let running = Arc::new(job(JobState::Running));
+        assert_eq!(run(&done), []);
+        assert!(matches!(&*lock(&done.state), TaskState::Done(None)));
+        // Given up, and taken back by the loop.
+        let waiting = task();
+        waiting.withdraw();
+        assert_eq!(run(&waiting), []);
+        let waiting = task();
+        assert_eq!(waiting.finish(), None);
+        assert_eq!(run(&waiting), []);
+        // A panic is no result.
+        let mut seen = None;
+        let panics = task();
+        panics.run(
+            |_| panic!("in a worker"),
+            |result| seen = Some(result.copied()),
+        );
+        assert_eq!((seen, panics.finish()), (Some(None), None));
+        // The loop waits for a running task, however late it ends.
+        let running = Arc::new(task());
+        let (begun, has_begun) = std::sync::mpsc::channel();
         let worker = {
             let running = Arc::clone(&running);
             std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-                *lock(&running.state) = JobState::Done(None);
-                running.done.notify_all();
+                let slowly = |work: u8| {
+                    begun.send(()).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    Some(Box::new(work))
+                };
+                running.run(slowly, |_| ());
             })
         };
-        assert!(running.finish().is_none());
+        has_begun.recv().unwrap();
+        assert_eq!(running.finish(), Some(Box::new(3)));
         worker.join().unwrap();
     }
 }

@@ -21,6 +21,7 @@ pub use fln_admission::reuse::{
     PartDigest, PartHasher, RecordLookup, RecordWrite, ReuseVerified,
 };
 pub use fln_elab::warm::Ahead;
+use fln_elab::warm::{Tables, View};
 
 /// A reused closure, or why its record was refused
 /// ([`fln_admission::reuse::ImportReuse`] over [`SourceOleanImport`]).
@@ -57,7 +58,7 @@ pub struct ForeseenImage {
     limits: SourceOleanImportLimits,
     import: SourceOleanImport,
     opened: Opened,
-    tables: fln_elab::warm::Tables,
+    tables: Tables,
 }
 
 /// The `.olean` modules of an import, its roots in order, and the bounds it is held to.
@@ -135,11 +136,14 @@ impl ForeseenImage {
         });
         let import = import.ok()??;
         let validated = Validated::of(&worlds, import.engine.environment());
-        let (environment, implementation) = match &validated {
-            Some(of) => (&of.result, Some(&of.implementation)),
-            None => (import.engine.environment(), None),
-        };
-        let tables = fln_elab::warm::Tables::read_with(environment, implementation, ahead);
+        let views: Vec<_> = validated
+            .iter()
+            .map(|of| View {
+                environment: &of.result,
+                compiled_in: &of.implementation,
+            })
+            .collect();
+        let tables = Tables::read_with(import.engine.environment(), &views, ahead);
         Some(Self {
             key,
             checker: reuse.checker,
@@ -1519,7 +1523,7 @@ mod tests {
             let all = |hand_over: bool| {
                 on_import_stack(|| {
                     if hand_over {
-                        fln_elab::warm::Tables::read(env).install();
+                        Tables::read(env).install();
                     }
                     (
                         instances::InstanceRegistry::read_arc(env).unwrap(),

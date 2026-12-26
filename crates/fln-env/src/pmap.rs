@@ -2217,6 +2217,16 @@ impl<K: PKey, V: Clone, D: DigestPolicy<K, V>> PMap<K, V, D> {
     /// trie nodes instead of scanning all `N` entries. Pointer equality is strictly
     /// a sound equivalence short-circuit and never affects the yielded items or order.
     pub fn added_since<'a>(&'a self, base: &'a Self) -> impl Iterator<Item = (&'a K, &'a V)> {
+        self.changed_since(base, |_, _| true)
+    }
+
+    /// [`Self::added_since`], and every `(key, value)` whose key has a value in `base` that is not
+    /// the `same`. Those in shared subtrees are.
+    pub fn changed_since<'a>(
+        &'a self,
+        base: &'a Self,
+        same: fn(&V, &V) -> bool,
+    ) -> impl Iterator<Item = (&'a K, &'a V)> {
         let mut stack = Vec::with_capacity(MAX_DEPTH);
         match (&self.root, &base.root) {
             (None, _) => {}
@@ -2228,8 +2238,9 @@ impl<K: PKey, V: Clone, D: DigestPolicy<K, V>> PMap<K, V, D> {
             (Some(a), Some(b)) if Arc::ptr_eq(a, b) => {}
             (Some(a), Some(b)) => stack.push(diff_pair_frame(a, b)),
         }
-        AddedSince {
+        ChangedSince {
             base,
+            same,
             stack,
             collision_stack: Vec::new(),
             collision_filter: false,
@@ -2688,17 +2699,23 @@ fn diff_pair_frame<'a, K, V, D: DigestPolicy<K, V>>(
     }
 }
 
-struct AddedSince<'a, K: PKey, V: Clone, D: DigestPolicy<K, V> = NoDigest> {
+struct ChangedSince<'a, K: PKey, V: Clone, D: DigestPolicy<K, V> = NoDigest> {
     base: &'a PMap<K, V, D>,
+    same: fn(&V, &V) -> bool,
     stack: Vec<DiffFrame<'a, K, V, D>>,
     collision_stack: Vec<&'a CollisionNode<K, V>>,
     collision_filter: bool,
 }
 
-impl<'a, K: PKey, V: Clone, D: DigestPolicy<K, V>> Iterator for AddedSince<'a, K, V, D> {
+impl<'a, K: PKey, V: Clone, D: DigestPolicy<K, V>> Iterator for ChangedSince<'a, K, V, D> {
     type Item = (&'a K, &'a V);
 
     fn next(&mut self) -> Option<Self::Item> {
+        let (base, same) = (self.base, self.same);
+        let is_known = |entry: &CollisionEntry<K, V>| {
+            let known = base.get(&entry.key);
+            known.is_some_and(|known| same(known, &entry.value))
+        };
         loop {
             if let Some(node) = self.collision_stack.pop() {
                 let mut cursor = node.right.as_deref();
@@ -2706,7 +2723,7 @@ impl<'a, K: PKey, V: Clone, D: DigestPolicy<K, V>> Iterator for AddedSince<'a, K
                     self.collision_stack.push(next);
                     cursor = next.left.as_deref();
                 }
-                if !self.collision_filter || !self.base.contains_key(&node.entry.key) {
+                if !self.collision_filter || !is_known(&node.entry) {
                     return Some((&node.entry.key, &node.entry.value));
                 }
                 continue;
@@ -2721,7 +2738,7 @@ impl<'a, K: PKey, V: Clone, D: DigestPolicy<K, V>> Iterator for AddedSince<'a, K
                             CollisionBucket::Inline(entries) => {
                                 if let Some(entry) = entries.get(current_idx) {
                                     *idx += 1;
-                                    if !current_filter || !self.base.contains_key(&entry.key) {
+                                    if !current_filter || !is_known(entry) {
                                         return Some((&entry.key, &entry.value));
                                     }
                                     continue;
@@ -5156,6 +5173,18 @@ mod tests {
         assert_eq!(actual, expected);
         assert_eq!(actual.len(), 75);
         assert!(base.added_since(&base).next().is_none());
+        let changed = |next: &PMap<HKey, u64>| {
+            let changed = next.changed_since(&base, |known, value| known == value);
+            let mut changed: Vec<_> = changed.map(|(k, v)| (k.0, *v)).collect();
+            changed.sort_unstable();
+            changed
+        };
+        let mut unlike: Vec<_> = next.iter().map(|(k, v)| (k.0, *v)).collect();
+        unlike.retain(|(k, v)| base.get(&HKey(*k)) != Some(v));
+        unlike.sort_unstable();
+        assert!(unlike.len() > actual.len());
+        assert_eq!(changed(&next), unlike);
+        assert!(changed(&base).is_empty());
 
         // 2. Independently built maps with zero shared Arc nodes.
         let mut independent: PMap<HKey, u64> = PMap::new();
@@ -5173,6 +5202,8 @@ mod tests {
             .map(|(k, v)| (k.0, *v))
             .collect();
         assert_eq!(indep_actual, expected);
+        let more = independent.insert(HKey(1), 999);
+        assert_eq!(changed(&more).len(), expected.len() + 1);
 
         // 3. Hash-colliding keys covering both inline and tree collision buckets.
         let mut col_base: PMap<FixedHashKey, u64> = PMap::new();
@@ -5193,6 +5224,9 @@ mod tests {
             .map(|(k, v)| (k.0, *v))
             .collect();
         assert_eq!(col_actual, col_expected);
+        let col_changed = col_next.insert(FixedHashKey(3), 999);
+        let col_changed = col_changed.changed_since(&col_base, |known, value| known == value);
+        assert_eq!(col_changed.count(), 17);
         assert_eq!(col_actual.len(), 16);
     }
 

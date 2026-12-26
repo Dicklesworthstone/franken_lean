@@ -9,12 +9,13 @@ pub mod export;
 pub mod tagged_return;
 
 use crate::instances::{InstanceRegistryError, read_name, write_name};
+use crate::journal_memo::{self, JournalMemo, Memos};
 use fln_core::name::Name;
 use fln_env::environment::Environment;
 use fln_env::extensions::{
     CheckpointSemantics, ExtensionDescriptor, MergeSemantics, PayloadProvenance,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::convert::Infallible;
 
 const MAGIC: &[u8] = b"FLNEXTERN\x01";
@@ -265,24 +266,17 @@ pub struct ExternTable {
     entries: HashMap<Name, Vec<ExternEntry>>,
 }
 
-#[derive(Clone)]
-struct CachedExterns {
-    base_env: Environment,
-    last_env: Environment,
-    hidden_names: std::collections::BTreeSet<Name>,
-    charges: Vec<usize>,
-    table: std::sync::Arc<ExternTable>,
-}
+/// A table and what reading it is charged.
+type Charged = (std::sync::Arc<[usize]>, std::sync::Arc<ExternTable>);
 
 thread_local! {
-    static EXTERNS_CACHE: std::cell::RefCell<Option<CachedExterns>> =
-        const { std::cell::RefCell::new(None) };
+    static EXTERNS: Memos<Charged, 1> =
+        const { [std::cell::RefCell::new(JournalMemo::new())] };
 }
 
 /// What this thread has kept, for the threads that call the result ([`crate::warm`]).
 pub(crate) fn hand_over() -> crate::warm::Installer {
-    let kept = EXTERNS_CACHE.with_borrow(Clone::clone);
-    Box::new(move || EXTERNS_CACHE.set(kept.clone()))
+    journal_memo::hand_over(&EXTERNS)
 }
 
 impl ExternTable {
@@ -310,32 +304,20 @@ impl ExternTable {
         mut charge: impl FnMut(usize) -> Result<(), E>,
     ) -> Result<std::sync::Arc<Self>, ExternReadError<E>> {
         let ext_name = journal_name();
-        let exts = [&ext_name];
-        if let Some((charges, table)) = EXTERNS_CACHE
-            .try_with(|cell| {
-                let mut borrow = cell.borrow_mut();
-                let cached = borrow.as_mut()?;
-                if cached.last_env.has_same_snapshot(env) {
-                    return Some((cached.charges.clone(), std::sync::Arc::clone(&cached.table)));
-                }
-                let matches_anchor = |anchor: &Environment| {
-                    env.preserves_extensions_from(anchor, &exts)
-                        && env.hidden_names_still_absent(anchor, &cached.hidden_names)
-                };
-                if !matches_anchor(&cached.last_env) && !matches_anchor(&cached.base_env) {
-                    return None;
-                }
-                cached.last_env = env.clone();
-                Some((cached.charges.clone(), std::sync::Arc::clone(&cached.table)))
-            })
-            .ok()
-            .flatten()
-        {
-            for amt in charges {
-                charge(amt).map_err(ExternReadError::Budget)?;
+        let kept = EXTERNS.with(|[memo]| memo.borrow_mut().get(env, &[&ext_name]));
+        if let Some((charges, table)) = kept {
+            for amount in charges.iter() {
+                charge(*amount).map_err(ExternReadError::Budget)?;
             }
             return Ok(table);
         }
+        let keep = |charges: Vec<usize>, table: Self, hidden: BTreeSet<Name>| {
+            let table = std::sync::Arc::new(table);
+            let charged = (charges.into(), std::sync::Arc::clone(&table));
+            let hidden = std::sync::Arc::new(hidden);
+            EXTERNS.with(|[memo]| memo.borrow_mut().set(env, hidden, charged));
+            table
+        };
         let mut recorded_charges = Vec::new();
         let mut record_charge = |amt: usize| -> Result<(), ExternReadError<E>> {
             recorded_charges.push(amt);
@@ -343,17 +325,7 @@ impl ExternTable {
         };
         record_charge(1)?;
         let Some(extension) = env.extension(&ext_name) else {
-            let empty = std::sync::Arc::new(Self::default());
-            let _ = EXTERNS_CACHE.try_with(|cell| {
-                *cell.borrow_mut() = Some(CachedExterns {
-                    base_env: env.clone(),
-                    last_env: env.clone(),
-                    hidden_names: std::collections::BTreeSet::new(),
-                    charges: recorded_charges,
-                    table: std::sync::Arc::clone(&empty),
-                });
-            });
-            return Ok(empty);
+            return Ok(keep(recorded_charges, Self::default(), BTreeSet::new()));
         };
         if !supports(&extension.descriptor) {
             return Err(ExternError::Malformed.into());
@@ -378,7 +350,7 @@ impl ExternTable {
                 .map_err(|_| ExternError::Limit)?;
             table.entries.insert(declaration, entries);
         }
-        let mut hidden_names = std::collections::BTreeSet::new();
+        let mut hidden_names = BTreeSet::new();
         table.entries.retain(|name, _| {
             let visible = env.contains(name);
             if !visible {
@@ -386,17 +358,7 @@ impl ExternTable {
             }
             visible
         });
-        let table = std::sync::Arc::new(table);
-        let _ = EXTERNS_CACHE.try_with(|cell| {
-            *cell.borrow_mut() = Some(CachedExterns {
-                base_env: env.clone(),
-                last_env: env.clone(),
-                hidden_names,
-                charges: recorded_charges,
-                table: std::sync::Arc::clone(&table),
-            });
-        });
-        Ok(table)
+        Ok(keep(recorded_charges, table, hidden_names))
     }
 
     pub fn get(&self, declaration: &Name) -> Option<&[ExternEntry]> {

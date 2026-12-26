@@ -545,6 +545,12 @@ impl CanonWriter {
         &self.buf
     }
 
+    /// Take back what a storing writer was given after its first `len` bytes.
+    pub fn truncate(&mut self, len: usize) {
+        self.buf.truncate(len);
+        self.written = self.buf.len();
+    }
+
     /// Empty a storing writer for reuse, keeping its allocation and its limit.
     fn clear(&mut self) {
         self.buf.clear();

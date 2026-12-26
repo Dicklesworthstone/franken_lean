@@ -109,6 +109,120 @@ fn theorem_candidate_retains_private_proof_but_exact_public_statement() {
 }
 
 #[test]
+fn the_statement_alone_is_that_of_the_whole_theorem() {
+    let world = checked_info(
+        &Environment::new(),
+        source::scope::elaborate_definition(
+            fln_parse::parse_definition(b"def twice (P : Prop) : Prop := P -> P -> P")
+                .unwrap()
+                .syntax(),
+            &Environment::new(),
+            budget(),
+            &SourceScope::default(),
+        )
+        .unwrap(),
+    );
+    let worlds = |scope| TheoremWorlds {
+        public: &world,
+        private: &world,
+        public_scope: scope,
+        private_scope: scope,
+    };
+    let public_scope = module();
+    let mut universal = module();
+    universal.universes = vec![n("w")];
+    for text in [
+        "theorem t (P : Prop) (h : P) : P := h",
+        "theorem t : (P : Prop) -> P -> P := fun P h => h",
+        "theorem t {P Q : Prop} (h : P) : Q -> P := fun _ => h",
+        "theorem t (P : Prop) : twice P := fun h _ => h",
+        "theorem t.{u} (a : Sort u) (P : a -> Prop) (x : a) (h : P x) : P x := h",
+        "theorem t (a : Sort w) (P : a -> Prop) (x : a) (h : P x) : P x := h",
+        "theorem t (a : Type _) (P : a -> Prop) (x : a) (h : P x) : P x := h",
+        "theorem t (h : P) : P := h",
+        "theorem t (P : Prop) : let Q := P; Q -> Q := fun h => h",
+        "protected theorem x.t (P : Prop) (h : P) : P := h",
+        // A header's proof that is more than a variable becomes a theorem of its own
+        // (`runTactic`'s `mkAuxTheorem`).
+        "theorem t (Q : (P : Prop) -> P -> Prop) (P : Prop) (h : P) \
+         (q : Q P (by exact (fun r : P => r) h)) : Q P (by exact (fun r : P => r) h) := q",
+    ] {
+        let public = fln_parse::parse_definition(format!("public {text}").as_bytes());
+        let public = public.expect(text);
+        let syntax = fln_parse::parse_definition(text.as_bytes()).expect(text);
+        let syntax = syntax.syntax();
+        for scope in [&public_scope, &universal] {
+            let whole = source::elaborate_public_theorem(public.syntax(), &worlds(scope), budget());
+            let alone = source::public_theorem_statement(public.syntax(), &worlds(scope), budget());
+            let plain = source::theorem_statement(syntax, &world, budget(), scope);
+            let Ok(whole) = whole else {
+                // Only for want of the universe that the other scope has.
+                assert!(
+                    text.contains('w') && scope.universes.is_empty(),
+                    "{text}: {whole:?}"
+                );
+                assert!(alone.is_err() && plain.is_err(), "{text}");
+                continue;
+            };
+            let alone = alone.expect(text);
+            assert!(
+                whole
+                    .auxiliary_declarations
+                    .starts_with(&alone.auxiliary_declarations),
+                "{text}: {alone:?}"
+            );
+            assert_eq!(
+                alone.auxiliary_declarations.is_empty(),
+                !text.contains("by"),
+                "{text}"
+            );
+            let Declaration::Thm(whole) = whole.declaration else {
+                panic!("{text}: not a theorem")
+            };
+            assert_eq!(alone.base, whole.base, "{text}");
+            let whole =
+                source::scope::elaborate_definition_with_effects(syntax, &world, budget(), scope)
+                    .expect(text);
+            let plain = plain.expect(text);
+            assert!(
+                whole
+                    .auxiliary_declarations
+                    .starts_with(&plain.auxiliary_declarations),
+                "{text}: {plain:?}"
+            );
+            let Declaration::Thm(whole) = whole.declaration else {
+                panic!("{text}: not a theorem")
+            };
+            assert_eq!(plain.base, whole.base, "{text}");
+        }
+    }
+    // Whether the proof is right does not matter, and neither does what it needs.
+    for wrong in [
+        "public theorem t (P Q : Prop) (h : P) : Q := h",
+        "public theorem t (P Q : Prop) (h : P) : Q := missing h",
+    ] {
+        let syntax = fln_parse::parse_definition(wrong.as_bytes()).unwrap();
+        let scope = &public_scope;
+        assert!(
+            source::elaborate_public_theorem(syntax.syntax(), &worlds(scope), budget()).is_err()
+        );
+        let statement =
+            source::public_theorem_statement(syntax.syntax(), &worlds(scope), budget()).unwrap();
+        assert_eq!(statement.base.name, n("API.t"));
+        assert_eq!(
+            source::theorem_statement(syntax.syntax(), &world, budget(), scope).unwrap(),
+            statement
+        );
+    }
+    // Not a type.
+    let syntax = fln_parse::parse_definition(b"public theorem t : twice := missing").unwrap();
+    assert!(
+        source::public_theorem_statement(syntax.syntax(), &worlds(&public_scope), budget())
+            .is_err()
+    );
+}
+
+#[test]
 fn private_header_names_are_refused_before_proof_elaboration() {
     let public = Environment::new();
     let hidden = Name::num(n("_private.Main"), 0).append_core(&n("API.Secret"));

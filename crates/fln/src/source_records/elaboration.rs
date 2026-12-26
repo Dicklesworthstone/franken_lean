@@ -212,17 +212,6 @@ impl Engine {
         options: &KVMap,
         limits: EngineAdmissionLimits,
     ) -> Result<Outcome<Option<DeclarationBatchAdmission>>, EngineExecutionError> {
-        self.admit_matchers_checked_before(matchers, options, limits, None)
-    }
-
-    /// [`Self::admit_matchers`], which publishes what `before` says both seats accept.
-    pub(crate) fn admit_matchers_checked_before(
-        &self,
-        matchers: &[fln_elab::source::matcher::Matcher],
-        options: &KVMap,
-        limits: EngineAdmissionLimits,
-        before: Option<&fln_admission::snapshot::SnapshotAdmissions>,
-    ) -> Result<Outcome<Option<DeclarationBatchAdmission>>, EngineExecutionError> {
         let mut declarations = Vec::new();
         for matcher in matchers {
             for sparse in &matcher.sparse_cases {
@@ -236,7 +225,7 @@ impl Engine {
             return Ok(Outcome::Complete(None));
         }
         let mut batch = match self
-            .admit_declarations_checked_before(&declarations, options, limits, before)
+            .admit_declarations(&declarations, options, limits)
             .map_err(EngineExecutionError::from)?
         {
             Outcome::Complete(batch) => batch,
@@ -333,22 +322,11 @@ impl Engine {
         options: &KVMap,
         limits: EngineAdmissionLimits,
     ) -> Result<Outcome<Option<DeclarationBatchAdmission>>, EngineExecutionError> {
-        self.admit_source_auxiliaries_checked_before(declarations, options, limits, None)
-    }
-
-    /// [`Self::admit_source_auxiliaries`], which publishes what `before` says both seats accept.
-    pub(crate) fn admit_source_auxiliaries_checked_before(
-        &self,
-        declarations: &[Declaration],
-        options: &KVMap,
-        limits: EngineAdmissionLimits,
-        before: Option<&fln_admission::snapshot::SnapshotAdmissions>,
-    ) -> Result<Outcome<Option<DeclarationBatchAdmission>>, EngineExecutionError> {
         if declarations.is_empty() {
             return Ok(Outcome::Complete(None));
         }
         let mut batch = match self
-            .admit_declarations_checked_before(declarations, options, limits, before)
+            .admit_declarations(declarations, options, limits)
             .map_err(EngineExecutionError::from)?
         {
             Outcome::Complete(batch) => batch,

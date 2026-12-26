@@ -88,7 +88,7 @@ use fln_checker::wire::{
     decode_expr_dag as checker_decode_expr_dag, decode_name as checker_decode_name,
 };
 use fln_core::expr::{Expr, ExprNode, Literal};
-use fln_core::fast_map::{FastMap, FastSet};
+use fln_core::fast_map::{FastHasher, FastMap, FastSet};
 use fln_core::name::{LeafView, Name};
 use fln_core::options::KVMap;
 use fln_core::outcome::{Inconclusive, InternalFault, Outcome};
@@ -118,6 +118,7 @@ use fln_olean::region::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::hash::{BuildHasher, BuildHasherDefault};
 
 /// The part of an engine snapshot the admission council reads and writes.
 ///
@@ -6899,20 +6900,22 @@ impl Admitted {
         options: &KVMap,
         limits: EngineAdmissionLimits,
     ) -> Result<Outcome<DeclarationAdmission>, EngineAdmissionError> {
-        self.admit_declaration_checked_before(declaration, options, limits, None)
+        self.admit_declaration_checked_before(declaration, options, limits, &[])
     }
 
     /// [`Self::admit_declaration`], which first asks whether both seats have accepted the
-    /// declaration in a snapshot of this environment, and publishes that admission if so.
+    /// declaration `before`, in a snapshot of this environment or of a draft of it, and publishes
+    /// that admission if so. Each part of `before` is about one line of environments.
     pub fn admit_declaration_checked_before(
         &self,
         declaration: Declaration,
         options: &KVMap,
         limits: EngineAdmissionLimits,
-        before: Option<&snapshot::SnapshotAdmissions>,
+        before: &[snapshot::CheckedBefore<'_>],
     ) -> Result<Outcome<DeclarationAdmission>, EngineAdmissionError> {
-        let published =
-            before.and_then(|before| before.publish(self, &declaration, options, limits));
+        let published = before
+            .iter()
+            .find_map(|before| before.publish(self, &declaration, options, limits));
         let admitted = match published {
             Some((mut engine, checker)) => {
                 engine.options = options.clone();
@@ -6929,6 +6932,35 @@ impl Admitted {
                 checker,
             }),
         )
+    }
+
+    /// What stands for an admission in a draft of a file ([`fln_env::environment::draft`]): the
+    /// constant is there, and no seat has looked at it. The successor is a draft from here on.
+    /// `None` if the name is taken, or if the declaration is of several constants.
+    pub fn assume(
+        &self,
+        declaration: &Declaration,
+        options: &KVMap,
+    ) -> Option<DeclarationAdmission> {
+        let info = match declaration {
+            Declaration::Axiom(axiom) => ConstantInfo::Axiom(axiom.clone()),
+            Declaration::Defn(definition) => ConstantInfo::Defn(definition.clone()),
+            Declaration::Thm(theorem) => ConstantInfo::Thm(theorem.clone()),
+            Declaration::Opaque(opaque) => ConstantInfo::Opaque(opaque.clone()),
+            _ => return None,
+        };
+        let mut engine = self.clone();
+        engine.environment = self.environment.with_unchecked(info).ok()?;
+        Some(DeclarationAdmission {
+            base_logical_root: self.environment.deferred_root(options),
+            result_logical_root: engine.environment.deferred_root(options),
+            engine,
+            declaration: declaration.clone(),
+            checker: CheckerAgreement {
+                schema: "fln.draft/unchecked",
+                ground: CheckerAdmissionGround::AxiomPreamble,
+            },
+        })
     }
 
     /// Recheck a source declaration in a new import world. Source replay
@@ -9151,10 +9183,15 @@ pub fn decode_checker_name(
 }
 
 /// Write `expression` in the checker's sharing-preserving transport
-/// ([`fln_checker::wire::SCHEMA_EXPR_DAG`]): one record per distinct node
-/// allocation, children before parents, so a term shared in memory crosses as
-/// its DAG rather than its tree. `None` once the encoding would pass `limit`
-/// bytes, without ever holding more than that.
+/// ([`fln_checker::wire::SCHEMA_EXPR_DAG`]): one record per distinct subterm,
+/// children before parents, so a term shared in memory crosses as its DAG
+/// rather than its tree. `None` once the encoding would pass `limit` bytes,
+/// without ever holding more than that.
+///
+/// Equal terms have the same encoding, however much of either is shared in
+/// memory. The checker compares terms by their layout, and
+/// [`CheckerProjectionCache`] gives one projection to all constants with the
+/// same content.
 fn encode_checker_expr_dag(expression: &Expr, limit: usize) -> Option<Vec<u8>> {
     use fln_checker::wire as tag;
     use fln_core::expr::ExprNode;
@@ -9180,40 +9217,36 @@ fn encode_checker_expr_dag(expression: &Expr, limit: usize) -> Option<Vec<u8>> {
             | ExprNode::Lit { .. } => [None, None, None],
         }
     }
-    // A node's identity is the address of its shared allocation, stable while
-    // `expression` is borrowed; structurally equal but separately allocated
-    // nodes stay separate records, which costs bytes and never meaning.
+    // An address is stable while `expression` is borrowed. Nodes at different
+    // addresses can be equal: then their records are, since those of their
+    // children are the same by then.
     let identity = |term: &Expr| std::ptr::from_ref(term.node()).addr();
 
+    let mut w = CanonWriter::with_limit(limit);
+    w.schema(tag::SCHEMA_EXPR_DAG);
+    let count_at = w.written();
+    w.u64(0);
     let mut index: FastMap<usize, u32> = FastMap::default();
-    let mut order: Vec<&Expr> = Vec::new();
+    // Where each record starts, and the last one before it with the same hash.
+    let mut records: Vec<(usize, Option<u32>)> = Vec::new();
+    let mut by_hash: FastMap<u64, u32> = FastMap::default();
     let mut pending: Vec<(&Expr, bool)> = vec![(expression, false)];
     while let Some((term, children_done)) = pending.pop() {
         let id = identity(term);
         if index.contains_key(&id) {
             continue;
         }
-        if children_done {
-            index.insert(id, u32::try_from(order.len()).ok()?);
-            order.push(term);
+        if !children_done {
+            pending.push((term, true));
+            for child in children(term.node()).into_iter().rev().flatten() {
+                if !index.contains_key(&identity(child)) {
+                    pending.push((child, false));
+                }
+            }
             continue;
         }
-        pending.push((term, true));
-        for child in children(term.node()).into_iter().rev().flatten() {
-            if !index.contains_key(&identity(child)) {
-                pending.push((child, false));
-            }
-        }
-    }
-
-    let reference = |term: &Expr| index[&identity(term)];
-    let mut w = CanonWriter::with_limit(limit);
-    w.schema(tag::SCHEMA_EXPR_DAG);
-    w.u64(order.len() as u64);
-    for term in order {
-        if w.overflowed() {
-            return None;
-        }
+        let reference = |term: &Expr| index[&identity(term)];
+        let start = w.written();
         match term.node() {
             ExprNode::BVar { idx } => {
                 w.u8(tag::EXPR_BVAR);
@@ -9310,8 +9343,36 @@ fn encode_checker_expr_dag(expression: &Expr, limit: usize) -> Option<Vec<u8>> {
                 w.u32(reference(expr));
             }
         }
+        if w.overflowed() {
+            return None;
+        }
+        let record = &w.stored()[start..];
+        let hash = BuildHasherDefault::<FastHasher>::default().hash_one(record);
+        let mut known = by_hash.get(&hash).copied();
+        while let Some(at) = known {
+            let (from, before) = records[at as usize];
+            let to = records.get(at as usize + 1).map_or(start, |next| next.0);
+            if w.stored()[from..to] == *record {
+                break;
+            }
+            known = before;
+        }
+        let at = match known {
+            Some(at) => {
+                w.truncate(start);
+                at
+            }
+            None => {
+                let at = u32::try_from(records.len()).ok()?;
+                records.push((start, by_hash.insert(hash, at)));
+                at
+            }
+        };
+        index.insert(id, at);
     }
-    (!w.overflowed()).then(|| w.into_bytes())
+    let mut bytes = w.into_bytes();
+    bytes[count_at..count_at + 8].copy_from_slice(&(records.len() as u64).to_le_bytes());
+    Some(bytes)
 }
 
 fn decode_checker_expr(
@@ -10870,6 +10931,7 @@ fn hydrate_checker_theorem_cached(
         limits,
         projection_cache,
     )?;
+    source_environment.proof_of(thm);
     let full_entry = checker_entry(info, limits.decode)?;
     let entry_bytes = checker_entries_bytes(std::slice::from_ref(&full_entry));
     let outcome = if covered_env.find(missing).is_some() {
@@ -11212,8 +11274,12 @@ mod module_header_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::{Expr, Name, OleanCheckError, OleanDeclarationError, OleanDecodeError};
+    use super::{
+        Environment, Expr, Name, OleanCheckError, OleanDeclarationError, OleanDecodeError,
+    };
+    use fln_core::expr::BinderInfo;
     use fln_core::level::Level;
+    use fln_env::constants::{ConstantInfo, ConstantVal, TheoremVal};
 
     #[test]
     fn the_default_checker_decode_budget_binds_on_bytes_not_units() {
@@ -11223,14 +11289,13 @@ mod tests {
             "each produced unit reads at least one byte, so a unit bound below \
              the byte bound refuses inputs the byte bound admits"
         );
-        // A left-nested application spine with a fresh leaf per argument: every
-        // node is its own allocation, so the shared transport carries all
-        // 1,200,001 of them as records (an application is 9 bytes, a bound
-        // variable 5), past the old 1_000_000-unit bound and under the byte
-        // bound.
+        // A left-nested application spine with another leaf per argument: no two
+        // subterms are equal, so the shared transport carries all 1,200,001 of
+        // them as records (an application is 9 bytes, a bound variable 5), past
+        // the old 1_000_000-unit bound and under the byte bound.
         let mut spine = Expr::bvar(0).expect("small index");
-        for index in 0..600_000u32 {
-            spine = Expr::app(spine, Expr::bvar(index % 1000).expect("small index"));
+        for index in 1..=600_000u32 {
+            spine = Expr::app(spine, Expr::bvar(index).expect("small index"));
         }
         let bytes = super::encode_checker_expr_dag(&spine, usize::MAX)
             .expect("unbounded")
@@ -11265,6 +11330,74 @@ mod tests {
             super::decode_checker_expr(&tree, super::CheckerExecutionLimits::default().decode)
                 .expect("the shared encoding fits");
         assert_eq!(decoded.nodes().len(), 41);
+    }
+
+    /// The checker goes by the layout when it compares terms, and constants with the same content
+    /// share one projection. A theorem that was elaborated twice would not be itself otherwise.
+    #[test]
+    fn equal_terms_cross_the_same_whatever_they_share_in_memory() {
+        let leaf = |name: &str| {
+            let levels = vec![Level::succ(Level::zero()).unwrap()];
+            Expr::const_(Name::from_components([name]), levels)
+        };
+        let pair = |left: Expr, right: Expr| Expr::app(Expr::app(leaf("P"), left), right);
+        let binder = |name: &str, body: Expr| {
+            let name = Name::from_components([name]);
+            Expr::forall_e(name, leaf("T"), body, BinderInfo::Default)
+        };
+        let all_shared = {
+            let part = pair(leaf("a"), leaf("b"));
+            binder("x", pair(part.clone(), pair(part.clone(), part)))
+        };
+        let none_shared = {
+            let part = || pair(leaf("a"), leaf("b"));
+            binder("x", pair(part(), pair(part(), part())))
+        };
+        assert_eq!(all_shared, none_shared);
+        let limits = super::CheckerExecutionLimits::default();
+        let crossed = |term: &Expr| super::decode_checker_expr(term, limits.decode).unwrap();
+        assert_eq!(crossed(&all_shared), crossed(&none_shared));
+        // T, P, a, b, `P a`, `p := P a b`, `P p`, `P p p`, `P p (P p p)`, and the binder.
+        assert_eq!(crossed(&none_shared).nodes().len(), 10);
+        // Equal is what the kernel stores, so another name of a bound variable is another term.
+        let renamed = binder("y", pair(leaf("a"), leaf("b")));
+        let named = binder("x", pair(leaf("a"), leaf("b")));
+        assert_ne!(crossed(&renamed), crossed(&named));
+
+        // A projection made from one of them is the header of the other.
+        let theorem = |type_: Expr| {
+            ConstantInfo::Thm(TheoremVal {
+                base: ConstantVal {
+                    name: Name::from_components(["t"]),
+                    level_params: Vec::new(),
+                    type_,
+                },
+                value: leaf("proof"),
+                all: vec![Name::from_components(["t"])],
+            })
+        };
+        let world = |type_: Expr| Environment::new().add_decl(theorem(type_)).unwrap();
+        let (first, again) = (world(all_shared), world(none_shared));
+        let name = Name::from_components(["t"]);
+        assert_eq!(first.decl_digest(&name), again.decl_digest(&name));
+        let cache = super::CheckerProjectionCache::new();
+        cache
+            .get_or_project(&first.entry(&name).unwrap(), limits)
+            .unwrap();
+        let user = Expr::const_(name.clone(), Vec::new());
+        let (covered, _) = super::checker_environment_covering_cached(
+            &again,
+            None,
+            &[&user],
+            limits,
+            Some(&cache),
+        )
+        .unwrap();
+        let missing = super::decode_checker_name(&name, limits.decode).unwrap();
+        let (hydrated, _) =
+            super::hydrate_checker_theorem_cached(&again, &covered, &missing, limits, Some(&cache))
+                .unwrap();
+        assert!(hydrated.find(&missing).unwrap().body_value().is_some());
     }
 
     /// A construct this implementation cannot judge yet is a typed `Unsupported`

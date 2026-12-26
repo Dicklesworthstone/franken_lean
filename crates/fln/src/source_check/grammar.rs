@@ -1331,6 +1331,11 @@ impl SourceGrammar {
         self.file.grammar()
     }
 
+    /// Where the file is in its scopes, and how its commands are read there.
+    pub(crate) fn file(&self) -> &FileGrammar {
+        &self.file
+    }
+
     /// The kinds of deprecated syntax. [`Self::deprecated_uses`] finds nothing in syntax that has
     /// none of them where [`fln_parse::extensions::ActiveGrammar::visit_syntax_uses`] goes.
     pub(crate) fn deprecated_kinds(&self) -> &Arc<HashMap<Name, usize>> {

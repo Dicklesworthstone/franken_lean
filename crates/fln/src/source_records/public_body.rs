@@ -534,11 +534,20 @@ impl Engine {
         if fln_elab::source::partial::is_partial(syntax) {
             return self.admit_hidden_public_partial(public, syntax, &worlds, options, limits);
         }
-        let candidate = match elaboration_outcome(fln_elab::source::elaborate_public_definition(
-            syntax,
-            &worlds,
-            limits.kernel,
-        ))? {
+        let here = crate::look_ahead::draft::Here {
+            engine: self,
+            scope: private_scope,
+            public: Some((public, public_scope)),
+            hides_body: true,
+            options,
+            limits,
+            recovery: false,
+        };
+        let candidate = match crate::look_ahead::draft::known(syntax, &here) {
+            Some(known) => Ok(known.elaborated),
+            None => fln_elab::source::elaborate_public_definition(syntax, &worlds, limits.kernel),
+        };
+        let candidate = match elaboration_outcome(candidate)? {
             Outcome::Complete(candidate) => candidate,
             Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),

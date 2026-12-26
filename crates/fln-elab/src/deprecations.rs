@@ -13,10 +13,11 @@
 //! `Linter.checkDeprecated` runs ([`DeprecatedUse`]); a front door that reports them installs a
 //! [`UseSink`] and drains it after each command.
 use crate::instances::{InstanceRegistryError, read_name, write_name};
+use crate::journal_memo::{self, JournalMemo, Memos};
 use fln_core::name::Name;
 use fln_env::environment::Environment;
 use fln_env::extensions::{
-    CheckpointSemantics, ExtensionDescriptor, MergeSemantics, PayloadProvenance,
+    CheckpointSemantics, ExtensionDescriptor, ExtensionEntry, MergeSemantics, PayloadProvenance,
 };
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -102,6 +103,14 @@ pub fn supports(descriptor_: &ExtensionDescriptor) -> bool {
 pub fn journal_digest(env: &Environment) -> Option<[u8; 32]> {
     env.extension(&journal_name())
         .map(|extension| extension.content_digest().0)
+}
+
+/// The declaration that `row` deprecates, if `journal` is this one and it deprecates no other. The
+/// elaborator asks whether a constant is deprecated once a name has resolved to it.
+pub fn row_subject(journal: &Name, row: &ExtensionEntry) -> Option<Name> {
+    (*journal == journal_name())
+        .then(|| journal_memo::only_subject(row, MAGIC))
+        .flatten()
 }
 
 fn write_text(text: &str, out: &mut Vec<u8>) -> Result<(), DeprecationError> {
@@ -355,6 +364,16 @@ pub struct Deprecations {
     entries: BTreeMap<Name, Deprecation>,
 }
 
+thread_local! {
+    static DEPRECATIONS: Memos<Arc<Deprecations>, 1> =
+        const { [RefCell::new(JournalMemo::new())] };
+}
+
+/// What this thread has kept, for the threads that call the result ([`crate::warm`]).
+pub(crate) fn hand_over() -> crate::warm::Installer {
+    journal_memo::hand_over(&DEPRECATIONS)
+}
+
 impl Deprecations {
     /// Validate and read every recorded deprecation. A declaration the environment does not
     /// hold, or one recorded twice, is refused, never kept or dropped quietly.
@@ -363,47 +382,12 @@ impl Deprecations {
     }
 
     pub fn read_arc(env: &Environment) -> Result<Arc<Self>, DeprecationError> {
-        struct CachedDeprecations {
-            base_env: Environment,
-            last_env: Environment,
-            hidden_names: BTreeSet<Name>,
-            entries: Arc<Deprecations>,
-        }
-        thread_local! {
-            static SHARED_DEPRECATIONS: RefCell<Option<CachedDeprecations>> =
-                const { RefCell::new(None) };
-        }
-        let ext_name = journal_name();
-        let exts = [&ext_name];
-        if let Some(hit) = SHARED_DEPRECATIONS.with(|cell| {
-            let mut borrow = cell.borrow_mut();
-            let entry = borrow.as_mut()?;
-            if entry.last_env.has_same_snapshot(env) {
-                return Some(Arc::clone(&entry.entries));
-            }
-            if (env.preserves_extensions_from(&entry.last_env, &exts)
-                && env.hidden_names_still_absent(&entry.last_env, &entry.hidden_names))
-                || (env.preserves_extensions_from(&entry.base_env, &exts)
-                    && env.hidden_names_still_absent(&entry.base_env, &entry.hidden_names))
-            {
-                entry.last_env = env.clone();
-                return Some(Arc::clone(&entry.entries));
-            }
-            None
-        }) {
-            return Ok(hit);
-        }
-        let (raw, hidden_names) = Self::read_with_hidden_names(env)?;
-        let entries = Arc::new(raw);
-        SHARED_DEPRECATIONS.with(|cell| {
-            *cell.borrow_mut() = Some(CachedDeprecations {
-                base_env: env.clone(),
-                last_env: env.clone(),
-                hidden_names,
-                entries: Arc::clone(&entries),
-            });
-        });
-        Ok(entries)
+        DEPRECATIONS.with(|[memo]| {
+            journal_memo::read(memo, env, &[&journal_name()], || {
+                let (entries, hidden) = Self::read_with_hidden_names(env)?;
+                Ok((Arc::new(entries), hidden))
+            })
+        })
     }
 
     fn read_with_hidden_names(

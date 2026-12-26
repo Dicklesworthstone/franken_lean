@@ -9,6 +9,10 @@ use std::sync::OnceLock;
 
 const STACK: usize = 256 * 1024 * 1024;
 
+fn source_name() -> Name {
+    name(SOURCE)
+}
+
 fn fixture() -> Option<&'static Environment> {
     static FIXTURE: OnceLock<Option<Environment>> = OnceLock::new();
     FIXTURE

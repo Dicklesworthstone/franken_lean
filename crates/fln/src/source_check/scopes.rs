@@ -436,9 +436,12 @@ impl Scopes {
         {
             self.observe_namespace(&namespace);
         }
-        for entry in fln_elab::symm::read(env).map_err(TransitionError::Symm)? {
-            if let Some(namespace) = entry.namespace {
-                self.observe_namespace(&namespace);
+        for entry in fln_elab::symm::read(env)
+            .map_err(TransitionError::Symm)?
+            .iter()
+        {
+            if let Some(namespace) = &entry.namespace {
+                self.observe_namespace(namespace);
             }
         }
         for entry in fln_elab::ext::read(env).map_err(TransitionError::Ext)? {

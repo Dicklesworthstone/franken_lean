@@ -610,8 +610,15 @@ mod tests {
             with_grammar(grammar, || crate::parse_source_command(source.as_bytes())).unwrap()
         };
         let kept = || {
-            super::super::COMMAND_HISTORY
-                .with_borrow(|slot| slot.as_ref().map_or(0, |history| history.commands.len()))
+            super::super::COMMAND_HISTORY.with_borrow(|slot| {
+                let Some(history) = slot else { return 0 };
+                let shared = history.file.as_ref().map(|file| {
+                    let grammars = file.trees.grammars.lock().unwrap();
+                    let of = |grammar: &Arc<GrammarTrees>| grammar.commands.lock().unwrap().len();
+                    grammars.iter().map(of).sum()
+                });
+                shared.unwrap_or(history.commands.len())
+            })
         };
         let alone = fresh_file().grammar();
         let fresh: Vec<_> = (0..COMMANDS).map(|index| parse(&alone, index)).collect();
@@ -628,6 +635,48 @@ mod tests {
         let (few, read_again) = with_command_history(twice);
         assert!(few < COMMANDS && read_again, "{few}");
         assert_eq!(kept(), 0);
+    }
+
+    #[test]
+    fn the_threads_that_read_a_file_share_its_trees_and_nobody_else_does() {
+        let source = b"theorem x (a : Nat) : a = a := rfl";
+        let parse = |grammar: &Arc<ActiveGrammar>| {
+            with_step_budget(MAX_ALIAS_STEPS, || {
+                let parsed = with_grammar(grammar, || crate::parse_source_command(source));
+                (parsed.unwrap(), MAX_ALIAS_STEPS - remaining_steps())
+            })
+        };
+        let expected = parse(&fresh_file().grammar());
+        // What another thread finds out with a grammar of its own: the tree, the steps it was
+        // charged, and whether it had to parse.
+        let elsewhere = |history: &FileHistory, change: fn(&mut ActiveGrammar)| {
+            std::thread::scope(|scope| {
+                let read = || {
+                    let mut grammar = fresh_file().grammar();
+                    change(Arc::get_mut(&mut grammar).unwrap());
+                    let result = history.enter(|| parse(&grammar));
+                    (result, grammar.generated.get().is_some())
+                };
+                scope.spawn(read).join().unwrap()
+            })
+        };
+        let outside = with_file_history(|| {
+            assert_eq!(parse(&fresh_file().grammar()), expected);
+            let history = FileHistory::of_this_thread();
+            assert_eq!(elsewhere(&history, |_| ()), (expected.clone(), false));
+            // The same command with another grammar is another command.
+            let other = |grammar: &mut ActiveGrammar| {
+                grammar.table.insert("freshKeyword");
+            };
+            assert_eq!(elsewhere(&history, other), (expected.clone(), true));
+            assert_eq!(elsewhere(&history, other), (expected.clone(), false));
+            assert_eq!(elsewhere(&history, |_| ()), (expected.clone(), false));
+            let nested = with_file_history(FileHistory::of_this_thread);
+            assert_eq!(elsewhere(&nested, |_| ()), (expected.clone(), true));
+            with_command_history(FileHistory::of_this_thread)
+        });
+        assert_eq!(elsewhere(&outside, |_| ()), (expected, true));
+        assert!(FileHistory::of_this_thread().0.is_none());
     }
 
     #[test]

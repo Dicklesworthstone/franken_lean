@@ -76,9 +76,10 @@ fn collect_namespaces(
     {
         insert_ancestors(ns);
     }
-    for entry in crate::symm::read(env).map_err(|e| failure(SourceInferenceError::Symm(e)))? {
-        if let Some(ns) = entry.namespace {
-            insert_ancestors(ns);
+    let entries = crate::symm::read(env).map_err(|e| failure(SourceInferenceError::Symm(e)))?;
+    for entry in entries.iter() {
+        if let Some(ns) = &entry.namespace {
+            insert_ancestors(ns.clone());
         }
     }
     for entry in crate::ext::read(env).map_err(|e| failure(SourceInferenceError::Ext(e)))? {

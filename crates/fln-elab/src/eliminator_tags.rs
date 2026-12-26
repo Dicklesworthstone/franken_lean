@@ -14,7 +14,7 @@ use fln_core::{expr::Expr, name::Name};
 use fln_env::constants::ConstantInfo;
 use fln_env::environment::Environment;
 use fln_env::extensions::{
-    CheckpointSemantics, ExtensionDescriptor, MergeSemantics, PayloadProvenance,
+    CheckpointSemantics, ExtensionDescriptor, ExtensionEntry, MergeSemantics, PayloadProvenance,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -120,6 +120,15 @@ fn descriptor(kind: TagKind) -> ExtensionDescriptor {
 
 pub fn supports(kind: TagKind, candidate: &ExtensionDescriptor) -> bool {
     *candidate == descriptor(kind)
+}
+
+/// The declaration that `row` tags with `@[elab_as_elim]`, if `journal` records these tags and it
+/// tags no other. An application asks for the tag of its function once it has looked that up.
+pub fn row_subject(journal: &Name, row: &ExtensionEntry) -> Option<Name> {
+    let kind = TagKind::ElabAsElim;
+    (*journal == journal_name(kind))
+        .then(|| crate::journal_memo::only_subject(row, kind.magic()))
+        .flatten()
 }
 
 fn validate(
@@ -287,8 +296,9 @@ struct CachedElimTags {
 }
 
 thread_local! {
-    static SHARED_ELIM_TAGS: std::cell::RefCell<[Option<CachedElimTags>; 2]> =
-        const { std::cell::RefCell::new([None, None]) };
+    /// The sets of each kind, the one used last at the end. A `module` file has two worlds.
+    static SHARED_ELIM_TAGS: std::cell::RefCell<[Vec<CachedElimTags>; 2]> =
+        const { std::cell::RefCell::new([Vec::new(), Vec::new()]) };
 }
 
 /// What this thread has kept, for the threads that call the result ([`crate::warm`]).
@@ -296,6 +306,9 @@ pub(crate) fn hand_over() -> crate::warm::Installer {
     let kept = SHARED_ELIM_TAGS.with_borrow(Clone::clone);
     Box::new(move || SHARED_ELIM_TAGS.set(kept.clone()))
 }
+
+/// How many sets of a kind are kept.
+const KEPT: usize = 4;
 
 /// Whether a constant of this name stops the type of an eliminator from unfolding as it did.
 pub fn is_smart_unfolding(name: &Name) -> bool {
@@ -311,11 +324,9 @@ pub fn read_arc(
         TagKind::SparseCasesOn => 1usize,
     };
     let tag_journal = journal_name(kind);
-    if let Some(hit) = SHARED_ELIM_TAGS.with(|cell| {
-        let mut borrow = cell.borrow_mut();
-        let entry = borrow[slot].as_mut()?;
+    let holds = |entry: &CachedElimTags| {
         if entry.env.has_same_snapshot(env) {
-            return Some(Arc::clone(&entry.names));
+            return true;
         }
         let journals_preserved = match kind {
             TagKind::SparseCasesOn => env.preserves_extensions_from(&entry.env, &[&tag_journal]),
@@ -340,18 +351,27 @@ pub fn read_arc(
                     })
             }
         };
-        if journals_preserved && env.hidden_names_still_absent(&entry.env, &entry.hidden_names) {
-            entry.env = env.clone();
-            return Some(Arc::clone(&entry.names));
-        }
-        None
-    }) {
-        return Ok(hit);
+        journals_preserved && env.hidden_names_still_absent(&entry.env, &entry.hidden_names)
+    };
+    let hit = SHARED_ELIM_TAGS.with_borrow_mut(|kept| {
+        let kept = &mut kept[slot];
+        let at = kept.iter().rposition(holds)?;
+        kept[at..].rotate_left(1);
+        let entry = kept.last_mut()?;
+        entry.env = env.clone();
+        Some(Arc::clone(&entry.names))
+    });
+    if let Some(names) = hit {
+        return Ok(names);
     }
     let (raw, hidden_names) = read_types_with_hidden(env, kind)?;
     let names = Arc::new(raw.into_keys().collect());
-    SHARED_ELIM_TAGS.with(|cell| {
-        cell.borrow_mut()[slot] = Some(CachedElimTags {
+    SHARED_ELIM_TAGS.with_borrow_mut(|kept| {
+        let kept = &mut kept[slot];
+        if kept.len() == KEPT {
+            kept.remove(0);
+        }
+        kept.push(CachedElimTags {
             env: env.clone(),
             hidden_names,
             names: Arc::clone(&names),

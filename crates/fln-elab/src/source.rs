@@ -972,6 +972,8 @@ struct Context {
     // Completion may observe only a resolved declaration header. The value is
     // returned at that boundary; no body or declaration is constructed.
     declaration_header_probe: Option<bool>,
+    /// Asks for the statement of a theorem instead of its proof ([`theorem_statement`]).
+    statement_probe: Option<Option<ConstantVal>>,
     source_scope: OnWrite<SourceScope>,
     // Speculative tactics must observe rigid typing failures before choosing
     // their successful alternative. Outside speculation, ordinary final K1
@@ -1502,6 +1504,7 @@ impl Context {
             private_definition_body: false,
             private_instance_body: false,
             declaration_header_probe: None,
+            statement_probe: None,
             source_scope: OnWrite::default(),
             attempt_depth: 0,
             simp_discharge_depth: 0,
@@ -10124,6 +10127,74 @@ fn probe_header_visibility(
     }
 }
 
+/// What the theorem `syntax` states: its name, universe parameters and type, as
+/// [`scope::elaborate_definition_with_effects`] gives them for a proof that is right. The proof is
+/// not looked at. This is for work ahead of the command loop. It grants no authority: a caller
+/// that relies on the statement has to compare it with that of the admitted theorem.
+///
+/// An error also if the statement itself needs a matcher.
+pub fn theorem_statement(
+    syntax: &Syntax,
+    environment: &Environment,
+    kernel: Budget,
+    scope: &SourceScope,
+) -> Result<TheoremStatement, NatDefinitionElabError> {
+    let scope = scope.for_declaration(syntax)?;
+    let mut context = Context::scoped(environment, kernel, &scope)?;
+    context.native = scope.native.clone();
+    probe_statement(syntax, context)
+}
+
+/// [`theorem_statement`] of a public theorem of a `module` file, as [`elaborate_public_theorem`]
+/// gives it.
+pub fn public_theorem_statement(
+    syntax: &Syntax,
+    worlds: &TheoremWorlds<'_>,
+    kernel: Budget,
+) -> Result<TheoremStatement, NatDefinitionElabError> {
+    let mut context = Context::public_theorem(syntax, worlds, kernel)?;
+    context.native = worlds.public_scope.native.clone();
+    probe_statement(syntax, context)
+}
+
+/// A theorem without its proof.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TheoremStatement {
+    pub base: ConstantVal,
+    /// What the header itself declares, for the proof of a `by` in it say, as an
+    /// [`ElaboratedDeclaration`] of the theorem has it.
+    pub auxiliary_declarations: Vec<Declaration>,
+    pub auxiliary_visibility: AuxiliaryVisibility,
+}
+
+fn probe_statement(
+    syntax: &Syntax,
+    mut context: Context,
+) -> Result<TheoremStatement, NatDefinitionElabError> {
+    context.allow_auxiliary_declarations = true;
+    context.statement_probe = Some(None);
+    match definition_in_context(syntax, &mut context) {
+        Err(NatDefinitionElabError::Inference(SourceInferenceError::ObservationComplete)) => {}
+        Err(error) => return Err(error),
+        Ok(_) => return Err(failure(SourceInferenceError::Scope)),
+    }
+    let has_matchers = context
+        .matcher_state
+        .as_ref()
+        .is_some_and(|state| !state.matchers.is_empty());
+    let base = context
+        .statement_probe
+        .take()
+        .flatten()
+        .filter(|_| !has_matchers)
+        .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+    Ok(TheoremStatement {
+        base,
+        auxiliary_declarations: std::mem::take(&mut context.auxiliary_declarations),
+        auxiliary_visibility: std::mem::take(&mut context.auxiliary_visibility),
+    })
+}
+
 /// Elaborate a public theorem's header and proof in their respective worlds.
 /// This produces only untrusted candidates, never an exported assumption or
 /// an environment successor. The proof and every named local helper must pass
@@ -10209,7 +10280,21 @@ impl Context {
         section_parameters: &[LocalDecl],
         expected: &Expr,
     ) -> Result<(), NatDefinitionElabError> {
-        let signature = self.with_closed_local_function_header(|context| {
+        let signature =
+            self.closed_theorem_header(name, parameters, section_parameters, expected)?;
+        self.public_theorem_signature = Some(signature);
+        self.enter_private_proof()
+    }
+
+    /// What a theorem with this header states.
+    fn closed_theorem_header(
+        &mut self,
+        name: &Name,
+        parameters: &[LocalDecl],
+        section_parameters: &[LocalDecl],
+        expected: &Expr,
+    ) -> Result<ConstantVal, NatDefinitionElabError> {
+        self.with_closed_local_function_header(|context| {
             let mut roots: Vec<_> = section_parameters
                 .iter()
                 .chain(parameters)
@@ -10239,9 +10324,21 @@ impl Context {
                 level_params,
                 type_,
             })
-        })?;
-        self.public_theorem_signature = Some(signature);
-        self.enter_private_proof()
+        })
+    }
+
+    /// The type that is published for `type_` ([`Self::let_to_have`]), unless an option forbids it.
+    fn published_type(
+        &mut self,
+        type_: Expr,
+        level_params: &[Name],
+    ) -> Result<Expr, NatDefinitionElabError> {
+        let name = Name::from_components(["cleanup", "letToHave"]);
+        if self.txn.options.get_bool(&name, true) {
+            self.let_to_have(&type_, level_params)
+        } else {
+            Ok(type_)
+        }
     }
 
     pub(in crate::source) fn clear_world_caches(&mut self) {
@@ -12055,6 +12152,18 @@ fn definition_elaboration(
         }
         context.txn.lctx = lctx;
     }
+    if context.statement_probe.is_some() {
+        let (Some(section), Some(expected)) = (&theorem_section_parameters, &expected) else {
+            return Err(failure(SourceInferenceError::Scope));
+        };
+        let mut statement = context.closed_theorem_header(name, &parameters, section, expected)?;
+        // A public theorem keeps the type as its header has it: see `enter_public_theorem_proof`.
+        if context.private_proof_body.is_none() {
+            statement.type_ = context.published_type(statement.type_, &statement.level_params)?;
+        }
+        context.statement_probe = Some(Some(statement));
+        return Err(failure(SourceInferenceError::ObservationComplete));
+    }
     if proof_instance && context.source_scope.exports_declaration() {
         context.public_instance_signature = Some(instance_command::PublicHeader::freeze(
             context,
@@ -12538,15 +12647,7 @@ fn definition_elaboration(
     // `PreDefinition.letToHaveType`: later elaboration observes the published
     // type, including the opacity of lets whose bodies check without unfolding
     // their local values. Keep the final kernel admission as the authority.
-    let type_ = if context
-        .txn
-        .options
-        .get_bool(&Name::from_components(["cleanup", "letToHave"]), true)
-    {
-        context.let_to_have(&type_, &level_params)?
-    } else {
-        type_
-    };
+    let type_ = context.published_type(type_, &level_params)?;
     let mut base = ConstantVal {
         name: name.clone(),
         level_params,

@@ -13,11 +13,12 @@
 //! can mention only declarations admitted before it, so unfolding tagged definitions terminates.
 //! A malformed or foreign journal is refused, never read as empty.
 use crate::instances::{InstanceRegistryError, read_name, write_name};
+use crate::journal_memo::{self, JournalMemo, Memos};
 use fln_core::name::Name;
 use fln_env::constants::ConstantInfo;
 use fln_env::environment::Environment;
 use fln_env::extensions::{
-    CheckpointSemantics, ExtensionDescriptor, MergeSemantics, PayloadProvenance,
+    CheckpointSemantics, ExtensionDescriptor, ExtensionEntry, MergeSemantics, PayloadProvenance,
 };
 use std::collections::BTreeSet;
 
@@ -75,6 +76,15 @@ fn codec(error: InstanceRegistryError) -> MacroInlineError {
 /// The native journal's extension name.
 pub fn journal_name() -> Name {
     Kind::MacroInline.journal_name()
+}
+
+/// The declaration that `row` makes the choice for, if `journal` is one of these. The compiler
+/// asks for the choice of a constant that occurs in checked code.
+pub fn row_subject(journal: &Name, row: &ExtensionEntry) -> Option<Name> {
+    let kind = Kind::ALL
+        .into_iter()
+        .find(|kind| kind.journal_name() == *journal)?;
+    journal_memo::subject(row, kind.magic())
 }
 
 /// Replay only one of the exact native inlining journals.
@@ -145,23 +155,14 @@ fn append(env: &Environment, name: &Name, kind: Kind) -> Result<Environment, Mac
         .map_err(|_| MacroInlineError::Malformed)
 }
 
-#[derive(Clone)]
-struct CachedKind {
-    base_env: Environment,
-    last_env: Environment,
-    hidden_names: BTreeSet<Name>,
-    names: std::sync::Arc<BTreeSet<Name>>,
-}
-
 thread_local! {
-    static MACRO_INLINE_CACHE: std::cell::RefCell<[Option<CachedKind>; 5]> =
-        const { std::cell::RefCell::new([None, None, None, None, None]) };
+    static NAMES: Memos<std::sync::Arc<BTreeSet<Name>>, 5> =
+        const { [const { std::cell::RefCell::new(JournalMemo::new()) }; 5] };
 }
 
 /// What this thread has kept, for the threads that call the result ([`crate::warm`]).
 pub(crate) fn hand_over() -> crate::warm::Installer {
-    let kept = MACRO_INLINE_CACHE.with_borrow(Clone::clone);
-    Box::new(move || MACRO_INLINE_CACHE.set(kept.clone()))
+    journal_memo::hand_over(&NAMES)
 }
 
 fn kind_slot(kind: Kind) -> usize {
@@ -180,42 +181,23 @@ pub fn read_kind_arc(
     env: &Environment,
     kind: Kind,
 ) -> Result<std::sync::Arc<BTreeSet<Name>>, MacroInlineError> {
-    let desc = kind.descriptor();
-    let exts = [&desc.name];
-    let slot = kind_slot(kind);
-    if let Some(hit) = MACRO_INLINE_CACHE
-        .try_with(|cell| {
-            let mut borrow = cell.borrow_mut();
-            let cached = borrow[slot].as_mut()?;
-            if cached.last_env.has_same_snapshot(env) {
-                return Some(std::sync::Arc::clone(&cached.names));
-            }
-            let matches_anchor = |anchor: &Environment| {
-                env.preserves_extensions_from(anchor, &exts)
-                    && env.hidden_names_still_absent(anchor, &cached.hidden_names)
-            };
-            if !matches_anchor(&cached.last_env) && !matches_anchor(&cached.base_env) {
-                return None;
-            }
-            cached.last_env = env.clone();
-            Some(std::sync::Arc::clone(&cached.names))
+    NAMES.with(|memos| {
+        let journal = kind.descriptor().name;
+        journal_memo::read(&memos[kind_slot(kind)], env, &[&journal], || {
+            let (names, hidden) = read_names(env, kind)?;
+            Ok((std::sync::Arc::new(names), hidden))
         })
-        .ok()
-        .flatten()
-    {
-        return Ok(hit);
-    }
+    })
+}
+
+/// The visible names that the journal of `kind` records, and the others.
+fn read_names(
+    env: &Environment,
+    kind: Kind,
+) -> Result<(BTreeSet<Name>, BTreeSet<Name>), MacroInlineError> {
+    let desc = kind.descriptor();
     let Some(extension) = env.extension(&desc.name) else {
-        let empty = std::sync::Arc::new(BTreeSet::new());
-        let _ = MACRO_INLINE_CACHE.try_with(|cell| {
-            cell.borrow_mut()[slot] = Some(CachedKind {
-                base_env: env.clone(),
-                last_env: env.clone(),
-                hidden_names: BTreeSet::new(),
-                names: std::sync::Arc::clone(&empty),
-            });
-        });
-        return Ok(empty);
+        return Ok(Default::default());
     };
     if extension.descriptor != desc {
         return Err(MacroInlineError::Malformed);
@@ -249,16 +231,7 @@ pub fn read_kind_arc(
         }
         visible
     });
-    let names = std::sync::Arc::new(names);
-    let _ = MACRO_INLINE_CACHE.try_with(|cell| {
-        cell.borrow_mut()[slot] = Some(CachedKind {
-            base_env: env.clone(),
-            last_env: env.clone(),
-            hidden_names,
-            names: std::sync::Arc::clone(&names),
-        });
-    });
-    Ok(names)
+    Ok((names, hidden_names))
 }
 
 /// Read a single kind without granting the other kinds macro semantics.

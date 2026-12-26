@@ -5,6 +5,7 @@
 //! elaborator and admission seats. Paths are captured at registration time so
 //! later reducibility changes cannot silently alter the registry's order.
 use crate::instances::{InstanceRegistryError, discr_tree::Key, read_name, write_name};
+use crate::journal_memo::{self, JournalMemo, Memos};
 use fln_core::{
     expr::{Expr, ExprNode},
     name::Name,
@@ -14,6 +15,7 @@ use fln_env::environment::Environment;
 use fln_env::extensions::{
     CheckpointSemantics, ExtensionDescriptor, ExtensionState, MergeSemantics, PayloadProvenance,
 };
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -476,9 +478,27 @@ pub fn register(env: &Environment, entry: SymmEntry) -> Result<Environment, Symm
         .map_err(|_| SymmRegistryError::Malformed)
 }
 
-pub fn read(env: &Environment) -> Result<Vec<SymmEntry>, SymmRegistryError> {
+/// The entries of a journal, and what validating them left.
+#[derive(Clone)]
+struct Rows {
+    entries: Arc<Vec<SymmEntry>>,
+    remaining: usize,
+}
+
+thread_local! {
+    static ROWS: Memos<Rows, 1> = const { [RefCell::new(JournalMemo::new())] };
+}
+
+/// What this thread has kept, for the threads that call the result ([`crate::warm`]).
+pub(crate) fn hand_over() -> crate::warm::Installer {
+    journal_memo::hand_over(&ROWS)
+}
+
+/// Every registration, also of a declaration that is not visible. The commands that open a
+/// namespace or tag a lemma each ask, so this goes on from what the thread has read.
+pub fn read(env: &Environment) -> Result<Arc<Vec<SymmEntry>>, SymmRegistryError> {
     let Some(extension) = env.extension(&journal_name()) else {
-        return Ok(Vec::new());
+        return Ok(Arc::default());
     };
     if extension.descriptor != descriptor() {
         return Err(SymmRegistryError::Malformed);
@@ -486,13 +506,25 @@ pub fn read(env: &Environment) -> Result<Vec<SymmEntry>, SymmRegistryError> {
     if extension.len() > MAX_ROWS {
         return Err(SymmRegistryError::Limit);
     }
-    let mut entries = Vec::new();
-    let mut remaining = MAX_VALIDATION_STEPS;
-    for (entry, validation) in env.metadata_validation_entries(&journal_name()) {
-        let entry = decode(&entry.payload)?;
-        validate(validation, &entry.lemma, &mut remaining)?;
-        entries.push(entry);
+    let journal = journal_name();
+    if let Some(rows) = ROWS.with(|[memo]| memo.borrow_mut().get(env, &[&journal])) {
+        return Ok(rows.entries);
     }
+    let earlier = ROWS.with(|[memo]| memo.borrow().prefix(env, [&journal]));
+    let (start, mut rows) = match earlier {
+        Some(earlier) => (earlier.rows[0], earlier.table),
+        None => {
+            let (entries, remaining) = (Arc::default(), MAX_VALIDATION_STEPS);
+            (0, Rows { entries, remaining })
+        }
+    };
+    for (entry, validation) in env.metadata_validation_entries(&journal).skip(start) {
+        let entry = decode(&entry.payload)?;
+        validate(validation, &entry.lemma, &mut rows.remaining)?;
+        Arc::make_mut(&mut rows.entries).push(entry);
+    }
+    let entries = Arc::clone(&rows.entries);
+    ROWS.with(|[memo]| memo.borrow_mut().set(env, Arc::default(), rows));
     Ok(entries)
 }
 
@@ -589,7 +621,8 @@ impl ActiveScopes {
                 .ok_or(SymmRegistryError::Malformed)?;
             if current.descriptor != anchor.descriptor
                 || current.len() < anchor.len()
-                || !anchor.entries().zip(current.entries()).all(|(a, b)| a == b)
+                || !current.shares_structural_prefix(anchor)
+                    && !anchor.entries().zip(current.entries()).all(|(a, b)| a == b)
             {
                 return Err(SymmRegistryError::Malformed);
             }
@@ -754,6 +787,49 @@ mod tests {
             5,
             "duplicate journal entry retained, lexical row not exported"
         );
+    }
+
+    /// After every row of a history that returns to abandoned branches and declares what an import
+    /// had hidden, a thread that has read the earlier rows knows and has spent as much as one that
+    /// has not.
+    #[test]
+    fn entries_go_on_as_they_read_anew() {
+        use crate::journal_memo::testing::{anew, exposed, random};
+        let label = |at: usize| format!("lemma{at}");
+        let tagged = |env: &Environment, at: usize| {
+            let scope = (at % 3 == 0).then_some("Group");
+            register(env, entry(&label(at), scope)).unwrap()
+        };
+        let known = |env: &Environment| {
+            let entries = read(env).unwrap();
+            let rows = ROWS.with(|[memo]| memo.borrow_mut().get(env, &[&journal_name()]));
+            (entries, rows.map(|rows| rows.remaining))
+        };
+        let mut start = (0..8).fold(base(), |env, at| add_lemma(env, &label(at)));
+        start = (0..8).fold(start, |env, at| tagged(&env, at));
+        start = exposed(&start, &[journal_name()], |shown| {
+            (0..8).all(|at| at % 4 != 1 || *shown != name(&label(at)))
+        });
+        let mut random = random();
+        let mut history = vec![start];
+        for step in 0..200 {
+            let from = if random(5) == 0 {
+                random(history.len())
+            } else {
+                history.len() - 1
+            };
+            let env = &history[from];
+            let at = random(24);
+            let next = if env.contains(&name(&label(at))) {
+                tagged(env, at)
+            } else {
+                add_lemma(env.clone(), &label(at))
+            };
+            assert_eq!(known(&next), anew(|| known(&next)), "step {step}");
+            let rows = next.extension(&journal_name()).map(ExtensionState::len);
+            assert_eq!(Some(read(&next).unwrap().len()), rows, "step {step}");
+            history.push(next);
+        }
     }
 
     #[test]

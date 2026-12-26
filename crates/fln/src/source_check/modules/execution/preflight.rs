@@ -5,7 +5,7 @@ use super::*;
 use crate::imported_parsers::SourceParserProjection;
 use crate::source_check::grammar::{PreludeWorld, SourceGrammar, may_declare};
 use fln_parse::command_scope::ScopeCommand;
-use fln_parse::extensions::{ActiveGrammar, NativeSyntaxModule};
+use fln_parse::extensions::{ActiveGrammar, FileHistory, NativeSyntaxModule};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -421,11 +421,13 @@ impl ParsedAhead {
                 self.passes.resize(next.len(), false);
             } else {
                 let last = grammar.last_macro_scope();
+                // Who elaborates the commands need not parse them again.
+                let history = FileHistory::of_this_thread();
                 let passes = crate::shares::in_shares(&mut next, threads - 1, 8, |share| {
-                    share
-                        .iter()
-                        .map(|(_, source)| active.rehearse(last, || parses(source)) == (true, last))
-                        .collect::<Vec<_>>()
+                    let passes = |(_, source): &(fln_parse::BytePos, &[u8])| {
+                        active.rehearse(last, || parses(source)) == (true, last)
+                    };
+                    history.enter(|| share.iter().map(passes).collect::<Vec<_>>())
                 });
                 self.passes.extend(passes.into_iter().flatten());
             }

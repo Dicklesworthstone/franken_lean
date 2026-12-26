@@ -1093,21 +1093,14 @@ impl<'a> PublicWorld<'a> {
             }),
             _ => invalid(),
         };
-        let before =
-            fln_elab::grind_patterns::read(private.environment()).map_err(registry_error)?;
-        let after = fln_elab::grind_patterns::read(&next_private).map_err(registry_error)?;
-        let public_before =
-            fln_elab::grind_patterns::read(self.engine.environment()).map_err(registry_error)?;
-        let public_after = fln_elab::grind_patterns::read(&next_public).map_err(registry_error)?;
-        if !after.starts_with(&before) || !public_after.starts_with(&public_before) {
-            return Err(invalid());
-        }
-        let exported: Vec<_> = after[before.len()..]
-            .iter()
-            .filter(|entry| self.engine.environment().contains(&entry.declaration))
-            .cloned()
-            .collect();
-        if public_after[public_before.len()..] != exported {
+        let rows = |environment: &Environment| {
+            fln_elab::grind_patterns::Rows::read(environment).map_err(registry_error)
+        };
+        let (before, after) = (rows(private.environment())?, rows(&next_private)?);
+        let (public_before, public_after) = (rows(self.engine.environment())?, rows(&next_public)?);
+        let mut exported = after.after(&before).ok_or_else(invalid)?;
+        exported.retain(|row| self.engine.environment().contains(&row.declaration));
+        if public_after.after(&public_before).ok_or_else(invalid)? != exported {
             return Err(invalid());
         }
         replay::Export::capture(

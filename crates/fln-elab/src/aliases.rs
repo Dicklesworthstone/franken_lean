@@ -5,6 +5,7 @@
 //! journals, and grant no declaration authority: an alias names only a
 //! declaration the environment already holds.
 use crate::instances::{InstanceRegistryError, read_name, write_name};
+use crate::journal_memo::{self, JournalMemo, Memos};
 use fln_core::name::Name;
 use fln_env::environment::Environment;
 use fln_env::extensions::{
@@ -111,51 +112,26 @@ pub struct AliasTable {
     targets: BTreeMap<Name, Vec<Name>>,
 }
 
+thread_local! {
+    static ALIASES: Memos<std::sync::Arc<AliasTable>, 1> =
+        const { [std::cell::RefCell::new(JournalMemo::new())] };
+}
+
+/// What this thread has kept, for the threads that call the result ([`crate::warm`]).
+pub(crate) fn hand_over() -> crate::warm::Installer {
+    journal_memo::hand_over(&ALIASES)
+}
+
 impl AliasTable {
     /// The table the journal records. A row naming a declaration the
     /// environment does not hold is refused, never kept as a dangling alias.
     pub fn read(env: &Environment) -> Result<std::sync::Arc<Self>, AliasError> {
-        struct CachedAliases {
-            base_env: Environment,
-            last_env: Environment,
-            hidden_names: BTreeSet<Name>,
-            table: std::sync::Arc<AliasTable>,
-        }
-        thread_local! {
-            static SHARED_ALIASES: std::cell::RefCell<Option<CachedAliases>> =
-                const { std::cell::RefCell::new(None) };
-        }
-        let ext_name = extension_name();
-        let exts = [&ext_name];
-        if let Some(hit) = SHARED_ALIASES.with(|cell| {
-            let mut borrow = cell.borrow_mut();
-            let entry = borrow.as_mut()?;
-            if entry.last_env.has_same_snapshot(env) {
-                return Some(std::sync::Arc::clone(&entry.table));
-            }
-            if (env.preserves_extensions_from(&entry.last_env, &exts)
-                && env.hidden_names_still_absent(&entry.last_env, &entry.hidden_names))
-                || (env.preserves_extensions_from(&entry.base_env, &exts)
-                    && env.hidden_names_still_absent(&entry.base_env, &entry.hidden_names))
-            {
-                entry.last_env = env.clone();
-                return Some(std::sync::Arc::clone(&entry.table));
-            }
-            None
-        }) {
-            return Ok(hit);
-        }
-        let (raw, hidden_names) = Self::read_with_hidden_names(env)?;
-        let table = std::sync::Arc::new(raw);
-        SHARED_ALIASES.with(|cell| {
-            *cell.borrow_mut() = Some(CachedAliases {
-                base_env: env.clone(),
-                last_env: env.clone(),
-                hidden_names,
-                table: std::sync::Arc::clone(&table),
-            });
-        });
-        Ok(table)
+        ALIASES.with(|[memo]| {
+            journal_memo::read(memo, env, &[&extension_name()], || {
+                let (table, hidden) = Self::read_with_hidden_names(env)?;
+                Ok((std::sync::Arc::new(table), hidden))
+            })
+        })
     }
 
     fn read_with_hidden_names(env: &Environment) -> Result<(Self, BTreeSet<Name>), AliasError> {

@@ -6,61 +6,33 @@ use crate::records::inheritance;
 use std::cell::RefCell;
 use std::sync::Arc;
 
-// Library validation has its own finite allowance: both journals' byte caps
-// plus the existing structure-validation node allowance. A declaration must
-// not pay for those journals again out of its local elaboration allowance.
-const MAX_PROJECTION_INDEX_WORK: usize = 2 * MAX_BYTES + MAX_NODES;
-
-struct ProjectionIndex {
-    environment: Environment,
-    projections: Arc<BTreeSet<Name>>,
-}
-
 thread_local! {
-    // Retain one immutable world per thread, not an unbounded history. Keeping
-    // the environment alive also prevents declaration-root identity reuse.
-    static LAST_PROJECTIONS: RefCell<Option<ProjectionIndex>> = const { RefCell::new(None) };
+    /// The visible projections of every structure.
+    static PROJECTIONS: RefCell<JournalMemo<Arc<BTreeSet<Name>>>> =
+        const { RefCell::new(JournalMemo::new()) };
 }
 
+/// The projections of the fields of every registered structure. Both journals are read whole and
+/// checked against each other, on an allowance of their own: a declaration does not pay for them.
 fn projection_index(env: &Environment) -> Result<Arc<BTreeSet<Name>>, RecordError> {
-    let hit = LAST_PROJECTIONS.with(|last| {
-        let last = last.borrow();
-        let cached = last.as_ref()?;
-        let same_journals = [extension_name(), inheritance::descriptor().name]
-            .iter()
-            .all(
-                |name| match (env.extension(name), cached.environment.extension(name)) {
-                    (None, None) => true,
-                    (Some(left), Some(right)) => std::ptr::eq(left, right),
-                    _ => false,
-                },
-            );
-        (env.has_same_declarations(&cached.environment)
-            && env.has_same_metadata_validation(&cached.environment)
-            && same_journals)
-            .then(|| Arc::clone(&cached.projections))
-    });
-    if let Some(projections) = hit {
-        return Ok(projections);
+    let journals = [&extension_name(), &inheritance::extension_name()];
+    if let Some(index) = PROJECTIONS.with_borrow_mut(|memo| memo.get(env, &journals)) {
+        return Ok(index);
     }
-    // Use the complete export validator, including orphan parent rows and
-    // exact projection bodies. A failed validation never populates the cache.
-    let validated = registrations(&Environment::new(), env, MAX_PROJECTION_INDEX_WORK)?;
-    let projections = Arc::new(
-        validated
-            .structures
-            .into_iter()
-            .flat_map(|row| row.fields.into_iter().map(|field| field.projection))
-            .filter(|name| env.contains(name))
-            .collect(),
-    );
-    LAST_PROJECTIONS.with(|last| {
-        *last.borrow_mut() = Some(ProjectionIndex {
-            environment: env.clone(),
-            projections: Arc::clone(&projections),
-        });
-    });
-    Ok(projections)
+    let structures = ImportedStructures::read_all(env)?.entries;
+    let parents = RecordParents::read_all(env)?;
+    if parents
+        .changes(&RecordParents::default())
+        .any(|name| !structures.contains_key(name))
+    {
+        return Err(RecordError::InvalidTelescope);
+    }
+    let fields = structures.values().flat_map(|row| &row.fields);
+    let names = fields.map(|field| field.projection.clone());
+    let (visible, hidden) = names.partition::<BTreeSet<_>, _>(|name| env.contains(name));
+    let index = Arc::new(visible);
+    PROJECTIONS.with_borrow_mut(|memo| memo.set(env, Arc::new(hidden), Arc::clone(&index)));
+    Ok(index)
 }
 
 /// Query validated physical-field identity without charging a library walk to

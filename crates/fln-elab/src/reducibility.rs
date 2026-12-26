@@ -14,7 +14,7 @@ use crate::shared_table::SharedTable;
 use fln_core::name::Name;
 use fln_env::environment::{Environment, MetadataValidationPrefix};
 use fln_env::extensions::{
-    CheckpointSemantics, ExtensionDescriptor, MergeSemantics, PayloadProvenance,
+    CheckpointSemantics, ExtensionDescriptor, ExtensionEntry, MergeSemantics, PayloadProvenance,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -114,6 +114,15 @@ fn descriptor() -> ExtensionDescriptor {
 pub fn journal_digest(env: &Environment) -> Option<[u8; 32]> {
     env.extension(&extension_name())
         .map(|extension| extension.content_digest().0)
+}
+
+/// The declaration that `row` gives the status of, if `journal` is the one that records statuses.
+/// A [`ReducibilityTable`] is only ever asked for the status of a name.
+pub fn row_subject(journal: &Name, row: &ExtensionEntry) -> Option<Name> {
+    if *journal != extension_name() {
+        return None;
+    }
+    read_entry(&row.payload).ok().map(|(name, _)| name)
 }
 
 /// Whether `journal` is the one that records statuses, and every status recorded since `earlier`
@@ -642,7 +651,7 @@ static JOURNALS: std::sync::LazyLock<[Name; 3]> = std::sync::LazyLock::new(|| {
 /// How many rows of `env`'s journal were validated in a world that `env` only adds to.
 fn validated_rows(env: &Environment) -> usize {
     let name = extension_name();
-    let Some(new) = env.extension(&name).filter(|_| !env.has_assumptions()) else {
+    let Some(new) = env.extension(&name).filter(|_| !env.is_provisional()) else {
         return 0;
     };
     let rows = |anchor: &Environment| {

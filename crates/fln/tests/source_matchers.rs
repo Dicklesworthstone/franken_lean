@@ -1511,16 +1511,8 @@ theorem header_match : applyFlag (fun | Flag.on => 1 | Flag.off => 2) Flag.on = 
     assert_eq!(after.logical_root(&KVMap::new()), root);
 }
 
-#[test]
-fn sparse_cases_on_combinators_declare_reuse_and_split_cleanly() {
-    let after = check(
-        &with_unit(),
-        r#"
-inductive Tri : Type where
-  | a
-  | b
-  | c
-
+/// What a sparse `casesOn` is made of, which the seed omits.
+const HAS_NOT_BIT: &str = r#"
 def bitCheck : Nat -> Nat -> Nat
   | 0, _ => 0
   | Nat.succ _, 0 => 1
@@ -1530,6 +1522,17 @@ def Nat.hasNotBit (m n : Nat) : Prop :=
   Ne (bitCheck m n) 99
 
 axiom Nat.ne_of_beq_eq_false {n m : Nat} (h : Eq (Nat.beq n m) Bool.false) : Ne n m
+"#;
+
+#[test]
+fn sparse_cases_on_combinators_declare_reuse_and_split_cleanly() {
+    let after = check(
+        &check(&with_unit(), HAS_NOT_BIT),
+        r#"
+inductive Tri : Type where
+  | a
+  | b
+  | c
 
 def priority (x y : Tri) : Nat := match x, y with
   | Tri.b, _ => 1
@@ -1680,6 +1683,56 @@ theorem treeBranchTag_split (t : Tree) (y : Tri) : Eq (treeBranchTag t y) (treeB
             .is_err()
     );
     assert_eq!(after.logical_root(&KVMap::new()), root);
+}
+
+/// What a proof declares on the side stays with it, as at the pin: no other declaration uses the
+/// matcher or the sparse `casesOn` again. Definitions share what earlier definitions declared.
+#[test]
+fn what_a_proof_declared_is_not_shared() {
+    let after = check(
+        &check(&with_unit(), HAS_NOT_BIT),
+        r#"
+inductive C : Type where | a : C | b : C | c : C | d : C
+theorem u1 (x : C) (p : Prop) (h : p) : p := match x with | .b => h | _ => h
+theorem u2 (x : C) (p : Prop) (h : p) : p := match x with | .b => h | _ => h
+def f2 (x : C) : Nat := match x with | .b => 1 | _ => 2
+def f3 (x : C) : Nat := match x with | .b => 1 | _ => 2
+def g (x y : C) : Nat := match x, y with | .b, .b => 1 | _, _ => 2
+"#,
+    );
+    let env = after.environment();
+    let value = |constant: &str| match env.find(&name(constant)) {
+        Some(ConstantInfo::Defn(definition)) => definition.value.clone(),
+        other => panic!("{constant}: {other:?}"),
+    };
+    for (matcher, sparse) in [
+        ("u1.match_1_1", "u1._sparseCasesOn_1_1"),
+        ("u2.match_1_1", "u2._sparseCasesOn_1_1"),
+        ("f2.match_1", "f2._sparseCasesOn_1"),
+        ("g.match_1", "f2._sparseCasesOn_1"),
+    ] {
+        assert!(mentions(&value(matcher), &name(sparse)), "{matcher}");
+    }
+    assert!(mentions(&value("f3"), &name("f2.match_1")));
+    for constant in ["f3.match_1", "f3._sparseCasesOn_1", "g._sparseCasesOn_1"] {
+        assert!(env.find(&name(constant)).is_none(), "{constant}");
+    }
+    // An alternative without fields takes a `Unit` whose name nobody can use
+    // (`mkSimpleThunkType`).
+    let mut type_ = &env.statement(&name("u1.match_1_1")).unwrap().type_;
+    for _ in 0..2 {
+        let fln_core::expr::ExprNode::ForallE { body, .. } = type_.node() else {
+            panic!("{type_:?}")
+        };
+        type_ = body;
+    }
+    let fln_core::expr::ExprNode::ForallE { binder_type, .. } = type_.node() else {
+        panic!("{type_:?}")
+    };
+    let fln_core::expr::ExprNode::ForallE { binder_name, .. } = binder_type.node() else {
+        panic!("{binder_type:?}")
+    };
+    assert_eq!(*binder_name, name("_"));
 }
 
 #[test]

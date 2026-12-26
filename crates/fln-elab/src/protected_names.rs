@@ -15,12 +15,12 @@
 //! journal is refused, never read as empty, which would silently widen resolution
 //! again.
 use crate::instances::{InstanceRegistryError, read_name, write_name};
-use crate::journal_memo::{JournalMemo, Prefix};
+use crate::journal_memo::{self, JournalMemo, Prefix};
 use crate::ordered::OrdSet;
 use fln_core::name::Name;
 use fln_env::environment::Environment;
 use fln_env::extensions::{
-    CheckpointSemantics, ExtensionDescriptor, MergeSemantics, PayloadProvenance,
+    CheckpointSemantics, ExtensionDescriptor, ExtensionEntry, MergeSemantics, PayloadProvenance,
 };
 use std::collections::BTreeSet;
 
@@ -91,6 +91,14 @@ fn descriptor() -> ExtensionDescriptor {
 pub fn journal_digest(env: &Environment) -> Option<[u8; 32]> {
     env.extension(&extension_name())
         .map(|extension| extension.content_digest().0)
+}
+
+/// The declaration that `row` tags, if `journal` is this one and it tags no other. Name
+/// resolution asks whether a name is protected once it has found a declaration of that name.
+pub fn row_subject(journal: &Name, row: &ExtensionEntry) -> Option<Name> {
+    (*journal == extension_name())
+        .then(|| journal_memo::only_subject(row, MAGIC))
+        .flatten()
 }
 
 /// Record a batch of protected declarations as one journal entry: one imported

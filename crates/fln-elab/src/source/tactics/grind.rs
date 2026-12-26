@@ -1415,11 +1415,11 @@ impl Context {
                     )?;
                 }
             }
-            let registered = crate::grind_patterns::read(&self.txn.env)
+            let registered = crate::grind_patterns::Rows::read(&self.txn.env)
                 .map_err(crate::source::grind_patterns::registry_error)?;
             let mut extra_facts = Vec::new();
             if !only {
-                for row in &registered {
+                for row in registered.iter() {
                     self.grind_registered_pattern(&mut state.quantifiers, row)?;
                 }
             }
@@ -1447,7 +1447,7 @@ impl Context {
                         ));
                     }
                     let mut found = false;
-                    for row in &registered {
+                    for row in registered.iter() {
                         self.tick()?;
                         if row.declaration == resolved {
                             self.grind_registered_pattern(&mut state.quantifiers, row)?;

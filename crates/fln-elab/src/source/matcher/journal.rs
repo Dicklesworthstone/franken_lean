@@ -14,7 +14,7 @@ use crate::source::equation_theorems::journal::{
     malformed, nat, pack, read_expr, read_name, read_nat, unpack, write_expr, write_name,
 };
 use fln_env::extensions::{
-    CheckpointSemantics, ExtensionDescriptor, MergeSemantics, PayloadProvenance,
+    CheckpointSemantics, ExtensionDescriptor, ExtensionEntry, MergeSemantics, PayloadProvenance,
 };
 
 use std::cell::RefCell;
@@ -110,6 +110,13 @@ impl Row {
     /// Arguments up to and including the alternatives.
     pub fn arity(&self) -> usize {
         self.prefix() + self.alt_fields.len()
+    }
+
+    /// Whether `owner` may use this matcher again, or a sparse `casesOn` that it uses. The pin
+    /// elaborates a theorem's proof apart from the file, so what other proofs declared is not
+    /// there to be shared; what a statement declared is.
+    pub fn is_shared_with(&self, owner: &Name) -> bool {
+        !declared_in_a_proof(&self.matcher) || self.matcher.parent_ref() == Some(owner)
     }
 
     fn to_expr(&self) -> Expr {
@@ -395,6 +402,20 @@ pub fn matcher_shaped(name: &Name) -> bool {
 pub fn declared_in_a_proof(name: &Name) -> bool {
     matcher_shaped(name)
         && matches!(name.leaf_view(), LeafView::Str(leaf) if leaf.matches('_').count() > 1)
+}
+
+/// The matcher that `row` describes, if `journal` is this one and a proof declared the matcher.
+/// Only that proof shares it ([`Row::is_shared_with`]), and everybody else asks for a matcher by
+/// its name ([`find`]).
+pub fn row_subject(journal: &Name, row: &ExtensionEntry) -> Option<Name> {
+    if *journal != journal_name() {
+        return None;
+    }
+    let mut bytes = row
+        .payload
+        .strip_prefix(MAGIC)
+        .or_else(|| row.payload.strip_prefix(MAGIC_UNCOMPILED))?;
+    read_name(&mut bytes).ok().filter(declared_in_a_proof)
 }
 
 /// `matcher`'s row, whether declared in source or imported from `.olean` `MatcherInfo`.

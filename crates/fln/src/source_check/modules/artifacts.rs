@@ -1271,7 +1271,7 @@ impl ArtifactData {
                 reason: "symmetry registrations do not extend the checked predecessor journal",
             });
         }
-        for entry in current.into_iter().skip(inherited.len()) {
+        for entry in current[inherited.len()..].iter().cloned() {
             meter.work(1)?;
             if !checked.contains(&entry.lemma.declaration) {
                 return Err(SourceModuleCheckError::Extension {
@@ -2664,8 +2664,8 @@ pub fn extract_native_module_attributes(
         (fln_elab::symm::read(base), fln_elab::symm::read(checked))
         && current.starts_with(&inherited)
     {
-        for entry in current.into_iter().skip(inherited.len()) {
-            tag(entry.lemma.declaration, "symm".to_owned());
+        for entry in &current[inherited.len()..] {
+            tag(entry.lemma.declaration.clone(), "symm".to_owned());
         }
     }
 

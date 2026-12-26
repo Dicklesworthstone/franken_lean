@@ -7,12 +7,12 @@
 //! explicit defeq-attribute path (MutualDef.elabMutualDef), not its stricter
 //! generated-theorem inference path. Module replay keeps this bounded journal.
 use super::super::super::*;
+use crate::journal_memo::{self, JournalMemo, Memos};
 use crate::ordered::OrdSet;
 use fln_env::constants::{ConstantInfo, DefinitionSafety};
 use fln_env::extensions::{
     CheckpointSemantics, ExtensionDescriptor, MergeSemantics, PayloadProvenance,
 };
-use std::collections::BTreeSet;
 
 const MAGIC: &[u8] = b"FLNDSIMP\x01";
 // Generated semireducible equation theorems can be backward-definitional
@@ -123,54 +123,38 @@ fn is_taggable_in(env: &Environment, name: &Name) -> bool {
     env.find(name).is_some_and(taggable)
 }
 
-struct CachedDefEqTags {
-    env: Environment,
-    ext_len: usize,
-    prefix_ticks: usize,
+/// The tags of an environment, and the tagged names that it does not show.
+#[derive(Clone, Default)]
+struct Tags {
     strict: OrdSet<Name>,
     backward: OrdSet<Name>,
     /// The names in either set.
     either: OrdSet<Name>,
-    hidden_strict: BTreeSet<Name>,
-    hidden_backward: BTreeSet<Name>,
+    hidden_strict: OrdSet<Name>,
+    hidden_backward: OrdSet<Name>,
+    /// What reading them is charged.
+    ticks: usize,
 }
 
 thread_local! {
-    static DEFEQ_TAG_CACHE: std::cell::RefCell<Option<CachedDefEqTags>> =
-        const { std::cell::RefCell::new(None) };
+    static TAGS: Memos<Tags, 1> = const { [std::cell::RefCell::new(JournalMemo::new())] };
 }
 
-fn extension_shares_prefix(
-    cached_env: &Environment,
-    current_state: &fln_env::extensions::ExtensionState,
-    prefix_len: usize,
-) -> bool {
-    if current_state.len() < prefix_len {
-        return false;
-    }
-    let Some(old_state) = cached_env.extension(&current_state.descriptor.name) else {
-        return false;
-    };
-    old_state.len() == prefix_len && current_state.shares_structural_prefix(old_state)
+/// What this thread has kept, for the threads that call the result ([`crate::warm`]).
+pub(crate) fn hand_over() -> crate::warm::Installer {
+    journal_memo::hand_over(&TAGS)
 }
 
-fn with_read_tags<R>(
+/// Every `:= rfl` theorem adds a tag, so this goes on from the tags that the thread has read. It
+/// is charged as if it read them all.
+fn read_all(
     environment: &Environment,
     mut tick: impl FnMut() -> Result<(), NatDefinitionElabError>,
-    consume: impl FnOnce(&CachedDefEqTags) -> R,
-) -> Result<R, NatDefinitionElabError> {
+) -> Result<Tags, NatDefinitionElabError> {
     let descriptor = descriptor();
-    let Some(state) = environment.extension(&descriptor.name) else {
-        return Ok(consume(&CachedDefEqTags {
-            env: environment.clone(),
-            ext_len: 0,
-            prefix_ticks: 0,
-            strict: OrdSet::new(),
-            backward: OrdSet::new(),
-            either: OrdSet::new(),
-            hidden_strict: BTreeSet::new(),
-            hidden_backward: BTreeSet::new(),
-        }));
+    let journal = &descriptor.name;
+    let Some(state) = environment.extension(journal) else {
+        return Ok(Tags::default());
     };
     if state.descriptor != descriptor {
         return Err(malformed());
@@ -178,187 +162,56 @@ fn with_read_tags<R>(
     if state.len() > MAX_ROWS {
         return Err(limit());
     }
-
-    // Fast path 1: exact journal match on a monotone fresh-name declaration
-    // extension where no hidden tag became visible. Charges the exact same
-    // `tick()` count with zero journal decoding and zero `BTreeSet` cloning.
-    let fast_hit = DEFEQ_TAG_CACHE.with(|cell| {
-        let mut borrow = cell.borrow_mut();
-        let cached = borrow.as_mut()?;
-        if cached.ext_len != state.len()
-            || !environment.is_declaration_extension_of(&cached.env)
-            || !environment.has_same_metadata_validation(&cached.env)
-            || !extension_shares_prefix(&cached.env, state, cached.ext_len)
-            || !environment.hidden_names_still_absent(&cached.env, &cached.hidden_strict)
-            || !environment.hidden_names_still_absent(&cached.env, &cached.hidden_backward)
-        {
-            return None;
-        }
-        cached.env = environment.clone();
-        Some(cached.prefix_ticks)
-    });
-    if let Some(prefix_ticks) = fast_hit {
-        for _ in 0..prefix_ticks {
+    if let Some(tags) = TAGS.with(|[memo]| memo.borrow_mut().get(environment, &[journal])) {
+        for _ in 0..tags.ticks {
             tick()?;
         }
-        return DEFEQ_TAG_CACHE.with(|cell| {
-            let borrow = cell.borrow();
-            let cached = borrow.as_ref().expect("cache populated on same thread");
-            Ok(consume(cached))
-        });
+        return Ok(tags);
     }
-
-    // Fast path 2: strictly growing journal suffix over a validated monotone
-    // prefix where no previously hidden tag became visible (the common `:= rfl`
-    // sequence where every theorem appends 1 tag to `FrankenLean.sourceDefEq.v1`).
-    let prefix_match = DEFEQ_TAG_CACHE.with(|cell| {
-        let borrow = cell.borrow();
-        let cached = borrow.as_ref()?;
-        if state.len() < cached.ext_len
-            || !environment.is_declaration_extension_of(&cached.env)
-            || !environment.has_same_metadata_validation(&cached.env)
-            || !extension_shares_prefix(&cached.env, state, cached.ext_len)
-            || !environment.hidden_names_still_absent(&cached.env, &cached.hidden_strict)
-            || !environment.hidden_names_still_absent(&cached.env, &cached.hidden_backward)
-        {
-            return None;
-        }
-        Some((cached.ext_len, cached.prefix_ticks))
-    });
-
-    if let Some((start, prefix_ticks)) = prefix_match {
-        for _ in 0..prefix_ticks {
-            tick()?;
-        }
-        let mut total_ticks = prefix_ticks;
-        let mut suffix_strict = BTreeSet::new();
-        let mut suffix_backward = BTreeSet::new();
-        let mut suffix_hidden_strict = BTreeSet::new();
-        let mut suffix_hidden_backward = BTreeSet::new();
-        for (entry, validation) in environment
-            .metadata_validation_entries(&descriptor.name)
-            .skip(start)
-        {
-            tick()?;
-            total_ticks = total_ticks.saturating_add(1);
-            if entry.payload.len() > MAX_ENTRY_BYTES {
-                return Err(limit());
-            }
-            for _ in entry.payload.chunks(64) {
-                tick()?;
-                total_ticks = total_ticks.saturating_add(1);
-            }
-            let (mut bytes, is_strict) = if let Some(bytes) = entry.payload.strip_prefix(MAGIC) {
-                (bytes, true)
-            } else if let Some(bytes) = entry.payload.strip_prefix(BACKWARD_MAGIC) {
-                (bytes, false)
-            } else {
-                return Err(malformed());
-            };
-            let name = crate::instances::read_name(&mut bytes).map_err(codec)?;
-            let already_in_prefix = DEFEQ_TAG_CACHE.with(|cell| {
-                let borrow = cell.borrow();
-                let cached = borrow.as_ref().expect("cache populated on same thread");
-                if is_strict {
-                    cached.strict.contains(&name) || cached.hidden_strict.contains(&name)
-                } else {
-                    cached.backward.contains(&name) || cached.hidden_backward.contains(&name)
-                }
-            });
-            let (vis_target, hid_target) = if is_strict {
-                (&mut suffix_strict, &mut suffix_hidden_strict)
-            } else {
-                (&mut suffix_backward, &mut suffix_hidden_backward)
-            };
-            if !bytes.is_empty()
-                || already_in_prefix
-                || vis_target.contains(&name)
-                || hid_target.contains(&name)
-                || !is_taggable_in(validation, &name)
-            {
-                return Err(malformed());
-            }
-            if environment.contains(&name) {
-                vis_target.insert(name);
-            } else {
-                hid_target.insert(name);
-            }
-        }
-        return DEFEQ_TAG_CACHE.with(|cell| {
-            let mut borrow = cell.borrow_mut();
-            let cached = borrow.as_mut().expect("cache populated on same thread");
-            for name in suffix_strict {
-                cached.either.insert(name.clone());
-                cached.strict.insert(name);
-            }
-            for name in suffix_backward {
-                cached.either.insert(name.clone());
-                cached.backward.insert(name);
-            }
-            cached.hidden_strict.extend(suffix_hidden_strict);
-            cached.hidden_backward.extend(suffix_hidden_backward);
-            cached.env = environment.clone();
-            cached.ext_len = state.len();
-            cached.prefix_ticks = total_ticks;
-            Ok(consume(cached))
-        });
-    }
-
-    let mut total_ticks = 0usize;
-    let mut strict = BTreeSet::new();
-    let mut backward = BTreeSet::new();
-    for (entry, validation) in environment.metadata_validation_entries(&descriptor.name) {
+    let earlier = TAGS.with(|[memo]| memo.borrow().prefix(environment, [journal]));
+    let (start, mut hidden, mut tags) = match earlier {
+        Some(earlier) => (earlier.rows[0], earlier.hidden, earlier.table),
+        None => Default::default(),
+    };
+    for _ in 0..tags.ticks {
         tick()?;
-        total_ticks = total_ticks.saturating_add(1);
+    }
+    let entries = environment.metadata_validation_entries(journal);
+    for (entry, validation) in entries.skip(start) {
+        tick()?;
         if entry.payload.len() > MAX_ENTRY_BYTES {
             return Err(limit());
         }
-        for _ in entry.payload.chunks(64) {
+        let chunks = entry.payload.chunks(64).len();
+        for _ in 0..chunks {
             tick()?;
-            total_ticks = total_ticks.saturating_add(1);
         }
-        let (mut bytes, names) = if let Some(bytes) = entry.payload.strip_prefix(MAGIC) {
-            (bytes, &mut strict)
+        tags.ticks = tags.ticks.saturating_add(1 + chunks);
+        let (mut bytes, shown, others) = if let Some(bytes) = entry.payload.strip_prefix(MAGIC) {
+            (bytes, &mut tags.strict, &mut tags.hidden_strict)
         } else if let Some(bytes) = entry.payload.strip_prefix(BACKWARD_MAGIC) {
-            (bytes, &mut backward)
+            (bytes, &mut tags.backward, &mut tags.hidden_backward)
         } else {
             return Err(malformed());
         };
         let name = crate::instances::read_name(&mut bytes).map_err(codec)?;
-        if !bytes.is_empty() || !is_taggable_in(validation, &name) || !names.insert(name) {
+        if !bytes.is_empty()
+            || shown.contains(&name)
+            || others.contains(&name)
+            || !is_taggable_in(validation, &name)
+        {
             return Err(malformed());
         }
+        if environment.contains(&name) {
+            tags.either.insert(name.clone());
+            shown.insert(name);
+        } else {
+            others.insert(name.clone());
+            std::sync::Arc::make_mut(&mut hidden).insert(name);
+        }
     }
-
-    let mut hidden_strict = BTreeSet::new();
-    strict.retain(|name| {
-        let ok = environment.contains(name);
-        if !ok {
-            hidden_strict.insert(name.clone());
-        }
-        ok
-    });
-    let mut hidden_backward = BTreeSet::new();
-    backward.retain(|name| {
-        let ok = environment.contains(name);
-        if !ok {
-            hidden_backward.insert(name.clone());
-        }
-        ok
-    });
-    let read = CachedDefEqTags {
-        env: environment.clone(),
-        ext_len: state.len(),
-        prefix_ticks: total_ticks,
-        either: strict.union(&backward).cloned().collect(),
-        strict: strict.into_iter().collect(),
-        backward: backward.into_iter().collect(),
-        hidden_strict,
-        hidden_backward,
-    };
-    let out = consume(&read);
-    DEFEQ_TAG_CACHE.with(|cell| *cell.borrow_mut() = Some(read));
-    Ok(out)
+    TAGS.with(|[memo]| memo.borrow_mut().set(environment, hidden, tags.clone()));
+    Ok(tags)
 }
 
 /// Read validated tags; charge bounded name-decoding work before retaining it.
@@ -367,7 +220,7 @@ pub fn read(
     environment: &Environment,
     tick: impl FnMut() -> Result<(), NatDefinitionElabError>,
 ) -> Result<OrdSet<Name>, NatDefinitionElabError> {
-    with_read_tags(environment, tick, |tags| tags.strict.clone())
+    Ok(read_all(environment, tick)?.strict)
 }
 
 /// Read all backward-definitional tags. Strict `defeq` implies backward-defeq,
@@ -376,7 +229,7 @@ pub fn read_backward(
     environment: &Environment,
     tick: impl FnMut() -> Result<(), NatDefinitionElabError>,
 ) -> Result<OrdSet<Name>, NatDefinitionElabError> {
-    with_read_tags(environment, tick, |tags| tags.either.clone())
+    Ok(read_all(environment, tick)?.either)
 }
 
 /// Validated explicit `defeq` and `backward_defeq` tags, respectively.
@@ -386,9 +239,8 @@ pub fn read_tags(
     environment: &Environment,
     tick: impl FnMut() -> Result<(), NatDefinitionElabError>,
 ) -> Result<(OrdSet<Name>, OrdSet<Name>), NatDefinitionElabError> {
-    with_read_tags(environment, tick, |tags| {
-        (tags.strict.clone(), tags.backward.clone())
-    })
+    let tags = read_all(environment, tick)?;
+    Ok((tags.strict, tags.backward))
 }
 
 /// Record an imported module's `Lean.defeqAttr` tag (the pin's `@[defeq]`, which its
@@ -457,12 +309,7 @@ pub fn infer(
         return Ok(environment.clone());
     };
     let mut context = Context::new(environment, kernel);
-    let already_tagged = with_read_tags(
-        environment,
-        || context.tick(),
-        |tags| tags.strict.contains(name),
-    )?;
-    if already_tagged {
+    if read(environment, || context.tick())?.contains(name) {
         return Ok(environment.clone());
     }
     let base = info.constant_val();

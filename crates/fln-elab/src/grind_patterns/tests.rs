@@ -105,6 +105,72 @@ fn rows_remain_ordered_and_a_failed_batch_publishes_nothing() {
     assert_eq!(read(&registered).unwrap().len(), 3);
 }
 
+/// After every row of a history that returns to abandoned branches and declares what an import had
+/// hidden, the thread that has read the earlier rows knows and has spent as much as one that has
+/// not, and can tell which rows are new.
+#[test]
+fn rows_go_on_as_they_read_anew() {
+    use crate::journal_memo::testing::{anew, exposed, random};
+    let (start, row) = fixture();
+    let rule = |at: usize| n(&format!("rule{at}"));
+    let of = |at: usize| GrindPattern {
+        declaration: rule(at),
+        ..row.clone()
+    };
+    let declare = |env: &Environment, at: usize| {
+        let Some(ConstantInfo::Axiom(axiom)) = env.find(&n("rule")) else {
+            panic!("an axiom")
+        };
+        let mut axiom = axiom.clone();
+        axiom.base.name = rule(at);
+        env.add_decl(ConstantInfo::Axiom(axiom)).unwrap()
+    };
+    let unseen = |env: &Environment, rows: &Rows| {
+        let all = env.extension(&journal_name()).map_or(0, |rows| rows.len());
+        all - rows.iter().count()
+    };
+    for with_hidden_rows in [false, true] {
+        let mut start = (0..12).fold(start.clone(), |env, at| declare(&env, at));
+        if with_hidden_rows {
+            start = register(&start, &(0..12).map(of).collect::<Vec<_>>()).unwrap();
+            start = exposed(&start, &[journal_name()], |shown| {
+                (0..12).all(|at| at % 3 != 0 || *shown != rule(at))
+            });
+        }
+        let mut random = random();
+        let mut history = vec![start];
+        let mut shown = 0;
+        for step in 0..300 {
+            let from = if random(5) == 0 {
+                random(history.len())
+            } else {
+                history.len() - 1
+            };
+            let env = &history[from];
+            let before = Rows::read(env).unwrap();
+            let at = random(30);
+            let is_known = env.contains(&rule(at));
+            let next = if is_known {
+                register(env, &[of(at)]).unwrap()
+            } else {
+                declare(env, at)
+            };
+            let rows = Rows::read(&next).unwrap();
+            assert_eq!(rows, anew(|| Rows::read(&next).unwrap()), "step {step}");
+            if unseen(&next, &rows) < unseen(env, &before) {
+                shown += 1;
+                assert_eq!(rows.after(&before), None, "step {step}");
+            } else {
+                let new = is_known.then(|| of(at));
+                let new = new.iter().collect::<Vec<_>>();
+                assert_eq!(rows.after(&before), Some(new), "step {step}");
+            }
+            history.push(next);
+        }
+        assert_eq!(shown > 0, with_hidden_rows);
+    }
+}
+
 #[test]
 fn full_telescope_indices_open_in_original_order_and_proof_indices_refuse() {
     let (env, row) = fixture();

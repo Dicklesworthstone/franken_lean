@@ -9,10 +9,11 @@
 //! A name must be an admitted declaration and is tagged once. A malformed or foreign journal is
 //! refused, never read as empty, which would let code depend on a noncomputable definition again.
 use crate::instances::{InstanceRegistryError, read_name, write_name};
+use crate::journal_memo::{self, JournalMemo, Memos};
 use fln_core::name::Name;
 use fln_env::environment::Environment;
 use fln_env::extensions::{
-    CheckpointSemantics, ExtensionDescriptor, MergeSemantics, PayloadProvenance,
+    CheckpointSemantics, ExtensionDescriptor, ExtensionEntry, MergeSemantics, PayloadProvenance,
 };
 use std::collections::BTreeSet;
 
@@ -87,6 +88,14 @@ fn descriptor() -> ExtensionDescriptor {
     }
 }
 
+/// The declaration that `row` tags, if `journal` is this one. The compiler asks for the tag of a
+/// constant that occurs in checked code.
+pub fn row_subject(journal: &Name, row: &ExtensionEntry) -> Option<Name> {
+    (*journal == extension_name())
+        .then(|| journal_memo::subject(row, MAGIC))
+        .flatten()
+}
+
 /// Exact native journal supported by the pinned-format noncomputable tag writer.
 pub fn supports(candidate: &ExtensionDescriptor) -> bool {
     *candidate == descriptor()
@@ -121,31 +130,14 @@ pub fn register(env: &Environment, name: &Name) -> Result<Environment, Noncomput
         .map_err(|_| NoncomputableError::Malformed)
 }
 
-struct CachedNoncomputable {
-    base_env: Environment,
-    last_env: Environment,
-    ext_len: usize,
-    names: std::sync::Arc<BTreeSet<Name>>,
-    hidden_names: BTreeSet<Name>,
-}
-
 thread_local! {
-    static NONCOMPUTABLE_CACHE: std::cell::RefCell<Option<CachedNoncomputable>> =
-        const { std::cell::RefCell::new(None) };
+    static NAMES: Memos<std::sync::Arc<BTreeSet<Name>>, 1> =
+        const { [std::cell::RefCell::new(JournalMemo::new())] };
 }
 
-fn extension_shares_prefix(
-    cached_env: &Environment,
-    current_state: &fln_env::extensions::ExtensionState,
-    prefix_len: usize,
-) -> bool {
-    if current_state.len() < prefix_len {
-        return false;
-    }
-    let Some(old_state) = cached_env.extension(&current_state.descriptor.name) else {
-        return false;
-    };
-    old_state.len() == prefix_len && current_state.shares_structural_prefix(old_state)
+/// What this thread has kept, for the threads that call the result ([`crate::warm`]).
+pub(crate) fn hand_over() -> crate::warm::Installer {
+    journal_memo::hand_over(&NAMES)
 }
 
 /// Every noncomputable declaration the journal records. A name the environment does not hold,
@@ -164,44 +156,17 @@ pub fn read_arc(env: &Environment) -> Result<std::sync::Arc<BTreeSet<Name>>, Non
     if extension.len() > MAX_ROWS {
         return Err(NoncomputableError::Limit);
     }
-    let cached_hit = NONCOMPUTABLE_CACHE.with(|cell| {
-        let mut borrow = cell.borrow_mut();
-        let cached = borrow.as_mut()?;
-        if cached.last_env.has_same_snapshot(env) {
-            return Some((
-                cached.ext_len,
-                std::sync::Arc::clone(&cached.names),
-                cached.hidden_names.clone(),
-            ));
-        }
-        let matches_anchor = |anchor: &Environment| {
-            env.is_declaration_extension_of(anchor)
-                && env.has_same_metadata_validation(anchor)
-                && extension_shares_prefix(anchor, extension, cached.ext_len)
-                && env.hidden_names_still_absent(anchor, &cached.hidden_names)
-        };
-        if !matches_anchor(&cached.last_env) && !matches_anchor(&cached.base_env) {
-            return None;
-        }
-        if cached.ext_len == extension.len() {
-            cached.last_env = env.clone();
-        }
-        Some((
-            cached.ext_len,
-            std::sync::Arc::clone(&cached.names),
-            cached.hidden_names.clone(),
-        ))
-    });
-    let (start, mut names, mut hidden_names) = match cached_hit {
-        Some((start, names, _)) if start == extension.len() => return Ok(names),
-        Some((start, names, hidden)) => (start, (*names).clone(), hidden),
-        None => (0usize, BTreeSet::new(), BTreeSet::new()),
+    let journal = extension_name();
+    if let Some(names) = NAMES.with(|[memo]| memo.borrow_mut().get(env, &[&journal])) {
+        return Ok(names);
+    }
+    let earlier = NAMES.with(|[memo]| memo.borrow().prefix(env, [&journal]));
+    let (start, mut names, mut hidden) = match earlier {
+        Some(earlier) => (earlier.rows[0], earlier.table, earlier.hidden),
+        None => Default::default(),
     };
-    let mut suffix_names = Vec::new();
-    for (entry, validation) in env
-        .metadata_validation_entries(&extension_name())
-        .skip(start)
-    {
+    let entries = env.metadata_validation_entries(&journal);
+    for (entry, validation) in entries.skip(start) {
         if entry.payload.len() > MAX_ENTRY_BYTES {
             return Err(NoncomputableError::Limit);
         }
@@ -217,40 +182,13 @@ pub fn read_arc(env: &Environment) -> Result<std::sync::Arc<BTreeSet<Name>>, Non
         if !validation.contains(&name) {
             return Err(NoncomputableError::UnknownDeclaration(name));
         }
-        if hidden_names.contains(&name) || !names.insert(name.clone()) {
+        if hidden.contains(&name) || names.contains(&name) {
             return Err(NoncomputableError::Duplicate(name));
         }
-        if start > 0 {
-            suffix_names.push(name);
-        }
+        let shown = env.contains(&name);
+        std::sync::Arc::make_mut(if shown { &mut names } else { &mut hidden }).insert(name);
     }
-    if start == 0 {
-        names.retain(|name| {
-            if env.contains(name) {
-                true
-            } else {
-                hidden_names.insert(name.clone());
-                false
-            }
-        });
-    } else {
-        for name in suffix_names {
-            if !env.contains(&name) {
-                names.remove(&name);
-                hidden_names.insert(name);
-            }
-        }
-    }
-    let names = std::sync::Arc::new(names);
-    NONCOMPUTABLE_CACHE.with(|cell| {
-        *cell.borrow_mut() = Some(CachedNoncomputable {
-            base_env: env.clone(),
-            last_env: env.clone(),
-            ext_len: extension.len(),
-            names: std::sync::Arc::clone(&names),
-            hidden_names,
-        });
-    });
+    NAMES.with(|[memo]| memo.borrow_mut().set(env, hidden, names.clone()));
     Ok(names)
 }
 

@@ -41,6 +41,8 @@ use crate::observation::Observations;
 use crate::pmap::{CollisionBudget, DigestPolicy, PKey, PMap};
 use crate::terms::WeightBudget;
 
+pub mod draft;
+
 /// Stable `Domain::DeclContent` tags. These are schema values, not Rust enum
 /// discriminants: changing them requires an explicit identity/epoch decision.
 #[forbid(clippy::as_conversions)]
@@ -1009,6 +1011,8 @@ impl DeclAdmission {
 pub struct EnvironmentEntry {
     info: Arc<ConstantInfo>,
     digest: Digest,
+    /// Present for a stand-in ([`draft`]).
+    asked: Option<draft::Asked>,
 }
 
 impl EnvironmentEntry {
@@ -1839,6 +1843,11 @@ struct DeclStep {
     pos: u64,
     /// The declaration that this step inserted, and the step before it.
     inserted: Option<(Name, DeclLineageToken)>,
+    /// Present if this step or one before it inserted a stand-in ([`draft`]).
+    stand_ins: Option<draft::Asked>,
+    /// Whether this step or one before it inserted a declaration that nobody checked, for a
+    /// [`draft`].
+    is_draft: bool,
 }
 
 impl Drop for DeclStep {
@@ -1874,6 +1883,8 @@ impl DeclLineageToken {
             }),
             pos: 0,
             inserted: None,
+            stand_ins: None,
+            is_draft: false,
         }))
     }
 
@@ -1882,6 +1893,10 @@ impl DeclLineageToken {
     /// remember where, so speculative rollbacks never invalidate committed
     /// descendants of the shared parent.
     fn advance(&self, name: Name) -> Self {
+        self.advance_with(name, self.0.stand_ins.clone(), self.0.is_draft)
+    }
+
+    fn advance_with(&self, name: Name, stand_ins: Option<draft::Asked>, is_draft: bool) -> Self {
         let DeclStep { line, pos, .. } = &*self.0;
         let next = pos.saturating_add(1);
         let free = line.head.compare_exchange(
@@ -1911,6 +1926,8 @@ impl DeclLineageToken {
             line,
             pos,
             inserted: Some((name, self.clone())),
+            stand_ins,
+            is_draft,
         }))
     }
 
@@ -2213,8 +2230,14 @@ impl Environment {
 
     /// Whether this snapshot carries any unchecked provisional assumption
     /// (FL-INV-02). An environment with assumptions is never authoritative:
-    /// reuse-record, receipt, and `.olean` publishers must refuse it.
+    /// reuse-record, receipt, and `.olean` publishers must refuse it. The same
+    /// goes for a [`draft`], in which nobody has checked anything.
     pub fn has_assumptions(&self) -> bool {
+        self.is_provisional() || self.is_draft()
+    }
+
+    /// Whether this snapshot carries an assumption made for `--provisional`.
+    pub fn is_provisional(&self) -> bool {
         self.assumptions.as_ref().is_some_and(|set| !set.is_empty())
     }
 
@@ -2260,20 +2283,26 @@ impl Environment {
             .base_layer
             .as_ref()
             .and_then(|base| base.overlay.find(name));
-        if found.is_none()
-            && let Some(observer) = &self.observer
-        {
-            observer.absent(name);
+        if found.is_none() {
+            self.record_absent(name);
         }
         found
     }
 
     pub fn contains(&self, name: &Name) -> bool {
         let found = self.holds(name);
-        if !found && let Some(observer) = &self.observer {
-            observer.absent(name);
+        if !found {
+            self.record_absent(name);
         }
         found
+    }
+
+    /// Record that a reader looked for `name` in vain.
+    fn record_absent(&self, name: &Name) {
+        match &self.observer {
+            Some(observer) => observer.absent(name),
+            None => self.asked_without_record(name),
+        }
     }
 
     /// [`Self::contains`] without recording the question.
@@ -2288,10 +2317,8 @@ impl Environment {
     /// Record that `name` is absent, if it is, for a reader below that answers without
     /// [`Self::find`].
     fn observe(&self, name: &Name) {
-        if let Some(observer) = &self.observer
-            && !self.holds(name)
-        {
-            observer.absent(name);
+        if (self.observer.is_some() || self.has_stand_ins()) && !self.holds(name) {
+            self.record_absent(name);
         }
     }
 
@@ -2309,6 +2336,39 @@ impl Environment {
         let mut observed = self.clone();
         observed.state_mut().observer = Some(Arc::clone(&observer));
         (observed, observer)
+    }
+
+    /// This environment for somebody who only copies from it, and whose readers report what they
+    /// ask of the copy ([`Self::reporting_to`]).
+    #[must_use]
+    pub fn unobserved(&self) -> Self {
+        let mut quiet = self.clone();
+        if quiet.observer.is_some() {
+            quiet.state_mut().observer = None;
+        }
+        quiet
+    }
+
+    /// This environment, where what is asked of it also counts as asked of `source`, from which
+    /// part of it was copied.
+    #[must_use]
+    pub fn reporting_to(&self, source: &Self) -> Self {
+        let mut copy = self.clone();
+        let Some(theirs) = &source.observer else {
+            return copy;
+        };
+        if let Some(own) = &self.observer {
+            if Arc::ptr_eq(own, theirs) {
+                return copy;
+            }
+            let both = Arc::new(Observations::default());
+            own.include(&both);
+            theirs.include(&both);
+            copy.state_mut().observer = Some(both);
+        } else {
+            copy.state_mut().observer = Some(Arc::clone(theirs));
+        }
+        copy
     }
 
     /// Record that a result with these observations was used here instead of computing it again.
@@ -2715,7 +2775,8 @@ impl Environment {
             base_layer: checked_complete.base_layer.clone(),
             base_merged_digests: checked_complete.base_merged_digests.clone(),
             lineage: checked_complete.lineage.clone(),
-            observer: None,
+            // The real world is bound to one that says more than a draft does.
+            observer: checked_complete.is_draft().then(Arc::default),
         });
         Environment::of(EnvironmentState {
             constants: self.constants.clone(),
@@ -2744,11 +2805,11 @@ impl Environment {
         if let Some(observer) = &self.observer {
             observer.journal(name);
         }
-        if self.has_assumptions()
+        if self.is_provisional()
             || self
                 .metadata_validation
                 .as_deref()
-                .is_some_and(Self::has_assumptions)
+                .is_some_and(Self::is_provisional)
         {
             return None;
         }
@@ -2772,7 +2833,9 @@ impl Environment {
     ) -> impl Iterator<Item = (&ExtensionEntry, &Environment)> {
         let current = self.extension(name);
         let validation = self.metadata_validation.as_deref();
-        let baseline = validation.and_then(|env| env.extension(name));
+        // Only the rows that are here as well tell the reader anything, and it has asked for those.
+        let baseline = validation.and_then(|env| env.extensions.get(name));
+        let baseline = baseline.map(|journal| &journal.state);
         let mut prefix = matches!((current, baseline), (Some(current), Some(baseline))
             if current.descriptor == baseline.descriptor);
         let mut prior = baseline.into_iter().flat_map(ExtensionState::entries);
@@ -2825,15 +2888,24 @@ impl Environment {
             return Some(EnvironmentEntry {
                 info: Arc::clone(info),
                 digest: self.digests.entries.get(name)?.digest,
+                asked: self.asked_of(info),
             });
         }
         let base = self.base_layer.as_ref()?;
         if let Some(digest) = self.decl_digest(name) {
             let (info, digest) = base.overlay.entry_with_digest(name, digest)?;
-            return Some(EnvironmentEntry { info, digest });
+            return Some(EnvironmentEntry {
+                info,
+                digest,
+                asked: None,
+            });
         }
         let (info, digest) = base.overlay.entry(name)?;
-        Some(EnvironmentEntry { info, digest })
+        Some(EnvironmentEntry {
+            info,
+            digest,
+            asked: None,
+        })
     }
 
     /// [`Environment::add_decl`] for an entry taken from another environment:
@@ -2850,7 +2922,7 @@ impl Environment {
         let base_merged_digests = self.insert_base_merged_digest(name.clone(), named.clone());
         Ok(Environment::of(EnvironmentState {
             digests: self.digests.insert(name.clone(), named),
-            lineage: self.lineage.advance(name.clone()),
+            lineage: self.lineage.advance_by(name.clone(), entry.asked),
             constants: self.constants.insert(name, entry.info),
             extensions: self.extensions.clone(),
             metadata_validation: self.metadata_validation.clone(),

@@ -29,6 +29,13 @@ impl Place for Name {
     }
 }
 
+/// The entries of a table by the numbers of their rows are in the order of the rows.
+impl Place for usize {
+    fn place(&self) -> u64 {
+        *self as u64
+    }
+}
+
 /// Few names are in many scopes, so the name's place is enough.
 impl Place for (Name, Option<Name>) {
     fn place(&self) -> u64 {

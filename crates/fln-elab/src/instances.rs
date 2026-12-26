@@ -521,17 +521,18 @@ impl InstanceRegistry {
         let inst_exts = [&inst_ext, &imp_ext];
         if let Some(hit) = SHARED_UNSCOPED
             .try_with(|cell| {
-                let mut borrow = cell.borrow_mut();
-                let entry = borrow.as_mut()?;
-                if !shared_env_matches_pair(
-                    &entry.base_env,
-                    &mut entry.last_env,
-                    &entry.hidden_names,
-                    &inst_exts,
-                    env,
-                ) {
-                    return None;
-                }
+                let mut kept = cell.borrow_mut();
+                let at = kept.iter_mut().rposition(|entry| {
+                    shared_env_matches_pair(
+                        &entry.base_env,
+                        &mut entry.last_env,
+                        &entry.hidden_names,
+                        &inst_exts,
+                        env,
+                    )
+                })?;
+                kept[at..].rotate_left(1);
+                let entry = kept.last()?;
                 Some((
                     std::sync::Arc::clone(&entry.registry),
                     std::sync::Arc::clone(&entry.hidden_names),
@@ -545,18 +546,19 @@ impl InstanceRegistry {
         let fold = Self::read_unsorted_arc_from(env, None)?;
         let earlier = SHARED_UNSCOPED
             .try_with(|cell| {
-                let borrow = cell.borrow();
-                borrow
-                    .as_ref()
-                    .filter(|entry| entry.goes_on_in(env))
-                    .cloned()
+                let kept = cell.borrow();
+                kept.iter().rfind(|entry| entry.goes_on_in(env)).cloned()
             })
             .ok()
             .flatten();
         let (view, hidden_names) = Self::view(env, &fold.registry, earlier.as_ref());
         let registry = std::sync::Arc::new(view);
         let _ = SHARED_UNSCOPED.try_with(|cell| {
-            *cell.borrow_mut() = Some(SharedUnscopedEntry {
+            let mut kept = cell.borrow_mut();
+            if kept.len() >= MAX_SHARED_ENTRIES {
+                kept.remove(0);
+            }
+            kept.push(SharedUnscopedEntry {
                 base_env: env.clone(),
                 last_env: env.clone(),
                 hidden_names: std::sync::Arc::clone(&hidden_names),
@@ -1389,12 +1391,14 @@ thread_local! {
     /// Cross-command thread-local cache of validated `InstanceRegistry` (and
     /// its warm `InstanceIndex` `OnceLock` discrimination tree) across monotone
     /// fresh-name declaration extensions and sibling forks of its base ancestor.
-    static SHARED_UNSCOPED: std::cell::RefCell<Option<SharedUnscopedEntry>> =
-        const { std::cell::RefCell::new(None) };
+    /// The commands of a `module` file ask by turns in its two worlds. The entry used
+    /// last is at the end.
+    static SHARED_UNSCOPED: std::cell::RefCell<Vec<SharedUnscopedEntry>> =
+        const { std::cell::RefCell::new(Vec::new()) };
     static SHARED_SCOPED: std::cell::RefCell<Vec<SharedScopedEntry>> =
         const { std::cell::RefCell::new(Vec::new()) };
-    static SHARED_DEFAULTS: std::cell::RefCell<Option<SharedDefaultsEntry>> =
-        const { std::cell::RefCell::new(None) };
+    static SHARED_DEFAULTS: std::cell::RefCell<Vec<SharedDefaultsEntry>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Read what [`hand_over`] hands over. `replay` gets the fold that the reducibility table reads
@@ -1537,19 +1541,18 @@ impl RegistryCache {
         let [inst_ext, imp_ext] = InstanceRegistry::journal_names();
         let def_ext = defaults::journal_name();
         let def_exts = [&inst_ext, &imp_ext, &def_ext];
-        if let Some(hit) = SHARED_DEFAULTS.with(|cell| {
-            let mut borrow = cell.borrow_mut();
-            let entry = borrow.as_mut()?;
-            if !shared_env_matches_pair(
-                &entry.base_env,
-                &mut entry.last_env,
-                &entry.hidden_names,
-                &def_exts,
-                env,
-            ) {
-                return None;
-            }
-            Some(std::sync::Arc::clone(&entry.defaults))
+        if let Some(hit) = SHARED_DEFAULTS.with_borrow_mut(|kept| {
+            let at = kept.iter_mut().rposition(|entry| {
+                shared_env_matches_pair(
+                    &entry.base_env,
+                    &mut entry.last_env,
+                    &entry.hidden_names,
+                    &def_exts,
+                    env,
+                )
+            })?;
+            kept[at..].rotate_left(1);
+            Some(std::sync::Arc::clone(&kept.last()?.defaults))
         }) {
             let mut guard = self
                 .defaults
@@ -1563,8 +1566,11 @@ impl RegistryCache {
         }
         let (registry, hidden_names) = self.read_with_hidden_names(env)?;
         let defaults = std::sync::Arc::new(defaults::read_with_registry(env, &registry)?);
-        SHARED_DEFAULTS.with(|cell| {
-            *cell.borrow_mut() = Some(SharedDefaultsEntry {
+        SHARED_DEFAULTS.with_borrow_mut(|kept| {
+            if kept.len() >= MAX_SHARED_ENTRIES {
+                kept.remove(0);
+            }
+            kept.push(SharedDefaultsEntry {
                 base_env: env.clone(),
                 last_env: env.clone(),
                 hidden_names,
@@ -1613,8 +1619,8 @@ impl RegistryCache {
             {
                 let hidden = SHARED_UNSCOPED.with(|cell| {
                     cell.borrow()
-                        .as_ref()
-                        .filter(|s| std::sync::Arc::ptr_eq(&s.registry, &entry.registry))
+                        .iter()
+                        .rfind(|s| std::sync::Arc::ptr_eq(&s.registry, &entry.registry))
                         .map(|s| std::sync::Arc::clone(&s.hidden_names))
                 });
                 if let Some(hidden) = hidden {
@@ -2143,11 +2149,13 @@ mod tests {
         assert!(after.is_class(&class));
         // The environment before the row (a rollback) is answered as it was.
         assert!(!cache.read(&base).unwrap().is_class(&class));
-        // A new constant re-reads too, and every answer is a fresh read's.
+        // A new constant that no row mentions changes nothing, also after that rollback, and the
+        // answer is a fresh read's.
         let grown = registered.add_decl(axiom("D")).unwrap();
         let again = cache.read(&grown).unwrap();
-        assert!(!std::sync::Arc::ptr_eq(&after, &again));
-        assert_eq!(*again, InstanceRegistry::read(&grown).unwrap());
+        assert!(std::sync::Arc::ptr_eq(&after, &again));
+        let fresh = crate::journal_memo::testing::anew(|| InstanceRegistry::read(&grown).unwrap());
+        assert_eq!(*again, fresh);
         // A failed read is not kept: a malformed journal stays an error.
         let broken = registered
             .push_extension_entry(&extension_name(), b"FLNINST\x02".to_vec())

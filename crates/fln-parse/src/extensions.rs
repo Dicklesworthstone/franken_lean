@@ -68,10 +68,11 @@ use fln_syntax::token::{LexedToken, TokenKind, TokenTable};
 use fln_syntax::tree::{Preresolved, Syntax};
 use fln_syntax::view::SourceView;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 use std::rc::Rc;
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 mod artifacts;
 mod atoms;
@@ -1025,6 +1026,16 @@ struct CommandGrammar {
 }
 
 impl CommandGrammar {
+    fn of(grammar: &ActiveGrammar) -> Self {
+        Self {
+            decls: grammar.command_declarations().to_vec(),
+            tokens: grammar.table.clone(),
+            behaviors: grammar.command_category_behaviors.clone(),
+            quotations: grammar.command_quot_categories.clone(),
+            docs: grammar.docs,
+        }
+    }
+
     fn matches(&self, grammar: &ActiveGrammar) -> bool {
         let decls = grammar.command_declarations();
         self.docs == grammar.docs
@@ -1062,8 +1073,143 @@ impl HistoryLimits {
     };
 }
 
+/// A command that has been parsed without an error, and what that cost.
+struct CommandTree {
+    view: SourceView,
+    max_steps: usize,
+    syntax: Syntax,
+    epilogue: ByteSpan,
+    steps: usize,
+}
+
+/// The commands parsed with one grammar, by their normalized text.
+struct GrammarTrees {
+    grammar: CommandGrammar,
+    commands: Mutex<HashMap<String, Arc<CommandTree>>>,
+}
+
+/// The commands of one file, for all threads that read it. A file is read more than once: its
+/// syntax is checked as a whole, then each command is elaborated, and threads that go ahead of
+/// that read it too. The tree of a command depends on nothing but its text, the grammar and the
+/// limit on steps, so it does not matter who has parsed it. Whoever takes a tree from here is
+/// charged the steps that parsing takes.
+#[derive(Default)]
+struct FileTrees {
+    /// As a rule there is one. Opening a namespace seldom changes the grammar.
+    grammars: Mutex<Vec<Arc<GrammarTrees>>>,
+    commands: AtomicUsize,
+    bytes: AtomicUsize,
+    nodes: AtomicUsize,
+}
+
+impl FileTrees {
+    /// A file that goes on declaring syntax has a new grammar after each declaration, and a
+    /// command is seldom read with an old one again.
+    const GRAMMARS: usize = 8;
+
+    fn of(&self, grammar: &ActiveGrammar) -> Arc<GrammarTrees> {
+        let mut grammars = self.grammars.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(known) = grammars
+            .iter()
+            .rfind(|known| known.grammar.matches(grammar))
+        {
+            return Arc::clone(known);
+        }
+        if grammars.len() == Self::GRAMMARS {
+            grammars.remove(0);
+        }
+        let new = Arc::new(GrammarTrees {
+            grammar: CommandGrammar::of(grammar),
+            commands: Mutex::default(),
+        });
+        grammars.push(Arc::clone(&new));
+        new
+    }
+
+    /// Whether there is room for one more command. It is taken if so.
+    fn has_room(&self, bytes: usize, nodes: usize) -> bool {
+        let most = HistoryLimits::FILE;
+        let wants = [
+            (&self.commands, 1, most.commands),
+            (&self.bytes, bytes, most.bytes),
+            (&self.nodes, nodes, most.nodes),
+        ];
+        // What a refused command has taken stays taken: the file is over the limit anyway.
+        wants
+            .into_iter()
+            .all(|(taken, more, most)| taken.fetch_add(more, Ordering::Relaxed) + more <= most)
+    }
+}
+
+/// One thread's way into the [`FileTrees`].
+struct FileReader {
+    trees: Arc<FileTrees>,
+    /// The grammar that this thread asked with last. The weak link keeps the address from being
+    /// used again.
+    current: Option<(std::sync::Weak<ActiveGrammar>, Arc<GrammarTrees>)>,
+}
+
+impl FileReader {
+    fn trees_of(&mut self, grammar: &Arc<ActiveGrammar>) -> &GrammarTrees {
+        let asked = Arc::downgrade(grammar);
+        let known = self.current.take().filter(|(last, _)| last.ptr_eq(&asked));
+        let (_, trees) = self
+            .current
+            .insert(known.unwrap_or_else(|| (asked, self.trees.of(grammar))));
+        trees
+    }
+
+    fn lookup(
+        &mut self,
+        grammar: &Arc<ActiveGrammar>,
+        view: &SourceView,
+        max_steps: usize,
+    ) -> Option<Arc<CommandTree>> {
+        let commands = &self.trees_of(grammar).commands;
+        let commands = commands.lock().unwrap_or_else(PoisonError::into_inner);
+        // The text has no line ends in it as they were, and those have a part in the tree.
+        let tree = commands.get(view.normalized().as_str())?;
+        (tree.max_steps == max_steps && tree.view == *view).then(|| Arc::clone(tree))
+    }
+
+    fn remember(&mut self, grammar: &Arc<ActiveGrammar>, nodes: usize, tree: CommandTree) {
+        if !self.trees.has_room(tree.view.original_len_bytes(), nodes) {
+            return;
+        }
+        let text = tree.view.normalized().as_str().to_owned();
+        let commands = &self.trees_of(grammar).commands;
+        let mut commands = commands.lock().unwrap_or_else(PoisonError::into_inner);
+        commands.entry(text).or_insert_with(|| Arc::new(tree));
+    }
+}
+
+/// The commands that this thread and others have parsed of the file they are reading.
+#[derive(Clone)]
+pub struct FileHistory(Option<Arc<FileTrees>>);
+
+impl FileHistory {
+    /// The history of the file that this thread reads. It is empty, and stays so, unless the
+    /// thread is in [`with_file_history`].
+    pub fn of_this_thread() -> Self {
+        Self(COMMAND_HISTORY.with_borrow(|slot| {
+            let reader = slot.as_ref()?.file.as_ref()?;
+            Some(Arc::clone(&reader.trees))
+        }))
+    }
+
+    /// Run `work` on this thread as one of those that read the file.
+    pub fn enter<R>(&self, work: impl FnOnce() -> R) -> R {
+        match &self.0 {
+            Some(trees) => with_history(CommandHistory::of_file(Arc::clone(trees)), work),
+            None => work(),
+        }
+    }
+}
+
 struct CommandHistory {
     most: HistoryLimits,
+    /// In the history of one file, its commands are here and not in `commands`.
+    file: Option<FileReader>,
     current: std::sync::Weak<ActiveGrammar>,
     grammar: Option<CommandGrammar>,
     commands: BTreeMap<String, Rc<LastCommand>>,
@@ -1076,9 +1222,20 @@ struct CommandHistory {
 }
 
 impl CommandHistory {
+    fn of_file(trees: Arc<FileTrees>) -> Self {
+        Self {
+            file: Some(FileReader {
+                trees,
+                current: None,
+            }),
+            ..Self::new(HistoryLimits::FILE)
+        }
+    }
+
     fn new(most: HistoryLimits) -> Self {
         Self {
             most,
+            file: None,
             current: std::sync::Weak::new(),
             grammar: None,
             commands: BTreeMap::new(),
@@ -1095,6 +1252,9 @@ impl CommandHistory {
         view: &SourceView,
         max_steps: usize,
     ) -> Option<Rc<LastCommand>> {
+        if self.file.is_some() {
+            return None;
+        }
         // Compare tables once per activation. A weak link keeps the allocation
         // identity unique without retaining its interpreter or macro expander.
         let current = Arc::downgrade(grammar);
@@ -1104,13 +1264,7 @@ impl CommandHistory {
                 .as_ref()
                 .is_some_and(|key| key.matches(grammar))
             {
-                self.grammar = Some(CommandGrammar {
-                    decls: grammar.command_declarations().to_vec(),
-                    tokens: grammar.table.clone(),
-                    behaviors: grammar.command_category_behaviors.clone(),
-                    quotations: grammar.command_quot_categories.clone(),
-                    docs: grammar.docs,
-                });
+                self.grammar = Some(CommandGrammar::of(grammar));
                 self.commands.clear();
                 self.bytes = 0;
                 self.nodes = 0;
@@ -1126,7 +1280,8 @@ impl CommandHistory {
     fn remember(&mut self, grammar: &Arc<ActiveGrammar>, command: &Rc<LastCommand>) {
         let bytes = command.view.original_len_bytes();
         let nodes = command.parsed.tree_nodes();
-        if self.commands.len() >= self.most.commands
+        if self.file.is_some()
+            || self.commands.len() >= self.most.commands
             || self.bytes + bytes > self.most.bytes
             || self.nodes + nodes > self.most.nodes
             || !self.current.ptr_eq(&Arc::downgrade(grammar))
@@ -1148,28 +1303,33 @@ thread_local! {
     static COMMAND_HISTORY: RefCell<Option<Box<CommandHistory>>> = const { RefCell::new(None) };
 }
 
+/// Ask the history of the file that this thread reads, if there is one.
+fn in_file_history<R>(ask: impl FnOnce(&mut FileReader) -> Option<R>) -> Option<R> {
+    COMMAND_HISTORY.with_borrow_mut(|slot| ask(slot.as_mut()?.file.as_mut()?))
+}
+
 /// Within a synchronous build, share successful unexpanded commands across
 /// repeated reads under the same census grammar. Nested builds have independent
 /// histories. Nothing is installed on other workers or kept after this call.
 pub fn with_command_history<R>(build: impl FnOnce() -> R) -> R {
-    with_history(HistoryLimits::BUILD, build)
+    with_history(CommandHistory::new(HistoryLimits::BUILD), build)
 }
 
 /// [`with_command_history`] for a process that checks one file: its syntax is checked as a whole
 /// before its imports are admitted, and then each command is read once more to be elaborated.
+/// Other threads can take part ([`FileHistory`]).
 pub fn with_file_history<R>(check: impl FnOnce() -> R) -> R {
-    with_history(HistoryLimits::FILE, check)
+    with_history(CommandHistory::of_file(Arc::default()), check)
 }
 
-fn with_history<R>(most: HistoryLimits, build: impl FnOnce() -> R) -> R {
+fn with_history<R>(history: CommandHistory, build: impl FnOnce() -> R) -> R {
     struct Restore(Option<Box<CommandHistory>>);
     impl Drop for Restore {
         fn drop(&mut self) {
             COMMAND_HISTORY.with(|slot| slot.replace(self.0.take()));
         }
     }
-    let history = Box::new(CommandHistory::new(most));
-    let _restore = Restore(COMMAND_HISTORY.with(|slot| slot.replace(Some(history))));
+    let _restore = Restore(COMMAND_HISTORY.with(|slot| slot.replace(Some(Box::new(history)))));
     build()
 }
 
@@ -1386,6 +1546,39 @@ impl ActiveGrammar {
             .rev()
             .filter(|c| c.max_steps == max_steps)
             .find_map(|c| c.parsed.replay_rename(interp, &c.view, view))
+    }
+
+    /// The tree of a command, what follows it, and the steps that parsing it takes.
+    fn command_tree(
+        self: &Arc<Self>,
+        view: &SourceView,
+        max_steps: usize,
+        file: Option<&FileGrammar>,
+    ) -> Result<(Syntax, ByteSpan, usize), crate::NatDefinitionParseError> {
+        // A live FileGrammar has a part in what is parsed.
+        let is_kept = file.is_none() && view.original_len_bytes() <= 16 * 1024;
+        if is_kept
+            && let Some(tree) = in_file_history(|reader| reader.lookup(self, view, max_steps))
+        {
+            return Ok((tree.syntax.clone(), tree.epilogue, tree.steps));
+        }
+        let parsed = self.parse_command(view, max_steps, file)?;
+        let (syntax, epilogue, steps) = parsed.materialize();
+        let nodes = parsed.tree_nodes();
+        if is_kept && nodes <= 4096 {
+            in_file_history(|reader| {
+                let tree = CommandTree {
+                    view: view.clone(),
+                    max_steps,
+                    syntax: syntax.clone(),
+                    epilogue,
+                    steps,
+                };
+                reader.remember(self, nodes, tree);
+                Some(())
+            });
+        }
+        Ok((syntax, epilogue, steps))
     }
 
     fn parse_command(
@@ -1651,7 +1844,7 @@ pub(crate) fn parse_command_in(
 ) -> Result<(Syntax, ByteSpan), crate::NatDefinitionParseError> {
     let max_steps = generated::remaining_steps();
     let (syntax, epilogue, steps) = if let Some(grammar) = active() {
-        grammar.parse_command(view, max_steps, file)?.materialize()
+        grammar.command_tree(view, max_steps, file)?
     } else {
         default_init_interpreter().parse_single_command(view, DocOptions::default(), max_steps)?
     };
@@ -2245,6 +2438,14 @@ pub(crate) struct FileScope {
     docs: DocOptions,
 }
 
+/// The scopes that a command of a file is in ([`FileGrammar::scopes_after`]).
+pub struct FileScopes(Vec<FileScope>);
+
+/// How many scopes a `section` or an `end` of this name opens or closes.
+fn scopes_of(name: Option<&Name>) -> usize {
+    name.map_or(1, |name| components(name).len().max(1))
+}
+
 impl FileScope {
     fn excludes(&self, position: usize, name: &Name) -> bool {
         self.open_exclusions
@@ -2413,10 +2614,10 @@ struct CensusGrammar {
 
 impl CensusGrammar {
     fn for_header(prelude: bool, imports: &[Name]) -> Result<Self, UnknownModule> {
-        if prelude || !imports.is_empty() {
+        if prelude || !reference_census().within_init(imports) {
             return Self::build(prelude, imports);
         }
-        // One fixed header, including when all user imports were filtered
+        // One fixed closure, including when all user imports were filtered
         // out by new_with_census_imports. Never retain a caller's module.
         static INIT: OnceLock<Result<CensusGrammar, UnknownModule>> = OnceLock::new();
         INIT.get_or_init(|| Self::build(false, &[])).clone()
@@ -2776,66 +2977,79 @@ impl FileGrammar {
         }
     }
 
-    fn activate(&mut self, names: &[Name], simple: bool) {
-        let mut top = self.top().clone();
-        self.activate_names_in(&mut top, names, simple);
-        *self.top_mut() = top;
-    }
-
-    fn push(&mut self, namespace: Name, activate: bool) {
-        let mut scope = self.top().clone();
-        if activate {
-            self.activate_in(&mut scope, namespace.clone());
-        }
-        scope.namespace = namespace;
-        self.scopes.push(scope);
-    }
-
     /// Advance past one scope command, as the pin's elaborator does.
     pub fn apply(&mut self, command: &ScopeCommand) {
+        if let ScopeCommand::End(name) = command {
+            for _ in 0..scopes_of(name.as_ref()) {
+                if self.scopes.len() > 1 {
+                    self.scopes.pop();
+                    self.expire_local_rules();
+                }
+            }
+            return;
+        }
+        let mut scopes = std::mem::take(&mut self.scopes);
+        self.advance(&mut scopes, command);
+        self.scopes = scopes;
+    }
+
+    /// The scopes that `commands` lead to from `scopes`, or from where the file is. Nothing of
+    /// the file changes: this is for who wants to know how a later command is going to be read.
+    pub fn scopes_after(
+        &self,
+        scopes: Option<&FileScopes>,
+        commands: &[ScopeCommand],
+    ) -> FileScopes {
+        let mut scopes = scopes
+            .map_or(&self.scopes, |FileScopes(scopes)| scopes)
+            .clone();
+        for command in commands {
+            self.advance(&mut scopes, command);
+        }
+        FileScopes(scopes)
+    }
+
+    /// The grammar of a command in `scopes`.
+    pub fn grammar_in(&self, FileScopes(scopes): &FileScopes) -> Arc<ActiveGrammar> {
+        let top = scopes.last().expect("the file scope is never popped");
+        self.grammar_for(top.trail.clone(), top.docs)
+    }
+
+    fn advance(&self, scopes: &mut Vec<FileScope>, command: &ScopeCommand) {
+        let top = scopes.last_mut().expect("the file scope is never popped");
         match command {
             ScopeCommand::Namespace(name) => {
+                let mut scope = top.clone();
                 for component in components(name) {
-                    let namespace = Name::str(self.top().namespace.clone(), component);
-                    self.push(namespace, true);
+                    let namespace = Name::str(scope.namespace.clone(), component);
+                    self.activate_in(&mut scope, namespace.clone());
+                    scope.namespace = namespace;
+                    scopes.push(scope.clone());
                 }
             }
             ScopeCommand::Section(name) | ScopeCommand::SectionWithModifiers { name, .. } => {
-                let count = name
-                    .as_ref()
-                    .map_or(1, |name| components(name).len().max(1));
-                for _ in 0..count {
-                    self.push(self.top().namespace.clone(), false);
-                }
+                let scope = top.clone();
+                scopes.extend(std::iter::repeat_n(scope, scopes_of(name.as_ref())));
             }
             ScopeCommand::End(name) => {
-                let count = name
-                    .as_ref()
-                    .map_or(1, |name| components(name).len().max(1));
-                for _ in 0..count {
-                    if self.scopes.len() > 1 {
-                        self.scopes.pop();
-                        self.expire_local_rules();
-                    }
-                }
+                let around = scopes.len().saturating_sub(scopes_of(name.as_ref()));
+                scopes.truncate(around.max(1));
             }
-            ScopeCommand::Open(names) => self.activate(names, true),
-            ScopeCommand::OpenScoped(names) => self.activate(names, false),
+            ScopeCommand::Open(names) => self.activate_names_in(top, names, true),
+            ScopeCommand::OpenScoped(names) => self.activate_names_in(top, names, false),
             ScopeCommand::OpenHiding { namespace, names } => {
-                let mut top = self.top().clone();
-                if let [namespace] = self.resolve_in(&top, namespace).as_slice() {
-                    self.activate_in(&mut top, namespace.clone());
+                if let [namespace] = self.resolve_in(top, namespace).as_slice() {
+                    self.activate_in(top, namespace.clone());
                     top.open_exclusions
                         .insert(top.opens.len(), names.iter().cloned().collect());
                     top.opens.push(namespace.clone());
                 }
-                *self.top_mut() = top;
             }
             ScopeCommand::SetOption {
                 name,
                 value: DataValue::OfBool(value),
             } => {
-                let docs = &mut self.top_mut().docs;
+                let docs = &mut top.docs;
                 if *name == Name::from_components(["doc", "verso"]) {
                     docs.verso = *value;
                 } else if *name == Name::from_components(["doc", "verso", "module"]) {
@@ -7124,6 +7338,56 @@ mod census_grammar_tests {
     }
 
     #[test]
+    fn scopes_followed_in_advance_have_the_grammar_that_the_file_has_there() {
+        let mut file = FileGrammar::new(false, &[], None)
+            .unwrap()
+            .own_syntax_only();
+        let name = |parts: &[&str]| Name::from_components(parts.iter().copied());
+        let commands = name(&["A", "Commands"]);
+        file.import_artifact(&ImportedSyntaxModule {
+            entries: vec![ImportedSyntaxEntry::Token {
+                scope: Some(commands.clone()),
+                token: "onlyThere!".to_owned(),
+            }],
+        })
+        .unwrap();
+        let has_token = |grammar: &ActiveGrammar| grammar.table().contains("onlyThere!");
+        let verso = ScopeCommand::SetOption {
+            name: name(&["doc", "verso"]),
+            value: DataValue::OfBool(true),
+        };
+        let steps = [
+            (ScopeCommand::Section(None), false),
+            (ScopeCommand::Namespace(name(&["A", "Commands"])), true),
+            (ScopeCommand::End(Some(commands.clone())), false),
+            (ScopeCommand::Namespace(name(&["A"])), false),
+            (ScopeCommand::Section(Some(name(&["B", "C"]))), false),
+            (ScopeCommand::Open(vec![name(&["Commands"])]), true),
+            (verso, true),
+            (ScopeCommand::End(Some(name(&["C"]))), false),
+            (ScopeCommand::OpenScoped(vec![commands]), true),
+            (ScopeCommand::End(Some(name(&["B"]))), false),
+        ];
+        // From where the file is at first, one after the other, and all of them at once.
+        let mut scopes = file.scopes_after(None, &[]);
+        let mut foreseen = Vec::new();
+        for (index, (command, is_there)) in steps.iter().enumerate() {
+            scopes = file.scopes_after(Some(&scopes), std::slice::from_ref(command));
+            let grammar = file.grammar_in(&scopes);
+            assert_eq!(has_token(&grammar), *is_there, "{command:?}");
+            let so_far: Vec<_> = steps[..=index].iter().map(|step| step.0.clone()).collect();
+            let at_once = file.grammar_in(&file.scopes_after(None, &so_far));
+            assert!(Arc::ptr_eq(&at_once, &grammar), "{command:?}");
+            foreseen.push(grammar);
+        }
+        assert!(!has_token(&file.grammar()), "the file has not moved");
+        for ((command, _), foreseen) in steps.iter().zip(&foreseen) {
+            file.apply(command);
+            assert!(Arc::ptr_eq(&file.grammar(), foreseen), "{command:?}");
+        }
+    }
+
+    #[test]
     fn expansion_dispatch_respects_grammar_snapshots_and_quotation_depth() {
         let mut file = FileGrammar::new(false, &[], None)
             .unwrap()
@@ -7189,6 +7453,32 @@ mod census_grammar_tests {
         assert_eq!(second.scoped, explicit.scoped);
         assert_eq!(second.base_tokens, explicit.base_tokens);
         assert_eq!(second.abbreviations, explicit.abbreviations);
+    }
+
+    #[test]
+    fn imports_that_init_already_has_share_its_grammar() {
+        let init = Name::from_components(["Init"]);
+        let part = Name::from_components(["Init", "Data", "ToString", "Macro"]);
+        let kept = CensusGrammar::for_header(false, &[]).unwrap();
+        for imports in [vec![init.clone()], vec![part.clone(), init]] {
+            let shared = CensusGrammar::for_header(false, &imports).unwrap();
+            assert!(Arc::ptr_eq(&shared.closure_kinds, &kept.closure_kinds));
+            let built = CensusGrammar::build(false, &imports).unwrap();
+            assert_eq!(shared.base_tokens, built.base_tokens);
+            assert_eq!(shared.imported, built.imported);
+            assert_eq!(shared.scoped, built.scoped);
+            assert_eq!(shared.scoped_tokens, built.scoped_tokens);
+            assert_eq!(shared.categories, built.categories);
+            assert_eq!(shared.abbreviations, built.abbreviations);
+            assert_eq!(shared.constants, built.constants);
+            assert_eq!(shared.interpolation_kinds, built.interpolation_kinds);
+            assert_eq!(shared.scoped_expansion_kinds, built.scoped_expansion_kinds);
+            assert_eq!(shared.closure_kinds, built.closure_kinds);
+        }
+        // `prelude` drops the implicit import, so the same list means another closure.
+        let alone = CensusGrammar::for_header(true, &[part]).unwrap();
+        assert!(!Arc::ptr_eq(&alone.closure_kinds, &kept.closure_kinds));
+        assert!(alone.constants.len() < kept.constants.len());
     }
 
     #[test]

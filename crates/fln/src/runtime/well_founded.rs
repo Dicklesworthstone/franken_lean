@@ -13,9 +13,7 @@ mod family_tests;
 #[cfg(test)]
 mod tests;
 
-fn source_name() -> Name {
-    name("WellFounded.fix")
-}
+const SOURCE: &str = "WellFounded.fix";
 
 fn target_name() -> Name {
     name("WellFounded.fixC")
@@ -26,7 +24,7 @@ fn equation_name() -> Name {
 }
 
 fn equation_for(requested: &Name) -> Option<(Name, Name)> {
-    if requested == &source_name() {
+    if is(requested, SOURCE) {
         return Some((target_name(), equation_name()));
     }
     for (source, target, equation) in [
@@ -39,7 +37,7 @@ fn equation_for(requested: &Name) -> Option<(Name, Name)> {
             "WellFounded.fixF_eq_fixFC",
         ),
     ] {
-        if requested == &name(source) {
+        if is(requested, source) {
             return Some((name(target), name(equation)));
         }
     }
@@ -73,7 +71,7 @@ impl Preparation<'_> {
             else {
                 break;
             };
-            checked_fix |= current == source_name();
+            checked_fix |= is(&current, SOURCE);
             result = Some(next.clone());
             current = next;
         }
@@ -155,7 +153,7 @@ impl Preparation<'_> {
                 ));
             }
         }
-        if requested == &source_name() && self.well_founded_fix_checked {
+        if is(requested, SOURCE) && self.well_founded_fix_checked {
             return Ok(Some(replacement.unwrap_or_else(|| target.clone())));
         }
         let ConstantInfo::Thm(theorem) = self.environment.find(equation).unwrap().clone() else {

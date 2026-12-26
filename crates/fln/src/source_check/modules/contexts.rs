@@ -685,8 +685,9 @@ impl<'a> ImportReplay<'a> {
                 {
                     let complete = contexts.complete.environment();
                     for name in names {
-                        if let Some(declaration) = complete.find(name) {
-                            restrict(name, has_code(declaration));
+                        // Its kind is enough. What it says stays undecoded.
+                        if let Some(is_definition) = complete.is_defn_or_opaque(name) {
+                            restrict(name, is_definition || complete.is_ctor(name) == Some(true));
                         }
                     }
                 }

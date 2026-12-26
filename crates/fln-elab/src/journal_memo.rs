@@ -4,11 +4,27 @@
 //! validate the whole journal, imported modules included, although a command rarely adds a row.
 use fln_core::name::Name;
 use fln_env::environment::Environment;
+use fln_env::extensions::ExtensionEntry;
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::thread::LocalKey;
+
+/// The declaration that `row` is about, in a journal whose rows are `magic` and one declaration.
+pub(crate) fn subject(row: &ExtensionEntry, magic: &[u8]) -> Option<Name> {
+    let mut rest = row.payload.strip_prefix(magic)?;
+    crate::instances::read_name(&mut rest).ok()
+}
+
+/// The declaration that `row` is about, if it is about a single one: the row of a journal whose
+/// rows are `magic`, the number of declarations, and each with what is recorded of it.
+pub(crate) fn only_subject(row: &ExtensionEntry, magic: &[u8]) -> Option<Name> {
+    subject(row, &[magic, &1_u32.to_le_bytes()[..]].concat())
+}
 
 /// How many tables are kept. A command tries its registrations on a branch before it publishes
-/// them, so the table before the last one is asked for again.
+/// them, so the table before the last one is asked for again, and the commands of a `module` file
+/// ask by turns in its private world and in the exported one.
 const KEPT: usize = 4;
 
 /// The last tables decoded, each with the environment it was decoded in and the names its rows
@@ -17,7 +33,8 @@ const KEPT: usize = 4;
 /// A table holds in every environment that only adds declarations to that one, leaves
 /// `journals` alone and still declares none of the hidden names: a row was validated against
 /// admitted declarations, and an admitted declaration never changes. The anchor stays where it
-/// was, so abandoned branches and re-elaborated suffixes of a file find it too.
+/// was, so abandoned branches and re-elaborated suffixes of a file find it too. The next command
+/// is a step or two from where the table was used last.
 #[derive(Clone)]
 pub(crate) struct JournalMemo<T> {
     /// The one used last is at the end.
@@ -27,8 +44,21 @@ pub(crate) struct JournalMemo<T> {
 #[derive(Clone)]
 struct Kept<T> {
     anchor: Environment,
+    /// Where the table was used last.
+    last: Environment,
     hidden: Arc<BTreeSet<Name>>,
     table: T,
+}
+
+impl<T> Kept<T> {
+    /// An environment that has the table, if `env` only adds to it, leaves `journals` alone and
+    /// declares none of the hidden names.
+    fn before(&self, env: &Environment, journals: &[&Name]) -> Option<&Environment> {
+        [&self.last, &self.anchor].into_iter().find(|earlier| {
+            env.preserves_extensions_from(earlier, journals)
+                && env.hidden_names_still_absent(earlier, &self.hidden)
+        })
+    }
 }
 
 /// The table of an environment whose journals went on: what the rows after `rows` are added to.
@@ -45,12 +75,12 @@ impl<T: Clone> JournalMemo<T> {
     }
 
     pub(crate) fn get(&mut self, env: &Environment, journals: &[&Name]) -> Option<T> {
-        let at = self.kept.iter().rposition(|kept| {
-            env.preserves_extensions_from(&kept.anchor, journals)
-                && env.hidden_names_still_absent(&kept.anchor, &kept.hidden)
-        })?;
+        let holds = |kept: &Kept<T>| kept.before(env, journals).is_some();
+        let at = self.kept.iter().rposition(holds)?;
         self.kept[at..].rotate_left(1);
-        self.kept.last().map(|kept| kept.table.clone())
+        let kept = self.kept.last_mut()?;
+        kept.last = env.clone();
+        Some(kept.table.clone())
     }
 
     /// The table that holds the most rows of `env`'s `journals`, if its rows are the first ones
@@ -61,14 +91,10 @@ impl<T: Clone> JournalMemo<T> {
         journals: [&Name; N],
     ) -> Option<Prefix<T, N>> {
         let prefixes = self.kept.iter().filter_map(|kept| {
-            if !env.preserves_extensions_from(&kept.anchor, &[])
-                || !env.hidden_names_still_absent(&kept.anchor, &kept.hidden)
-            {
-                return None;
-            }
+            let earlier = kept.before(env, &[])?;
             let mut rows = [0; N];
             for (rows, journal) in rows.iter_mut().zip(journals) {
-                let Some(old) = kept.anchor.extension(journal) else {
+                let Some(old) = earlier.extension(journal) else {
                     continue;
                 };
                 let new = env.extension(journal)?;
@@ -96,10 +122,44 @@ impl<T: Clone> JournalMemo<T> {
         }
         self.kept.push(Kept {
             anchor: env.clone(),
+            last: env.clone(),
             hidden,
             table,
         });
     }
+}
+
+/// The memos of one thread for `N` kinds of a table.
+pub(crate) type Memos<T, const N: usize> = [RefCell<JournalMemo<T>>; N];
+
+/// The table of `env` from `memo`, or else from `read`, with the names its rows mention that are
+/// not visible. A failure is not kept.
+pub(crate) fn read<T: Clone, E>(
+    memo: &RefCell<JournalMemo<T>>,
+    env: &Environment,
+    journals: &[&Name],
+    read: impl FnOnce() -> Result<(T, BTreeSet<Name>), E>,
+) -> Result<T, E> {
+    if let Some(table) = memo.borrow_mut().get(env, journals) {
+        return Ok(table);
+    }
+    let (table, hidden) = read()?;
+    memo.borrow_mut().set(env, Arc::new(hidden), table.clone());
+    Ok(table)
+}
+
+/// What this thread has kept, for the threads that call the result ([`crate::warm`]).
+pub(crate) fn hand_over<T: Clone + Send + Sync + 'static, const N: usize>(
+    memos: &'static LocalKey<Memos<T, N>>,
+) -> crate::warm::Installer {
+    let kept = memos.with(|memos| memos.each_ref().map(|memo| memo.borrow().clone()));
+    Box::new(move || {
+        memos.with(|memos| {
+            for (memo, kept) in memos.iter().zip(&kept) {
+                memo.replace(kept.clone());
+            }
+        });
+    })
 }
 
 /// How the tests of tables that go on from earlier ones make their histories.
@@ -153,8 +213,9 @@ mod tests {
     use super::testing::{anew, exposed, random};
     use super::*;
     use crate::aux_recursors::{self, AuxRecursors};
+    use crate::noncomputable;
     use crate::protected_names::{self, ProtectedNames};
-    use crate::source::scope::simp;
+    use crate::source::scope::simp::{self, defeq};
     use fln_core::expr::Expr;
     use fln_core::level::Level;
     use fln_env::constants::{
@@ -176,11 +237,119 @@ mod tests {
         .unwrap()
     }
 
+    fn name(at: usize) -> Name {
+        Name::from_components([format!("def{at}").as_str()])
+    }
+
+    /// A row about one declaration names it, whatever else it says; one about several, such as an
+    /// imported module's, names none, and neither does the row of another journal.
+    #[test]
+    fn a_row_about_one_declaration_names_it() {
+        use crate::deprecations::{self, Deprecation};
+        use crate::eliminator_tags::{self, TagKind};
+        use crate::macro_inline::{self, Kind};
+        type Subject = fn(&Name, &ExtensionEntry) -> Option<Name>;
+
+        let start = declare(&declare(&Environment::new(), &name(0)), &name(1));
+        let both = [name(0), name(1)];
+        let deprecated = |declarations: &[Name]| {
+            let entries: Vec<_> = declarations
+                .iter()
+                .map(|declaration| Deprecation {
+                    declaration: declaration.clone(),
+                    new_name: Some(name(7)),
+                    text: None,
+                    since: Some("today".to_owned()),
+                })
+                .collect();
+            deprecations::register_module(&start, &entries).unwrap()
+        };
+        let protected = |names: &[Name]| protected_names::register_module(&start, names).unwrap();
+        let sparse = |names: &[Name]| {
+            eliminator_tags::register_module(&start, TagKind::SparseCasesOn, names).unwrap()
+        };
+        let inline = |kind| macro_inline::register_kind(&start, &name(1), kind).unwrap();
+        let cases: [(Environment, Name, Subject, bool); 9] = [
+            (
+                protected(&both[1..]),
+                protected_names::journal_name(),
+                protected_names::row_subject,
+                true,
+            ),
+            (
+                protected(&both),
+                protected_names::journal_name(),
+                protected_names::row_subject,
+                false,
+            ),
+            (
+                deprecated(&both[1..]),
+                deprecations::journal_name(),
+                deprecations::row_subject,
+                true,
+            ),
+            (
+                deprecated(&both),
+                deprecations::journal_name(),
+                deprecations::row_subject,
+                false,
+            ),
+            (
+                noncomputable::register(&start, &name(1)).unwrap(),
+                noncomputable::journal_name(),
+                noncomputable::row_subject,
+                true,
+            ),
+            (
+                inline(Kind::Inline),
+                Kind::Inline.journal_name(),
+                macro_inline::row_subject,
+                true,
+            ),
+            (
+                inline(Kind::MacroInline),
+                Kind::MacroInline.journal_name(),
+                macro_inline::row_subject,
+                true,
+            ),
+            (
+                sparse(&both[1..]),
+                eliminator_tags::journal_name(TagKind::SparseCasesOn),
+                eliminator_tags::row_subject,
+                false,
+            ),
+            (
+                sparse(&both[1..]),
+                eliminator_tags::journal_name(TagKind::SparseCasesOn),
+                protected_names::row_subject,
+                false,
+            ),
+        ];
+        for (at, (env, journal, subject, names_it)) in cases.iter().enumerate() {
+            let rows = env.extension(journal).unwrap().entries();
+            let row = rows.last().unwrap();
+            let expected = names_it.then(|| name(1));
+            assert_eq!(subject(journal, row), expected, "case {at}");
+            assert_eq!(subject(&name(0), row), None, "case {at}, another journal");
+        }
+    }
+
+    /// The two sets of tags for `dsimp`, or an error, and what reading them was charged.
+    fn defeq_tags(env: &Environment) -> (Result<[Vec<Name>; 2], String>, usize) {
+        let mut ticks = 0;
+        let tags = defeq::read_tags(env, || {
+            ticks += 1;
+            Ok(())
+        });
+        let listed = |tags: crate::ordered::OrdSet<Name>| tags.iter().cloned().collect();
+        let tags = tags.map(|(strict, backward)| [listed(strict), listed(backward)]);
+        (tags.map_err(|error| format!("{error:?}")), ticks)
+    }
+
     /// Sets of names and the simp rules, after every row of a history that returns to abandoned
     /// branches, repeats tags (which is refused) and declares what an import had hidden.
     #[test]
     fn journals_that_go_on_read_as_they_do_anew() {
-        let name = |at: usize| Name::from_components([format!("def{at}").as_str()]);
         for with_hidden_names in [false, true] {
             let mut random = random();
             let mut start = Environment::new();
@@ -192,8 +361,13 @@ mod tests {
                     start = protected_names::register_module(&start, &[name(at)]).unwrap();
                     start = aux_recursors::register_module(&start, &[name(at + 1)]).unwrap();
                     start = simp::update(&start, &name(at), Some((1000, false))).unwrap();
+                    start = noncomputable::register(&start, &name(at)).unwrap();
+                    start = defeq::register_imported(&start, &name(at)).unwrap();
+                    start = defeq::register_backward(&start, &name(at + 1)).unwrap();
                 }
                 let journals = [
+                    noncomputable::journal_name(),
+                    defeq::journal_name(),
                     protected_names::journal_name(),
                     aux_recursors::journal_name(),
                     simp::export::journal_name(),
@@ -204,7 +378,7 @@ mod tests {
             }
             let mut history = vec![(start, 24)];
             let mut refused = 0;
-            for step in 0..400 {
+            for step in 0..600 {
                 let from = if random(6) == 0 {
                     random(history.len())
                 } else {
@@ -215,7 +389,7 @@ mod tests {
                 let next = if !env.contains(&picked) {
                     declare(&env, &picked)
                 } else {
-                    match random(6) {
+                    match random(12) {
                         0 => protected_names::register_module(&env, &[picked]).unwrap(),
                         1 => aux_recursors::register_module(&env, &[picked]).unwrap(),
                         2 => {
@@ -229,6 +403,9 @@ mod tests {
                             assert_eq!(!next.has_same_extensions(&env), known, "step {step}");
                             next
                         }
+                        4 => noncomputable::register(&env, &picked).unwrap(),
+                        5 => defeq::register_imported(&env, &picked).unwrap(),
+                        6 => defeq::register_backward(&env, &picked).unwrap(),
                         _ => {
                             names += 1;
                             declare(&env, &name(names - 1))
@@ -246,7 +423,12 @@ mod tests {
                 let rules = simp::read(&next);
                 assert_eq!(rules, anew(|| simp::read(&next)), "step {step}");
                 rules.unwrap();
-                if protected.is_ok() && recursors.is_ok() {
+                let tagged = noncomputable::read(&next);
+                assert_eq!(tagged, anew(|| noncomputable::read(&next)), "step {step}");
+                let tags = defeq_tags(&next);
+                assert_eq!(tags, anew(|| defeq_tags(&next)), "step {step}");
+                assert_eq!(tags, defeq_tags(&next), "step {step}");
+                if protected.is_ok() && recursors.is_ok() && tagged.is_ok() && tags.0.is_ok() {
                     history.push((next, names));
                 } else {
                     refused += 1;
@@ -254,5 +436,37 @@ mod tests {
             }
             assert!(refused > 10 && history.len() > 200);
         }
+    }
+
+    /// The commands of a `module` file ask by turns in worlds that do not come from each other.
+    #[test]
+    fn the_tables_of_several_worlds_go_on_beside_each_other() {
+        let journal = protected_names::journal_name();
+        let mut worlds: Vec<_> = (0..KEPT)
+            .map(|at| declare(&Environment::new(), &name(at)))
+            .collect();
+        let mut memo = JournalMemo::new();
+        for (at, world) in worlds.iter().enumerate() {
+            memo.set(world, Arc::default(), at);
+        }
+        let first = worlds[0].clone();
+        for round in 0..5 {
+            for (at, world) in worlds.iter_mut().enumerate() {
+                *world = declare(world, &name(KEPT + round));
+                assert_eq!(memo.get(world, &[&journal]), Some(at));
+            }
+        }
+        // A branch that leaves before the place of the last use finds the table as well.
+        let aside = declare(&first, &name(100));
+        assert_eq!(memo.get(&aside, &[&journal]), Some(0));
+        // The table that nobody has used for longest makes room.
+        let other = declare(&Environment::new(), &name(200));
+        assert_eq!(memo.get(&other, &[&journal]), None);
+        memo.set(&other, Arc::default(), KEPT);
+        assert_eq!(memo.get(&worlds[1], &[&journal]), None);
+        for (at, world) in worlds.iter().enumerate().skip(2) {
+            assert_eq!(memo.get(world, &[&journal]), Some(at));
+        }
+        assert_eq!(memo.get(&other, &[&journal]), Some(KEPT));
     }
 }

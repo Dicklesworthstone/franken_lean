@@ -4,7 +4,9 @@
 //! scratch queries never become another module's declarations.
 use super::*;
 use crate::imported_macros::source::FileSession;
-use crate::{EngineExecutionLimits, EvaluationPresentation, SourceCommandBatchExecution};
+use crate::{
+    EngineExecutionLimits, EvaluationPresentation, SourceCommandBatchExecution, look_ahead,
+};
 use std::sync::Arc;
 
 mod artifacts;
@@ -809,20 +811,36 @@ impl imported::SourceOleanImport {
                             observe(module.name, observations);
                         }
                     };
-                    engine
-                        .execute_source_command_stream(
+                    let private_context = header
+                        .module_system
+                        .then_some((module.name, import_all_modules.as_slice()));
+                    let files = [(module.source, Some(module.name))];
+                    let recovers = observing && module.name == entry;
+                    // A macro session counts work across commands, and a trace records work in the
+                    // order it is done.
+                    let drafted = public
+                        .as_ref()
+                        .filter(|_| {
+                            session.is_none()
+                                && engine.trace_sink.is_none()
+                                && limits.execution.proof_workers > 0
+                                && look_ahead::draft::is_worthwhile(
+                                    body.iter().map(|(_, command)| *command),
+                                )
+                        })
+                        .map(|world| (world.engine().with_own_runtime_views(), body.clone()));
+                    let publish = || {
+                        engine.execute_source_command_stream(
                             body,
                             options,
                             limits.execution,
                             true,
                             &[],
-                            header
-                                .module_system
-                                .then_some((module.name, import_all_modules.as_slice())),
+                            private_context,
                             Some(module.name),
                             public.as_mut(),
                             presentation,
-                            &[(module.source, Some(module.name))],
+                            &files,
                             session,
                             observing.then_some(
                                 &mut report as &mut dyn FnMut(crate::SourceCommandObservation<'_>),
@@ -832,9 +850,50 @@ impl imported::SourceOleanImport {
                             // metadata without their anonymous declarations
                             // would poison a downstream module's journals.
                             false,
-                            observing && module.name == entry,
+                            recovers,
                         )
-                        .map_err(source_command_error)
+                    };
+                    match drafted {
+                        None => publish(),
+                        Some((importers, commands)) => {
+                            let start = (&engine, &importers);
+                            let engine = engine.with_own_runtime_views();
+                            let draft = || {
+                                let mut meter = Meter {
+                                    work: 0,
+                                    bytes: 0,
+                                    limits: limits.modules,
+                                };
+                                let mut public = visibility::PublicWorld::new(
+                                    module.name,
+                                    importers.clone(),
+                                    &mut meter,
+                                    None,
+                                );
+                                // The publisher follows it command by command. How it ends says
+                                // nothing.
+                                let _ = engine.execute_source_command_stream(
+                                    commands,
+                                    options,
+                                    limits.execution,
+                                    true,
+                                    &[],
+                                    private_context,
+                                    Some(module.name),
+                                    Some(&mut public),
+                                    presentation,
+                                    &files,
+                                    None,
+                                    None,
+                                    false,
+                                    recovers,
+                                );
+                            };
+                            let workers = limits.execution.proof_workers;
+                            look_ahead::draft::beside(workers, start, draft, publish)
+                        }
+                    }
+                    .map_err(source_command_error)
                 }
             };
             let result = if let Some(macros) = macros.as_deref_mut() {

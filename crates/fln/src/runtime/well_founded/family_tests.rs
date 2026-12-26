@@ -7,6 +7,11 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 const STACK: usize = 256 * 1024 * 1024;
+
+fn source_name() -> Name {
+    name(SOURCE)
+}
+
 const PAIRS: [(&str, &str, &str); 5] = [
     (
         "WellFounded.fix",

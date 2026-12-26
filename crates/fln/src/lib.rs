@@ -2474,30 +2474,27 @@ impl Engine {
         options: &KVMap,
         limits: EngineAdmissionLimits,
     ) -> Result<Outcome<DeclarationAdmission>, EngineAdmissionError> {
-        self.admit_declaration_checked_before(declaration, options, limits, None)
-    }
-
-    /// [`Self::admit_declaration`], which publishes what `before` says both seats accept.
-    fn admit_declaration_checked_before(
-        &self,
-        declaration: Declaration,
-        options: &KVMap,
-        limits: EngineAdmissionLimits,
-        before: Option<&fln_admission::snapshot::SnapshotAdmissions>,
-    ) -> Result<Outcome<DeclarationAdmission>, EngineAdmissionError> {
         let trace_name = self
             .trace_sink
             .as_ref()
             .and_then(|_| Self::declaration_primary_name(&declaration));
         let t0 = self.trace_sink.as_ref().map(|_| std::time::Instant::now());
-        let res = self
-            .admitted()
-            .admit_declaration_checked_before(declaration, options, limits, before)
-            .map(|outcome| {
-                outcome.map_complete(|admission| {
-                    admission.map_engine(|engine| self.with_admitted(engine))
-                })
-            });
+        // Nobody sees a draft of the file, and who works from it has the declaration checked.
+        if look_ahead::draft::is_draft()
+            && let Some(assumed) = self.admitted().assume(&declaration, options)
+        {
+            return Ok(Outcome::Complete(
+                assumed.map_engine(|engine| self.with_admitted(engine)),
+            ));
+        }
+        let res = look_ahead::with_checked(|before| {
+            self.admitted()
+                .admit_declaration_checked_before(declaration, options, limits, before)
+        })
+        .map(|outcome| {
+            outcome
+                .map_complete(|admission| admission.map_engine(|engine| self.with_admitted(engine)))
+        });
         if let Some(start) = t0 {
             let elapsed_us = start.elapsed().as_micros().min(u64::MAX as u128) as u64;
             self.emit_kernel_verdict_trace(trace_name, elapsed_us, &res);
@@ -2627,17 +2624,6 @@ impl Engine {
         options: &KVMap,
         limits: EngineAdmissionLimits,
     ) -> Result<Outcome<DeclarationBatchAdmission>, EngineAdmissionError> {
-        self.admit_declarations_checked_before(declarations, options, limits, None)
-    }
-
-    /// [`Self::admit_declarations`], which publishes what `before` says both seats accept.
-    fn admit_declarations_checked_before(
-        &self,
-        declarations: &[Declaration],
-        options: &KVMap,
-        limits: EngineAdmissionLimits,
-        before: Option<&fln_admission::snapshot::SnapshotAdmissions>,
-    ) -> Result<Outcome<DeclarationBatchAdmission>, EngineAdmissionError> {
         if declarations.is_empty() {
             return Err(EngineAdmissionError::EmptyBatch);
         }
@@ -2650,19 +2636,17 @@ impl Engine {
             })?;
         let mut engine = self.clone();
         for (index, declaration) in declarations.iter().cloned().enumerate() {
-            let admission =
-                match engine.admit_declaration_checked_before(declaration, options, limits, before)
-                {
-                    Ok(Outcome::Complete(admission)) => admission,
-                    Ok(Outcome::Inconclusive(reason)) => return Ok(Outcome::Inconclusive(reason)),
-                    Ok(Outcome::InternalFault(fault)) => return Ok(Outcome::InternalFault(fault)),
-                    Err(error) => {
-                        return Err(EngineAdmissionError::BatchDeclaration {
-                            index,
-                            error: Box::new(error),
-                        });
-                    }
-                };
+            let admission = match engine.admit_declaration(declaration, options, limits) {
+                Ok(Outcome::Complete(admission)) => admission,
+                Ok(Outcome::Inconclusive(reason)) => return Ok(Outcome::Inconclusive(reason)),
+                Ok(Outcome::InternalFault(fault)) => return Ok(Outcome::InternalFault(fault)),
+                Err(error) => {
+                    return Err(EngineAdmissionError::BatchDeclaration {
+                        index,
+                        error: Box::new(error),
+                    });
+                }
+            };
             engine = admission.engine.clone();
             admissions.push(admission);
         }
@@ -3595,7 +3579,10 @@ impl Engine {
             (Vec<usize>, Vec<runtime::PreludeDiagnostic>),
             EngineExecutionError,
         > {
-            if presentation == EvaluationPresentation::Lean && source_module.is_some() {
+            if presentation == EvaluationPresentation::Lean
+                && source_module.is_some()
+                && !look_ahead::draft::is_draft()
+            {
                 let mut noncomputable = runtime::check_source_compiler_prerequisites(
                     environment,
                     admission,
@@ -3907,6 +3894,9 @@ impl Engine {
                     )?);
                 }
                 let step_command_index = step.command_index(next_command_index);
+                if let Some(reason) = look_ahead::draft::begin(step_command_index) {
+                    return Ok(Outcome::Inconclusive(reason));
+                }
                 let step_offset = step.offset();
                 let step_command_meta = match &step {
                     Step::Command {
@@ -4066,8 +4056,8 @@ impl Engine {
                         scopes.current.source_module = Some((*module).clone());
                     }
                     let foreseen = if top_level
-                        && let Some(ahead) = look_ahead.as_mut()
                         && let Some(file_index) = raw_file_index
+                        && (look_ahead.is_some() || look_ahead::draft::is_draft())
                     {
                         let upcoming = queue.iter().map_while(|step| match step {
                             Step::Command {
@@ -4084,21 +4074,28 @@ impl Engine {
                                 .environment()
                                 .contains(&Name::from_components(name.iter().copied()))
                         };
-                        ahead.advance(
-                            file_index,
+                        let commands =
                             std::iter::once((file_index, original_offset, command_source))
-                                .chain(upcoming),
-                            &look_ahead::Position {
-                                engine: &engine,
-                                scopes: &scopes,
-                                grammar: &grammar,
-                                options,
-                                limits,
-                                recovery: continue_on_command_error
-                                    && declares(&["sorryAx"])
-                                    && declares(&["Lean", "Name"]),
-                            },
-                        )
+                                .chain(upcoming);
+                        let at = look_ahead::Position {
+                            engine: &engine,
+                            scopes: &scopes,
+                            grammar: &grammar,
+                            options,
+                            limits,
+                            recovery: continue_on_command_error
+                                && declares(&["sorryAx"])
+                                && declares(&["Lean", "Name"]),
+                        };
+                        match (look_ahead.as_mut(), public.as_deref()) {
+                            (Some(ahead), _) => ahead.advance(file_index, commands, &at),
+                            (None, Some(public)) => {
+                                let public = public.engine();
+                                look_ahead::draft::foresee(file_index, commands, &at, public);
+                                None
+                            }
+                            (None, None) => None,
+                        }
                     } else {
                         None
                     };
@@ -5620,6 +5617,17 @@ impl Engine {
                             at: Some(original_offset),
                         });
                     }
+                    // Nothing that comes later builds on these.
+                    if look_ahead::draft::is_draft()
+                        && matches!(
+                            parsed.kind(),
+                            SourceCommandKind::Check
+                                | SourceCommandKind::Example
+                                | SourceCommandKind::Evaluation
+                        )
+                    {
+                        return Ok(Outcome::Complete(()));
+                    }
                     if fln_elab::source::is_theorem(parsed.syntax())
                         && (macros.is_some()
                             || source_records::may_name_equation_theorems(command_source))
@@ -6265,13 +6273,9 @@ impl Engine {
                     } else {
                         None
                     };
-                    let (prepared, checked_ahead, known_to_use_sorry) = match prepared {
-                        Some(prepared) => (
-                            Some(prepared.elaborated),
-                            prepared.admissions,
-                            prepared.uses_sorry,
-                        ),
-                        None => (None, None, None),
+                    let (prepared, known_to_use_sorry) = match prepared {
+                        Some(prepared) => (Some(prepared.elaborated), prepared.uses_sorry),
+                        None => (None, None),
                     };
                     let declaration = if let Some(elaborated) = prepared {
                         Ok(Outcome::Complete((elaborated, None, None, None)))
@@ -6381,7 +6385,25 @@ impl Engine {
                                 });
                             native_capture = capture.clone();
                             let scope = native_scope(&scope, &engine, options, limits, capture);
-                            if guarded_recovery_definition {
+                            let known = (!guarded_recovery_definition)
+                                .then(|| {
+                                    look_ahead::draft::known(
+                                        parsed.syntax(),
+                                        &look_ahead::draft::Here {
+                                            engine: &engine,
+                                            scope: &scope,
+                                            public: None,
+                                            hides_body: false,
+                                            options,
+                                            limits: limits.admission(),
+                                            recovery: continuation_body_recovery,
+                                        },
+                                    )
+                                })
+                                .flatten();
+                            if let Some(known) = known {
+                                Ok(known.elaborated)
+                            } else if guarded_recovery_definition {
                                 fln_elab::source::elaborate_guarded_recovery_definition(
                                     parsed.syntax(),
                                     engine.environment(),
@@ -6597,12 +6619,7 @@ impl Engine {
                         };
                     let source_matchers = if !is_evaluation && !matchers.is_empty() {
                         match engine
-                            .admit_matchers_checked_before(
-                                &matchers,
-                                options,
-                                limits.admission(),
-                                checked_ahead.as_ref(),
-                            )
+                            .admit_matchers(&matchers, options, limits.admission())
                             .map_err(|error| {
                                 recovery_fallback(
                                     &mut pending_continuation_error,
@@ -6630,11 +6647,10 @@ impl Engine {
                     let source_auxiliaries = if !is_evaluation && !auxiliary_declarations.is_empty()
                     {
                         match after_matchers
-                            .admit_source_auxiliaries_checked_before(
+                            .admit_source_auxiliaries(
                                 &auxiliary_declarations,
                                 options,
                                 limits.admission(),
-                                checked_ahead.as_ref(),
                             )
                             .map_err(|error| {
                                 recovery_fallback(
@@ -6836,11 +6852,10 @@ impl Engine {
                                 source_auxiliaries
                             } else {
                                 match after_matchers
-                                    .admit_source_auxiliaries_checked_before(
+                                    .admit_source_auxiliaries(
                                         &auxiliary_declarations,
                                         options,
                                         limits.admission(),
-                                        checked_ahead.as_ref(),
                                     )
                                     .map_err(|error| EngineExecutionError::BatchCommand {
                                         index: command_index,
@@ -6860,12 +6875,7 @@ impl Engine {
                             .as_ref()
                             .map_or(after_matchers, |batch| &batch.engine);
                         let mut admission = match base
-                            .admit_declarations_checked_before(
-                                &[declaration],
-                                options,
-                                limits.admission(),
-                                checked_ahead.as_ref(),
-                            )
+                            .admit_declarations(&[declaration], options, limits.admission())
                             .map_err(|error| {
                                 recovery_fallback(
                                     &mut pending_continuation_error,
@@ -7699,6 +7709,9 @@ impl Engine {
                         return Err(error);
                     }
                 }
+            }
+            if let Some(reason) = look_ahead::draft::end() {
+                return Ok(Outcome::Inconclusive(reason));
             }
             command_count = next_command_index;
 
@@ -12179,9 +12192,11 @@ fn native_scope(
     }
     let mut scope = scope.clone();
     scope.computability = engine.computability_provider();
-    scope.native = Some(source_execution::CommandEvaluator::provider(
-        engine, &merged, limits, capture,
-    ));
+    scope.native = Some(if look_ahead::draft::is_draft() {
+        look_ahead::not_here()
+    } else {
+        source_execution::CommandEvaluator::provider(engine, &merged, limits, capture)
+    });
     scope
 }
 

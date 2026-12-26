@@ -465,7 +465,7 @@ impl TokenCensus {
         prelude: bool,
         imports: &[Name],
     ) -> Result<BTreeSet<String>, UnknownModule> {
-        if !prelude && imports.is_empty() {
+        if !prelude && self.within_init(imports) {
             return Ok(self.init()?.tokens.clone());
         }
         let closure = self.closure(prelude, imports)?;
@@ -510,6 +510,13 @@ impl TokenCensus {
             seen.insert(module);
         }
         Ok(seen)
+    }
+
+    /// Whether these imports add nothing to the implicit `import Init`: it already has them all.
+    pub(crate) fn within_init(&self, imports: &[Name]) -> bool {
+        self.implicit_init
+            .as_ref()
+            .is_ok_and(|init| imports.iter().all(|module| init.closure.contains(module)))
     }
 
     /// Whether the checked-in census describes `module`.

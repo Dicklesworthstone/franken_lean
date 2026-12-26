@@ -156,6 +156,21 @@ impl Engine {
         ))
     }
 
+    /// This engine with a memory of its own for the views of its runtime imports. What one loop
+    /// leaves there is of no use to another that declares the same constants itself.
+    pub(crate) fn with_own_runtime_views(&self) -> Self {
+        let mut engine = self.clone();
+        engine.checked_runtime_imports = self.checked_runtime_imports.as_ref().map(|imports| {
+            Arc::new(CheckedRuntimeImports {
+                public: imports.public.clone(),
+                private: imports.private.clone(),
+                projection: Mutex::new(None),
+                predecessor: Mutex::new(None),
+            })
+        });
+        engine
+    }
+
     pub(crate) fn has_checked_runtime_imports(&self) -> bool {
         self.checked_runtime_imports.is_some()
     }
@@ -404,8 +419,8 @@ fn overlay_declarations<E>(
     // others are left to compare.
     let sealed = if logical.has_base_layer()
         && logical.has_same_base_layer(public)
-        && !logical.has_assumptions()
-        && !public.has_assumptions()
+        && !logical.is_provisional()
+        && !public.is_provisional()
     {
         logical.len() - logical.delta_constant_names().count()
     } else {
@@ -497,11 +512,14 @@ fn overlay_environment<E>(
         }
         OverlayBase::Source(public, private) => (public, private, None),
     };
+    // Copying says nothing about the result. What its readers ask of it is asked of `source`.
+    let source = logical;
+    let logical = &source.unobserved();
     let cache = imports.filter(|_| {
         matches!(base, OverlayBase::Predecessor(_))
-            && !logical.has_assumptions()
-            && !public.has_assumptions()
-            && !private.has_assumptions()
+            && !logical.is_provisional()
+            && !public.is_provisional()
+            && !private.is_provisional()
     });
     let shared_source =
         matches!(base, OverlayBase::Source(..)) && logical.has_same_declarations(public);
@@ -644,7 +662,7 @@ fn overlay_environment<E>(
         drop(slot);
         drop(previous);
     }
-    Ok(environment)
+    Ok(environment.reporting_to(source))
 }
 
 impl fln_elab::source::scope::computability::ComputabilityEnvironment for CheckedRuntimeImports {
