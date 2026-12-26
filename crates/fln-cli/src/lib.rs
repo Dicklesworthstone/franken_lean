@@ -14149,9 +14149,16 @@ fn why_trusts(
                 })
                 .ok_or_else(|| TrustSurfaceError::ConstantNotFound(wanted_display.clone()))?;
 
+            let erased = fln::axioms::Erased::read(&view.environment).map_err(|error| {
+                TrustSurfaceError::Read(BoundedReadFailure::Input {
+                    subject: "erased declarations",
+                    detail: error.to_string(),
+                })
+            })?;
             let closure = fln::axioms::collect(
                 &actual_name,
                 |name| view.environment.find(name),
+                |name| erased.axioms(name),
                 max_nodes,
                 usize::MAX,
             );
@@ -14217,6 +14224,9 @@ fn why_trusts(
         let closure = fln::axioms::collect(
             &wanted,
             |name| index.get(name).map(|&(_, info)| info),
+            // Only what these artifacts prove counts here, not what their tables say: without
+            // its private part, a theorem of a `module` is an axiom.
+            |_| None,
             max_nodes,
             usize::MAX,
         );

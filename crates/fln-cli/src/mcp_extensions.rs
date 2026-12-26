@@ -302,11 +302,13 @@ pub(crate) fn build_kernel_certificate(
     let root_hex = view.logical_root.0.to_hex();
     let mut decls = Vec::with_capacity(view.declarations.len());
     let mut axiom_set = std::collections::BTreeSet::new();
+    let erased = fln::axioms::Erased::read(&view.environment).map_err(|error| error.to_string())?;
     for d in &view.declarations {
         decls.push(d.display_name.to_display_string());
         let closure = fln::axioms::collect(
             &d.admitted_name,
             |name| view.environment.find(name),
+            |name| erased.axioms(name),
             10_000,
             usize::MAX,
         );

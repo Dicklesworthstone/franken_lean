@@ -36,6 +36,8 @@ pub use custom_eliminators::{CUSTOM_ELIMINATOR_EXTENSION, CustomEliminatorEntry}
 pub use deprecations::{DeprecationEntry, SyntaxDeprecationEntry};
 pub use equations::EQUATION_OPTIONS_EXTENSION;
 pub use matchers::{MATCHER_INFO_EXTENSION, MatcherAltParamInfo, MatcherInfoEntry};
+mod exported_axioms;
+pub use exported_axioms::{ExportedAxiomsEntry, exported_axioms_extension_name};
 mod externs;
 pub use externs::{ExternAttribute, ExternEntry};
 mod grind;
@@ -333,6 +335,8 @@ pub struct SourceExtensions {
     /// Original checked declaration kinds, distinct from their exported Axiom interfaces.
     /// Decoding this compiler metadata supplies neither a body nor admission authority.
     pub original_const_kinds: Vec<OriginalConstKindEntry>,
+    /// The axioms behind each exported declaration, whose proof may be left out.
+    pub exported_axioms: Vec<ExportedAxiomsEntry>,
     pub classes: Vec<ClassEntry>,
     pub instances: Vec<InstanceEntry>,
     pub defaults: Vec<DefaultEntry>,
@@ -1103,6 +1107,7 @@ fn decode_batch(
         name(format::CSIMP_EXTENSION),
         name(BITVEC_TO_NAT_EXTENSION),
         name(BOOL_TO_PROP_EXTENSION),
+        exported_axioms_extension_name(),
     ];
     let mut seen = BTreeSet::new();
     let mut bytes_left = limits.max_bytes;
@@ -1134,6 +1139,7 @@ fn decode_batch(
     let mut meta = BTreeSet::new();
     let mut decl_meta = BTreeSet::new();
     let mut previous_original_const_kind: Option<Name> = None;
+    let mut previous_exported_axioms: Option<Name> = None;
     for block in blocks {
         if !seen.insert(block.name.clone()) {
             return Err(shape("duplicate extension block"));
@@ -1419,6 +1425,16 @@ fn decode_batch(
                 50 => out.csimps.push(reader.csimp(&obj)?),
                 51 => out.bitvec_to_nat_simps.push(reader.simp(&obj)?),
                 52 => out.bool_to_prop_simps.push(reader.simp(&obj)?),
+                53 => {
+                    let row = reader.exported_axioms(&obj, &mut entries_left)?;
+                    if previous_exported_axioms.as_ref().is_some_and(|previous| {
+                        previous.quick_cmp(&row.declaration) != std::cmp::Ordering::Less
+                    }) {
+                        return Err(shape("exported axioms are not strictly sorted"));
+                    }
+                    previous_exported_axioms = Some(row.declaration.clone());
+                    out.exported_axioms.push(row);
+                }
                 _ => unreachable!("unknown selected extension family"),
             }
         }

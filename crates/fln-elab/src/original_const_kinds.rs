@@ -8,6 +8,9 @@
 //! such as `wasOriginallyTheorem` (`attribute [grind =]`) to distinguish an
 //! erased public theorem/definition from a genuine `axiom` across `.olean` and
 //! source-module boundaries without widening any kernel authority.
+//!
+//! What was erased may depend on axioms. The pin exports them beside the interface
+//! (`Lean.exportedAxiomsExt`), and the same rows keep them here for `#print axioms`.
 use crate::instances::{InstanceRegistryError, read_name, write_name};
 use fln_core::name::Name;
 use fln_env::environment::Environment;
@@ -15,8 +18,9 @@ use fln_env::extensions::{
     CheckpointSemantics, ExtensionDescriptor, MergeSemantics, PayloadProvenance,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
-const MAGIC: &[u8] = b"FLNOCKD\x01";
+const MAGIC: &[u8] = b"FLNOCKD\x02";
 const MAX_ROWS: usize = 65_536;
 const MAX_ENTRIES: usize = 1 << 20;
 const MAX_ENTRY_BYTES: usize = 16 << 20;
@@ -66,6 +70,8 @@ impl OriginalConstKind {
 pub struct OriginalConstKindEntry {
     pub declaration: Name,
     pub kind: OriginalConstKind,
+    /// The axioms that the erased part depends on too, if its module says so.
+    pub axioms: Option<Arc<[Name]>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -111,7 +117,7 @@ fn codec(error: InstanceRegistryError) -> OriginalConstKindError {
 }
 
 pub fn journal_name() -> Name {
-    Name::from_components(["FrankenLean", "sourceOriginalConstKinds", "v1"])
+    Name::from_components(["FrankenLean", "sourceOriginalConstKinds", "v2"])
 }
 
 fn descriptor() -> ExtensionDescriptor {
@@ -140,11 +146,32 @@ pub fn register_module(
     let mut seen = BTreeSet::new();
     let mut name_buf = Vec::new();
     let mut payload = MAGIC.to_vec();
-    payload.extend(
-        u32::try_from(entries.len())
-            .map_err(|_| OriginalConstKindError::Limit)?
-            .to_le_bytes(),
-    );
+    // A library has a handful of different lists. A row says which one is its own, from 1 on.
+    let mut lists: BTreeMap<&[Name], u32> = BTreeMap::new();
+    let mut listed = Vec::new();
+    for axioms in entries.iter().filter_map(|entry| entry.axioms.as_deref()) {
+        let next = u32::try_from(lists.len() + 1).map_err(|_| OriginalConstKindError::Limit)?;
+        if let std::collections::btree_map::Entry::Vacant(place) = lists.entry(axioms) {
+            place.insert(next);
+            listed.push(axioms);
+        }
+    }
+    let size = |count: usize| u32::try_from(count).map_err(|_| OriginalConstKindError::Limit);
+    payload.extend(size(listed.len())?.to_le_bytes());
+    for axioms in listed {
+        payload.extend(size(axioms.len())?.to_le_bytes());
+        for axiom in axioms {
+            if axiom.is_anonymous() {
+                return Err(OriginalConstKindError::Malformed);
+            }
+            write_name(axiom, &mut name_buf).map_err(codec)?;
+            payload.append(&mut name_buf);
+        }
+        if payload.len() > MAX_ENTRY_BYTES {
+            return Err(OriginalConstKindError::Limit);
+        }
+    }
+    payload.extend(size(entries.len())?.to_le_bytes());
     for entry in entries {
         if entry.declaration.is_anonymous() {
             return Err(OriginalConstKindError::Malformed);
@@ -161,6 +188,8 @@ pub fn register_module(
         write_name(&entry.declaration, &mut name_buf).map_err(codec)?;
         payload.extend_from_slice(&name_buf);
         payload.push(entry.kind.to_byte());
+        let axioms = entry.axioms.as_deref().map_or(0, |axioms| lists[axioms]);
+        payload.extend(axioms.to_le_bytes());
         if payload.len() > MAX_ENTRY_BYTES {
             return Err(OriginalConstKindError::Limit);
         }
@@ -180,14 +209,31 @@ pub fn register_module(
         .map_err(|_| OriginalConstKindError::Malformed)
 }
 
+/// What an entry says of one declaration: see [`OriginalConstKindEntry`].
+type Row = (OriginalConstKind, Option<Arc<[Name]>>);
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OriginalConstKinds {
-    kinds: BTreeMap<Name, OriginalConstKind>,
+    kinds: BTreeMap<Name, Row>,
+}
+
+fn read_u32(slice: &mut &[u8]) -> Result<usize, OriginalConstKindError> {
+    let (value, rest) = slice
+        .split_first_chunk::<4>()
+        .ok_or(OriginalConstKindError::Malformed)?;
+    *slice = rest;
+    usize::try_from(u32::from_le_bytes(*value)).map_err(|_| OriginalConstKindError::Limit)
 }
 
 impl OriginalConstKinds {
     pub fn get(&self, name: &Name) -> Option<OriginalConstKind> {
-        self.kinds.get(name).copied()
+        self.kinds.get(name).map(|(kind, _)| *kind)
+    }
+
+    /// What the erased part of `name` depends on, as its module says. It is sorted like the pin's
+    /// table.
+    pub fn axioms(&self, name: &Name) -> Option<&[Name]> {
+        self.kinds.get(name)?.1.as_deref()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -210,18 +256,20 @@ impl OriginalConstKinds {
             if entry.payload.len() > MAX_ENTRY_BYTES {
                 return Err(OriginalConstKindError::Limit);
             }
-            let Some(bytes) = entry.payload.strip_prefix(MAGIC) else {
+            let Some(mut slice) = entry.payload.strip_prefix(MAGIC) else {
                 return Err(OriginalConstKindError::Malformed);
             };
-            if bytes.len() < 4 {
-                return Err(OriginalConstKindError::Malformed);
+            let mut lists = Vec::new();
+            for _ in 0..read_u32(&mut slice)? {
+                let axioms: Arc<[Name]> = (0..read_u32(&mut slice)?)
+                    .map(|_| match read_name(&mut slice).map_err(codec)? {
+                        name if name.is_anonymous() => Err(OriginalConstKindError::Malformed),
+                        name => Ok(name),
+                    })
+                    .collect::<Result<_, _>>()?;
+                lists.push(axioms);
             }
-            let (count_bytes, mut slice) = bytes.split_at(4);
-            let count = u32::from_le_bytes(
-                count_bytes
-                    .try_into()
-                    .map_err(|_| OriginalConstKindError::Malformed)?,
-            ) as usize;
+            let count = read_u32(&mut slice)?;
             total = total
                 .checked_add(count)
                 .ok_or(OriginalConstKindError::Limit)?;
@@ -237,6 +285,15 @@ impl OriginalConstKinds {
                 slice = rest;
                 let kind =
                     OriginalConstKind::from_byte(tag).ok_or(OriginalConstKindError::Malformed)?;
+                let axioms = match read_u32(&mut slice)? {
+                    0 => None,
+                    at => Some(
+                        lists
+                            .get(at - 1)
+                            .ok_or(OriginalConstKindError::Malformed)?
+                            .clone(),
+                    ),
+                };
                 if name.is_anonymous() {
                     return Err(OriginalConstKindError::Malformed);
                 }
@@ -246,10 +303,18 @@ impl OriginalConstKinds {
                 if !batch_seen.insert(name.clone()) {
                     return Err(OriginalConstKindError::Duplicate(name));
                 }
-                if let Some(previous) = kinds.insert(name.clone(), kind)
-                    && previous != kind
-                {
-                    return Err(OriginalConstKindError::ConflictingKind(name));
+                match kinds.entry(name) {
+                    std::collections::btree_map::Entry::Vacant(place) => {
+                        place.insert((kind, axioms));
+                    }
+                    std::collections::btree_map::Entry::Occupied(mut known) => {
+                        if known.get().0 != kind {
+                            return Err(OriginalConstKindError::ConflictingKind(
+                                known.key().clone(),
+                            ));
+                        }
+                        known.get_mut().1 = axioms;
+                    }
                 }
             }
             if !slice.is_empty() {
@@ -294,10 +359,12 @@ mod tests {
                 OriginalConstKindEntry {
                     declaration: Name::from_components(["t"]),
                     kind: OriginalConstKind::Thm,
+                    axioms: None,
                 },
                 OriginalConstKindEntry {
                     declaration: Name::from_components(["d"]),
                     kind: OriginalConstKind::Defn,
+                    axioms: None,
                 },
             ],
         )
@@ -320,6 +387,7 @@ mod tests {
                 &[OriginalConstKindEntry {
                     declaration: Name::from_components(["unknown"]),
                     kind: OriginalConstKind::Thm,
+                    axioms: None,
                 }],
             )
             .unwrap_err(),
@@ -334,10 +402,12 @@ mod tests {
                     OriginalConstKindEntry {
                         declaration: Name::from_components(["t"]),
                         kind: OriginalConstKind::Thm,
+                        axioms: None,
                     },
                     OriginalConstKindEntry {
                         declaration: Name::from_components(["t"]),
                         kind: OriginalConstKind::Thm,
+                        axioms: None,
                     },
                 ],
             )
@@ -351,6 +421,7 @@ mod tests {
             &[OriginalConstKindEntry {
                 declaration: Name::from_components(["t"]),
                 kind: OriginalConstKind::Defn,
+                axioms: None,
             }],
         )
         .unwrap();
@@ -358,6 +429,56 @@ mod tests {
             OriginalConstKinds::read(&conflicting).unwrap_err(),
             OriginalConstKindError::ConflictingKind(Name::from_components(["t"]))
         );
+    }
+
+    /// Each module has its own lists. A row that says nothing is not one without axioms.
+    #[test]
+    fn the_axioms_behind_an_erased_declaration_are_kept_with_it() {
+        let n = |name: &str| Name::from_components(name.split('.'));
+        let row = |name: &str, axioms: Option<&[&str]>| OriginalConstKindEntry {
+            declaration: n(name),
+            kind: OriginalConstKind::Thm,
+            axioms: axioms.map(|axioms| axioms.iter().map(|axiom| n(axiom)).collect()),
+        };
+        let first = [
+            row("a", Some(&["Classical.choice", "propext"])),
+            row("b", Some(&[])),
+            row("c", None),
+            row("d", Some(&["Classical.choice", "propext"])),
+        ];
+        let second = [row("e", Some(&["propext"])), row("f", Some(&["f"]))];
+        let env = axiom_env(&["a", "b", "c", "d", "e", "f"]);
+        let env = register_module(&env, &first).unwrap();
+        let env = register_module(&env, &second).unwrap();
+        let kinds = OriginalConstKinds::read(&env).unwrap();
+        for row in first.iter().chain(&second) {
+            assert_eq!(kinds.get(&row.declaration), Some(row.kind));
+            assert_eq!(kinds.axioms(&row.declaration), row.axioms.as_deref());
+        }
+        assert_eq!(kinds.axioms(&n("g")), None);
+
+        // Neither part of a payload may be cut short, name a list that is not there, or go on.
+        let state = env.extension(&journal_name()).unwrap();
+        let payload = state.entries().next().unwrap().payload.to_vec();
+        let read = |payload: Vec<u8>| {
+            let env = axiom_env(&["a", "b", "c", "d"])
+                .register_extension(descriptor())
+                .unwrap()
+                .push_extension_entry(&journal_name(), payload)
+                .unwrap();
+            OriginalConstKinds::read(&env).map(|kinds| kinds.kinds.len())
+        };
+        assert_eq!(read(payload.clone()), Ok(4));
+        for end in 0..payload.len() {
+            assert!(read(payload[..end].to_vec()).is_err(), "{end}");
+        }
+        let mut longer = payload.clone();
+        longer.push(0);
+        assert_eq!(read(longer), Err(OriginalConstKindError::Malformed));
+        let mut elsewhere = payload;
+        let last = elsewhere.len() - 4;
+        elsewhere[last] = 3;
+        assert_eq!(read(elsewhere), Err(OriginalConstKindError::Malformed));
     }
 
     #[test]
@@ -381,6 +502,7 @@ mod tests {
                 } else {
                     OriginalConstKind::Defn
                 },
+                axioms: None,
             });
         }
         let env = register_module(&env, &entries).expect("large batch must register");

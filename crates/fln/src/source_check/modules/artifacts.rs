@@ -2010,7 +2010,27 @@ impl PendingArtifact {
             None => (None, public_matchers),
         };
         parser_data.install(&mut public.metadata, false);
+        // The pin writes this table for every module, with a row for each declaration that
+        // importers see.
+        let exported: Vec<_> = public
+            .constants
+            .iter()
+            .map(|constant| constant.name().clone())
+            .collect();
+        let axioms =
+            super::visibility::axioms_behind(name, checked.environment(), &exported, meter.limits)?;
+        public.metadata.exported_axioms = exported
+            .into_iter()
+            .zip(axioms)
+            .map(
+                |(declaration, axioms)| fln_olean::source_extensions::ExportedAxiomsEntry {
+                    declaration,
+                    axioms: axioms.to_vec(),
+                },
+            )
+            .collect();
         if let Some(private) = &mut private {
+            private.metadata.exported_axioms = public.metadata.exported_axioms.clone();
             original_kinds::capture(&mut public, private, meter)?;
             parser_data.install(&mut private.metadata, true);
             computed::capture_replacements(

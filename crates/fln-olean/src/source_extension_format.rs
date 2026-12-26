@@ -67,6 +67,8 @@
 //! src/Lean/Data/KVMap.lean: sha256 106da1d5e77d5f423e0bebf79643d3744c54a8285c2e79c38c75ae9e977c5967
 //! src/Lean/Elab/DeprecatedSyntax.lean: sha256 d4e9e5682470586a2f24f5a73dc7a4a199da9f54ce03e430e1332785a25c575e
 //! src/Lean/Compiler/CSimpAttr.lean: sha256 13da54e9d33ca9abf7ec91ac3e7fcf9bc424d3e6944f0c879a7bba9521fcedbc
+//! src/Lean/Util/CollectAxioms.lean: sha256 b39bd22253a76816ee6d24284e69674d0b491be343fd71f9ee9376833d1485f6
+//! stage0/stdlib/Lean/Util/CollectAxioms.c: sha256 6894412adf7b27c4fdc8eb1389180c3f5317efd2e9a15a5815fd5985f049243a
 #![allow(dead_code)]
 
 pub const CLASS_NAME: usize = 0;
@@ -555,3 +557,7 @@ pub const ORIGINAL_CONST_KIND_INDUCT: usize = 5;
 pub const ORIGINAL_CONST_KIND_CTOR: usize = 6;
 pub const ORIGINAL_CONST_KIND_RECURSOR: usize = 7;
 pub const MATCHER_EMPTY_BUCKETS: usize = 16;
+
+pub const EXPORTED_AXIOMS_EXTENSION_MODULE: &str = "Lean.Util.CollectAxioms";
+pub const EXPORTED_AXIOMS_EXTENSION_DECLARATION: &str = "Lean.exportedAxiomsExt";
+pub const EXPORTED_AXIOMS_EXTENSION_PRIVATE_INDEX: u64 = 0;

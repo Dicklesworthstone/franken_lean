@@ -1652,9 +1652,18 @@ impl<'a> PublicWorld<'a> {
             original_kinds.push(OriginalConstKindEntry {
                 declaration: signature.base.name.clone(),
                 kind,
+                axioms: None,
             });
         }
         if !original_kinds.is_empty() {
+            let erased: Vec<_> = original_kinds
+                .iter()
+                .map(|entry| entry.declaration.clone())
+                .collect();
+            let lists = axioms_behind(&self.module, private, &erased, self.meter.limits)?;
+            for (entry, axioms) in original_kinds.iter_mut().zip(lists) {
+                entry.axioms = Some(axioms);
+            }
             self.engine.environment = fln_elab::original_const_kinds::register_module(
                 self.engine.environment(),
                 &original_kinds,
@@ -1674,6 +1683,29 @@ impl<'a> PublicWorld<'a> {
         )?;
         Ok((export, self.engine.environment))
     }
+}
+
+/// The axioms that each of these declarations depends on, found where the proofs are. The walk
+/// goes on into the import world, which the limits of a module do not charge.
+pub(super) fn axioms_behind(
+    module: &Name,
+    private: &Environment,
+    declarations: &[Name],
+    limits: SourceModuleCheckLimits,
+) -> Result<Vec<std::sync::Arc<[Name]>>, SourceModuleCheckError> {
+    let erased =
+        crate::axioms::Erased::read(private).map_err(|_| SourceModuleCheckError::Extension {
+            module: module.clone(),
+            extension: fln_elab::original_const_kinds::journal_name(),
+            reason: "the original kinds of the imports cannot be read",
+        })?;
+    let mut meter = Meter::for_imports(limits);
+    crate::axioms::collect_each(
+        declarations,
+        |name| private.find(name),
+        |name| erased.axioms(name),
+        |amount| meter.work(amount),
+    )
 }
 
 /// Build the module's exported import world independently of the private world.

@@ -9,10 +9,11 @@ use crate::source_extensions::macros::MacroEntry;
 use crate::source_extensions::parsers::{LeadingIdentBehavior, ParserEntry, ParserEntryKind};
 use crate::source_extensions::{
     AliasEntry, ClassEntry, CoeEntry, CongrEntry, CustomEliminatorEntry, DefaultEntry,
-    DeprecationEntry, DiscrTreeKey, ExtEntry, ExternAttribute, ExternEntry, GrindPatternEntry,
-    ImplementedByEntry, InlineEntry, InstanceEntry, OriginalConstKindEntry, ParserAttributeEntry,
-    ProjectionEntry, ReducibilityEntry, ReducibilityExtraEntry, SimpEntry, SimpKind, SimpTheorem,
-    StructureEntry, StructureField, StructureParent, SymmEntry, SyntaxDeprecationEntry,
+    DeprecationEntry, DiscrTreeKey, ExportedAxiomsEntry, ExtEntry, ExternAttribute, ExternEntry,
+    GrindPatternEntry, ImplementedByEntry, InlineEntry, InstanceEntry, OriginalConstKindEntry,
+    ParserAttributeEntry, ProjectionEntry, ReducibilityEntry, ReducibilityExtraEntry, SimpEntry,
+    SimpKind, SimpTheorem, StructureEntry, StructureField, StructureParent, SymmEntry,
+    SyntaxDeprecationEntry,
 };
 use std::collections::HashSet;
 
@@ -25,6 +26,7 @@ mod defaults;
 mod deprecations;
 mod equations;
 mod executable;
+mod exported_axioms;
 mod ext;
 mod grammar;
 mod grind;
@@ -64,6 +66,9 @@ pub struct SourceMetadata {
     /// Exact original kinds for owned declarations whose exported interfaces
     /// changed kind. Callers retain the same map in all logical companions.
     pub original_const_kinds: Vec<OriginalConstKindEntry>,
+    /// The axioms behind every declaration that importers see. Callers retain the same rows in
+    /// all logical companions.
+    pub exported_axioms: Vec<ExportedAxiomsEntry>,
     pub classes: Vec<ClassEntry>,
     /// Chronological global/scoped entries, retaining repeated priority updates.
     pub instances: Vec<InstanceEntry>,
@@ -273,6 +278,9 @@ impl Encoder {
         }
         if !metadata.original_const_kinds.is_empty() {
             blocks.push(self.original_const_kinds_block(&metadata.original_const_kinds)?);
+        }
+        if !metadata.exported_axioms.is_empty() {
+            blocks.push(self.exported_axioms_block(&metadata.exported_axioms)?);
         }
         if !metadata.classes.is_empty() {
             blocks.push(self.class_block(&metadata.classes)?);

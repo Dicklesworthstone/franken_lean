@@ -10971,6 +10971,7 @@ mod tests {
         }
         // Where its body is visible, `hidden` is a definition to unfold and not a theorem.
         let kind = OriginalConstKindEntry {
+            axioms: None,
             declaration: n("hidden"),
             kind: OriginalConstKind::Defn,
         };

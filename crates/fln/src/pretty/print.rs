@@ -630,8 +630,15 @@ impl<'a> Printer<'a> {
     /// `#print axioms c` (vendored `Lean/Elab/Print.lean:239-244`): the axioms `c` reaches
     /// through types, values and constructors, sorted by `Name.lt`.
     pub fn print_axioms(&self, name: &Name) -> Printed {
-        let closure =
-            crate::axioms::collect(name, |name| self.env.find(name), usize::MAX, 4_000_000);
+        let erased = crate::axioms::Erased::read(self.env)
+            .map_err(|_| Unsupported("an unreadable journal of erased declarations"))?;
+        let closure = crate::axioms::collect(
+            name,
+            |name| self.env.find(name),
+            |name| erased.axioms(name),
+            usize::MAX,
+            4_000_000,
+        );
         if closure.truncated {
             return Err(Unsupported(
                 "an axiom closure larger than this door's budget",
@@ -639,7 +646,7 @@ impl<'a> Printer<'a> {
         }
         let mut axioms = closure.axioms;
         axioms.sort_by(name_cmp);
-        let shown = self.display_name(name);
+        let shown = message_name(name);
         Ok(if axioms.is_empty() {
             format!("'{shown}' does not depend on any axioms")
         } else {

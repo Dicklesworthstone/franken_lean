@@ -13,6 +13,7 @@ use fln_olean::source_extensions::{self as metadata, DecodeLimits};
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::Arc;
 #[path = "imported/computed_fields.rs"]
 mod computed_fields;
 #[path = "imported/congr.rs"]
@@ -131,21 +132,21 @@ impl SourceOleanImportLimits {
             // budget. Both views at the pin, measured with every ceiling lifted:
             //
             //   root (modules)  entries  objects  payload  walk nodes  walk bytes
-            //   Init   (601)     97,275    1.37M    48 MB     840,164      3.7 MB
-            //   Std    (965)    159,446    2.58M    90 MB   1,464,092      6.7 MB
-            //   Lean  (2270)    352,130    5.36M   191 MB   3,321,085     17.0 MB
+            //   Init   (668)    284,779    2.52M    91 MB   1,503,280      7.5 MB
+            //   Std   (1167)    540,917    5.18M   188 MB   2,985,594     15.3 MB
+            //   Lean  (2419)    979,627   10.22M   373 MB   6,140,608     32.6 MB
             //
-            // Each ceiling below holds at least twice Lean's requirement. Lean's
-            // keys (470,726) fit the default 1 << 20 and its index cells (7,385)
-            // the 1 << 17 kept here. They stay finite and separate because
+            // Each ceiling below holds at least twice Lean's requirement. So does
+            // the default 1 << 20 for Lean's 485,011 keys, and the 1 << 17 kept
+            // here for its 63,327 index cells. They stay finite and separate because
             // decoded rows can occupy more memory than their payload.
             metadata: DecodeLimits {
-                max_bytes: 1 << 29,
-                max_objects: 1 << 24,
-                max_entries: 1 << 20,
+                max_bytes: 1 << 30,
+                max_objects: 1 << 25,
+                max_entries: 1 << 21,
                 // Preserve the separately bounded allowance for simp index cells.
                 max_indices: 1 << 17,
-                max_walk_nodes: 1 << 23,
+                max_walk_nodes: 1 << 24,
                 max_walk_bytes: 1 << 26,
                 ..DecodeLimits::default()
             },
@@ -1278,6 +1279,8 @@ pub(super) struct ExportedPart {
 struct PreparedMetadata {
     reports: Vec<SourceMetadataReport>,
     decoded: metadata::SourceExtensions,
+    /// The axioms behind each of `decoded.original_const_kinds`, where its module says so.
+    behind_original_const_kinds: Vec<Option<Arc<[Name]>>>,
     macro_journals: Vec<(Name, Vec<OpaqueExtensionBlock>)>,
     parser_journals: Vec<(Name, Vec<OpaqueExtensionBlock>)>,
     public: Option<Box<PreparedMetadata>>,
@@ -1525,6 +1528,8 @@ fn prepare_source_metadata_view(
             Name::from_components(metadata::BITVEC_TO_NAT_EXTENSION.split('.')),
             Name::from_components(metadata::BOOL_TO_PROP_EXTENSION.split('.')),
         ])
+        // The private view has the proofs themselves.
+        .chain(public.then(metadata::exported_axioms_extension_name))
         .collect();
     let mut blocks: Vec<_> = selected
         .iter()
@@ -1645,6 +1650,7 @@ fn prepare_source_metadata_view(
         let mut seen = BTreeSet::new();
         let mut macro_blocks = Vec::new();
         let mut parser_blocks = Vec::new();
+        let mut exported_axioms = Vec::new();
         for block in captured {
             if !seen.insert(block.name.clone()) {
                 return Err(SourceOleanImportError::Metadata {
@@ -1663,10 +1669,11 @@ fn prepare_source_metadata_view(
                 continue;
             };
             if let Some(kind) = selected.iter().position(|name| name == &block.name) {
-                if kind == 40 {
-                    // `Lean.privateConstKindsExt` is sorted per module; decode
-                    // each module's block individually so strict per-module order
-                    // is validated without cross-module collisions.
+                if kind == 40 || kind == 50 {
+                    // `Lean.privateConstKindsExt` and `Lean.exportedAxiomsExt` are
+                    // sorted per module; decode each module's block individually so
+                    // strict per-module order is validated without cross-module
+                    // collisions.
                     let before = metadata_decoder.remaining_limits().max_entries;
                     let decoded_kinds = metadata_decoder
                         .decode(&[OpaqueExtensionBlock {
@@ -1678,7 +1685,11 @@ fn prepare_source_metadata_view(
                         .checked_sub(before - metadata_decoder.remaining_limits().max_entries)
                         .ok_or(SourceOleanImportError::Limit("metadata entries"))?;
                     report.original_const_kinds += decoded_kinds.original_const_kinds.len();
-                    original_const_kinds_decoded.extend(decoded_kinds.original_const_kinds);
+                    let rows = decoded_kinds.original_const_kinds.into_iter();
+                    original_const_kinds_decoded.extend(rows.map(|row| (row, None)));
+                    if kind == 50 {
+                        exported_axioms = decoded_kinds.exported_axioms;
+                    }
                     continue;
                 }
                 if kind == 14 || kind == 21 {
@@ -1788,6 +1799,8 @@ fn prepare_source_metadata_view(
                 }
             }
         }
+        let first = original_const_kinds_decoded.len() - report.original_const_kinds;
+        behind_the_erased(&mut original_const_kinds_decoded[first..], exported_axioms);
         macro_journals.push((module.name.clone(), macro_blocks));
         parser_journals.push((module.name.clone(), parser_blocks));
         reports.push(report);
@@ -1798,7 +1811,9 @@ fn prepare_source_metadata_view(
         .map_err(SourceOleanImportError::Decode)?;
     decoded.defeq = defeq_tags.declarations;
     decoded.backward_defeq = backward_defeq_tags.declarations;
-    decoded.original_const_kinds = original_const_kinds_decoded;
+    let behind_original_const_kinds;
+    (decoded.original_const_kinds, behind_original_const_kinds) =
+        original_const_kinds_decoded.into_iter().unzip();
     // One decoded slot corresponds to each physical row, even when that row's
     // kind or scope is unsupported. Otherwise a deferred entry in one module
     // could shift a later module's registration into the wrong import closure.
@@ -1829,6 +1844,7 @@ fn prepare_source_metadata_view(
     Ok(Outcome::Complete(PreparedMetadata {
         reports,
         decoded,
+        behind_original_const_kinds,
         macro_journals,
         parser_journals,
         public: None,
@@ -1867,6 +1883,7 @@ impl Engine {
         let PreparedMetadata {
             mut reports,
             decoded,
+            behind_original_const_kinds,
             macro_journals,
             parser_journals,
             public,
@@ -1975,7 +1992,10 @@ impl Engine {
         let mut namespaces = decoded.namespaces.into_iter();
         let mut protected = decoded.protected.into_iter();
         let mut aux_recursors = decoded.aux_recursors.into_iter();
-        let mut original_const_kinds = decoded.original_const_kinds.into_iter();
+        let mut original_const_kinds = decoded
+            .original_const_kinds
+            .into_iter()
+            .zip(behind_original_const_kinds);
         let mut elab_as_elim = decoded.elab_as_elim.into_iter();
         let mut sparse_cases_on = decoded.sparse_cases_on.into_iter();
         let mut noncomputable = decoded.noncomputable.into_iter();
@@ -2280,7 +2300,7 @@ impl Engine {
                 }
                 let mut owners = attribute_index.family(report.original_const_kinds)?;
                 let mut mapped = Vec::with_capacity(rows.len());
-                for row in rows {
+                for (row, axioms) in rows {
                     cancelled!("source-olean/original-const-kind-owner");
                     owners.validate_constant_val(
                         activation.environment(),
@@ -2290,6 +2310,7 @@ impl Engine {
                     mapped.push(fln_elab::original_const_kinds::OriginalConstKindEntry {
                         declaration: row.declaration,
                         kind: map_original_const_kind(row.kind),
+                        axioms,
                     });
                 }
                 activation = activation
@@ -4316,6 +4337,22 @@ fn auxiliary_error(
         module: module.clone(),
         declaration,
         reason,
+    }
+}
+
+/// Both tables of a module are sorted alike; the second one has every exported declaration.
+fn behind_the_erased(
+    erased: &mut [(metadata::OriginalConstKindEntry, Option<Arc<[Name]>>)],
+    exported: Vec<metadata::ExportedAxiomsEntry>,
+) {
+    let mut exported = exported.into_iter().peekable();
+    for (row, axioms) in erased {
+        let earlier =
+            |other: &metadata::ExportedAxiomsEntry| other.declaration.quick_lt(&row.declaration);
+        while exported.next_if(earlier).is_some() {}
+        *axioms = exported
+            .next_if(|other| other.declaration == row.declaration)
+            .map(|other| other.axioms.into());
     }
 }
 

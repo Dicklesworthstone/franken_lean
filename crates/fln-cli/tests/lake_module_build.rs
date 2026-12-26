@@ -1840,7 +1840,7 @@ fn source_file_targets_refuse_file_and_directory_symlinks_before_canonicalizing(
 /// downstream Lean code can call the exports. Decode each part independently
 /// and compare all declarations and noncompiler extension entries across facets.
 fn assert_ir_preserves_logical_family(original: &[Vec<u8>], compiled: &[Vec<u8>]) {
-    use fln_olean::{decl::DeclDecoder, region::OleanView};
+    use fln_olean::{decl::DeclDecoder, region::OleanView, source_extensions};
 
     assert_eq!(original.len(), FAMILY_PARTS.len());
     assert_eq!(compiled.len(), FAMILY_PARTS.len());
@@ -1864,7 +1864,17 @@ fn assert_ir_preserves_logical_family(original: &[Vec<u8>], compiled: &[Vec<u8>]
                 );
                 blocks.retain(|block| block.name != name);
             }
-            (data.is_module, data.imports, declarations, blocks)
+            // An entry is copied out of its file in the order in which its objects lie there. An
+            // empty list of axioms is the same object as any other empty array, and the compiler's
+            // tables can come to that first. So this table is compared by what it says.
+            let axioms = source_extensions::exported_axioms_extension_name();
+            let (axioms, blocks): (Vec<_>, Vec<_>) =
+                blocks.into_iter().partition(|block| block.name == axioms);
+            let axioms = source_extensions::decode(&axioms, Default::default())
+                .unwrap()
+                .exported_axioms;
+            assert!(!axioms.is_empty());
+            (data.is_module, data.imports, declarations, blocks, axioms)
         };
         assert_eq!(logical(original, false), logical(compiled, true));
     }
