@@ -114,7 +114,7 @@ jobs:
           set -euo pipefail
           root="$RUNNER_TEMP/mutual-elimination"
           rustfmt --edition 2024 --config skip_children=true --check crates/fln/src/runtime.rs crates/fln/src/runtime/data_recursion.rs crates/fln/src/runtime/records.rs crates/fln/src/runtime/specialize.rs crates/fln/tests/runtime_mutual_data.rs
-          cargo test --locked -p fln --test source_mutual_matching --test source_mutual_cases --test source_mutual_recursion --test runtime_mutual_data 2>&1 | tee "$root/focused.log"
+          cargo test --locked -p fln --test source_mutual_matching --test source_mutual_cases --test runtime_mutual_recursion --test runtime_mutual_data 2>&1 | tee "$root/focused.log"
           cargo test --locked -p fln-elab -p fln --no-fail-fast 2>&1 | tee "$root/package-tests.log"
           cargo clippy --locked -p fln-elab -p fln --all-targets -- -D warnings 2>&1 | tee "$root/clippy.log"
           cargo check --locked --workspace --all-targets 2>&1 | tee "$root/workspace.log"

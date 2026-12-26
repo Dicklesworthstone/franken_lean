@@ -34,6 +34,7 @@ jobs:
           set -euo pipefail
           channel="$(python3 -I -c 'import pathlib,tomllib; print(tomllib.loads(pathlib.Path("rust-toolchain.toml").read_text())["toolchain"]["channel"])')"
           rustup toolchain install "$channel" --profile minimal
+          cargo fetch --locked
       - name: run native trace regressions
         shell: bash
         run: |
