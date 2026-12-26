@@ -97,11 +97,13 @@ fn run_fln_seed(path: &Path) -> Output {
 }
 
 fn reference_lean() -> Option<PathBuf> {
-    if let Some(raw) = std::env::var_os("FLN_GUARD_REFERENCE_LEAN") {
+    if let Some(raw) = std::env::var_os("FLN_GUARD_REFERENCE_LEAN")
+        .or_else(|| std::env::var_os("FLN_REFERENCE_LEAN"))
+    {
         let reference = PathBuf::from(raw);
         assert!(
             reference.is_file(),
-            "FLN_GUARD_REFERENCE_LEAN must point to an existing executable: {}",
+            "the Reference must be an existing executable: {}",
             reference.display()
         );
         let version = Command::new(&reference).arg("--githash").output().unwrap();
@@ -109,12 +111,12 @@ fn reference_lean() -> Option<PathBuf> {
         assert_eq!(
             String::from_utf8(version.stdout).unwrap().trim(),
             fln::OLEAN_PIN_COMMIT,
-            "FLN_GUARD_REFERENCE_LEAN does not match fln::OLEAN_PIN_COMMIT"
+            "the Reference does not match fln::OLEAN_PIN_COMMIT"
         );
         return Some(reference);
     }
     if std::env::var_os("FLN_REQUIRE_REFERENCE").is_some() {
-        panic!("FLN_REQUIRE_REFERENCE is set but FLN_GUARD_REFERENCE_LEAN is unset");
+        panic!("FLN_REQUIRE_REFERENCE is set but FLN_REFERENCE_LEAN is unset");
     }
     None
 }

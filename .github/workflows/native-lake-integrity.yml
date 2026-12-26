@@ -55,6 +55,8 @@ jobs:
           rustup toolchain install "$channel" --profile minimal --component clippy,rustfmt
       - name: Install and verify the pinned Reference
         run: bash scripts/ci/install_reference.sh
+      - name: Materialize the pinned builtin census for the dispatch table's tests
+        run: scripts/extract/census_materialize.sh
       - name: Check Git cancellation and transactional dependency resolution
         run: |
           set -euo pipefail

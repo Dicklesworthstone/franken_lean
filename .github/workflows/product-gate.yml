@@ -1458,19 +1458,20 @@ jobs:
           persist-credentials: false
       - name: Provision the locked suite dependency
         run: bash scripts/ci/checkout_asupersync.sh
-      - name: make the lock's suite path reach these checkouts
-        # SUITE.lock binds each suite checkout by absolute path; structure-guard reads its commit
-        # there. The runner's checkouts sit beside the repository, so the parent folder is mounted there.
+      - name: put these checkouts where the lock says they are
+        # SUITE.lock binds each suite checkout by absolute path, and structure-guard requires
+        # Cargo's own relative path to lead to that very folder. So the folder that holds both this
+        # repository and the suite is mounted there, and the tests run from there.
         run: |
-          suite_parent=$(sed -n 's|^suite .* path=\(/.*/franken_lean-suite\)/[^/ ]*.*|\1|p' SUITE.lock | sort -u)
-          test "$(printf '%s\n' "$suite_parent" | wc -l)" -eq 1
-          test -n "$suite_parent"
-          if [ ! -e "$suite_parent" ]; then
-            # Not a symlink: the guard refuses a path of the lock that names another folder.
-            sudo mkdir -p "$suite_parent"
-            sudo mount --bind "$(dirname "$GITHUB_WORKSPACE")/franken_lean-suite" "$suite_parent"
-          fi
-          ls -d "$suite_parent"/*/.git
+          locked=$(sed -n 's|^suite .* path=\(/.*\)/franken_lean-suite/[^/ ]*.*|\1|p' SUITE.lock | sort -u)
+          test "$(printf '%s\n' "$locked" | wc -l)" -eq 1
+          test -n "$locked"
+          test ! -e "$locked"
+          # Not a symlink: the guard refuses a path of the lock that names another folder.
+          sudo mkdir -p "$locked"
+          sudo mount --bind "$(dirname "$GITHUB_WORKSPACE")" "$locked"
+          ls -d "$locked"/franken_lean-suite/*/.git
+          printf 'FLN_LOCKED_CHECKOUT=%s/%s\n' "$locked" "$(basename "$GITHUB_WORKSPACE")" >> "$GITHUB_ENV"
       - name: reclaim runner disk space
         run: |
           df -h /
@@ -1525,6 +1526,7 @@ jobs:
           printf 'FLN_REFERENCE_PARTITION=%s/contracts/builtin_partition.tsv\n' \
             "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
       - name: test shard (server, bench, conformance except file_scale_t2_differential, structure-guard)
+        working-directory: ${{ env.FLN_LOCKED_CHECKOUT }}
         env:
           CARGO_BUILD_JOBS: '3'
           EXCLUDE_TEST_PKG: fln-conformance

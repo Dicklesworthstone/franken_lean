@@ -115,6 +115,7 @@ jobs:
       CARGO_PROFILE_DEV_OVERFLOW_CHECKS: 'true'
       CARGO_PROFILE_TEST_OVERFLOW_CHECKS: 'true'
       FLN_REQUIRE_REFERENCE: '1'
+      FLN_REFERENCE_PARTITION: ${{ github.workspace }}/contracts/builtin_partition.tsv
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:

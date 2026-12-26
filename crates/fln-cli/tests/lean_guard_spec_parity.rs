@@ -1,5 +1,5 @@
 //! Installed native `lean` guard specifications, with optional pinned differential checks.
-//! CI sets FLN_GUARD_REFERENCE_LEAN to the checksum-verified pinned Reference oracle.
+//! They run where FLN_GUARD_REFERENCE_LEAN or FLN_REFERENCE_LEAN names the pinned executable.
 #![forbid(unsafe_code)]
 use std::{
     path::PathBuf,
@@ -29,7 +29,9 @@ fn check(source: &str, expected_stdout: &str) {
         "{source}\n{native:?}"
     );
     assert!(native.stderr.is_empty(), "{source}\n{native:?}");
-    if let Some(reference) = std::env::var_os("FLN_GUARD_REFERENCE_LEAN") {
+    if let Some(reference) = std::env::var_os("FLN_GUARD_REFERENCE_LEAN")
+        .or_else(|| std::env::var_os("FLN_REFERENCE_LEAN"))
+    {
         let reference = PathBuf::from(reference);
         let version = Command::new(&reference).arg("--githash").output().unwrap();
         assert!(version.status.success(), "{version:?}");
