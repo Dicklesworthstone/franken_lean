@@ -10,7 +10,7 @@
 use super::*;
 
 fn name(value: &str) -> Name {
-    Name::from_components(value.split('.'))
+    crate::spelled::name(value)
 }
 
 fn constant(value: &str) -> Expr {

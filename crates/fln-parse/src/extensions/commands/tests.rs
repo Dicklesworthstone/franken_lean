@@ -77,7 +77,7 @@ fn compiling_without_the_init_prefix_preserves_commands_errors_and_steps() {
     // Only the singleton is eligible for prefix reuse. A distinct copy
     // forces compilation of every declaration, including the imported one.
     let full = active.generated_interpreter(&builtin.clone()).unwrap();
-    assert!(!Rc::ptr_eq(&normal, &full));
+    assert!(!Arc::ptr_eq(&normal, &full));
     for (source, valid) in [
         ("declare% [def α : Nat := 42]\r\n", true),
         ("declare% [def broken : Nat :=]", false),

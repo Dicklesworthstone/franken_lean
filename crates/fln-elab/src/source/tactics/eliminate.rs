@@ -1104,16 +1104,14 @@ impl Context {
                 index: self.txn.lctx.len(),
             };
             if let Some((after, _)) = trace_pattern {
+                let user_name = self.trace_local_names.get(&major.id);
+                let user_name = user_name.unwrap_or(&major.user_name).clone();
                 self.trace_pattern_cases.insert(
                     local.id.clone(),
                     crate::source::trace::PatternCase {
                         after: after.clone(),
                         original: major.id.clone(),
-                        user_name: self
-                            .trace_local_names
-                            .get(&major.id)
-                            .unwrap_or(&major.user_name)
-                            .clone(),
+                        user_name,
                         type_: major.type_.clone(),
                         binder_info: major.binder_info,
                         inputs: trace_inputs,

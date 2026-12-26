@@ -1055,6 +1055,58 @@ impl Obj {
         }
     }
 
+    /// Whether this is an exclusively owned constructor of exactly this tag and slot count.
+    #[inline]
+    pub fn is_exclusive_ctor(&self, expected_tag: u8, expected_fields: u8) -> bool {
+        if self.is_scalar() || expected_tag > TAG_MAX_CTOR_TAG {
+            return false;
+        }
+        let h = self.header();
+        h.rc == 1 && h.tag == expected_tag && h.other == expected_fields
+    }
+
+    /// The child at `field` of a constructor of exactly this tag and slot count, when it is a
+    /// boxed scalar, which owns nothing.
+    #[inline]
+    pub fn ctor_word(&self, expected_tag: u8, expected_fields: u8, field: u8) -> Option<usize> {
+        if self.is_scalar() || expected_tag > TAG_MAX_CTOR_TAG || field >= expected_fields {
+            return None;
+        }
+        let h = self.header();
+        if h.tag != expected_tag
+            || h.other != expected_fields
+            || 8 * (usize::from(field) + 2) > self.byte_size()
+        {
+            return None;
+        }
+        // SAFETY: a live ctor whose allocation covers the slot; only its tagged bits are looked at.
+        let c = unsafe { object::ctor_get(self.0, usize::from(field)) };
+        tagged::is_scalar(c).then(|| tagged::unbox(c))
+    }
+
+    /// Move a child out of an exclusively owned constructor, leaving a boxed `0` in its slot.
+    /// `None`, with nothing changed, when the constructor is shared or has no such child.
+    #[inline]
+    pub fn take_ctor_child(&mut self, i: usize) -> Option<Obj> {
+        if self.is_scalar() {
+            return None;
+        }
+        let h = self.header();
+        if h.rc != 1 || h.tag > TAG_MAX_CTOR_TAG || i >= usize::from(h.other) {
+            return None;
+        }
+        if 8usize.checked_add(8usize.checked_mul(i.checked_add(1)?)?)? > self.byte_size() {
+            return None;
+        }
+        // SAFETY: a live exclusive ctor whose allocation covers slot i. The slot's reference
+        // moves into the result, and the slot is a valid boxed scalar before anything can see it.
+        unsafe {
+            let child = Obj(object::ctor_get(self.0, i));
+            object::ctor_set(self.0, i, tagged::boxi(0));
+            Some(child)
+        }
+    }
+
     /// Borrow a ctor child as a fresh owned reference.
     pub fn ctor_child(&self, i: usize) -> Obj {
         let h = self.header();
@@ -1304,6 +1356,47 @@ impl Obj {
         Some(array)
     }
 
+    /// Replace one element of the array this handle holds, which is copied first when it is
+    /// shared. The value comes back, with nothing changed, when there is no such element.
+    #[inline]
+    pub fn store_array_child(&mut self, index: usize, value: Obj) -> Result<(), Obj> {
+        let Some((size, _)) = self.try_array_view().filter(|(size, _)| index < *size) else {
+            return Err(value);
+        };
+        if self.header().rc != 1 {
+            let (_, capacity) = self.array_view();
+            let array = std::mem::replace(self, Obj::mk_nat(0));
+            *self = array
+                .exclusive_array(size, capacity)
+                .expect("a copy of a live array is no larger than the array");
+        }
+        // SAFETY: the array is exclusively owned and index < size. The old slot becomes an Obj
+        // before the new owned reference is written, so dropping it releases exactly that slot's
+        // reference.
+        let old = unsafe {
+            let old = Obj(object::array_get(self.0, index));
+            object::array_set_core(self.0, index, value.into_raw());
+            old
+        };
+        drop(old);
+        Ok(())
+    }
+
+    /// Append to the array this handle holds; see [`Self::try_array_push`].
+    pub fn push_array_child(&mut self, value: Obj) -> Result<(), Obj> {
+        let array = std::mem::replace(self, Obj::mk_nat(0));
+        match array.try_array_push(value) {
+            Ok(array) => {
+                *self = array;
+                Ok(())
+            }
+            Err((array, value)) => {
+                *self = array;
+                Err(value)
+            }
+        }
+    }
+
     /// Consume an array and remove its last element, reusing exclusive storage.
     /// Empty arrays retain their identity and capacity.
     pub fn try_array_pop(self) -> Option<Obj> {
@@ -1470,6 +1563,23 @@ impl Obj {
         unsafe {
             (*self.0).m_other = elem;
         }
+    }
+
+    /// The array element at `i` when it is a boxed scalar, which owns nothing.
+    #[inline]
+    pub fn array_word(&self, i: usize) -> Option<usize> {
+        self.try_array_view().filter(|(size, _)| i < *size)?;
+        // SAFETY: tag is TAG_ARRAY and i < size, so the slot is initialized; only its tagged
+        // bits are looked at.
+        let c = unsafe { object::array_get(self.0, i) };
+        tagged::is_scalar(c).then(|| tagged::unbox(c))
+    }
+
+    /// The array element at `i` as a fresh owned reference, if there is one.
+    #[inline]
+    pub fn try_array_child(&self, i: usize) -> Option<Obj> {
+        self.try_array_view().filter(|(size, _)| i < *size)?;
+        Some(self.array_child(i))
     }
 
     /// Array element as a fresh owned reference.

@@ -49,7 +49,7 @@ impl Engine {
         if requests.is_empty() {
             return Ok(Outcome::Complete(None));
         }
-        let base_logical_root = self.logical_root(options);
+        let base_logical_root = self.deferred_root(options);
         let mut engine = self.clone();
         let mut admissions = Vec::new();
         for request in &requests {
@@ -152,7 +152,7 @@ impl Engine {
         if admissions.is_empty() {
             return Ok(Outcome::Complete(None));
         }
-        let result_logical_root = engine.logical_root(options);
+        let result_logical_root = engine.deferred_root(options);
         Ok(Outcome::Complete(Some(DeclarationBatchAdmission {
             engine,
             base_logical_root,

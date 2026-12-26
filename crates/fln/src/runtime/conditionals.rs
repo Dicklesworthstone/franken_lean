@@ -345,8 +345,8 @@ impl Preparation<'_> {
         };
         let index = usize::from(dependent);
         if !self.conditional_contracts[index] {
-            let Some(Declaration::Defn(expected)) = fln_elab::seed::source_seed_declarations_iter()
-                .find(|declaration| {
+            let Some(Declaration::Defn(expected)) =
+                fln_elab::seed::source_seed().iter().find(|declaration| {
                     matches!(declaration, Declaration::Defn(definition)
                         if definition.base.name == *callee)
                 })
@@ -362,7 +362,7 @@ impl Preparation<'_> {
                 return Ok(None);
             }
             let mut actual_body = actual.value.clone();
-            let mut expected_body = expected.value;
+            let mut expected_body = expected.value.clone();
             for _ in 0..5 {
                 self.tick()?;
                 let (

@@ -1,12 +1,104 @@
 //! Reflexivity classification is structural, never proof-irrelevance conversion.
 use super::*;
 
+/// What `dsimp` makes of a registered rule before it looks at a goal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DsimpRole {
+    /// A theorem without the `rfl` tag, as thousands in the library are. It is not used.
+    Idle,
+    /// A theorem with the tag, and the head of the key it rewrites at.
+    Tagged(Option<Name>),
+    /// Anything else. Each call looks at it.
+    Open,
+}
+
+/// What `dsimp` makes of a run of registered rules, given the tagged declarations.
+pub(in crate::source::tactics::rewrite::simplify) struct DsimpRules {
+    entries: Arc<Vec<scope::simp::SimpEntry>>,
+    tagged: Arc<crate::ordered::OrdSet<Name>>,
+    roles: Vec<DsimpRole>,
+}
+
 impl Context {
+    /// The roles of `rules`, which are registered ones. They are the same at every call.
+    fn dsimp_rules(
+        &self,
+        rules: &[SimpRule<'_>],
+        environment: &SimpKeyEnvironment,
+        table: &crate::reducibility::ReducibilityTable,
+        tagged: &Arc<crate::ordered::OrdSet<Name>>,
+    ) -> Arc<DsimpRules> {
+        let registered = registered_entries(rules);
+        let reducibility = crate::reducibility::extension_name();
+        let is_this = |known: &&Anchored<Arc<DsimpRules>>| {
+            known.holds_in(environment, &[&reducibility])
+                && are_same_rules(&known.value.entries, &registered)
+                && known.value.tagged.changes(tagged).next().is_none()
+        };
+        let common = {
+            let memo = self.simp_key_cache.lock();
+            if let Some(known) = memo.dsimp_rules.iter().find(is_this) {
+                return Arc::clone(&known.value);
+            }
+            Arc::clone(&memo.common)
+        };
+        let mut versions = common
+            .dsimp_rules
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let known = versions.iter().find(is_this).cloned();
+        let known = known.unwrap_or_else(|| {
+            let (changes, before) = versions
+                .iter()
+                .filter(|known| known.holds_in(environment, &[&reducibility]))
+                .find_map(|known| {
+                    // A theorem gets its tag before the next call, so a tag given later is about
+                    // a theorem that came later.
+                    let mut tags = known.value.tagged.changes(tagged);
+                    if tags.any(|name| known.anchor.contains(name)) {
+                        return None;
+                    }
+                    let new = registered.iter().copied();
+                    let changes = RuleChanges::between(&known.value.entries, new)?;
+                    Some((changes, &known.value.roles[..]))
+                })
+                .unwrap_or_else(|| (RuleChanges::all_new(registered.len()), &[]));
+            let new = changes.added().flat_map(|added| &registered[added]);
+            let role = |entry: &&scope::simp::SimpEntry| {
+                let name = entry.proof.as_ref().unwrap_or(&entry.declaration);
+                if !self.states_only(name) {
+                    return DsimpRole::Open;
+                }
+                if !tagged.contains(name) {
+                    return DsimpRole::Idle;
+                }
+                let side = SimpKeySide::Rewrite;
+                let head = self.with_simp_key(entry, environment, table, side, |key| {
+                    key.map(|key| key.head.clone())
+                });
+                DsimpRole::Tagged(head)
+            };
+            let found = DsimpRules {
+                roles: changes.carry(before, new.map(role).collect()),
+                entries: self.listed_rules(&registered),
+                tagged: Arc::clone(tagged),
+            };
+            let found = Anchored::new(environment.observed().0, Arc::new(found));
+            keep_version(&mut versions, found.clone(), DEFAULT_INDEXES);
+            found
+        });
+        drop(versions);
+        let mut memo = self.simp_key_cache.lock();
+        keep_version(&mut memo.dsimp_rules, known.clone(), DEFAULT_INDEXES);
+        known.value
+    }
+
     pub(super) fn dsimp_set<'a>(
         &mut self,
         args: &'a [Syntax],
+        store: &'a SimpRuleStore,
     ) -> Result<DsimpSet<'a>, NatDefinitionElabError> {
-        let (rules, config) = self.simp_selection(args)?;
+        let (rules, config) = self.simp_selection(args, store)?;
         self.dsimp_set_from_rules(rules, config, true)
     }
 
@@ -39,6 +131,12 @@ impl Context {
             unfold_partial_app: config.unfold_partial_app,
             reductions: config.reductions,
         };
+        let run = default_run(&rules);
+        let known = self.dsimp_rules(&rules[run.clone()], &environment, &table, &set.tagged);
+        let role = |at: usize| {
+            let at = at.checked_sub(run.start)?;
+            known.roles.get(at)
+        };
         let mut global_heads: Vec<Option<Name>> = Vec::new();
         let mut cached_global_unfold: HashMap<Name, bool> = HashMap::new();
         let mut cached_global_rfl: HashMap<DsimpRflKey, bool> = HashMap::new();
@@ -48,8 +146,9 @@ impl Context {
             let cache = Arc::clone(&self.simp_key_cache.0);
             let mut memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
             global_heads.reserve(rules.len());
-            for rule in &rules {
-                let head = if let SimpRule::Global(entry) = rule {
+            for (at, rule) in rules.iter().enumerate() {
+                let is_open = role(at).is_none_or(|role| *role == DsimpRole::Open);
+                let head = if is_open && let SimpRule::Global(entry) = rule {
                     let name = entry.proof.as_ref().unwrap_or(&entry.declaration);
                     if !entry.reverse
                         && entry.proof.is_none()
@@ -69,11 +168,10 @@ impl Context {
                     if let Some(&flag) = memo.dsimp_facts(&environment).rfl.get(&rfl_key) {
                         cached_global_rfl.insert(rfl_key, flag);
                     }
-                    let needs_head = match self.txn.env.find(name) {
-                        Some(
-                            ConstantInfo::Thm(_) | ConstantInfo::Axiom(_) | ConstantInfo::Ctor(_),
-                        ) => set.tagged.contains(name),
-                        _ => !self.simp_rule_may_unfold(rule),
+                    let needs_head = if self.states_only(name) {
+                        set.tagged.contains(name)
+                    } else {
+                        !self.simp_rule_may_unfold(rule)
                     };
                     if needs_head {
                         memo.rule_keys(&environment, &table, entry)[SimpKeySide::Rewrite as usize]
@@ -89,6 +187,14 @@ impl Context {
             }
         }
         for (rule_idx, rule) in rules.into_iter().enumerate() {
+            match role(rule_idx) {
+                Some(DsimpRole::Idle) => continue,
+                Some(DsimpRole::Tagged(head)) => {
+                    set.push_rewrite(rule, Some(true), head.clone());
+                    continue;
+                }
+                Some(DsimpRole::Open) | None => {}
+            }
             // Dsimp retains the sets' sequence while classifying their rules;
             // boundaries and simp-only procedures carry no dsimp theorem or unfolding evidence.
             if rule.is_cleared_local()
@@ -125,10 +231,7 @@ impl Context {
             // a distinct, already-oriented proof declaration.
             if let SimpRule::Global(entry) = &rule {
                 let name = entry.proof.as_ref().unwrap_or(&entry.declaration);
-                if matches!(
-                    self.txn.env.find(name),
-                    Some(ConstantInfo::Thm(_) | ConstantInfo::Axiom(_) | ConstantInfo::Ctor(_))
-                ) {
+                if self.states_only(name) {
                     if set.tagged.contains(name) {
                         let head = global_heads.get_mut(rule_idx).and_then(Option::take);
                         set.push_rewrite(rule, Some(true), head);
@@ -237,12 +340,23 @@ impl Context {
         Ok(set)
     }
 
+    /// Whether `name` is a theorem, an axiom or a constructor. The default set has thousands of
+    /// theorems, so this does not decode the proof of one that lies in a sealed base layer.
+    fn states_only(&self, name: &Name) -> bool {
+        let env = &self.txn.env;
+        if env.is_thm(name) == Some(true) || env.is_ctor(name) == Some(true) {
+            return true;
+        }
+        env.is_defn_or_opaque(name) == Some(false)
+            && matches!(env.find(name), Some(ConstantInfo::Axiom(_)))
+    }
+
     /// Whether a theorem rule is structurally reflexive: a proposition whose proof is
     /// `rfl` (or carries the pin's `rfl` tag). A non-proposition is a malformed rule.
     fn dsimp_reflexive_rule(
         &mut self,
         rule: &SimpRule<'_>,
-        tagged: &std::collections::BTreeSet<Name>,
+        tagged: &crate::ordered::OrdSet<Name>,
     ) -> Result<bool, NatDefinitionElabError> {
         let term = self.selected_simp_term(rule)?;
         if !self.dsimp_is_proposition(&term.type_)? {
@@ -279,7 +393,7 @@ impl Context {
     pub(in crate::source) fn dsimp_rfl_proof(
         &mut self,
         mut term: Typed,
-        tagged: &std::collections::BTreeSet<Name>,
+        tagged: &crate::ordered::OrdSet<Name>,
     ) -> Result<bool, NatDefinitionElabError> {
         loop {
             self.tick()?;
@@ -675,13 +789,19 @@ mod selection_tests {
         let arguments = args();
         let before = ctx.txn.clone();
         let start = ctx.next;
-        assert!(ctx.dsimp_set(&arguments).unwrap().rewrites.is_empty());
+        assert!(
+            ctx.dsimp_set(&arguments, &SimpRuleStore::default())
+                .unwrap()
+                .rewrites
+                .is_empty()
+        );
         ctx.txn.budget = before.budget.clone();
         assert_eq!(ctx.txn, before);
         assert_eq!(ctx.next, start);
         let tagged = scope::simp::defeq::register_imported(&env, &n("selected")).unwrap();
         let mut ctx = Context::new(&tagged, budget());
-        let set = ctx.dsimp_set(&arguments).unwrap();
+        let store = SimpRuleStore::default();
+        let set = ctx.dsimp_set(&arguments, &store).unwrap();
         assert_eq!(set.rewrites.len(), 1);
         let (SimpRule::Global(entry), reflexive) = &set.rewrites[0] else {
             panic!("named proof")
@@ -706,7 +826,8 @@ mod selection_tests {
                 let mut ctx = Context::new(&env, budget());
                 let before = ctx.clone();
                 let arguments = args();
-                let set = ctx.dsimp_set(&arguments).unwrap();
+                let store = SimpRuleStore::default();
+                let set = ctx.dsimp_set(&arguments, &store).unwrap();
                 assert_eq!(set.rewrites.len(), usize::from(tagged));
                 charged.push(
                     ctx.txn.budget.heartbeats_consumed - before.txn.budget.heartbeats_consumed,
@@ -731,13 +852,13 @@ mod selection_tests {
             .unwrap();
         let arguments = args();
         let error = Context::new(&damaged, budget())
-            .dsimp_set(&arguments)
+            .dsimp_set(&arguments, &SimpRuleStore::default())
             .err()
             .expect("bad metadata refuses");
         assert!(!backtrack::recoverable(&error));
         assert_eq!(
             Context::new(&env, budget())
-                .dsimp_set(&arguments)
+                .dsimp_set(&arguments, &SimpRuleStore::default())
                 .unwrap()
                 .rewrites
                 .len(),
@@ -753,14 +874,20 @@ mod selection_tests {
         let original = Context::new(&env, budget());
         let arguments = args();
         let mut full = original.clone();
-        assert_eq!(full.dsimp_set(&arguments).unwrap().rewrites.len(), 1);
+        assert_eq!(
+            full.dsimp_set(&arguments, &SimpRuleStore::default())
+                .unwrap()
+                .rewrites
+                .len(),
+            1
+        );
         let used = full.txn.budget.heartbeats_consumed;
         // ElabBudget uses zero for an unlimited heartbeat allowance.
         for allowance in 1..used {
             let mut limited = original.clone();
             limited.txn.budget.max_heartbeats = allowance;
             let error = limited
-                .dsimp_set(&arguments)
+                .dsimp_set(&arguments, &SimpRuleStore::default())
                 .err()
                 .expect("bounded selection must stop");
             assert!(!backtrack::recoverable(&error), "{allowance}: {error:?}");
@@ -769,7 +896,14 @@ mod selection_tests {
             assert_eq!(limited.next, original.next);
         }
         let mut retry = original.clone();
-        assert_eq!(retry.dsimp_set(&arguments).unwrap().rewrites.len(), 1);
+        assert_eq!(
+            retry
+                .dsimp_set(&arguments, &SimpRuleStore::default())
+                .unwrap()
+                .rewrites
+                .len(),
+            1
+        );
         assert_eq!(retry.txn.budget.heartbeats_consumed, used);
     }
 }

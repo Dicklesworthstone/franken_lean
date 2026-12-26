@@ -773,7 +773,8 @@ impl Context {
         args: &[Syntax],
     ) -> Result<Option<ProofGoal>, NatDefinitionElabError> {
         self.txn.lctx = goal.lctx.clone();
-        let (rules, config) = self.simp_selection(args)?;
+        let store = SimpRuleStore::default();
+        let (rules, config) = self.simp_selection(args, &store)?;
         self.with_simp_config(config, |ctx| {
             let start = proof.work.len();
             match ctx.simplify_goal_with_rules(proof, goal.clone(), &rules, 0, None) {
@@ -816,7 +817,8 @@ impl Context {
         // acquire a synthetic assumption or use it as its own rewrite rule.
         // `failIfUnchanged` changes nothing here: simp's no-progress refusal below is already
         // `simpa`'s fallback to an assumption, as the pin's `simpa` makes no progress silently.
-        let (rules, config) = self.simp_selection(args)?;
+        let store = SimpRuleStore::default();
+        let (rules, config) = self.simp_selection(args, &store)?;
         self.with_simp_config(config, |ctx| {
             ctx.simpa_with_rules(proof, goal, &rules, using, use_reducible, tactic_start)
         })

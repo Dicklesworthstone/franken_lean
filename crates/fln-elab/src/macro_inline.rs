@@ -145,6 +145,7 @@ fn append(env: &Environment, name: &Name, kind: Kind) -> Result<Environment, Mac
         .map_err(|_| MacroInlineError::Malformed)
 }
 
+#[derive(Clone)]
 struct CachedKind {
     base_env: Environment,
     last_env: Environment,
@@ -155,6 +156,12 @@ struct CachedKind {
 thread_local! {
     static MACRO_INLINE_CACHE: std::cell::RefCell<[Option<CachedKind>; 5]> =
         const { std::cell::RefCell::new([None, None, None, None, None]) };
+}
+
+/// What this thread has kept, for the threads that call the result ([`crate::warm`]).
+pub(crate) fn hand_over() -> crate::warm::Installer {
+    let kept = MACRO_INLINE_CACHE.with_borrow(Clone::clone);
+    Box::new(move || MACRO_INLINE_CACHE.set(kept.clone()))
 }
 
 fn kind_slot(kind: Kind) -> usize {

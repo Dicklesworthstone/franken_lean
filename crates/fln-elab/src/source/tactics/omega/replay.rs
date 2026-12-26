@@ -323,7 +323,7 @@ fn add_bytes(
     }
     Ok(())
 }
-fn combine_rows(
+pub(super) fn combine_rows(
     context: &mut Context,
     left: &LinearConstraint,
     right: &LinearConstraint,
@@ -365,7 +365,7 @@ fn combine_rows(
     // but its certificate describes operations rather than intermediate lists.
     Ok(LinearConstraint { coeffs, bound })
 }
-fn divide_row(
+pub(super) fn divide_row(
     context: &mut Context,
     source: &LinearConstraint,
     limits: OmegaLimits,
@@ -463,6 +463,11 @@ impl Context {
         match outcome {
             OmegaOutcome::Unsat { certificate, .. } => {
                 self.tick()?;
+                if let Some(proof) =
+                    self.omega_sum_proof(&normalization.facts, &certificate, limits)?
+                {
+                    return Ok(proof);
+                }
                 self.omega_replay(normalization, inputs, certificate, limits)
             }
             OmegaOutcome::UnsatBranches { certificate, .. } => {

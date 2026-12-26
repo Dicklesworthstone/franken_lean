@@ -626,7 +626,7 @@ mod tests {
             Arc::make_mut(&mut changed.declarations[i]).priority += 1;
             assert!(file.import_native(&changed).is_err());
         }
-        assert!(Rc::ptr_eq(&file.grammar(), &before));
+        assert!(Arc::ptr_eq(&file.grammar(), &before));
         let mut open = file.clone();
         open.apply(&ScopeCommand::OpenScoped(vec![namespace.clone()]));
         assert!(open.import_native(&module).is_err());

@@ -38,13 +38,15 @@ fn term_element(syntax: &Syntax) -> Option<Syntax> {
     let Syntax::Node { kind, args, .. } = syntax else {
         return None;
     };
-    let element = ["Unless", "For", "Return"]
+    let forms: [(&str, &'static [&'static str]); 3] = [
+        ("termUnless", &["Term", "doUnless"]),
+        ("termFor", &["Term", "doFor"]),
+        ("termReturn", &["Term", "doReturn"]),
+    ];
+    let (_, element) = forms
         .into_iter()
-        .find(|form| kind == &parser_kind(&["Term", &format!("term{form}")]))?;
-    Some(Syntax::node(
-        parser_kind(&["Term", &format!("do{element}")]),
-        args.clone(),
-    ))
+        .find(|(form, _)| crate::is_parser_kind(kind, &["Term", form]))?;
+    Some(Syntax::node(parser_kind(element), args.clone()))
 }
 
 pub(super) fn is_term_block(syntax: &Syntax) -> bool {

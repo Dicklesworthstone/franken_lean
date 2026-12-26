@@ -78,13 +78,15 @@ use super::{
     write_name,
 };
 use crate::lctx::LocalContext;
+use crate::ordered::{OrdMap, OrdSet};
 use fln_core::expr::{Expr, ExprNode, FVarId, Literal, NatLit};
+use fln_core::fast_map::FastSet;
 use fln_core::name::{LeafView, Name};
 use fln_env::constants::{ConstantInfo, QuotKind};
 use fln_env::environment::Environment;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 /// Keys in one stored path.
 const MAX_PATH_KEYS: usize = 4_096;
@@ -262,10 +264,11 @@ pub(crate) fn read_keys(bytes: &mut &[u8]) -> Result<Vec<Key>, InstanceRegistryE
 }
 
 /// `DiscrTree.Trie`: values stored at this node, and children in key order.
-#[derive(Debug, Default)]
+/// Copies share their children: storing one more path copies the nodes on it.
+#[derive(Debug, Clone, Default)]
 struct Node {
     values: Vec<Name>,
-    children: Vec<(Key, Node)>,
+    children: Vec<(Key, Arc<Node>)>,
 }
 
 impl Node {
@@ -273,7 +276,7 @@ impl Node {
         self.children
             .binary_search_by(|(k, _)| k.order(key))
             .ok()
-            .map(|at| &self.children[at].1)
+            .map(|at| self.children[at].1.as_ref())
     }
 
     /// `insertKeyValue`: one value per declaration and path.
@@ -283,11 +286,11 @@ impl Node {
             let at = match node.children.binary_search_by(|(k, _)| k.order(key)) {
                 Ok(at) => at,
                 Err(at) => {
-                    node.children.insert(at, (key.clone(), Node::default()));
+                    node.children.insert(at, (key.clone(), Arc::default()));
                     at
                 }
             };
-            node = &mut node.children[at].1;
+            node = Arc::make_mut(&mut node.children[at].1);
         }
         if !node.values.contains(value) {
             node.values.push(value.clone());
@@ -296,23 +299,45 @@ impl Node {
 }
 
 /// The pin's instance index over one immutable registry view.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct InstanceIndex {
     root: Node,
     /// Definitions some stored path keeps folded at a non-root position.
-    folded: BTreeSet<Name>,
+    folded: OrdSet<Name>,
     /// The first key of each indexed instance's path.
-    roots: BTreeMap<Name, Key>,
+    roots: OrdMap<Name, Key>,
     /// Exact prerequisite order for supported native registrations. Imported
     /// orders remain in their original, authoritative metadata journal.
-    native_synth_order: BTreeMap<Name, Vec<u32>>,
+    native_synth_order: OrdMap<Name, Vec<u32>>,
+    /// The order of the last row.
+    last: Option<usize>,
+    /// Whether some path was not registered with its row but derived in the environment of the
+    /// view, which another one may answer differently.
+    derived: bool,
+}
+
+/// The index of a view, and what that view had of the things an index is built from.
+#[derive(Debug)]
+struct Earlier {
+    index: Arc<InstanceIndex>,
+    instances: super::Candidates,
+    imported: OrdMap<Name, super::imported::InstanceParameters>,
+    captured: OrdMap<Name, Option<Arc<super::export::DerivedIndex>>>,
 }
 
 /// A registry's lazy source-search index. It changes neither registry equality
 /// nor environment metadata, and is only published after every active native
 /// model has completed within its budget.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct IndexCell(OnceLock<Arc<InstanceIndex>>);
+pub(crate) struct IndexCell {
+    built: OnceLock<Arc<InstanceIndex>>,
+    /// The declarations of the active instances.
+    names: OnceLock<Arc<FastSet<Name>>>,
+    /// Held by the thread that builds it. Others that share the view wait for that one.
+    building: Arc<Mutex<()>>,
+    /// Of a view that this one probably only adds to.
+    earlier: Option<Arc<Earlier>>,
+}
 
 impl PartialEq for IndexCell {
     fn eq(&self, _: &Self) -> bool {
@@ -322,20 +347,56 @@ impl PartialEq for IndexCell {
 impl Eq for IndexCell {}
 
 impl IndexCell {
+    /// For a view made after `view`, whose index is likely to be that one with a few rows more.
+    pub(super) fn after(view: &InstanceRegistry) -> Self {
+        let earlier = match view.index.built.get() {
+            Some(index) => Some(Arc::new(Earlier {
+                index: Arc::clone(index),
+                instances: view.instances.clone(),
+                imported: view.imported.instances.clone(),
+                captured: view.captured_indices.clone(),
+            })),
+            None => view.index.earlier.clone(),
+        };
+        Self {
+            earlier,
+            ..Self::default()
+        }
+    }
+
+    /// Of a registry that is not changed any more, like the index itself.
+    pub(super) fn names(&self, registry: &InstanceRegistry) -> &FastSet<Name> {
+        self.names.get_or_init(|| {
+            let rows = registry.instances.values().flat_map(|rows| rows.iter());
+            Arc::new(rows.map(|row| row.declaration.clone()).collect())
+        })
+    }
+
     pub(super) fn get<'a>(
         &'a self,
         registry: &InstanceRegistry,
         env: &Environment,
         work_left: &mut usize,
     ) -> Result<&'a InstanceIndex, InstanceRegistryError> {
-        if let Some(index) = self.0.get() {
+        if let Some(index) = self.built.get() {
+            return Ok(index.as_ref());
+        }
+        let _building = self.building.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(index) = self.built.get() {
             return Ok(index.as_ref());
         }
         // A resource failure never leaves a partial index or a cached miss.
-        let index = InstanceIndex::build_source(registry, env, work_left)?;
-        let _ = self.0.set(Arc::new(index));
+        let extended = match &self.earlier {
+            Some(earlier) => InstanceIndex::extended(earlier, registry, env, work_left)?,
+            None => None,
+        };
+        let index = match extended {
+            Some(index) => index,
+            None => Arc::new(InstanceIndex::build_source(registry, env, work_left)?),
+        };
+        let _ = self.built.set(index);
         Ok(self
-            .0
+            .built
             .get()
             .expect("complete source index published")
             .as_ref())
@@ -364,59 +425,124 @@ impl InstanceIndex {
         env: &Environment,
         work_left: &mut usize,
     ) -> Result<Self, InstanceRegistryError> {
-        let spend = |left: &mut usize| -> Result<(), InstanceRegistryError> {
-            *left = left.checked_sub(1).ok_or(InstanceRegistryError::Limit)?;
-            Ok(())
-        };
         let mut rows = Vec::new();
         // Only the active view participates. read_with_scopes has already
         // interleaved namespace activation and global registration events.
-        for row in registry.instances.values().flatten() {
-            spend(work_left)?;
+        for row in registry.instances.values().flat_map(|rows| rows.iter()) {
+            super::spend(work_left)?;
             rows.push(row);
         }
         rows.sort_by_key(|row| row.order);
         let mut index = Self::default();
         for row in rows {
-            spend(work_left)?;
-            if let Some(model) = registry.local_registration_index(&row.declaration) {
-                if let Some(model) = model {
-                    for _ in 0..model.keys.len() + model.synth_order.len() {
-                        spend(work_left)?;
-                    }
-                    index.insert(&model.keys, &row.declaration);
-                    index
-                        .native_synth_order
-                        .insert(row.declaration.clone(), model.synth_order.clone());
-                }
-            } else if let Some(parameters) = registry.imported.instances.get(&row.declaration) {
-                for _ in &parameters.keys {
-                    spend(work_left)?;
-                }
-                index.insert(&parameters.keys, &row.declaration);
-            } else if let Some(model) = registry.captured_instance_index(&row.declaration) {
-                if let Some(model) = model {
-                    for _ in 0..model.keys.len() + model.synth_order.len() {
-                        spend(work_left)?;
-                    }
-                    index.insert(&model.keys, &row.declaration);
-                    index
-                        .native_synth_order
-                        .insert(row.declaration.clone(), model.synth_order.clone());
-                }
-            } else if let Some(model) =
-                super::export::derive_index(env, registry, &row.declaration, work_left)?
-            {
-                for _ in &model.keys {
-                    spend(work_left)?;
-                }
-                index.insert(&model.keys, &row.declaration);
-                index
-                    .native_synth_order
-                    .insert(row.declaration.clone(), model.synth_order);
-            }
+            index.add_row(registry, env, row, work_left)?;
         }
         Ok(index)
+    }
+
+    /// The index of `earlier` with the rows that `registry` adds to its view, or `None` if that
+    /// is not the index of `registry`: a row was taken away, moved, put between others or given
+    /// another path, or a path rests on more than the rows.
+    fn extended(
+        earlier: &Earlier,
+        registry: &InstanceRegistry,
+        env: &Environment,
+        work_left: &mut usize,
+    ) -> Result<Option<Arc<Self>>, InstanceRegistryError> {
+        if earlier.index.derived || !registry.local_indices.is_empty() {
+            return Ok(None);
+        }
+        let mut added = Vec::new();
+        for (_, old, new) in registry.instances.changes(&earlier.instances) {
+            let rows = |rows: Option<&Arc<Vec<InstanceEntry>>>| rows.map_or(0, |rows| rows.len());
+            super::spend(work_left)?;
+            let orders: BTreeMap<&Name, usize> = old
+                .into_iter()
+                .flat_map(|rows| rows.iter())
+                .map(|row| (&row.declaration, row.order))
+                .collect();
+            let mut kept = 0;
+            for row in new.into_iter().flat_map(|rows| rows.iter()) {
+                match orders.get(&row.declaration) {
+                    Some(order) if *order == row.order => kept += 1,
+                    None if Some(row.order) > earlier.index.last => added.push(row),
+                    _ => return Ok(None),
+                }
+            }
+            if kept != rows(old) {
+                return Ok(None);
+            }
+        }
+        let new_rows: BTreeSet<&Name> = added.iter().map(|row| &row.declaration).collect();
+        let imported = registry.imported.instances.changes(&earlier.imported);
+        let captured = registry.captured_indices.changes(&earlier.captured);
+        let changed = imported
+            .map(|(name, ..)| name)
+            .chain(captured.map(|(name, ..)| name));
+        for name in changed {
+            let rows = registry
+                .instance_classes
+                .get(name)
+                .map_or(&[][..], |class| registry.candidates(class));
+            if !new_rows.contains(name) && rows.iter().any(|row| row.declaration == *name) {
+                return Ok(None);
+            }
+        }
+        if added.is_empty() {
+            return Ok(Some(Arc::clone(&earlier.index)));
+        }
+        added.sort_by_key(|row| row.order);
+        let mut index = (*earlier.index).clone();
+        for row in added {
+            super::spend(work_left)?;
+            index.add_row(registry, env, row, work_left)?;
+        }
+        Ok(Some(Arc::new(index)))
+    }
+
+    /// Store the path of the next row in order, if it has one.
+    fn add_row(
+        &mut self,
+        registry: &InstanceRegistry,
+        env: &Environment,
+        row: &InstanceEntry,
+        work_left: &mut usize,
+    ) -> Result<(), InstanceRegistryError> {
+        super::spend(work_left)?;
+        self.last = Some(row.order);
+        let declaration = &row.declaration;
+        let native = if let Some(model) = registry.local_registration_index(declaration) {
+            model
+        } else if let Some(parameters) = registry.imported.instances.get(declaration) {
+            for _ in &parameters.keys {
+                super::spend(work_left)?;
+            }
+            self.insert(&parameters.keys, declaration);
+            return Ok(());
+        } else if let Some(model) = registry.captured_instance_index(declaration) {
+            model
+        } else {
+            self.derived = true;
+            if let Some(model) = super::export::derive_index(env, registry, declaration, work_left)?
+            {
+                for _ in &model.keys {
+                    super::spend(work_left)?;
+                }
+                self.insert(&model.keys, declaration);
+                self.native_synth_order
+                    .insert(declaration.clone(), model.synth_order);
+            }
+            return Ok(());
+        };
+        if let Some(model) = native {
+            for _ in 0..model.keys.len() + model.synth_order.len() {
+                super::spend(work_left)?;
+            }
+            self.insert(&model.keys, declaration);
+            self.native_synth_order
+                .insert(declaration.clone(), model.synth_order.clone());
+        }
+        Ok(())
     }
 
     pub(crate) fn native_synth_order(&self, declaration: &Name) -> Option<&[u32]> {
@@ -489,7 +615,7 @@ impl InstanceIndex {
         let mut work: Vec<(usize, Vec<Expr>, &Node)> = Vec::new();
         if roots.iter().any(|(key, _)| *key == Key::Star) {
             for (key, child) in self.root.children.iter().rev() {
-                work.push((key.arity(), Vec::new(), child));
+                work.push((key.arity(), Vec::new(), child.as_ref()));
             }
         } else {
             // `getStarResult`: values whose whole path is a star.
@@ -506,7 +632,7 @@ impl InstanceIndex {
             query.spend()?;
             if skip > 0 {
                 for (key, child) in node.children.iter().rev() {
-                    work.push((skip - 1 + key.arity(), todo.clone(), child));
+                    work.push((skip - 1 + key.arity(), todo.clone(), child.as_ref()));
                 }
                 continue;
             }
@@ -520,14 +646,14 @@ impl InstanceIndex {
             let alternatives = query.keys(&next, false)?;
             if alternatives.iter().any(|(key, _)| *key == Key::Star) {
                 for (key, child) in node.children.iter().rev() {
-                    work.push((key.arity(), todo.clone(), child));
+                    work.push((key.arity(), todo.clone(), child.as_ref()));
                 }
                 continue;
             }
             // The star child first (`visitStar`), then the goal's own key.
             let mut visits = Vec::new();
             if let Some((Key::Star, child)) = node.children.first() {
-                visits.push((0, todo.clone(), child));
+                visits.push((0, todo.clone(), child.as_ref()));
             }
             for (key, args) in alternatives {
                 if let Some(child) = node.child(&key) {
@@ -558,7 +684,7 @@ enum Head {
 struct Query<'a> {
     env: &'a Environment,
     lctx: &'a LocalContext,
-    folded: &'a BTreeSet<Name>,
+    folded: &'a OrdSet<Name>,
     steps: usize,
 }
 
@@ -1280,5 +1406,170 @@ mod tests {
         };
         let roots = query.keys(&goal, true).unwrap();
         assert!(index.get_unify(&mut query, &roots).is_none());
+    }
+
+    /// An environment, and what a random step may name in it.
+    #[derive(Clone, Default)]
+    struct World {
+        env: Environment,
+        classes: Vec<Name>,
+        types: Vec<Name>,
+        /// Each instance with its class and the type it is of.
+        instances: Vec<(Name, Name, Name)>,
+        names: usize,
+    }
+
+    impl World {
+        fn declare(&mut self, name: &Name, type_: Expr) {
+            let axiom = fln_env::constants::AxiomVal {
+                base: fln_env::constants::ConstantVal {
+                    name: name.clone(),
+                    level_params: Vec::new(),
+                    type_,
+                },
+                is_unsafe: false,
+            };
+            self.env = self.env.add_decl(ConstantInfo::Axiom(axiom)).unwrap();
+        }
+
+        fn fresh(&mut self, stem: &str) -> Name {
+            self.names += 1;
+            n(&format!("{stem}{}", self.names))
+        }
+
+        fn add_class(&mut self) {
+            let class = self.fresh("Class");
+            let sort = || Expr::sort(Level::one());
+            let type_ = Expr::forall_e(n("a"), sort(), sort(), BinderInfo::Default);
+            self.declare(&class, type_);
+            self.env = crate::instances::register_class(&self.env, &class).unwrap();
+            self.classes.push(class);
+        }
+
+        fn step(&mut self, random: &mut impl FnMut(usize) -> usize) {
+            use crate::instances::{imported, register_instance, scoped, set_instance};
+            use crate::reducibility::{Reducibility, register};
+            let priority = [100, 500, 1000, 1000][random(4)];
+            let kind = random(10);
+            if self.classes.is_empty() || kind == 0 {
+                self.add_class();
+            } else if self.types.is_empty() || kind == 1 {
+                let type_ = self.fresh("Type");
+                self.declare(&type_, Expr::sort(Level::one()));
+                self.types.push(type_);
+            } else if self.instances.is_empty() || kind <= 4 {
+                let class = self.classes[random(self.classes.len())].clone();
+                let type_ = self.types[random(self.types.len())].clone();
+                let name = self.fresh("inst");
+                let of = Expr::app(
+                    Expr::const_(class.clone(), Vec::new()),
+                    Expr::const_(type_.clone(), Vec::new()),
+                );
+                self.declare(&name, of);
+                self.env = register_instance(&self.env, &name, priority).unwrap();
+                self.instances.push((name, class, type_));
+            } else {
+                let (name, class, type_) = self.instances[random(self.instances.len())].clone();
+                let next = match kind {
+                    5 => set_instance(&self.env, &name, priority),
+                    6 => scoped::register(&self.env, &n("Scope"), &name, priority),
+                    7 => {
+                        let parameters = imported::InstanceParameters {
+                            priority,
+                            scope: None,
+                            synth_order: Vec::new(),
+                            keys: vec![Key::Const(class, 1), Key::Const(type_, 0)],
+                        };
+                        imported::register_instance(&self.env, &name, &parameters)
+                    }
+                    _ => {
+                        let status = match random(3) {
+                            0 => Reducibility::Reducible,
+                            1 => Reducibility::Irreducible,
+                            _ => Reducibility::Semireducible,
+                        };
+                        Ok(register(&self.env, &name, status).unwrap())
+                    }
+                };
+                // An imported row may not follow every other one.
+                if let Ok(next) = next {
+                    self.env = next;
+                }
+            }
+        }
+    }
+
+    /// A table that went on from an earlier one is the one that a thread without earlier tables
+    /// reads, along a history that adds rows of every kind and returns to abandoned branches.
+    #[test]
+    fn a_registry_that_went_on_is_the_one_read_anew() {
+        use crate::journal_memo::testing::{anew, exposed, random};
+        use crate::reducibility::{ReducibilityTable, table};
+        for with_hidden_names in [false, true] {
+            let mut random = random();
+            let mut world = World::default();
+            let mut hidden = Vec::new();
+            if with_hidden_names {
+                // What an import exposes: every row, but only some of the declarations.
+                for _ in 0..60 {
+                    world.step(&mut random);
+                }
+                let names = world.env.constant_names().cloned().enumerate();
+                hidden.extend(names.filter(|(at, _)| at % 4 == 3).map(|(_, name)| name));
+                let [ordinary, imported] = InstanceRegistry::journal_names();
+                let journals = [ordinary, imported, crate::reducibility::extension_name()];
+                world.env = exposed(&world.env, &journals, |name| !hidden.contains(name));
+                let env = world.env.clone();
+                world.classes.retain(|name| env.contains(name));
+                world.types.retain(|name| env.contains(name));
+                world.instances.retain(|(name, class, type_)| {
+                    env.contains(name) && env.contains(class) && env.contains(type_)
+                });
+            }
+            let mut history = vec![world];
+            let mut went_on = 0;
+            for step in 0..240 {
+                let from = if random(6) == 0 {
+                    random(history.len())
+                } else {
+                    history.len() - 1
+                };
+                let mut world = history[from].clone();
+                if step % 60 == 59
+                    && let Some(name) = hidden.pop()
+                    && !world.env.contains(&name)
+                {
+                    // A name that the import hides is declared here after all.
+                    world.declare(&name, Expr::sort(Level::one()));
+                } else {
+                    world.step(&mut random);
+                }
+                let env = &world.env;
+                let here = InstanceRegistry::read_arc(env).unwrap();
+                let there = anew(|| InstanceRegistry::read_arc(env).unwrap());
+                assert_eq!(here, there, "step {step}");
+                let index = |registry: &InstanceRegistry| {
+                    let index = registry.index.get(registry, env, &mut usize::MAX.clone());
+                    format!("{:?}", index.unwrap())
+                };
+                let continued = here.index.earlier.as_ref().is_some_and(|earlier| {
+                    InstanceIndex::extended(earlier, &here, env, &mut usize::MAX.clone())
+                        .unwrap()
+                        .is_some()
+                });
+                went_on += usize::from(continued);
+                assert_eq!(index(&here), index(&there), "step {step}");
+                let statuses = table(env).unwrap();
+                assert_eq!(statuses, anew(|| table(env).unwrap()), "step {step}");
+                assert_eq!(*statuses, ReducibilityTable::effective(env).unwrap());
+                assert_eq!(
+                    ReducibilityTable::read_shared(env),
+                    ReducibilityTable::read(env)
+                );
+                assert_eq!(ReducibilityTable::validate(env), Ok(()));
+                history.push(world);
+            }
+            assert!(went_on > 120, "only {went_on} of 240 indexes were extended");
+        }
     }
 }

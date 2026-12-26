@@ -19,8 +19,8 @@
 //! the rest of the optimizer, that no operand is consumed; functions for which this is false are
 //! left alone, and the caller validates the result.
 use super::optimize::{
-    binding_count, borrows_parameters, function_at, known_callables, next_value_id,
-    rename_function, rename_operation, rename_terminator, renumber, retarget,
+    ValueMap, Versions, binding_count, borrows_parameters, function_at, known_callables,
+    next_value_id, rename_function, rename_operation, rename_terminator, renumber, retarget,
 };
 use super::{
     Binding, Block, BlockId, ClosureTypeId, ConstructorId, Function, FunctionId, Operation,
@@ -38,8 +38,15 @@ pub(super) struct CallGraph {
     reachable: Vec<bool>,
     /// A function whose parameters are fixed from outside: the entry and every closure target.
     root: Vec<bool>,
-    callers: Vec<BTreeSet<FunctionId>>,
+    callers: Vec<Callers>,
     sites: Vec<usize>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Callers {
+    None,
+    One(FunctionId),
+    Several,
 }
 
 impl CallGraph {
@@ -48,7 +55,7 @@ impl CallGraph {
         let mut graph = Self {
             reachable: vec![false; count],
             root: vec![false; count],
-            callers: vec![BTreeSet::new(); count],
+            callers: vec![Callers::None; count],
             sites: vec![0; count],
         };
         let mut pending = Vec::new();
@@ -71,7 +78,13 @@ impl CallGraph {
                     graph.root[target] = true;
                 } else {
                     graph.sites[target] += 1;
-                    graph.callers[target].insert(function.id);
+                    let caller = Callers::One(function.id);
+                    let known = &mut graph.callers[target];
+                    *known = if *known == Callers::None || *known == caller {
+                        caller
+                    } else {
+                        Callers::Several
+                    };
                 }
                 if !graph.reachable[target] {
                     graph.reachable[target] = true;
@@ -86,11 +99,8 @@ impl CallGraph {
     /// functions of the program and unrolls nothing. The number of calls comes with it.
     pub(super) fn only_called_from(&self, target: FunctionId, caller: FunctionId) -> Option<usize> {
         let index = target.index()?;
-        (target != caller
-            && !*self.root.get(index)?
-            && self.callers[index].len() == 1
-            && self.callers[index].contains(&caller))
-        .then(|| self.sites[index])
+        (target != caller && !*self.root.get(index)? && self.callers[index] == Callers::One(caller))
+            .then(|| self.sites[index])
     }
 
     fn is_reachable(&self, id: FunctionId) -> bool {
@@ -106,16 +116,24 @@ impl CallGraph {
 
 /// Give every function that nothing reaches an empty body, so that its calls constrain no other
 /// function. [`remove_unreached`] later takes them out of the program.
-pub(super) fn retire_unreached(program: &mut Program, graph: &CallGraph) {
-    for function in &mut program.functions {
-        if !graph.is_reachable(function.id) {
+pub(super) fn retire_unreached(program: &mut Program, graph: &CallGraph, versions: &mut Versions) {
+    const MESSAGE: &str = "function is never called";
+    let is_retired = |function: &Function| {
+        matches!(&function.blocks[..], [block]
+            if matches!(block.terminator, Terminator::Panic { .. })
+                && matches!(&block.bindings[..], [binding]
+                    if matches!(&binding.operation, Operation::String(text) if text == MESSAGE)))
+    };
+    for (index, function) in program.functions.iter_mut().enumerate() {
+        if !graph.is_reachable(function.id) && !is_retired(function) {
+            versions.touch(index);
             let message = ValueId(u32::try_from(function.parameters.len()).unwrap_or(u32::MAX));
             function.blocks = vec![Block {
                 id: BlockId(0),
                 bindings: vec![Binding {
                     id: message,
                     ty: ValueType::String,
-                    operation: Operation::String("function is never called".to_owned()),
+                    operation: Operation::String(MESSAGE.to_owned()),
                 }],
                 terminator: Terminator::Panic { message },
             }];
@@ -169,7 +187,7 @@ pub(super) fn size_limit(program: &Program) -> usize {
         .max(PROGRAM_BINDINGS)
 }
 
-pub(super) fn value_types(function: &Function) -> BTreeMap<ValueId, ValueType> {
+pub(super) fn value_types(function: &Function) -> ValueMap<ValueType> {
     let parameters = function
         .parameters
         .iter()
@@ -185,47 +203,44 @@ pub(super) fn value_types(function: &Function) -> BTreeMap<ValueId, ValueType> {
 
 /// Read through what this function itself built: copies, boxes, and constructors with their fields.
 pub(super) fn forward_constructors(program: &Program, function: &mut Function) -> bool {
-    let types = value_types(function);
-    let mut known: BTreeMap<ValueId, Operation> = BTreeMap::new();
-    for binding in function.blocks.iter().flat_map(|block| &block.bindings) {
-        if matches!(
-            binding.operation,
-            Operation::Alias(_)
-                | Operation::Box(_)
-                | Operation::Unbox { .. }
-                | Operation::Ctor { .. }
-        ) {
-            known.insert(binding.id, binding.operation.clone());
+    let bindings = || function.blocks.iter().flat_map(|block| &block.bindings);
+    let mut known: ValueMap<&Operation> = ValueMap::new();
+    let mut copies: ValueMap<ValueId> = ValueMap::new();
+    for binding in bindings() {
+        match &binding.operation {
+            Operation::Alias(source) => copies.insert(binding.id, *source),
+            operation @ (Operation::Box(_) | Operation::Unbox { .. } | Operation::Ctor { .. }) => {
+                known.insert(binding.id, operation);
+            }
+            _ => {}
         }
     }
-    if known.is_empty() {
+    if known.is_empty() && copies.is_empty() {
         return false;
     }
     let resolve = |mut value: ValueId| {
-        while let Some(Operation::Alias(source)) = known.get(&value) {
+        while let Some(source) = copies.get(value) {
             value = *source;
         }
         value
     };
-    let constructor = |value: ValueId| match known.get(&resolve(value)) {
+    let types = value_types(function);
+    let constructor = |value: ValueId| match known.get(resolve(value)) {
         Some(Operation::Ctor {
             constructor,
             fields,
         }) => Some((*constructor, fields)),
         _ => None,
     };
-    let mut changed = false;
-    for binding in function
-        .blocks
-        .iter_mut()
-        .flat_map(|block| &mut block.bindings)
-    {
+    // Every answer is about the function as it was, so the replacements are made afterwards.
+    let mut replacements = Vec::new();
+    for (position, binding) in bindings().enumerate() {
         let replacement = match &binding.operation {
             Operation::Project { projection, value } => {
                 constructor(*value).and_then(|(id, fields)| {
                     let slot = program.projections.get(projection.index()?)?;
                     let field = *fields.get(usize::from(slot.field))?;
-                    (slot.constructor == id && types.get(&field) == Some(&binding.ty))
+                    (slot.constructor == id && types.get(field) == Some(&binding.ty))
                         .then_some(Operation::Alias(field))
                 })
             }
@@ -239,20 +254,20 @@ pub(super) fn forward_constructors(program: &Program, function: &mut Function) -
                 };
                 Some(Operation::Bool(shape(id)? == shape(*tested)?))
             }),
-            Operation::Unbox { value, ty } => match known.get(&resolve(*value)) {
-                Some(Operation::Box(inner)) if types.get(inner) == Some(ty) => {
+            Operation::Unbox { value, ty } => match known.get(resolve(*value)) {
+                Some(Operation::Box(inner)) if types.get(*inner) == Some(ty) => {
                     Some(Operation::Alias(*inner))
                 }
                 _ => None,
             },
-            Operation::Box(value) => match known.get(&resolve(*value)) {
+            Operation::Box(value) => match known.get(resolve(*value)) {
                 Some(Operation::Unbox { value: inner, .. }) => Some(Operation::Alias(*inner)),
                 _ => None,
             },
-            Operation::ProjectObject { value, field } => match known.get(&resolve(*value)) {
+            Operation::ProjectObject { value, field } => match known.get(resolve(*value)) {
                 Some(Operation::Box(inner)) => constructor(*inner).and_then(|(_, fields)| {
                     let field = *fields.get(usize::from(*field))?;
-                    Some(if types.get(&field)? == &ValueType::Abi {
+                    Some(if types.get(field)? == &ValueType::Abi {
                         Operation::Alias(field)
                     } else {
                         Operation::Box(field)
@@ -263,19 +278,33 @@ pub(super) fn forward_constructors(program: &Program, function: &mut Function) -
             _ => None,
         };
         if let Some(replacement) = replacement {
-            binding.operation = replacement;
-            changed = true;
+            replacements.push((position, replacement));
+        }
+    }
+    let mut changed = !replacements.is_empty();
+    let mut replacements = replacements.into_iter().peekable();
+    let bindings = function
+        .blocks
+        .iter_mut()
+        .flat_map(|block| &mut block.bindings);
+    for (position, binding) in bindings.enumerate() {
+        if replacements.peek().is_none() {
+            break;
+        }
+        if let Some((_, operation)) = replacements.next_if(|(at, _)| *at == position) {
+            binding.operation = operation;
         }
     }
     // A copy of a value nobody consumes is that value. The copy itself is dropped once unread.
     let copied = |value: ValueId| resolve(value) != value;
-    let read = function.blocks.iter().any(|block| {
-        block.terminator.reads().iter().any(|value| copied(*value))
-            || block.bindings.iter().any(|binding| {
-                !matches!(binding.operation, Operation::Alias(_))
-                    && binding.operation.reads().any(copied)
-            })
-    });
+    let read = !copies.is_empty()
+        && function.blocks.iter().any(|block| {
+            block.terminator.reads().iter().any(|value| copied(*value))
+                || block.bindings.iter().any(|binding| {
+                    !matches!(binding.operation, Operation::Alias(_))
+                        && binding.operation.reads().any(copied)
+                })
+        });
     if read {
         rename_function(function, &resolve);
         changed = true;
@@ -284,7 +313,15 @@ pub(super) fn forward_constructors(program: &Program, function: &mut Function) -
 }
 
 fn is_acyclic(function: &Function) -> bool {
-    let mut incoming = vec![0usize; function.blocks.len()];
+    let count = function.blocks.len();
+    if count < 2 {
+        let successors = function
+            .blocks
+            .iter()
+            .map(|block| block.terminator.successors());
+        return successors.flatten().flatten().next().is_none();
+    }
+    let mut incoming = vec![0usize; count];
     let successors = |index: usize| {
         function.blocks[index]
             .terminator
@@ -292,17 +329,14 @@ fn is_acyclic(function: &Function) -> bool {
             .into_iter()
             .flatten()
             .filter_map(BlockId::index)
-            .filter(|target| *target < function.blocks.len())
-            .collect::<Vec<_>>()
+            .filter(move |target| *target < count)
     };
-    for index in 0..function.blocks.len() {
+    for index in 0..count {
         for target in successors(index) {
             incoming[target] += 1;
         }
     }
-    let mut ready: Vec<usize> = (0..incoming.len())
-        .filter(|index| incoming[*index] == 0)
-        .collect();
+    let mut ready: Vec<usize> = (0..count).filter(|index| incoming[*index] == 0).collect();
     let mut seen = 0;
     while let Some(index) = ready.pop() {
         seen += 1;
@@ -313,13 +347,18 @@ fn is_acyclic(function: &Function) -> bool {
             }
         }
     }
-    seen == function.blocks.len()
+    seen == count
 }
 
 /// Take a branch whose condition is a literal, skip blocks that only jump, join a block to its only
 /// predecessor, and drop the blocks this leaves unreachable.
 pub(super) fn fold_branches(function: &mut Function) -> bool {
-    let literal: BTreeMap<ValueId, bool> = function
+    if let [block] = &function.blocks[..]
+        && block.terminator.successors() == [None, None]
+    {
+        return false;
+    }
+    let literal: ValueMap<bool> = function
         .blocks
         .iter()
         .flat_map(|block| &block.bindings)
@@ -337,7 +376,7 @@ pub(super) fn fold_branches(function: &mut Function) -> bool {
             nonzero,
         } = &block.terminator
         {
-            let target = match literal.get(condition) {
+            let target = match literal.get(*condition) {
                 Some(true) => *nonzero,
                 Some(false) => *zero,
                 None if zero == nonzero => *zero,
@@ -469,39 +508,39 @@ pub(super) fn sink_allocations(function: &mut Function) -> bool {
         return false;
     }
     let mut changed = false;
+    let mut readers = Vec::new();
     // A sunk value's operands may then sink too.
     for _ in 0..function.blocks.len() {
-        let mut readers: BTreeMap<ValueId, BTreeSet<usize>> = BTreeMap::new();
-        let mut only_returned: BTreeMap<ValueId, bool> = BTreeMap::new();
+        let mut next = next_value_id(function);
+        readers.clear();
+        readers.resize(next as usize, Readers::default());
         for (index, block) in function.blocks.iter().enumerate() {
             for value in block
                 .bindings
                 .iter()
                 .flat_map(|binding| binding.operation.reads())
             {
-                readers.entry(value).or_default().insert(index);
-                only_returned.insert(value, false);
+                Readers::add(&mut readers, value, index, false);
             }
             for value in block.terminator.reads() {
-                readers.entry(*value).or_default().insert(index);
-                if !matches!(block.terminator, Terminator::Return { .. }) {
-                    only_returned.insert(*value, false);
-                }
-                only_returned.entry(*value).or_insert(true);
+                let returned = matches!(block.terminator, Terminator::Return { .. });
+                Readers::add(&mut readers, *value, index, returned);
             }
         }
-        let mut next = next_value_id(function);
         let mut moved = false;
         for index in 0..function.blocks.len() {
             let mut position = 0;
             while position < function.blocks[index].bindings.len() {
                 let binding = &function.blocks[index].bindings[position];
-                let targets = readers.get(&binding.id).filter(|targets| {
-                    allocates_only(&binding.operation)
-                        && !targets.contains(&index)
-                        && (targets.len() == 1 || only_returned.get(&binding.id) == Some(&true))
-                });
-                let Some(targets) = targets.cloned() else {
+                let targets = if allocates_only(&binding.operation) {
+                    readers
+                        .get(binding.id.get() as usize)
+                        .and_then(|readers| readers.targets(function, binding.id))
+                        .filter(|targets| !targets.contains(&index))
+                } else {
+                    None
+                };
+                let Some(targets) = targets else {
                     position += 1;
                     continue;
                 };
@@ -541,6 +580,40 @@ pub(super) fn sink_allocations(function: &mut Function) -> bool {
     changed
 }
 
+/// Where a value is read: in no block, in one, or in several, and whether only by returning it.
+#[derive(Clone, Copy, Default)]
+struct Readers {
+    block: Option<u32>,
+    several: bool,
+    otherwise: bool,
+}
+
+impl Readers {
+    fn add(all: &mut [Self], value: ValueId, block: usize, returned: bool) {
+        if let Some(readers) = all.get_mut(value.get() as usize) {
+            let block = Some(block as u32);
+            readers.several |= readers.block.is_some() && readers.block != block;
+            readers.block = readers.block.or(block);
+            readers.otherwise |= !returned;
+        }
+    }
+
+    /// The blocks to make `value` in instead: its only reader, or all that return it.
+    fn targets(self, function: &Function, value: ValueId) -> Option<Vec<usize>> {
+        let block = self.block?;
+        if !self.several {
+            return Some(vec![block as usize]);
+        }
+        (!self.otherwise).then(|| {
+            let blocks = function.blocks.iter().enumerate();
+            blocks
+                .filter(|(_, block)| block.terminator.reads().contains(&value))
+                .map(|(index, _)| index)
+                .collect()
+        })
+    }
+}
+
 /// A value whose structure is known where it is passed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Shape {
@@ -564,8 +637,8 @@ enum Fact {
 }
 
 /// The values of a function whose shapes are known, with the values they are made of.
-fn shapes(program: &Program, function: &Function) -> BTreeMap<ValueId, (Shape, Vec<ValueId>)> {
-    let mut shapes = BTreeMap::new();
+fn shapes(program: &Program, function: &Function) -> ValueMap<(Shape, Vec<ValueId>)> {
+    let mut shapes = ValueMap::new();
     let bindings = || function.blocks.iter().flat_map(|block| &block.bindings);
     for binding in bindings() {
         let shape = match &binding.operation {
@@ -579,23 +652,24 @@ fn shapes(program: &Program, function: &Function) -> BTreeMap<ValueId, (Shape, V
         };
         shapes.insert(binding.id, shape);
     }
-    for (value, callable) in known_callables(program, function) {
-        let Some(ValueType::Closure(ty)) = bindings()
-            .find(|binding| binding.id == value)
-            .map(|binding| binding.ty)
-        else {
-            continue;
-        };
-        let shape = Shape::Closure {
-            ty,
-            target: callable.target,
-            prefix: callable.prefix.len(),
-        };
-        shapes.insert(value, (shape, callable.prefix));
+    let callables = known_callables(program, function);
+    if !callables.is_empty() {
+        for binding in bindings() {
+            if let ValueType::Closure(ty) = binding.ty
+                && let Some(callable) = callables.get(binding.id)
+            {
+                let shape = Shape::Closure {
+                    ty,
+                    target: callable.target,
+                    prefix: callable.prefix.len(),
+                };
+                shapes.insert(binding.id, (shape, callable.prefix.clone()));
+            }
+        }
     }
     for binding in bindings() {
         if let Operation::Box(value) = &binding.operation
-            && let Some((Shape::Ctor(constructor), fields)) = shapes.get(value).cloned()
+            && let Some((Shape::Ctor(constructor), fields)) = shapes.get(*value).cloned()
         {
             shapes.insert(binding.id, (Shape::BoxedCtor(constructor), fields));
         }
@@ -607,7 +681,7 @@ fn shapes(program: &Program, function: &Function) -> BTreeMap<ValueId, (Shape, V
 fn parameter_facts(
     program: &Program,
     graph: &CallGraph,
-    known: &[BTreeMap<ValueId, (Shape, Vec<ValueId>)>],
+    known: &[ValueMap<(Shape, Vec<ValueId>)>],
 ) -> Vec<Vec<Fact>> {
     let mut facts: Vec<Vec<Fact>> = program
         .functions
@@ -635,7 +709,7 @@ fn parameter_facts(
                     continue;
                 };
                 for (position, arg) in args.iter().enumerate() {
-                    let arriving = if let Some((shape, _)) = known[index].get(arg) {
+                    let arriving = if let Some((shape, _)) = known[index].get(*arg) {
                         Fact::Known(shape.clone())
                     } else {
                         arg.index()
@@ -669,7 +743,11 @@ fn parameter_facts(
 ///
 /// The value is rebuilt at the function's entry; reading through it and dropping or sinking the
 /// allocation is left to the function-local rewrites.
-pub(super) fn unpack_arguments(program: &mut Program, graph: &CallGraph) -> bool {
+pub(super) fn unpack_arguments(
+    program: &mut Program,
+    graph: &CallGraph,
+    versions: &mut Versions,
+) -> bool {
     let known: Vec<_> = program
         .functions
         .iter()
@@ -677,7 +755,7 @@ pub(super) fn unpack_arguments(program: &mut Program, graph: &CallGraph) -> bool
             if graph.is_reachable(function.id) {
                 shapes(program, function)
             } else {
-                BTreeMap::new()
+                ValueMap::new()
             }
         })
         .collect();
@@ -827,12 +905,27 @@ pub(super) fn unpack_arguments(program: &mut Program, graph: &CallGraph) -> bool
                 .collect(),
         }
     };
-    let mut functions = program.functions.clone();
-    for (index, function) in functions.iter_mut().enumerate() {
+    let takes_parts = |function: FunctionId| {
+        let index = function.index();
+        let parameters = index.and_then(|index| chosen.get(index));
+        parameters.is_some_and(|parameters| parameters.iter().any(Option::is_some))
+    };
+    let mut rewritten = Vec::new();
+    for (index, function) in program.functions.iter().enumerate() {
         if !graph.is_reachable(function.id) {
             // Its signature must still be its own; nothing calls it, and it calls nothing.
             continue;
         }
+        let mut bindings = function.blocks.iter().flat_map(|block| &block.bindings);
+        if !takes_parts(function.id)
+            && !bindings.any(|binding| {
+                matches!(binding.operation, Operation::Call { function, .. } if takes_parts(function))
+            })
+        {
+            continue;
+        }
+        let mut rewriting = function.clone();
+        let function = &mut rewriting;
         let old_parameters = function.parameters.len();
         let mut parameters = Vec::new();
         // Where each old parameter's value, or its parts, are among the new parameters.
@@ -855,7 +948,7 @@ pub(super) fn unpack_arguments(program: &mut Program, graph: &CallGraph) -> bool
         }
         let shift = parameters.len() as u32;
         let mut next = next_value_id(function).saturating_add(shift);
-        let mut rename: BTreeMap<ValueId, ValueId> = function
+        let mut rename: ValueMap<ValueId> = function
             .blocks
             .iter()
             .flat_map(|block| &block.bindings)
@@ -907,7 +1000,7 @@ pub(super) fn unpack_arguments(program: &mut Program, graph: &CallGraph) -> bool
             };
             rename.insert(old, value);
         }
-        let renamed = |value: ValueId| rename.get(&value).copied().unwrap_or(value);
+        let renamed = |value: ValueId| rename.get(value).copied().unwrap_or(value);
         for block in &mut function.blocks {
             for binding in &mut block.bindings {
                 binding.id = renamed(binding.id);
@@ -923,7 +1016,7 @@ pub(super) fn unpack_arguments(program: &mut Program, graph: &CallGraph) -> bool
                 for (position, arg) in args.iter().enumerate() {
                     if !selected(&chosen, *target, position) {
                         passed.push(renamed(*arg));
-                    } else if let Some((_, parts)) = known[index].get(arg) {
+                    } else if let Some((_, parts)) = known[index].get(*arg) {
                         passed.extend(parts.iter().copied().map(renamed));
                     } else if let Some(parts) = arg.index().and_then(|at| places.get(at)) {
                         passed.extend(parts);
@@ -937,14 +1030,22 @@ pub(super) fn unpack_arguments(program: &mut Program, graph: &CallGraph) -> bool
         function.blocks[0].bindings = rebuilt;
         (function.parameters, function.parameter_ownership) = parameters.into_iter().unzip();
         renumber(function);
+        rewritten.push((index, rewriting));
     }
-    program.functions = functions;
+    for (index, function) in rewritten {
+        program.functions[index] = function;
+        versions.touch(index);
+    }
     true
 }
 
 /// Stop passing what no function reads. A parameter that is only handed to another unread one,
 /// around a loop for instance, is unread as well.
-pub(super) fn drop_unread_parameters(program: &mut Program, graph: &CallGraph) -> bool {
+pub(super) fn drop_unread_parameters(
+    program: &mut Program,
+    graph: &CallGraph,
+    versions: &mut Versions,
+) -> bool {
     let mut read: Vec<Vec<bool>> = program
         .functions
         .iter()
@@ -999,6 +1100,7 @@ pub(super) fn drop_unread_parameters(program: &mut Program, graph: &CallGraph) -
         return false;
     }
     for (index, function) in program.functions.iter_mut().enumerate() {
+        let mut touched = false;
         for binding in function
             .blocks
             .iter_mut()
@@ -1010,11 +1112,16 @@ pub(super) fn drop_unread_parameters(program: &mut Program, graph: &CallGraph) -
             } = &mut binding.operation
                 && let Some(read) = target.index().and_then(|index| read.get(index))
             {
+                let before = args.len();
                 let mut keep = read.iter();
                 args.retain(|_| keep.next() != Some(&false));
+                touched |= args.len() != before;
             }
         }
         let kept = &read[index];
+        if touched || !kept.iter().all(|kept| *kept) {
+            versions.touch(index);
+        }
         if kept.iter().all(|kept| *kept) {
             continue;
         }
@@ -1057,17 +1164,16 @@ pub(super) fn drop_unread_parameters(program: &mut Program, graph: &CallGraph) -
 pub(super) fn split_continuations(
     program: &mut Program,
     limit: usize,
+    versions: &mut Versions,
     absorbable: &dyn Fn(&Program, &Function, FunctionId) -> bool,
 ) -> bool {
     let mut changed = false;
+    let mut size = program_size(program);
     for index in 0..program.functions.len() {
-        if program_size(program) >= limit {
+        if size >= limit {
             break;
         }
         let function = &program.functions[index];
-        if !is_acyclic(function) {
-            continue;
-        }
         let site = function.blocks.iter().enumerate().find_map(|(block, contents)| {
             contents.bindings.iter().enumerate().find_map(|(position, binding)| {
                 let Operation::Call { function: target, .. } = &binding.operation else {
@@ -1079,15 +1185,18 @@ pub(super) fn split_continuations(
                 let callee = function_at(program, *target)?;
                 (!tail
                     && callee.blocks.len() > 1
-                    && is_acyclic(callee)
-                    && absorbable(program, function, *target))
+                    && absorbable(program, function, *target)
+                    && is_acyclic(callee))
                 .then_some((block, position))
             })
         });
-        let Some((block, position)) = site else {
+        let Some((block, position)) = site.filter(|_| is_acyclic(function)) else {
             continue;
         };
         if split_at(program, index, block, position).is_some() {
+            versions.touch(index);
+            versions.touch(program.functions.len() - 1);
+            size = program_size(program);
             changed = true;
         }
     }
@@ -1167,10 +1276,10 @@ fn split_at(program: &mut Program, index: usize, block: usize, position: usize) 
         .collect();
     let mut parameters = vec![call.ty];
     for value in &free {
-        parameters.push(*types.get(value)?);
+        parameters.push(*types.get(*value)?);
     }
     let shift = parameters.len() as u32;
-    let mut rename: BTreeMap<ValueId, ValueId> = made
+    let mut rename: ValueMap<ValueId> = made
         .iter()
         .map(|value| (*value, ValueId(value.get().saturating_add(shift))))
         .collect();
@@ -1178,7 +1287,7 @@ fn split_at(program: &mut Program, index: usize, block: usize, position: usize) 
     for (at, value) in free.iter().enumerate() {
         rename.insert(*value, ValueId(at as u32 + 1));
     }
-    let renamed = |value: ValueId| rename.get(&value).copied().unwrap_or(value);
+    let renamed = |value: ValueId| rename.get(value).copied().unwrap_or(value);
     for block in &mut blocks {
         for binding in &mut block.bindings {
             binding.id = renamed(binding.id);

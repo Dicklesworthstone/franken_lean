@@ -14,8 +14,10 @@ mod congr;
 mod decide;
 mod dsimp;
 mod index_config;
+mod key_filter;
 mod locations;
 mod norm_cast;
+mod rule_changes;
 mod simpa;
 mod simproc;
 mod suggest;
@@ -26,12 +28,16 @@ pub(in crate::source::tactics) use arith::expr_lt as ac_expr_lt;
 use super::matching::RigidTypeHead;
 use super::*;
 use crate::lctx::LocalContext;
+use crate::ordered::OrdSet;
 use aclt::{SimpPlace, SimpReach, SimpRewrite};
 use auto_unfold::AutoUnfold;
 pub(in crate::source) use config::SimpConfig;
 use fln_core::expr::BinderInfo;
+use fln_core::fast_map::{FastMap, FastSet};
 use fln_env::environment::Environment;
+use rule_changes::{MovedRun, RuleChanges};
 use simproc::NatSimprocs;
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use unfold::UnfoldResult;
@@ -111,7 +117,9 @@ fn collect_expr_fvars(roots: &[&Expr]) -> Vec<FVarId> {
 #[derive(Clone)]
 pub(in crate::source) enum SimpRule<'a> {
     Explicit(RewriteRule<'a>),
-    Global(scope::simp::SimpEntry),
+    /// A registered rule. The default set's lie in the list that all calls share
+    /// ([`SimpRuleStore`]): a call goes through thousands and rewrites with a few.
+    Global(Cow<'a, scope::simp::SimpEntry>),
     /// The pin tries named theorem sets after the initial set, comparing priorities
     /// only within each set. This is a boundary, never a rewrite candidate. Its
     /// erasures also constrain automatic unfolding across all selected sets.
@@ -168,6 +176,22 @@ impl<'a> FailedDischargeCache<'a> {
 }
 type SimpTargetStep = (usize, (ProofGoal, Expr));
 
+/// Keeps the registered sets that the rules of one call lie in.
+#[derive(Default)]
+pub(in crate::source) struct SimpRuleStore(
+    std::cell::OnceCell<Box<(Arc<scope::simp::SimpSelection>, SimpRuleStore)>>,
+);
+
+impl SimpRuleStore {
+    fn hold(&self, set: Arc<scope::simp::SimpSelection>) -> &scope::simp::SimpSelection {
+        let mut store = self;
+        while let Some(held) = store.0.get() {
+            store = &held.1;
+        }
+        &store.0.get_or_init(|| Box::new((set, Self::default()))).0
+    }
+}
+
 struct SimpRuleSelection<'a> {
     rules: Vec<SimpRule<'a>>,
     erased: HashSet<Name>,
@@ -175,6 +199,10 @@ struct SimpRuleSelection<'a> {
     cond_dite: bool,
 }
 impl SimpRule<'_> {
+    fn registered(entry: scope::simp::SimpEntry) -> Self {
+        Self::Global(Cow::Owned(entry))
+    }
+
     fn post(&self) -> bool {
         match self {
             Self::Explicit(rule) => rule.post,
@@ -1016,7 +1044,7 @@ impl Context {
         // global `@[simp]` rules (e.g. `simp [mod_eq_of_lt h']` vs `Nat.mod_add_mod`).
         let mut keys = simp_type_keys(&self.txn.env, &table, &term.type_, reverse, true);
         for key in keys.iter_mut().flatten() {
-            key.args.clear();
+            key.leave_arguments_open();
         }
         let fvars = collect_expr_fvars(&[&term.value, &term.type_]);
         Ok(Some(Arc::new(PreelaboratedSimpRule {
@@ -1471,7 +1499,7 @@ impl Context {
         if !matches!(inner.node(), ExprNode::ForallE { .. })
             && let Some(key) = &mut key
         {
-            key.args.clear();
+            key.leave_arguments_open();
         }
         key
     }
@@ -1870,11 +1898,11 @@ impl Context {
         let has_forall_prop_congr_dom = only_visited && self.has_canonical_forall_prop_congr_dom();
         let has_exists_prop_congr_dom = only_visited && self.has_canonical_exists_prop_congr_dom();
         let env = &self.txn.env;
-        let mut closed_applications: HashMap<Name, Vec<Vec<SimpArgKey>>> = HashMap::new();
-        let mut binder_applications: HashMap<Name, Vec<Vec<SimpArgKey>>> = HashMap::new();
+        let mut closed_applications: FastMap<Name, Vec<Vec<SimpArgKey>>> = FastMap::default();
+        let mut binder_applications: FastMap<Name, Vec<Vec<SimpArgKey>>> = FastMap::default();
         let mut has_binder = false;
-        let mut unfolded = HashSet::new();
-        let mut visited = HashSet::new();
+        let mut unfolded = FastSet::default();
+        let mut visited = FastSet::default();
         // Only whole applications are entries: a spine's function prefixes would
         // admit every rule on its head while comparing no argument.
         // Track whether we have entered a `LetE` body (or unfolded a definition
@@ -2130,9 +2158,9 @@ impl Context {
             }
         }
         let all_consts = if only_visited {
-            let mut consts = HashSet::new();
-            let mut seen = HashSet::new();
-            let mut unfolded_consts = HashSet::new();
+            let mut consts = FastSet::default();
+            let mut seen = FastSet::default();
+            let mut unfolded_consts = FastSet::default();
             let mut scan = vec![target.clone()];
             while let Some(term) = scan.pop() {
                 if !seen.insert(term.allocation_identity()) {
@@ -2211,9 +2239,9 @@ impl Context {
                 UnificationError::Reducibility(error),
             )))
         })?;
-        let mut applications: HashMap<Name, Vec<Vec<SimpArgKey>>> = HashMap::new();
+        let mut applications: FastMap<Name, Vec<Vec<SimpArgKey>>> = FastMap::default();
         let mut pending = vec![(target, false, false)];
-        let mut visited = HashSet::new();
+        let mut visited = FastSet::default();
         let mut position = 0usize;
         while let Some((term, exit, prefix_only)) = pending.pop() {
             if exit {
@@ -2268,7 +2296,7 @@ impl Context {
         }
         Ok(Some(SimpTargetIndex {
             closed_applications: applications,
-            binder_applications: HashMap::new(),
+            binder_applications: FastMap::default(),
             has_binder: false,
             all_consts: None,
             environment: simp_key_environment(&self.txn.env),
@@ -2280,7 +2308,7 @@ impl Context {
         &mut self,
         node: &Expr,
         table: &crate::reducibility::ReducibilityTable,
-        applications: &mut HashMap<Name, Vec<Vec<SimpArgKey>>>,
+        applications: &mut FastMap<Name, Vec<Vec<SimpArgKey>>>,
     ) -> Result<bool, NatDefinitionElabError> {
         let env = &self.txn.env;
         let (head, args) = simp_key_spine(node);
@@ -2405,11 +2433,11 @@ impl Context {
                 UnificationError::Reducibility(error),
             )))
         })?;
-        let mut applications = HashMap::new();
+        let mut applications = FastMap::default();
         if self.simp_root_index_into(node, &table, &mut applications)? {
             Ok(Some(SimpTargetIndex {
                 closed_applications: applications,
-                binder_applications: HashMap::new(),
+                binder_applications: FastMap::default(),
                 has_binder: false,
                 all_consts: None,
                 environment: simp_key_environment(&self.txn.env),
@@ -2617,6 +2645,7 @@ impl Context {
     fn simp_selection<'a>(
         &mut self,
         args: &'a [Syntax],
+        store: &'a SimpRuleStore,
     ) -> Result<(Vec<SimpRule<'a>>, SimpConfig), NatDefinitionElabError> {
         self.tick()?;
         // `simp`'s six slots, or the pin's `simpa` (`"simpa" "?"? "!"? simpaArgsRest`), whose
@@ -2712,7 +2741,7 @@ impl Context {
             mut erased,
             cond_ite,
             cond_dite,
-        } = self.simp_rule_selection(dsimp, push_cast, only, arguments)?;
+        } = self.simp_rule_selection(dsimp, push_cast, only, arguments, store)?;
         if config.auto_unfold {
             // Attribute re-registration does not un-erase its origin in the pin. Retain
             // default tombstones, including the validated equation origins erased with a
@@ -2860,6 +2889,7 @@ impl Context {
         push_cast: bool,
         only: &'a Syntax,
         arguments: &'a Syntax,
+        store: &'a SimpRuleStore,
     ) -> Result<SimpRuleSelection<'a>, NatDefinitionElabError> {
         let use_default = match expect_null_args(only, "optional explicit simp set")? {
             [] => true,
@@ -2872,7 +2902,7 @@ impl Context {
         // Even `simp []` reads the default set; `simp only` never reads it. A
         // malformed registry therefore cannot silently become an empty success.
         let mut erased = HashSet::new();
-        let mut default_decl_names: Option<Arc<HashSet<Name>>> = None;
+        let mut default_decl_names: Option<OrdSet<Name>> = None;
         let mut defaults = if use_default && push_cast {
             let push_cast_set = Name::from_components([scope::simp::norm_cast::PUSH_CAST_SET]);
             let (entries, set_erased) = self.cached_named_simp_set(&push_cast_set)?;
@@ -2881,12 +2911,21 @@ impl Context {
             let original_kinds = self.cached_original_const_kinds();
             rules
                 .retain(|rule| !is_unexposed_simp_definition(&self.txn.env, &original_kinds, rule));
-            rules.into_iter().map(SimpRule::Global).collect()
+            rules.into_iter().map(SimpRule::registered).collect()
+        } else if use_default && let Some(set) = self.unchanged_default_rules()? {
+            let set = store.hold(set);
+            default_decl_names = Some(set.origins.clone());
+            erased.extend(set.erased.iter().cloned());
+            let rules = set.rules.iter().map(Cow::Borrowed);
+            rules.map(SimpRule::Global).collect()
         } else if use_default {
-            let ((mut rules, default_erased, mut suppressed), names) =
-                self.cached_default_simp_set()?;
-            default_decl_names = Some(names);
-            erased.extend(default_erased);
+            let set = self.cached_default_simp_set()?;
+            let set = store.hold(set);
+            let mut rules: Vec<Cow<'a, scope::simp::SimpEntry>> =
+                set.rules.iter().map(Cow::Borrowed).collect();
+            let mut suppressed = Cow::Borrowed(&*set.suppressed);
+            default_decl_names = Some(set.origins.clone());
+            erased.extend(set.erased.iter().cloned());
             if !self.source_scope.local_simp_erased.is_empty() {
                 rules.retain(|rule| {
                     !self
@@ -2906,7 +2945,7 @@ impl Context {
                 for local in &self.source_scope.local_simp {
                     let converse = (local.declaration.clone(), !local.reverse);
                     if directions.remove(&converse) {
-                        suppressed.insert(converse);
+                        suppressed.to_mut().insert(converse);
                     }
                     directions.insert((local.declaration.clone(), local.reverse));
                     let mut replaced = false;
@@ -2923,16 +2962,20 @@ impl Context {
                         if replaced {
                             return false;
                         }
-                        *rule = local.clone();
+                        *rule = Cow::Owned(local.clone());
                         replaced = true;
                         true
                     });
                     if !replaced {
-                        rules.push(local.clone());
+                        rules.push(Cow::Owned(local.clone()));
                     }
                 }
             }
-            rules.retain(|rule| !suppressed.contains(&(rule.declaration.clone(), rule.reverse)));
+            let suppressed: HashSet<_> = suppressed
+                .iter()
+                .map(|(declaration, reverse)| (declaration, *reverse))
+                .collect();
+            rules.retain(|rule| !suppressed.contains(&(&rule.declaration, rule.reverse)));
             let original_kinds = self.cached_original_const_kinds();
             rules
                 .retain(|rule| !is_unexposed_simp_definition(&self.txn.env, &original_kinds, rule));
@@ -2949,7 +2992,7 @@ impl Context {
                 self.tick()?;
                 let declaration = Name::from_components(name);
                 if self.txn.env.contains(&declaration) {
-                    builtins.push(SimpRule::Global(scope::simp::SimpEntry {
+                    builtins.push(SimpRule::registered(scope::simp::SimpEntry {
                         declaration,
                         proof: None,
                         // `@[simp]`'s default priority.
@@ -3131,7 +3174,7 @@ impl Context {
                         .filter(|entry| {
                             !is_unexposed_simp_definition(&self.txn.env, &original_kinds, entry)
                         })
-                        .map(SimpRule::Global),
+                        .map(SimpRule::registered),
                 );
                 continue;
             }
@@ -3270,7 +3313,7 @@ impl Context {
                             rules.push((
                                 origin.clone(),
                                 rule_tier,
-                                SimpRule::Global(scope::simp::SimpEntry {
+                                SimpRule::registered(scope::simp::SimpEntry {
                                     declaration,
                                     proof: None,
                                     priority,
@@ -3515,36 +3558,125 @@ impl Context {
     /// Read the registered default simp set for the current environment, reusing
     /// the decoded rows, erasures and converse masks from `SimpKeyCache` when the environment
     /// is unchanged. Malformed registries are never cached.
-    fn cached_default_simp_set(
-        &mut self,
-    ) -> Result<(scope::simp::SimpSelection, Arc<HashSet<Name>>), NatDefinitionElabError> {
+    fn cached_default_simp_set(&mut self) -> Result<DefaultSimpSet, NatDefinitionElabError> {
         self.tick()?;
+        self.default_simp_set()
+    }
+
+    /// [`Self::cached_default_simp_set`] for a caller that charges for the rules itself.
+    fn default_simp_set(&self) -> Result<DefaultSimpSet, NatDefinitionElabError> {
         let environment = simp_key_environment(&self.txn.env);
-        let journal = scope::simp::journal_name();
         let cache = Arc::clone(&self.simp_key_cache.0);
-        {
+        let common = {
+            let journal = scope::simp::journal_name();
             let memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some((defaults, names)) =
-                Anchored::read(&memo.defaults, &environment, &[&journal])
-            {
-                return Ok((defaults.clone(), Arc::clone(names)));
+            if let Some(defaults) = Anchored::read(&memo.defaults, &environment, &[&journal]) {
+                return Ok(Arc::clone(defaults));
+            }
+            Arc::clone(&memo.common)
+        };
+        let read = common
+            .default_set(&environment)
+            .map_err(|e| failure(SourceInferenceError::SimpSet(e)))?;
+        let mut memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        memo.defaults = Some(read.clone());
+        Ok(read.value)
+    }
+
+    /// What [`Self::simp_rule_selection`] makes of the default set where the source has not
+    /// changed it locally: the registered rules without the directions that were suppressed and
+    /// the definitions that are not exposed. `None` where the call has to select them itself.
+    fn unchanged_default_rules(
+        &mut self,
+    ) -> Result<Option<DefaultSimpSet>, NatDefinitionElabError> {
+        let scope = &self.source_scope;
+        if !scope.local_simp.is_empty() || !scope.local_simp_erased.is_empty() {
+            return Ok(None);
+        }
+        let environment = simp_key_environment(&self.txn.env);
+        let registered = scope::simp::journal_name();
+        let kinds = crate::original_const_kinds::journal_name();
+        let journals = [&registered, &kinds];
+        let (known, common) = {
+            let memo = self.simp_key_cache.lock();
+            let known = Anchored::read(&memo.unchanged_defaults, &environment, &journals);
+            (known.cloned(), Arc::clone(&memo.common))
+        };
+        let known = match known {
+            Some(known) => known,
+            None => {
+                let table = &common.unchanged_defaults;
+                let select = |before: Option<&Arc<UnchangedDefaults>>| {
+                    self.select_unchanged_default_rules(&environment, before.map(|known| &**known))
+                        .ok_or(())
+                };
+                let Ok(read) = table.get_or_change(&environment, &journals, &registered, select)
+                else {
+                    return Ok(None);
+                };
+                self.simp_key_cache.lock().unchanged_defaults = Some(read.clone());
+                read.value
+            }
+        };
+        self.tick()?;
+        Ok(Some(Arc::clone(&known.selected)))
+    }
+
+    /// `None` if the set cannot be read or if the declaration of a rule could still be added.
+    /// What is known about rules of the set `before` holds in `environment`.
+    fn select_unchanged_default_rules(
+        &self,
+        environment: &SimpKeyEnvironment,
+        before: Option<&UnchangedDefaults>,
+    ) -> Option<Arc<UnchangedDefaults>> {
+        let registered = self.default_simp_set().ok()?;
+        let original_kinds = self.cached_original_const_kinds();
+        let rules = &registered.rules;
+        let (changes, known) = before
+            .and_then(|before| {
+                let changes = RuleChanges::between(&before.registered.rules, rules.iter())?;
+                Some((changes, &before.exposed[..]))
+            })
+            .unwrap_or_else(|| (RuleChanges::all_new(rules.len()), &[]));
+        let mut new = Vec::new();
+        for rule in changes.added().flat_map(|added| &rules[added]) {
+            if !environment.contains(&rule.declaration) {
+                return None;
+            }
+            new.push(!is_unexposed_simp_definition(
+                environment,
+                &original_kinds,
+                rule,
+            ));
+        }
+        let exposed = changes.carry(known, new);
+        let selected = if exposed.iter().all(|is_exposed| *is_exposed) {
+            Arc::clone(&registered)
+        } else {
+            let rules = rules.iter().zip(&exposed);
+            let rules = rules.filter(|(_, is_exposed)| **is_exposed);
+            Arc::new(scope::simp::SimpSelection {
+                rules: Arc::new(rules.map(|(rule, _)| rule.clone()).collect()),
+                ..scope::simp::SimpSelection::clone(&registered)
+            })
+        };
+        Some(Arc::new(UnchangedDefaults {
+            registered,
+            exposed,
+            selected,
+        }))
+    }
+
+    /// `rules` as a list of their own: the one that all calls share if they are all of it.
+    fn listed_rules(&self, rules: &[&scope::simp::SimpEntry]) -> Arc<Vec<scope::simp::SimpEntry>> {
+        if let Some(known) = &self.simp_key_cache.lock().unchanged_defaults {
+            let shared = &known.value.selected.rules;
+            let mut both = shared.iter().zip(rules);
+            if shared.len() == rules.len() && both.all(|(known, rule)| std::ptr::eq(known, *rule)) {
+                return Arc::clone(shared);
             }
         }
-        let decoded = scope::simp::read_with_erased(&self.txn.env)
-            .map_err(|e| failure(SourceInferenceError::SimpSet(e)))?;
-        let names: Arc<HashSet<Name>> = Arc::new(
-            decoded
-                .0
-                .iter()
-                .map(|entry| entry.declaration.clone())
-                .collect(),
-        );
-        let mut memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
-        memo.defaults = Some(Anchored {
-            anchor: environment,
-            value: (decoded.clone(), Arc::clone(&names)),
-        });
-        Ok((decoded, names))
+        Arc::new(rules.iter().map(|rule| (*rule).clone()).collect())
     }
 
     /// Read a named simp set for the current environment and `named_simp` scope,
@@ -3578,14 +3710,14 @@ impl Context {
         let mut memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
         memo.named_sets.insert(
             set.clone(),
-            Anchored {
-                anchor: environment,
-                value: (
+            Anchored::new(
+                environment,
+                (
                     self.source_scope.named_simp.clone(),
                     Arc::clone(&entries),
                     erased.clone(),
                 ),
-            },
+            ),
         );
         Ok((entries, erased))
     }
@@ -3595,7 +3727,7 @@ impl Context {
     /// environment snapshot is unchanged. Malformed journals are never cached.
     pub(super) fn cached_defeq_tags(
         &mut self,
-    ) -> Result<Arc<std::collections::BTreeSet<Name>>, NatDefinitionElabError> {
+    ) -> Result<Arc<crate::ordered::OrdSet<Name>>, NatDefinitionElabError> {
         self.tick()?;
         let environment = simp_key_environment(&self.txn.env);
         let journal = scope::simp::defeq::journal_name();
@@ -3608,10 +3740,7 @@ impl Context {
         }
         let decoded = Arc::new(scope::simp::defeq::read(&environment, || Ok(()))?);
         let mut memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
-        memo.defeq_tagged = Some(Anchored {
-            anchor: environment,
-            value: Arc::clone(&decoded),
-        });
+        memo.defeq_tagged = Some(Anchored::new(environment, Arc::clone(&decoded)));
         Ok(decoded)
     }
 
@@ -3638,10 +3767,7 @@ impl Context {
             }
         })?);
         let mut memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
-        memo.congr_entries = Some(Anchored {
-            anchor: environment,
-            value: Arc::clone(&decoded),
-        });
+        memo.congr_entries = Some(Anchored::new(environment, Arc::clone(&decoded)));
         Ok(decoded)
     }
 
@@ -3649,24 +3775,19 @@ impl Context {
         &self,
     ) -> Arc<crate::original_const_kinds::OriginalConstKinds> {
         let environment = simp_key_environment(&self.txn.env);
-        let journal = crate::original_const_kinds::journal_name();
         let cache = Arc::clone(&self.simp_key_cache.0);
-        {
+        let common = {
+            let journal = crate::original_const_kinds::journal_name();
             let memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(kinds) = Anchored::read(&memo.original_kinds, &environment, &[&journal]) {
                 return Arc::clone(kinds);
             }
-        }
-        let decoded = Arc::new(
-            crate::original_const_kinds::OriginalConstKinds::read(&self.txn.env)
-                .unwrap_or_default(),
-        );
+            Arc::clone(&memo.common)
+        };
+        let read = common.original_kinds(&environment);
         let mut memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
-        memo.original_kinds = Some(Anchored {
-            anchor: environment,
-            value: Arc::clone(&decoded),
-        });
-        decoded
+        memo.original_kinds = Some(read.clone());
+        read.value
     }
 
     fn simp_selected_proof(
@@ -4000,7 +4121,7 @@ impl Context {
             // metavariables, including ones that were previously unassigned.
             // Every source level comes from `level` / `fresh_name`; only IDs
             // allocated within this trial may acquire a new assignment.
-            for (id, original) in self.txn.universes.assignments() {
+            for (id, original) in self.txn.universes.assignments().iter() {
                 trial.tick()?;
                 if trial.txn.universes.get_assignment(id) != Some(original) {
                     return Ok(None);
@@ -4032,12 +4153,15 @@ impl Context {
                 self.txn.env = trial.txn.env;
                 self.txn.messages = trial.txn.messages;
                 self.txn.info_tree = trial.txn.info_tree;
-                self.auxiliary_declarations = trial.auxiliary_declarations;
+                if !self.seldom.is_shared_with(&trial.seldom) {
+                    let from = &mut *trial.seldom;
+                    self.auxiliary_declarations = std::mem::take(&mut from.auxiliary_declarations);
+                    self.aux_names = from.aux_names.take();
+                    self.infos = std::mem::take(&mut from.infos);
+                    self.inspection = from.inspection.take();
+                    self.deprecated_uses = std::mem::take(&mut from.deprecated_uses);
+                }
                 self.aux_lemma_cache = trial.aux_lemma_cache;
-                self.aux_names = trial.aux_names;
-                self.infos = trial.infos;
-                self.inspection = trial.inspection;
-                self.deprecated_uses = trial.deprecated_uses;
                 self.simp_arg_lints = trial.simp_arg_lints;
                 self.next = trial.next;
                 Ok(Some(value))
@@ -4112,8 +4236,8 @@ impl Context {
 
     /// The index of `rules[run]`, registered rules only, at their positions in `rules`, and
     /// whether one of them is a permutation. Both are functions of the run, of where it starts, of
-    /// the declarations and of the reducibility journal. A repeated call copies the index and is
-    /// charged what building it cost.
+    /// the declarations and of the reducibility journal. A repeated call copies the index and one
+    /// with a few other rules changes it. Either is charged what building it costs.
     fn default_rule_index(
         &mut self,
         rules: &[SimpRule<'_>],
@@ -4124,58 +4248,187 @@ impl Context {
         if run.is_empty() {
             return Ok((PostRuleIndex::default(), false));
         }
+        let registered = registered_entries(&rules[run.clone()]);
         let reducibility = crate::reducibility::extension_name();
-        let cache = Arc::clone(&self.simp_key_cache.0);
-        let known = {
-            let memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
-            memo.default_indexes
-                .iter()
-                .filter_map(|slot| Anchored::read(slot, environment, &[&reducibility]))
-                .find(|known| known.start == run.start && known.is_for(&rules[run.clone()]))
-                .map(|known| (known.index.clone(), known.permutes, known.heartbeats))
+        let is_this = |known: &&Anchored<Arc<DefaultRuleIndex>>| {
+            known.holds_in(environment, &[&reducibility])
+                && known.value.start == run.start
+                && are_same_rules(&known.value.entries, &registered)
         };
-        if let Some((index, permutes, heartbeats)) = known {
-            for _ in 0..heartbeats {
-                self.tick()?;
-            }
-            return Ok((index, permutes));
+        let (known, common) = {
+            let memo = self.simp_key_cache.lock();
+            (
+                memo.default_indexes.iter().find(is_this).cloned(),
+                Arc::clone(&memo.common),
+            )
+        };
+        // What finding out about some of the rules has charged already.
+        let mut charged = 0;
+        let known = if let Some(known) = known {
+            known
+        } else {
+            // One thread builds it and the others wait. Registered rules are read and nothing is
+            // rewritten with them, so building the index does not ask for an index.
+            let mut indexes = common
+                .indexes
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let known = if let Some(known) = indexes.iter().find(is_this) {
+                self.adopt_rule_facts(&common, environment);
+                known.clone()
+            } else {
+                let mut changed = None;
+                for known in indexes.iter() {
+                    if changed.is_none() && known.holds_in(environment, &[&reducibility]) {
+                        self.adopt_rule_facts(&common, environment);
+                        let known = &known.value;
+                        changed = self.changed_default_rule_index(
+                            known,
+                            rules,
+                            run.clone(),
+                            &registered,
+                            environment,
+                            table,
+                        )?;
+                    }
+                }
+                let built = match changed {
+                    Some(changed) => changed,
+                    None => self.build_default_rule_index(
+                        &common,
+                        rules,
+                        run.clone(),
+                        &registered,
+                        environment,
+                        table,
+                    )?,
+                };
+                let index;
+                (index, charged) = built;
+                // A declaration the environment lacks could be added later.
+                if !index.is_complete {
+                    for _ in charged..index.heartbeats {
+                        self.tick()?;
+                    }
+                    return Ok((index.index, index.permutes));
+                }
+                let built = Anchored::new(environment.observed().0, Arc::new(index));
+                keep_version(&mut indexes, built.clone(), DEFAULT_INDEXES);
+                built
+            };
+            drop(indexes);
+            keep_version(
+                &mut self.simp_key_cache.lock().default_indexes,
+                known.clone(),
+                DEFAULT_INDEXES,
+            );
+            known
+        };
+        for _ in charged..known.value.heartbeats {
+            self.tick()?;
         }
+        Ok((known.value.index.clone(), known.value.permutes))
+    }
+
+    /// The index, and how much of its charge has been paid.
+    fn build_default_rule_index(
+        &mut self,
+        common: &Common,
+        rules: &[SimpRule<'_>],
+        run: std::ops::Range<usize>,
+        registered: &[&scope::simp::SimpEntry],
+        environment: &SimpKeyEnvironment,
+        table: &crate::reducibility::ReducibilityTable,
+    ) -> Result<(DefaultRuleIndex, u64), NatDefinitionElabError> {
+        let entries = self.listed_rules(registered);
+        self.share_rule_facts(common, environment, table, &entries);
         let permutes = self.simp_rules_have_perm_rule(&rules[run.clone()])?;
         let before = self.txn.budget.heartbeats_consumed;
         let mut index = PostRuleIndex::default();
         self.extend_rule_index(&mut index, &rules[..run.end], run.start, environment, table)?;
+        index.by_head.share(run.start);
         let heartbeats = self.txn.budget.heartbeats_consumed.saturating_sub(before);
-        let entries: Option<Vec<_>> = rules[run.clone()]
-            .iter()
-            .map(|rule| match rule {
-                // A declaration the environment lacks could be added later.
-                SimpRule::Global(entry)
-                    if environment.contains(entry.proof.as_ref().unwrap_or(&entry.declaration))
-                        && environment.contains(&entry.declaration) =>
-                {
-                    Some(entry.clone())
-                }
-                _ => None,
-            })
-            .collect();
-        if let Some(entries) = entries {
-            let mut memo = cache.lock().unwrap_or_else(PoisonError::into_inner);
-            memo.default_indexes.truncate(DEFAULT_INDEXES - 1);
-            memo.default_indexes.insert(
-                0,
-                Some(Anchored {
-                    anchor: environment.clone(),
-                    value: DefaultRuleIndex {
-                        start: run.start,
-                        entries,
-                        index: index.clone(),
-                        permutes,
-                        heartbeats,
-                    },
-                }),
-            );
+        let index = DefaultRuleIndex {
+            start: run.start,
+            is_complete: registered
+                .iter()
+                .all(|entry| is_declared(environment, entry)),
+            entries,
+            index,
+            permutes,
+            heartbeats,
+        };
+        Ok((index, heartbeats))
+    }
+
+    /// The same made from `known`, the index of other registered rules, of which those that are
+    /// still there need no second look. `None` if there are too many others.
+    fn changed_default_rule_index(
+        &mut self,
+        known: &DefaultRuleIndex,
+        rules: &[SimpRule<'_>],
+        run: std::ops::Range<usize>,
+        registered: &[&scope::simp::SimpEntry],
+        environment: &SimpKeyEnvironment,
+        table: &crate::reducibility::ReducibilityTable,
+    ) -> Result<Option<(DefaultRuleIndex, u64)>, NatDefinitionElabError> {
+        let new = registered.iter().copied();
+        let Some(changes) = RuleChanges::between(&known.entries, new) else {
+            return Ok(None);
+        };
+        let moved = MovedRun {
+            changes: &changes,
+            from: known.start,
+            to: run.start,
+        };
+        if !known.index.keeps_charged_rules(&moved) {
+            return Ok(None);
         }
-        Ok((index, permutes))
+        let mut permutes = known.permutes;
+        if permutes && changes.gone().next().is_some() {
+            permutes = self.simp_rules_have_perm_rule(&rules[run.clone()])?;
+        }
+        let before = self.txn.budget.heartbeats_consumed;
+        let mut fresh = PostRuleIndex::default();
+        let mut is_complete = true;
+        for added in changes.added() {
+            let new = &registered[added.clone()];
+            is_complete &= new.iter().all(|entry| is_declared(environment, entry));
+            let (start, end) = (run.start + added.start, run.start + added.end);
+            permutes = permutes || self.simp_rules_have_perm_rule(&rules[start..end])?;
+            self.extend_rule_index(&mut fresh, &rules[..end], start, environment, table)?;
+        }
+        let charged = self.txn.budget.heartbeats_consumed.saturating_sub(before);
+        let index = DefaultRuleIndex {
+            start: run.start,
+            is_complete,
+            entries: self.listed_rules(registered),
+            index: known.index.changed(&moved, fresh),
+            permutes,
+            heartbeats: known.heartbeats + charged,
+        };
+        Ok(Some((index, charged)))
+    }
+
+    /// Have the facts about the registered rules `entries` found out once for all threads, unless
+    /// they have some already, and start this thread's from them.
+    fn share_rule_facts(
+        &self,
+        common: &Common,
+        environment: &SimpKeyEnvironment,
+        table: &crate::reducibility::ReducibilityTable,
+        entries: &[scope::simp::SimpEntry],
+    ) {
+        let facts = common.rule_facts(environment, table, entries);
+        self.simp_key_cache.lock().rules.adopt(facts);
+    }
+
+    /// Start this thread's rule facts from those that all threads share, if there are any.
+    fn adopt_rule_facts(&self, common: &Common, environment: &SimpKeyEnvironment) {
+        let reducibility = crate::reducibility::extension_name();
+        if let Some(facts) = common.rules.known(environment, &[&reducibility]) {
+            self.simp_key_cache.lock().rules.adopt(facts);
+        }
     }
 
     /// Add the rules from `start` on, in order. Positions are positions in `rules`.
@@ -4244,17 +4497,13 @@ impl Context {
                 | SimpRule::Discharger(_)
                 | SimpRule::LocalAssumption
                 | SimpRule::Conditional { .. } => false,
-                SimpRule::Global(entry) => self
-                    .txn
-                    .env
-                    .statement(entry.proof.as_ref().unwrap_or(&entry.declaration))
-                    .is_some_and(|statement| {
-                        let mut admitted = &statement.type_;
-                        while let ExprNode::MData { expr, .. } = admitted.node() {
-                            admitted = expr;
-                        }
-                        !matches!(admitted.node(), ExprNode::ForallE { .. })
-                    }),
+                SimpRule::Global(entry) => {
+                    let declaration = entry.proof.as_ref().unwrap_or(&entry.declaration);
+                    self.simp_key_cache
+                        .lock()
+                        .statement(environment, declaration)
+                        .proves_directly
+                }
                 SimpRule::Local(_) | SimpRule::Explicit(_) => !rule.is_cleared_local(),
             };
             if may_prove_directly {
@@ -4267,14 +4516,14 @@ impl Context {
                     && let Some(ConstantInfo::Defn(def)) = self.txn.env.find(name)
                     && def.safety == DefinitionSafety::Safe
                 {
-                    unfold_def_names.insert(name.clone());
+                    Arc::make_mut(unfold_def_names).insert(name.clone());
                 } else if let Syntax::Ident { val, .. } = explicit.syntax
                     && self.txn.lctx.find_by_user_name(val).is_none()
                     && let Some(resolved) = self.resolve_source_name(val)?
                     && let Some(ConstantInfo::Defn(def)) = self.txn.env.find(&resolved)
                     && def.safety == DefinitionSafety::Safe
                 {
-                    unfold_def_names.insert(resolved);
+                    Arc::make_mut(unfold_def_names).insert(resolved);
                 }
             }
             if !rule.post() {
@@ -4283,7 +4532,7 @@ impl Context {
                 {
                     match self.simp_unfold_selection_for_rule(rule)? {
                         Some(unfold::Selection::Global(definition)) => {
-                            unfold_def_names.insert(definition.base.name.clone());
+                            Arc::make_mut(unfold_def_names).insert(definition.base.name.clone());
                             Arc::make_mut(conditional_selections)
                                 .definitions
                                 .insert(definition.base.name.clone(), definition);
@@ -4303,7 +4552,7 @@ impl Context {
                 } else {
                     None
                 };
-                pre_theorems.push((idx, key));
+                Arc::make_mut(pre_theorems).push((idx, key));
                 continue;
             }
             if matches!(rule, SimpRule::Arith | SimpRule::Ac | SimpRule::Simprocs(_)) {
@@ -4328,8 +4577,10 @@ impl Context {
                     {
                         match selection {
                             unfold::Selection::Global(definition) => {
-                                unfold_rule_defs.insert(idx, definition.base.name.clone());
-                                unfold_def_names.insert(definition.base.name.clone());
+                                Arc::make_mut(unfold_rule_defs)
+                                    .insert(idx, definition.base.name.clone());
+                                Arc::make_mut(unfold_def_names)
+                                    .insert(definition.base.name.clone());
                                 Arc::make_mut(conditional_selections)
                                     .definitions
                                     .insert(definition.base.name.clone(), definition);
@@ -4348,8 +4599,8 @@ impl Context {
                 SimpRule::Global(entry) if entry.proof.is_none() && !entry.reverse => {
                     match self.txn.env.find_defn(&entry.declaration) {
                         Some(def) if def.safety == DefinitionSafety::Safe => {
-                            unfold_rule_defs.insert(idx, entry.declaration.clone());
-                            unfold_def_names.insert(entry.declaration.clone());
+                            Arc::make_mut(unfold_rule_defs).insert(idx, entry.declaration.clone());
+                            Arc::make_mut(unfold_def_names).insert(entry.declaration.clone());
                             Arc::make_mut(conditional_selections)
                                 .definitions
                                 .insert(def.base.name.clone(), def.clone());
@@ -4392,7 +4643,7 @@ impl Context {
                     if is_local {
                         local_locations.insert(idx, LocalRuleLocation::Head(key.head.clone()));
                     }
-                    Arc::make_mut(by_head.entry(key.head.clone()).or_default()).push((idx, key));
+                    by_head.list(key.head.clone()).push((idx, key));
                 }
                 None => {
                     if let Some(fvar_id) = self.simp_local_fvar_lhs(rule) {
@@ -4422,10 +4673,7 @@ impl Context {
         if let Some(location) = post_index.local_locations.remove(&idx) {
             match location {
                 LocalRuleLocation::Head(head) => {
-                    if let Some(entries) = post_index.by_head.get_mut(&head) {
-                        let entries = Arc::make_mut(entries);
-                        entries.retain(|(i, _)| *i != idx);
-                    }
+                    post_index.by_head.list(head).retain(|(i, _)| *i != idx);
                 }
                 LocalRuleLocation::FVar(fvar_id) => {
                     if let Some(entries) = post_index.by_fvar.get_mut(&fvar_id) {
@@ -4470,7 +4718,7 @@ impl Context {
         match self.simp_local_rule_key(rule, &table, SimpKeySide::Rewrite) {
             Some(key) => {
                 let head = key.head.clone();
-                let entries = Arc::make_mut(post_index.by_head.entry(head.clone()).or_default());
+                let entries = post_index.by_head.list(head.clone());
                 let pos = entries.partition_point(|(i, _)| *i < idx);
                 entries.insert(pos, (idx, key));
                 post_index
@@ -4726,8 +4974,8 @@ impl Context {
             )))
         })?;
         let mut pending = vec![(expr, false, false, false)];
-        let mut visited = HashSet::new();
-        let mut root_apps: HashMap<Name, Vec<Vec<SimpArgKey>>> = HashMap::new();
+        let mut visited = FastSet::default();
+        let mut root_apps: FastMap<Name, Vec<Vec<SimpArgKey>>> = FastMap::default();
         let mut candidates: Vec<(usize, Option<&SimpKey>)> = Vec::new();
         let mut position = 0usize;
         let try_dsimprocs = !post_index.dsimprocs.is_empty() && self.simp_reach_limit.is_none();
@@ -4954,14 +5202,11 @@ impl Context {
                     }
                 }
             }
-            for head in root_apps.keys() {
-                if let Some(bucket) = post_index.by_head.get(head) {
-                    for (rule_idx, key) in bucket.iter() {
-                        if SimpTargetIndex::admits_map(&root_apps, key) {
-                            candidates.push((*rule_idx, Some(key)));
-                        }
-                    }
-                }
+            for (head, applications) in &root_apps {
+                let by_head = &post_index.by_head;
+                by_head.matching(head, applications, |rule_idx, key| {
+                    candidates.push((rule_idx, Some(key)));
+                });
             }
             if candidates.is_empty() {
                 if let Some(cache) = no_match.as_deref_mut() {
@@ -5164,14 +5409,9 @@ impl Context {
             .get(&idx)
             .cloned()
             .or_else(|| simp_rule_entry(rule).map(|entry| entry.declaration.clone()));
-        if let Some(head) = unfold_head
-            && let Some(theorems) = post_index.by_head.get(&head)
-        {
-            let mut earlier: Vec<(usize, &SimpKey)> = theorems
-                .iter()
-                .filter(|(i, _)| *i < idx)
-                .map(|(i, key)| (*i, key))
-                .collect();
+        if let Some(head) = unfold_head {
+            let theorems = post_index.by_head.rules(&head);
+            let mut earlier: Vec<(usize, &SimpKey)> = theorems.filter(|(i, _)| *i < idx).collect();
             if !earlier.is_empty() {
                 if fixed_point_nodes.is_some_and(|frozen| !frozen.is_empty()) {
                     return Ok(Some(NodeFirstStep::FallbackFull));
@@ -5364,13 +5604,12 @@ impl Context {
                     && levels.is_empty()
                     && (*name == Name::from_components(["False"])
                         || *name == Name::from_components(["True"]))
-                    && let Some(bucket) = post_index.by_head.get(&simp_arrow_key())
                 {
                     // Match only dedicated `False → ?p` / `True → ?p` rules (such as
                     // `false_implies` and `true_implies`), never general `[Any, Any]`
                     // conditional arrow rules whose premise discharge could traverse
                     // the dead consequent `body`.
-                    for &(rule_idx, ref key) in bucket.iter() {
+                    for (rule_idx, key) in post_index.by_head.rules(&simp_arrow_key()) {
                         if key.arity != 2
                             || !matches!(key.args.first(), Some(SimpArgKey::Const(head)) if head == name)
                             || key.args.get(1).is_some_and(|arg| *arg != SimpArgKey::Any)
@@ -5978,7 +6217,8 @@ impl Context {
         args: &[Syntax],
         expr: &Expr,
     ) -> Result<(Expr, Option<Expr>), NatDefinitionElabError> {
-        let (rules, config) = self.simp_selection(args)?;
+        let store = SimpRuleStore::default();
+        let (rules, config) = self.simp_selection(args, &store)?;
         self.with_simp_config(config, |ctx| ctx.simp_expression_with_rules(&rules, expr))
     }
 
@@ -6032,14 +6272,10 @@ impl Context {
                 .get(&idx)
                 .cloned()
                 .or_else(|| simp_rule_entry(rule).map(|entry| entry.declaration.clone()));
-            if let Some(head) = unfold_head
-                && let Some(theorems) = post_index.by_head.get(&head)
-            {
-                let mut earlier: Vec<(usize, &SimpKey)> = theorems
-                    .iter()
-                    .filter(|(i, _)| *i < idx)
-                    .map(|(i, key)| (*i, key))
-                    .collect();
+            if let Some(head) = unfold_head {
+                let theorems = post_index.by_head.rules(&head);
+                let mut earlier: Vec<(usize, &SimpKey)> =
+                    theorems.filter(|(i, _)| *i < idx).collect();
                 if !earlier.is_empty() {
                     if earlier.len() > 1 {
                         let priority_of = |i: usize| match &rules[i] {
@@ -6560,7 +6796,8 @@ impl Context {
         if self.simplify_at_locations(proof, &goal, args)? {
             return Ok(());
         }
-        let (rules, config) = self.simp_selection(args)?;
+        let store = SimpRuleStore::default();
+        let (rules, config) = self.simp_selection(args, &store)?;
         self.with_simp_config(config, |ctx| {
             if config.fail_if_unchanged {
                 return ctx.simplify_goal_with_rules(proof, goal, &rules, 0, None);
@@ -6968,7 +7205,7 @@ impl Context {
                 UnificationError::Reducibility(error),
             )))
         })?;
-        let mut root_apps: HashMap<Name, Vec<Vec<SimpArgKey>>> = HashMap::new();
+        let mut root_apps: FastMap<Name, Vec<Vec<SimpArgKey>>> = FastMap::default();
         let candidates: Vec<usize> = if let Some(pi) = post_index
             && self.simp_root_index_into(target, &table, &mut root_apps)?
         {
@@ -7016,14 +7253,9 @@ impl Context {
                     }
                 }
             }
-            for head in root_apps.keys() {
-                if let Some(bucket) = pi.by_head.get(head) {
-                    for (rule_idx, key) in bucket.iter() {
-                        if SimpTargetIndex::admits_map(&root_apps, key) {
-                            ids.push(*rule_idx);
-                        }
-                    }
-                }
+            for (head, applications) in &root_apps {
+                let by_head = &pi.by_head;
+                by_head.matching(head, applications, |rule_idx, _| ids.push(rule_idx));
             }
             ids.sort_unstable();
             ids.dedup();
@@ -7404,41 +7636,52 @@ impl SimpArgKey {
             // Allow `Arrow` and `Not` keys to match each other in argument positions so e.g.
             // `forall_eq'` (`∀ a, a' = a → p a`) is still retrieved for `∀ a, ¬(b = a)`.
             (Self::Arrow(rule_dom, rule_body), Self::App(target, target_args))
-                if *target == Name::from_components(["Not"]) && target_args.len() == 1 =>
+                if crate::is_spelled(target, &["Not"]) && target_args.len() == 1 =>
             {
                 rule_dom.admits(&target_args[0])
                     && rule_body.admits(&Self::Const(Name::from_components(["False"])))
             }
             (Self::Arrow(_, _) | Self::ArrowAny, Self::Const(target))
-                if *target == Name::from_components(["Not"]) =>
+                if crate::is_spelled(target, &["Not"]) =>
             {
                 true
             }
-            (Self::ArrowAny, Self::App(target, _)) if *target == Name::from_components(["Not"]) => {
-                true
-            }
+            (Self::ArrowAny, Self::App(target, _)) if crate::is_spelled(target, &["Not"]) => true,
             (Self::App(rule, rule_args), Self::Arrow(target_dom, target_body))
-                if *rule == Name::from_components(["Not"]) && rule_args.len() == 1 =>
+                if crate::is_spelled(rule, &["Not"]) && rule_args.len() == 1 =>
             {
                 rule_args[0].admits(target_dom)
                     && Self::Const(Name::from_components(["False"])).admits(target_body)
             }
             (Self::Const(rule), Self::Arrow(_, _) | Self::ArrowAny)
-                if *rule == Name::from_components(["Not"]) =>
+                if crate::is_spelled(rule, &["Not"]) =>
             {
                 true
             }
-            (Self::App(rule, _), Self::ArrowAny) if *rule == Name::from_components(["Not"]) => true,
+            (Self::App(rule, _), Self::ArrowAny) if crate::is_spelled(rule, &["Not"]) => true,
             (Self::Sort, Self::Sort) => true,
             _ => false,
         }
     }
 }
 
-/// A rule's key: its pattern's rigid head and the keys of that head's keyed
+/// A rule's key. Every table of rules that a registered rule is in has the same one, and most of
+/// them are copied, with thousands of rules, whenever a file registers another.
+#[derive(Clone, Debug)]
+pub(super) struct SimpKey(Arc<KeyParts>);
+
+impl std::ops::Deref for SimpKey {
+    type Target = KeyParts;
+
+    fn deref(&self) -> &KeyParts {
+        &self.0
+    }
+}
+
+/// What a [`SimpKey`] says: its pattern's rigid head and the keys of that head's keyed
 /// arguments, in order; positions the pin's key ignores are `Any`.
 #[derive(Clone, Debug)]
-pub(super) struct SimpKey {
+pub(super) struct KeyParts {
     head: Name,
     /// Keep the full arity even when trailing wildcard argument keys are omitted.
     /// A relation passed as a function is not an occurrence of its application.
@@ -7451,6 +7694,20 @@ pub(super) struct SimpKey {
 }
 
 impl SimpKey {
+    fn new(head: Name, arity: usize, args: Vec<SimpArgKey>, unfolded_head: bool) -> Self {
+        Self(Arc::new(KeyParts {
+            head,
+            arity,
+            args,
+            unfolded_head,
+        }))
+    }
+
+    /// Only head and arity count.
+    fn leave_arguments_open(&mut self) {
+        Arc::make_mut(&mut self.0).args.clear();
+    }
+
     fn discr_cmp(&self, other: &Self) -> std::cmp::Ordering {
         self.head
             .cmp(&other.head)
@@ -7779,6 +8036,129 @@ enum FVarMatchKind<'a> {
     Any,
 }
 
+/// Rules under the head symbol of their key, in rule order.
+#[derive(Clone, Default)]
+struct RulesByHead {
+    /// The call's own, which lie before and after all of the shared ones.
+    own: RuleLists,
+    shared: Option<SharedRun>,
+}
+
+/// The rules of the default set, in a map that all calls share, and where they begin among the
+/// rules of this call.
+#[derive(Clone)]
+struct SharedRun {
+    start: usize,
+    rules: Arc<SharedRules>,
+}
+
+/// Where a rule stands in its list, and its key.
+type KeyedRule = (usize, SimpKey);
+
+type RuleLists = FastMap<Name, Arc<Vec<KeyedRule>>>;
+
+/// Registered rules under the head symbol of their key. They are counted from the first one.
+#[derive(Clone, Default)]
+struct SharedRules {
+    lists: RuleLists,
+    /// For the lists worth one. A filter counts the rules of its list from 0.
+    filters: Arc<FastMap<Name, Arc<key_filter::KeyFilter>>>,
+}
+
+impl SharedRules {
+    /// Call `found` with the rules of `head`, in order, that one of its `applications` satisfies.
+    fn matching<'r>(
+        &'r self,
+        head: &Name,
+        applications: &[Vec<SimpArgKey>],
+        mut found: impl FnMut(usize, &'r SimpKey),
+    ) {
+        let Some(rules) = self.lists.get(head) else {
+            return;
+        };
+        let mut look = |(rule, key): &'r KeyedRule| {
+            if SimpTargetIndex::admits_among(applications, key) {
+                found(*rule, key);
+            }
+        };
+        match self.filters.get(head) {
+            Some(filter) => {
+                let chosen = filter.matching(applications).into_iter();
+                chosen.for_each(|rule| look(&rules[rule]));
+            }
+            None => rules.iter().for_each(look),
+        }
+    }
+}
+
+impl RulesByHead {
+    /// The call's own rules of `head`, before the shared ones and after them.
+    fn own_rules(&self, head: &Name) -> (&[KeyedRule], &[KeyedRule]) {
+        let own = self.own.get(head).map_or(&[][..], |list| &list[..]);
+        let start = self.shared.as_ref().map_or(0, |shared| shared.start);
+        own.split_at(own.partition_point(|(rule, _)| *rule < start))
+    }
+
+    /// The rules of `head`, in order.
+    fn rules(&self, head: &Name) -> impl Iterator<Item = (usize, &SimpKey)> {
+        let (before, after) = self.own_rules(head);
+        let shared = self.shared.iter().flat_map(|shared| {
+            let list = shared.rules.lists.get(head).into_iter();
+            let list = list.flat_map(|list| list.iter());
+            list.map(|(rule, key)| (shared.start + rule, key))
+        });
+        let before = before.iter().map(|(rule, key)| (*rule, key));
+        let after = after.iter().map(|(rule, key)| (*rule, key));
+        before.chain(shared).chain(after)
+    }
+
+    /// Call `found` with the rules of `head`, in order, that one of its `applications` satisfies.
+    fn matching<'r>(
+        &'r self,
+        head: &Name,
+        applications: &[Vec<SimpArgKey>],
+        mut found: impl FnMut(usize, &'r SimpKey),
+    ) {
+        let (before, after) = self.own_rules(head);
+        let admitted = |(_, key): &&KeyedRule| SimpTargetIndex::admits_among(applications, key);
+        for (rule, key) in before.iter().filter(admitted) {
+            found(*rule, key);
+        }
+        if let Some(SharedRun { start, rules }) = &self.shared {
+            rules.matching(head, applications, |rule, key| found(start + rule, key));
+        }
+        for (rule, key) in after.iter().filter(admitted) {
+            found(*rule, key);
+        }
+    }
+
+    /// The call's own rules of `head`, to change.
+    fn list(&mut self, head: Name) -> &mut Vec<KeyedRule> {
+        Arc::make_mut(self.own.entry(head).or_default())
+    }
+
+    /// Take these as rules that begin at `start`, counted from there.
+    fn counted_from(self, start: usize) -> RuleLists {
+        debug_assert!(self.shared.is_none());
+        let mut lists = self.own;
+        for list in lists.values_mut() {
+            for (rule, _) in Arc::make_mut(list) {
+                *rule -= start;
+            }
+        }
+        lists
+    }
+
+    /// Have the clones of this map share the rules it has, which begin at `start`.
+    fn share(&mut self, start: usize) {
+        let rules = std::mem::take(self).counted_from(start);
+        self.shared = Some(SharedRun {
+            start,
+            rules: Arc::new(SharedRules::of(rules)),
+        });
+    }
+}
+
 /// Post-order theorem rules indexed by head symbol for O(node_candidates)
 /// node-first dispatch. Built once per `simplify_goal_with_rules` call.
 #[derive(Clone, Default)]
@@ -7787,20 +8167,20 @@ pub(super) struct PostRuleIndex {
     node_permute: bool,
     global_permute: bool,
     global_has_perm_rule: bool,
-    by_head: HashMap<Name, Arc<Vec<(usize, SimpKey)>>>,
+    by_head: RulesByHead,
     by_fvar: HashMap<FVarId, Vec<usize>>,
     unkeyed: Vec<(usize, usize, Option<RigidTypeHead>)>,
     unfold_rules: Vec<usize>,
-    unfold_rule_defs: HashMap<usize, Name>,
+    unfold_rule_defs: Arc<FastMap<usize, Name>>,
     premise_unfold_rules: Vec<usize>,
     procedure_rules: Vec<usize>,
     dsimprocs: simproc::NatSimprocs,
     prove_rules: Vec<usize>,
-    pre_theorems: Vec<(usize, Option<SimpKey>)>,
+    pre_theorems: Arc<Vec<(usize, Option<SimpKey>)>>,
     conditionals: Vec<(bool, bool)>,
     conditional_rules: Vec<usize>,
     conditional_selections: Arc<conditional::Selections>,
-    unfold_def_names: HashSet<Name>,
+    unfold_def_names: Arc<FastSet<Name>>,
     discharger_rule: Option<usize>,
     has_local_assumption: bool,
     has_decide: bool,
@@ -7812,7 +8192,7 @@ pub(super) struct PostRuleIndex {
 
 /// How many default rule sets keep their index: calls differ in the names they erase and in how
 /// many rules of their own come first.
-const DEFAULT_INDEXES: usize = 4;
+const DEFAULT_INDEXES: usize = 8;
 
 /// The longest run of registered rules before the first set boundary.
 fn default_run(rules: &[SimpRule<'_>]) -> std::ops::Range<usize> {
@@ -7832,25 +8212,49 @@ fn default_run(rules: &[SimpRule<'_>]) -> std::ops::Range<usize> {
     longest
 }
 
+/// The registered rules among `rules`.
+fn registered_entries<'r>(rules: &'r [SimpRule<'_>]) -> Vec<&'r scope::simp::SimpEntry> {
+    let entries = rules.iter().map(|rule| match rule {
+        SimpRule::Global(entry) => Some(&**entry),
+        _ => None,
+    });
+    entries.flatten().collect()
+}
+
+/// Most calls have the very same rules as the last one.
+fn are_same_rules(known: &[scope::simp::SimpEntry], rules: &[&scope::simp::SimpEntry]) -> bool {
+    let mut both = known.iter().zip(rules);
+    known.len() == rules.len()
+        && both.all(|(known, rule)| std::ptr::eq(known, *rule) || known == *rule)
+}
+
 /// The index of the default set as one call selected it, and what building it was charged.
 struct DefaultRuleIndex {
     /// The position of its first rule in that call.
     start: usize,
-    entries: Vec<scope::simp::SimpEntry>,
+    entries: Arc<Vec<scope::simp::SimpEntry>>,
+    /// No declaration of a rule could still be added.
+    is_complete: bool,
     index: PostRuleIndex,
     permutes: bool,
     heartbeats: u64,
 }
 
-impl DefaultRuleIndex {
-    fn is_for(&self, rules: &[SimpRule<'_>]) -> bool {
-        self.entries.len() == rules.len()
-            && self
-                .entries
-                .iter()
-                .zip(rules)
-                .all(|(known, rule)| matches!(rule, SimpRule::Global(entry) if known == entry))
+/// Whether nothing that `entry` names could still be added to `environment`.
+fn is_declared(environment: &SimpKeyEnvironment, entry: &scope::simp::SimpEntry) -> bool {
+    environment.contains(entry.proof.as_ref().unwrap_or(&entry.declaration))
+        && environment.contains(&entry.declaration)
+}
+
+/// Put `version` first of at most `most`. The last one stays if this one extends it: that is the
+/// one about the imports, and every other can be made from it.
+fn keep_version<T>(versions: &mut Vec<Anchored<T>>, version: Anchored<T>, most: usize) {
+    if versions.len() >= most {
+        let extends = |last: &Anchored<T>| version.anchor.is_declaration_extension_of(&last.anchor);
+        let is_base = versions.last().is_some_and(extends);
+        versions.remove(if is_base { most - 2 } else { most - 1 });
     }
+    versions.insert(0, version);
 }
 
 impl PostRuleIndex {
@@ -7888,29 +8292,29 @@ impl PostRuleIndex {
             local_locations,
             local_permutes,
         } = before;
-        for (head, entries) in by_head {
-            match self.by_head.entry(head) {
-                std::collections::hash_map::Entry::Occupied(mut known) => {
-                    let mut entries = Arc::unwrap_or_clone(entries);
-                    entries.extend(known.get().iter().cloned());
-                    known.insert(Arc::new(entries));
-                }
-                std::collections::hash_map::Entry::Vacant(slot) => {
-                    slot.insert(entries);
-                }
-            }
+        debug_assert!(by_head.shared.is_none(), "the rules of a call are its own");
+        for (head, entries) in by_head.own {
+            ahead(self.by_head.list(head), Arc::unwrap_or_clone(entries));
         }
         for (local, entries) in by_fvar {
             ahead(self.by_fvar.entry(local).or_default(), entries);
         }
         ahead(&mut self.unkeyed, unkeyed);
         ahead(&mut self.unfold_rules, unfold_rules);
-        self.unfold_rule_defs.extend(unfold_rule_defs);
+        if !unfold_rule_defs.is_empty() {
+            Arc::make_mut(&mut self.unfold_rule_defs)
+                .extend(Arc::unwrap_or_clone(unfold_rule_defs));
+        }
         ahead(&mut self.premise_unfold_rules, premise_unfold_rules);
         ahead(&mut self.procedure_rules, procedure_rules);
         self.dsimprocs = self.dsimprocs.union(dsimprocs);
         ahead(&mut self.prove_rules, prove_rules);
-        ahead(&mut self.pre_theorems, pre_theorems);
+        if !pre_theorems.is_empty() {
+            ahead(
+                Arc::make_mut(&mut self.pre_theorems),
+                Arc::unwrap_or_clone(pre_theorems),
+            );
+        }
         ahead(&mut self.conditionals, conditionals);
         ahead(&mut self.conditional_rules, conditional_rules);
         if !conditional_selections.definitions.is_empty()
@@ -7924,7 +8328,10 @@ impl PostRuleIndex {
             selections.definitions.extend(definitions);
             selections.locals.extend(locals);
         }
-        self.unfold_def_names.extend(unfold_def_names);
+        if !unfold_def_names.is_empty() {
+            Arc::make_mut(&mut self.unfold_def_names)
+                .extend(Arc::unwrap_or_clone(unfold_def_names));
+        }
         self.discharger_rule = discharger_rule.or(self.discharger_rule);
         self.has_local_assumption |= has_local_assumption;
         self.has_decide |= has_decide;
@@ -8066,12 +8473,12 @@ fn simp_proper_subterm_fixed_point(
 
 /// A target's applications by rigid head, with the environment they were read in.
 pub(super) struct SimpTargetIndex {
-    closed_applications: HashMap<Name, Vec<Vec<SimpArgKey>>>,
-    binder_applications: HashMap<Name, Vec<Vec<SimpArgKey>>>,
+    closed_applications: FastMap<Name, Vec<Vec<SimpArgKey>>>,
+    binder_applications: FastMap<Name, Vec<Vec<SimpArgKey>>>,
     has_binder: bool,
     /// When `applications` was restricted to simp-visited subterms, every
     /// constant name occurring anywhere in the target (for `simp_definition_absent`).
-    all_consts: Option<HashSet<Name>>,
+    all_consts: Option<FastSet<Name>>,
     environment: SimpKeyEnvironment,
     table: Arc<crate::reducibility::ReducibilityTable>,
 }
@@ -8082,9 +8489,14 @@ impl SimpTargetIndex {
     }
 
     pub(super) fn head_keys(&self) -> impl Iterator<Item = &Name> {
+        self.head_applications().map(|(head, _)| head)
+    }
+
+    fn head_applications(&self) -> impl Iterator<Item = (&Name, &[Vec<SimpArgKey>])> {
         self.closed_applications
-            .keys()
-            .chain(self.binder_applications.keys())
+            .iter()
+            .chain(&self.binder_applications)
+            .map(|(head, applications)| (head, applications.as_slice()))
     }
 
     fn contains_definition(&self, name: &Name) -> bool {
@@ -8093,16 +8505,20 @@ impl SimpTargetIndex {
             .map_or_else(|| self.contains_head(name), |set| set.contains(name))
     }
 
-    fn admits_map(map: &HashMap<Name, Vec<Vec<SimpArgKey>>>, key: &SimpKey) -> bool {
-        map.get(&key.head).is_some_and(|applications| {
-            applications.iter().any(|args| {
-                args.len() >= key.arity
-                    && key
-                        .args
-                        .iter()
-                        .zip(args)
-                        .all(|(rule, target)| rule.admits(target))
-            })
+    fn admits_map(map: &FastMap<Name, Vec<Vec<SimpArgKey>>>, key: &SimpKey) -> bool {
+        map.get(&key.head)
+            .is_some_and(|applications| Self::admits_among(applications, key))
+    }
+
+    /// [`Self::admits_map`] where these are the applications of the key's head.
+    fn admits_among(applications: &[Vec<SimpArgKey>], key: &SimpKey) -> bool {
+        applications.iter().any(|args| {
+            args.len() >= key.arity
+                && key
+                    .args
+                    .iter()
+                    .zip(args)
+                    .all(|(rule, target)| rule.admits(target))
         })
     }
 
@@ -8143,15 +8559,240 @@ impl SimpKeyCache {
         }
         SHARED.try_with(Self::clone).unwrap_or_default()
     }
+
+    /// What the caller's thread has in common with others, for the threads that call the result
+    /// ([`crate::warm`]).
+    pub(in crate::source) fn hand_over() -> crate::warm::Installer {
+        CommonTables(Arc::clone(&Self::of_this_thread().lock().common)).hand_over()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, SimpKeyMemo> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The registered default set.
+type DefaultSimpSet = Arc<scope::simp::SimpSelection>;
+
+/// The default set as a call starts from it where the source has not changed it locally.
+struct UnchangedDefaults {
+    registered: DefaultSimpSet,
+    /// Which of the registered rules the file may use: not a definition it cannot see into.
+    exposed: Vec<bool>,
+    /// Those rules.
+    selected: DefaultSimpSet,
+}
+
+/// Tables that the threads elaborating one file read once between them. Each is a function of the
+/// environment it is anchored to and of journals named where it is read.
+#[derive(Default)]
+struct Common {
+    defaults: CommonTable<DefaultSimpSet>,
+    /// Of `defaults`, the rules that a call starts from.
+    unchanged_defaults: CommonTable<Arc<UnchangedDefaults>>,
+    original_kinds: CommonTable<Arc<crate::original_const_kinds::OriginalConstKinds>>,
+    /// Facts about the registered rules of the call that asked first.
+    rules: CommonTable<Arc<RuleFacts>>,
+    /// The rule indexes of the default sets that calls selected last, most recent first.
+    indexes: Mutex<Vec<Anchored<Arc<DefaultRuleIndex>>>>,
+    /// What `dsimp` makes of those sets.
+    dsimp_rules: Mutex<Vec<Anchored<Arc<dsimp::DsimpRules>>>>,
+    /// What the model of the pin's `simp` starts from.
+    candidates: CommonTable<Arc<suggest::DefaultCandidates>>,
+}
+
+impl Common {
+    /// The registered default set.
+    fn default_set(
+        &self,
+        environment: &SimpKeyEnvironment,
+    ) -> Result<Anchored<DefaultSimpSet>, scope::simp::SimpSetError> {
+        self.default_set_with(environment, || scope::simp::read_with_erased(environment))
+    }
+
+    fn default_set_with(
+        &self,
+        environment: &SimpKeyEnvironment,
+        read: impl FnOnce() -> Result<scope::simp::SimpSelection, scope::simp::SimpSetError>,
+    ) -> Result<Anchored<DefaultSimpSet>, scope::simp::SimpSetError> {
+        let journal = scope::simp::journal_name();
+        let read = || Ok(Arc::new(read()?));
+        self.defaults.get_or_read(environment, &[&journal], read)
+    }
+
+    fn original_kinds(
+        &self,
+        environment: &SimpKeyEnvironment,
+    ) -> Anchored<Arc<crate::original_const_kinds::OriginalConstKinds>> {
+        let journal = crate::original_const_kinds::journal_name();
+        let Ok(read) = self
+            .original_kinds
+            .get_or_read(environment, &[&journal], || {
+                Ok::<_, std::convert::Infallible>(Arc::new(
+                    crate::original_const_kinds::OriginalConstKinds::read(environment)
+                        .unwrap_or_default(),
+                ))
+            });
+        read
+    }
+
+    /// The facts all threads share. They are about `entries` if nobody has asked before.
+    fn rule_facts(
+        &self,
+        environment: &SimpKeyEnvironment,
+        table: &crate::reducibility::ReducibilityTable,
+        entries: &[scope::simp::SimpEntry],
+    ) -> Anchored<Arc<RuleFacts>> {
+        let reducibility = crate::reducibility::extension_name();
+        let Ok(facts) = self.rules.get_or_read(environment, &[&reducibility], || {
+            Ok::<_, std::convert::Infallible>(Arc::new(RuleFacts::of(environment, table, entries)))
+        });
+        facts
+    }
+}
+
+/// The tables threads have in common, for a thread that reads some before the first call of
+/// `simp` ([`crate::warm::SimpTables`]). What cannot be read is not kept: the call that needs it
+/// reads it again and reports the error.
+#[derive(Clone, Default)]
+pub(crate) struct CommonTables(Arc<Common>);
+
+impl CommonTables {
+    pub(crate) fn hand_over(&self) -> crate::warm::Installer {
+        let common = Arc::clone(&self.0);
+        Box::new(move || SimpKeyCache::of_this_thread().lock().common = Arc::clone(&common))
+    }
+
+    /// Also keeps the replay that the set is read from, in `replay`.
+    pub(crate) fn read_default_set(
+        &self,
+        replay: &scope::simp::ReplayAhead,
+        environment: &Environment,
+    ) {
+        if let Ok(decoded) = replay.read_with_erased(environment) {
+            let _ = self.0.default_set_with(environment, || Ok(decoded));
+        }
+    }
+
+    pub(crate) fn read_original_kinds(&self, environment: &Environment) {
+        self.0.original_kinds(environment);
+    }
+
+    /// The index that a call without rules of its own begins with.
+    pub(crate) fn build_rule_index(&self, environment: &Environment) {
+        let none = Syntax::node(Name::from_components(["null"]), Vec::new());
+        let store = SimpRuleStore::default();
+        let mut context = self.context(environment);
+        if let Ok(call) = context.simp_rule_selection(false, false, &none, &none, &store) {
+            let _ = context.build_post_rule_index(&call.rules);
+            let config = SimpConfig::default();
+            let _ = context.dsimp_set_from_rules(call.rules, config, false);
+        }
+    }
+
+    pub(crate) fn build_candidates(&self, environment: &Environment) {
+        let _ = self.context(environment).default_candidates();
+    }
+
+    /// For the thread that calls this, to build one of these tables in. No command is charged.
+    fn context(&self, environment: &Environment) -> Context {
+        self.hand_over()();
+        let mut context = Context::new(environment, Budget::DEFAULT);
+        context.txn.budget.max_heartbeats = 0;
+        context
+    }
+}
+
+/// Versions of one table, the most recent first.
+struct CommonTable<T>(Mutex<Vec<Anchored<T>>>);
+
+/// How many versions are kept: the threads that work ahead do not all know the same declarations.
+const COMMON_VERSIONS: usize = 4;
+
+impl<T> Default for CommonTable<T> {
+    fn default() -> Self {
+        Self(Mutex::new(Vec::new()))
+    }
+}
+
+impl<T: Clone> CommonTable<T> {
+    /// The table for `environment`, if a thread has read it.
+    fn known(&self, environment: &SimpKeyEnvironment, journals: &[&Name]) -> Option<Anchored<T>> {
+        let versions = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut versions = versions.iter();
+        versions
+            .find(|table| table.holds_in(environment, journals))
+            .cloned()
+    }
+
+    /// The table for `environment`. The first thread to ask reads it and the others wait, so
+    /// `read` may not elaborate anything: that could ask for the same table.
+    fn get_or_read<E>(
+        &self,
+        environment: &SimpKeyEnvironment,
+        journals: &[&Name],
+        read: impl FnOnce() -> Result<T, E>,
+    ) -> Result<Anchored<T>, E> {
+        self.get_or_change(environment, journals, &Name::anonymous(), |_| read())
+    }
+
+    /// The same where `read` can use an older table. It is given one that would hold in
+    /// `environment` if it did not depend on `changing`, one of the journals.
+    fn get_or_change<E>(
+        &self,
+        environment: &SimpKeyEnvironment,
+        journals: &[&Name],
+        changing: &Name,
+        read: impl FnOnce(Option<&T>) -> Result<T, E>,
+    ) -> Result<Anchored<T>, E> {
+        let mut versions = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(known) = versions
+            .iter()
+            .find(|table| table.holds_in(environment, journals))
+        {
+            return Ok(known.clone());
+        }
+        let others: Vec<&Name> = journals
+            .iter()
+            .copied()
+            .filter(|journal| *journal != changing)
+            .collect();
+        let older = versions
+            .iter()
+            .find(|table| others.len() < journals.len() && table.holds_in(environment, &others));
+        let value = read(older.map(|table| &table.value))?;
+        // Looking something up in the anchor later is not an observation of the job that
+        // happened to read the table.
+        let known = Anchored::new(environment.observed().0, value);
+        keep_version(&mut versions, known.clone(), COMMON_VERSIONS);
+        Ok(known)
+    }
 }
 
 /// `value` was computed in `anchor`.
+#[derive(Clone)]
 struct Anchored<T> {
     anchor: SimpKeyEnvironment,
+    /// The last environment that it was found to hold in. Most questions are about that one.
+    seen: std::cell::RefCell<Option<SimpKeyEnvironment>>,
     value: T,
 }
 
 impl<T> Anchored<T> {
+    fn new(anchor: SimpKeyEnvironment, value: T) -> Self {
+        Self {
+            anchor,
+            seen: std::cell::RefCell::default(),
+            value,
+        }
+    }
+
+    /// The value holds in `anchor` too, and may now say something about what is declared there.
+    fn move_to(&mut self, anchor: SimpKeyEnvironment) {
+        self.anchor = anchor;
+        self.seen.take();
+    }
+
     /// A table decoded from `journals` in `anchor` holds in every environment that only adds
     /// declarations to it and leaves those journals alone: a decoded row names admitted
     /// declarations, and an admitted declaration never changes.
@@ -8161,8 +8802,36 @@ impl<T> Anchored<T> {
         journals: &[&Name],
     ) -> Option<&'a T> {
         slot.as_ref()
-            .filter(|table| environment.preserves_extensions_from(&table.anchor, journals))
+            .filter(|table| table.holds_in(environment, journals))
             .map(|table| &table.value)
+    }
+
+    /// Whether the value holds in `environment`, as [`Self::read`] says.
+    ///
+    /// Nor does it matter to those declarations which status a later one is given. Every
+    /// definition by cases is given one, and it would be a waste to read all tables again then.
+    fn holds_in(&self, environment: &SimpKeyEnvironment, journals: &[&Name]) -> bool {
+        let extends = |earlier| environment.preserves_extensions_from(earlier, journals);
+        if extends(&self.anchor) || self.seen.borrow().as_ref().is_some_and(extends) {
+            return true;
+        }
+        let statuses = crate::reducibility::extension_name();
+        let others: Vec<&Name> = journals
+            .iter()
+            .copied()
+            .filter(|journal| **journal != statuses)
+            .collect();
+        let holds = others.len() < journals.len()
+            && environment.preserves_extensions_from(&self.anchor, &others)
+            && crate::reducibility::only_new_declarations_since(
+                environment,
+                &self.anchor,
+                &statuses,
+            );
+        if holds {
+            *self.seen.borrow_mut() = Some(environment.clone());
+        }
+        holds
     }
 }
 
@@ -8170,9 +8839,117 @@ impl<T> Anchored<T> {
 /// the reducibility journal.
 #[derive(Default)]
 struct RuleFacts {
-    keys: HashMap<(Name, Option<Name>, bool), [Option<SimpKey>; 2]>,
-    /// Whether a registered theorem's statement is a permutation (`aclt.rs`).
-    perms: HashMap<Name, bool>,
+    keys: FastMap<RuleIdentity, [Option<SimpKey>; 2]>,
+    statements: FastMap<Name, StatementFacts>,
+}
+
+/// What the statement of a registered theorem says of it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct StatementFacts {
+    /// It is a permutation (`aclt.rs`).
+    permutes: bool,
+    /// It has no premise and no variable.
+    proves_directly: bool,
+}
+
+impl StatementFacts {
+    fn of(environment: &SimpKeyEnvironment, declaration: &Name) -> Self {
+        let Some(statement) = environment.statement(declaration) else {
+            return Self::default();
+        };
+        let mut admitted = &statement.type_;
+        while let ExprNode::MData { expr, .. } = admitted.node() {
+            admitted = expr;
+        }
+        Self {
+            permutes: aclt::statement_is_perm(&statement.type_),
+            proves_directly: !matches!(admitted.node(), ExprNode::ForallE { .. }),
+        }
+    }
+}
+
+type RuleIdentity = (Name, Option<Name>, bool);
+
+fn rule_identity(entry: &scope::simp::SimpEntry) -> RuleIdentity {
+    (
+        entry.declaration.clone(),
+        entry.proof.clone(),
+        entry.reverse,
+    )
+}
+
+impl RuleFacts {
+    /// What is known about `entries`. Each fact is about one of them alone, so several threads
+    /// find them out side by side.
+    fn of(
+        environment: &SimpKeyEnvironment,
+        table: &crate::reducibility::ReducibilityTable,
+        entries: &[scope::simp::SimpEntry],
+    ) -> Self {
+        const MOST_THREADS: usize = 16;
+        // The facts hold wherever the constants they are about are declared. Finding them out
+        // observes nothing of the environment that the job which happened to ask runs in.
+        let environment = &environment.observed().0;
+        let threads = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        let others = threads.min(MOST_THREADS) - 1;
+        let mut entries: Vec<_> = entries.iter().collect();
+        let mut parts = fln_parse::shares::in_shares(&mut entries, others, 64, |part| {
+            Self::of_part(environment, table, part)
+        })
+        .into_iter();
+        let mut facts = parts.next().unwrap_or_default();
+        for part in parts {
+            facts.keys.extend(part.keys);
+            facts.statements.extend(part.statements);
+        }
+        facts
+    }
+
+    /// A declaration `environment` lacks could be added later, so nothing is said about it.
+    fn of_part(
+        environment: &SimpKeyEnvironment,
+        table: &crate::reducibility::ReducibilityTable,
+        entries: &[&scope::simp::SimpEntry],
+    ) -> Self {
+        let mut facts = Self::default();
+        for entry in entries {
+            let declaration = entry.proof.as_ref().unwrap_or(&entry.declaration);
+            if environment.contains(declaration) {
+                facts
+                    .statements
+                    .entry(declaration.clone())
+                    .or_insert_with(|| StatementFacts::of(environment, declaration));
+                facts
+                    .keys
+                    .entry(rule_identity(entry))
+                    .or_insert_with(|| simp_rule_keys(environment, table, entry));
+            }
+        }
+        facts
+    }
+}
+
+/// One of the tables of [`RuleFacts`].
+struct FactTable<K: 'static, V: 'static> {
+    read: fn(&RuleFacts) -> &FastMap<K, V>,
+    write: fn(&mut RuleFacts) -> &mut FastMap<K, V>,
+}
+
+const RULE_KEYS: FactTable<RuleIdentity, [Option<SimpKey>; 2]> = FactTable {
+    read: |facts| &facts.keys,
+    write: |facts| &mut facts.keys,
+};
+
+const RULE_STATEMENTS: FactTable<Name, StatementFacts> = FactTable {
+    read: |facts| &facts.statements,
+    write: |facts| &mut facts.statements,
+};
+
+/// Facts about constants of one environment: those all threads have, and those found out here.
+#[derive(Default)]
+struct BaseFacts {
+    common: Arc<RuleFacts>,
+    own: RuleFacts,
 }
 
 /// Facts about the constants of the environment `simp` first ran in, which every later command and
@@ -8180,48 +8957,69 @@ struct RuleFacts {
 /// branch may declare differently.
 #[derive(Default)]
 struct RuleFactMemo {
-    base: Option<Anchored<RuleFacts>>,
+    base: Option<Anchored<BaseFacts>>,
     recent: Option<Anchored<RuleFacts>>,
 }
 
 impl RuleFactMemo {
-    /// The fact `select` finds about `constant`, computed now if it is not known.
-    fn get_or_insert<K: std::hash::Hash + Eq + 'static, V: 'static>(
+    /// Start from what all threads have found out about the registered rules.
+    fn adopt(&mut self, facts: Anchored<Arc<RuleFacts>>) {
+        if self
+            .base
+            .as_ref()
+            .is_none_or(|base| !Arc::ptr_eq(&base.value.common, &facts.value))
+        {
+            let base = BaseFacts {
+                common: facts.value,
+                own: RuleFacts::default(),
+            };
+            self.base = Some(Anchored::new(facts.anchor, base));
+        }
+    }
+
+    /// The fact in `table` about `constant`, computed now if it is not known.
+    fn get_or_insert<K: std::hash::Hash + Eq, V>(
         &mut self,
         environment: &SimpKeyEnvironment,
         constant: &Name,
         key: K,
-        select: impl Fn(&mut RuleFacts) -> &mut HashMap<K, V>,
+        table: &FactTable<K, V>,
         compute: impl FnOnce() -> V,
     ) -> &V {
         let reducibility = crate::reducibility::extension_name();
         if Anchored::read(&self.base, environment, &[&reducibility]).is_none() {
             *self = Self::default();
         }
-        let base = self.base.get_or_insert_with(|| Anchored {
-            anchor: environment.clone(),
-            value: RuleFacts::default(),
+        let Anchored {
+            anchor,
+            value: BaseFacts { common, own },
+            ..
+        } = self.base.get_or_insert_with(|| {
+            // The anchors are asked for constants, which is nothing the job that happened to
+            // store them has asked.
+            Anchored::new(environment.observed().0, BaseFacts::default())
         });
-        let facts = if select(&mut base.value).contains_key(&key) || base.anchor.contains(constant)
-        {
-            base
+        if let Some(known) = (table.read)(common).get(&key) {
+            return known;
+        }
+        let facts = if (table.read)(own).contains_key(&key) || anchor.contains(constant) {
+            own
         } else {
             let extends = Anchored::read(&self.recent, environment, &[&reducibility]).is_some();
             if !extends {
                 self.recent = None;
             }
-            let recent = self.recent.get_or_insert_with(|| Anchored {
-                anchor: environment.clone(),
-                value: RuleFacts::default(),
+            let recent = self.recent.get_or_insert_with(|| {
+                Anchored::new(environment.observed().0, RuleFacts::default())
             });
             if !recent.anchor.contains(constant) {
                 // Its older facts hold here too, except that this constant was absent then.
-                recent.anchor = environment.clone();
-                select(&mut recent.value).remove(&key);
+                recent.move_to(environment.observed().0);
+                (table.write)(&mut recent.value).remove(&key);
             }
-            recent
+            &mut recent.value
         };
-        select(&mut facts.value).entry(key).or_insert_with(compute)
+        (table.write)(facts).entry(key).or_insert_with(compute)
     }
 }
 
@@ -8234,12 +9032,14 @@ type NamedSimpSet = (
 
 #[derive(Default)]
 struct SimpKeyMemo {
+    common: Arc<Common>,
     /// Decoded default rules, erased names, converse masks, and declaration name index.
-    defaults: Option<Anchored<(scope::simp::SimpSelection, Arc<HashSet<Name>>)>>,
+    defaults: Option<Anchored<DefaultSimpSet>>,
+    unchanged_defaults: Option<Anchored<Arc<UnchangedDefaults>>>,
     /// Decoded `Lean.privateConstKindsExt` table.
     original_kinds: Option<Anchored<Arc<crate::original_const_kinds::OriginalConstKinds>>>,
     /// Decoded `FrankenLean.sourceDefEq.v1` strict reflexivity tags.
-    defeq_tagged: Option<Anchored<Arc<std::collections::BTreeSet<Name>>>>,
+    defeq_tagged: Option<Anchored<Arc<crate::ordered::OrdSet<Name>>>>,
     /// Decoded `@[congr]` theorem journal rows.
     congr_entries: Option<Anchored<Arc<Vec<crate::congr::StoredCongrEntry>>>>,
     /// Decoded named simp sets (`bitvec_to_nat`, `bool_to_prop`, `push_cast`, ...),
@@ -8247,7 +9047,9 @@ struct SimpKeyMemo {
     named_sets: HashMap<Name, Anchored<NamedSimpSet>>,
     rules: RuleFactMemo,
     /// The rule indexes of the default sets that calls selected last, most recent first.
-    default_indexes: Vec<Option<Anchored<DefaultRuleIndex>>>,
+    default_indexes: Vec<Anchored<Arc<DefaultRuleIndex>>>,
+    dsimp_rules: Vec<Anchored<Arc<dsimp::DsimpRules>>>,
+    default_candidates: Option<Anchored<Arc<suggest::DefaultCandidates>>>,
     /// `dsimp`'s classification of registered rules, which consults inference and so may
     /// depend on any journal.
     dsimp: Option<Anchored<DsimpFacts>>,
@@ -8263,6 +9065,17 @@ struct DsimpFacts {
 }
 
 impl SimpKeyMemo {
+    fn statement(&mut self, env: &SimpKeyEnvironment, declaration: &Name) -> StatementFacts {
+        let compute = || StatementFacts::of(env, declaration);
+        *self.rules.get_or_insert(
+            env,
+            declaration,
+            declaration.clone(),
+            &RULE_STATEMENTS,
+            compute,
+        )
+    }
+
     /// The keys of a registered rule, a function of its admitted statement.
     fn rule_keys(
         &mut self,
@@ -8270,16 +9083,11 @@ impl SimpKeyMemo {
         table: &crate::reducibility::ReducibilityTable,
         entry: &scope::simp::SimpEntry,
     ) -> &[Option<SimpKey>; 2] {
-        let identity = (
-            entry.declaration.clone(),
-            entry.proof.clone(),
-            entry.reverse,
-        );
         self.rules.get_or_insert(
             environment,
             entry.proof.as_ref().unwrap_or(&entry.declaration),
-            identity,
-            |facts| &mut facts.keys,
+            rule_identity(entry),
+            &RULE_KEYS,
             || simp_rule_keys(environment, table, entry),
         )
     }
@@ -8295,10 +9103,7 @@ impl SimpKeyMemo {
         }
         &mut self
             .dsimp
-            .get_or_insert_with(|| Anchored {
-                anchor: environment.clone(),
-                value: DsimpFacts::default(),
-            })
+            .get_or_insert_with(|| Anchored::new(environment.clone(), DsimpFacts::default()))
             .value
     }
 
@@ -8324,7 +9129,7 @@ impl SimpKeyMemo {
         }));
         // The older facts hold here too; the new ones may be about constants added since.
         if let Some(facts) = &mut self.dsimp {
-            facts.anchor = environment.clone();
+            facts.move_to(environment.clone());
         }
     }
 }
@@ -8845,20 +9650,10 @@ fn simp_pattern_key(
             while keys.last() == Some(&SimpArgKey::Any) {
                 keys.pop();
             }
-            return Some(SimpKey {
-                head: simp_arrow_key(),
-                arity: 2,
-                args: keys,
-                unfolded_head: false,
-            });
+            return Some(SimpKey::new(simp_arrow_key(), 2, keys, false));
         }
         ExprNode::Lam { .. } if args.is_empty() => {
-            return Some(SimpKey {
-                head: simp_other_key(),
-                arity: 0,
-                args: Vec::new(),
-                unfolded_head: false,
-            });
+            return Some(SimpKey::new(simp_other_key(), 0, Vec::new(), false));
         }
         ExprNode::Const { .. } => {}
         _ => return None,
@@ -9049,12 +9844,7 @@ fn simp_constant_key(
         while keys.last() == Some(&SimpArgKey::Any) {
             keys.pop();
         }
-        return Some(SimpKey {
-            head: name.clone(),
-            arity: args.len(),
-            args: keys,
-            unfolded_head: depth > 0,
-        });
+        return Some(SimpKey::new(name.clone(), args.len(), keys, depth > 0));
     }
     if !simp_key_unfolds(env, table, name) {
         let arguments: Vec<&Expr> = args.iter().collect();
@@ -9062,12 +9852,7 @@ fn simp_constant_key(
         while keys.last() == Some(&SimpArgKey::Any) {
             keys.pop();
         }
-        return Some(SimpKey {
-            head: name.clone(),
-            arity: args.len(),
-            args: keys,
-            unfolded_head: depth > 0,
-        });
+        return Some(SimpKey::new(name.clone(), args.len(), keys, depth > 0));
     }
     if depth == MAX_UNFOLDINGS {
         return None;
@@ -9354,7 +10139,7 @@ fn simp_key_noindex(expr: &Expr) -> bool {
 /// and `Nat.succ` of a numeral whose value fits a word.
 fn simp_key_numeral(expr: &Expr) -> Option<fln_core::expr::NatLit> {
     let (head, args) = simp_key_spine(expr);
-    let named = |name: &Name, text: [&str; 2]| *name == Name::from_components(text);
+    let named = |name: &Name, text: [&str; 2]| crate::is_spelled(name, &text);
     match (head.node(), args.as_slice()) {
         (
             ExprNode::Lit {
@@ -9377,7 +10162,7 @@ fn simp_key_numeral(expr: &Expr) -> Option<fln_core::expr::NatLit> {
 }
 
 fn simp_key_is_numeral_or_offset(name: &Name, args: &[&Expr]) -> bool {
-    let named = |text: &[&str]| *name == Name::from_components(text.iter().copied());
+    let named = |text: &[&str]| crate::is_spelled(name, text);
     if named(&["OfNat", "ofNat"]) || named(&["Nat", "zero"]) || named(&["Nat", "succ"]) {
         return true;
     }
@@ -9386,7 +10171,7 @@ fn simp_key_is_numeral_or_offset(name: &Name, args: &[&Expr]) -> bool {
             let (head, _) = simp_key_spine(last);
             match head.node() {
                 ExprNode::Lit { .. } => true,
-                ExprNode::Const { name, .. } => *name == Name::from_components(["OfNat", "ofNat"]),
+                ExprNode::Const { name, .. } => crate::is_spelled(name, &["OfNat", "ofNat"]),
                 _ => false,
             }
         })
@@ -9430,9 +10215,9 @@ fn simp_target_arg_key_with_bvar(
         ExprNode::Const { name, .. } => {
             if simp_key_is_partial_projection(env, table, name, args.len()) {
                 SimpArgKey::Lam
-            } else if *name == Name::from_components(["OfNat", "ofNat"])
+            } else if crate::is_spelled(name, &["OfNat", "ofNat"])
                 // A `Nat.succ` whose value is not read here may still be a numeral.
-                || *name == Name::from_components(["Nat", "succ"])
+                || crate::is_spelled(name, &["Nat", "succ"])
                 || simp_key_unfolds(env, table, name)
             {
                 SimpArgKey::Any
@@ -9988,6 +10773,477 @@ mod tests {
             })
     }
 
+    fn with_axiom(env: &Environment, name: &str, type_: Expr) -> Environment {
+        env.add_decl(ConstantInfo::Axiom(AxiomVal {
+            base: ConstantVal {
+                name: n(name),
+                level_params: Vec::new(),
+                type_,
+            },
+            is_unsafe: false,
+        }))
+        .unwrap()
+    }
+
+    fn global(name: &str, order: usize) -> scope::simp::SimpEntry {
+        scope::simp::SimpEntry {
+            declaration: n(name),
+            proof: None,
+            priority: 1000,
+            reverse: false,
+            post: true,
+            order,
+        }
+    }
+
+    #[test]
+    fn threads_read_a_common_table_once_and_again_only_when_its_journal_changes() {
+        let status = crate::reducibility::Reducibility::Reducible;
+        let env = crate::reducibility::register(&environment(), &n("fne"), status).unwrap();
+        let journal = crate::reducibility::extension_name();
+        let table = CommonTable::default();
+        let failed = table.get_or_read(&env, &[&journal], || Err::<usize, _>("unreadable"));
+        assert_eq!(failed.err(), Some("unreadable"));
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let read = |env: &Environment| {
+            let Ok(table) = table.get_or_read(env, &[&journal], || {
+                let read = reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok::<_, std::convert::Infallible>(read)
+            });
+            table.value
+        };
+        std::thread::scope(|scope| {
+            let readers = [(); 8].map(|()| scope.spawn(|| read(&env)));
+            assert_eq!(readers.map(|reader| reader.join().unwrap()), [0; 8]);
+        });
+        assert_eq!(read(&with_axiom(&env, "later", c("Nat"))), 0);
+        let mark =
+            |env: &Environment, name| crate::reducibility::register(env, &n(name), status).unwrap();
+        // It says nothing about a declaration that came later, but something about "f".
+        let later = mark(&with_axiom(&env, "later", c("Nat")), "later");
+        let latest = mark(&with_axiom(&later, "latest", c("Nat")), "latest");
+        assert_eq!([&later, &latest, &later].map(read), [0; 3]);
+        assert_eq!(read(&mark(&later, "f")), 1);
+        assert_eq!(read(&mark(&env, "f")), 2);
+    }
+
+    /// A fact found out about a later declaration is not told of another one of the same name,
+    /// even if the facts were seen to hold in an environment both come from.
+    #[test]
+    fn facts_about_a_later_declaration_stay_in_its_branch() {
+        let status = crate::reducibility::Reducibility::Reducible;
+        let env = crate::reducibility::register(&environment(), &n("fne"), status).unwrap();
+        let mark =
+            |env: &Environment, name| crate::reducibility::register(env, &n(name), status).unwrap();
+        let mut memo = RuleFactMemo::default();
+        let mut perm = |env: &Environment, name: &str, compute: Option<bool>| {
+            let name = n(name);
+            let compute = || StatementFacts {
+                permutes: compute.expect("this fact is known"),
+                ..StatementFacts::default()
+            };
+            memo.get_or_insert(env, &name, name.clone(), &RULE_STATEMENTS, compute)
+                .permutes
+        };
+        assert!(perm(&env, "f", Some(true)));
+        let first = mark(&with_axiom(&env, "first", c("Nat")), "first");
+        assert!(perm(&first, "first", Some(true)));
+        let shared = mark(&with_axiom(&first, "shared", c("Nat")), "shared");
+        assert!(perm(&shared, "first", None) && perm(&shared, "f", None));
+        for permutes in [true, false] {
+            let branch = mark(&with_axiom(&shared, "own", c("Nat")), "own");
+            assert_eq!(perm(&branch, "own", Some(permutes)), permutes);
+            assert_eq!(perm(&branch, "own", None), permutes);
+            assert!(perm(&branch, "f", None));
+        }
+    }
+
+    #[test]
+    fn a_job_that_stores_a_common_table_is_not_told_of_later_look_ups() {
+        let (observed, observations) = environment().observed();
+        let table = CommonTable::default();
+        let Ok(stored) =
+            table.get_or_read(&observed, &[], || Ok::<_, std::convert::Infallible>(()));
+        assert!(!stored.anchor.contains(&n("later")));
+        assert!(!observations.was_absent(&n("later")));
+        let mut memo = RuleFactMemo::default();
+        for name in ["f", "later"] {
+            let known = n(name);
+            let facts = StatementFacts::default;
+            memo.get_or_insert(&observed, &known, known.clone(), &RULE_STATEMENTS, facts);
+        }
+        let known = n("latest");
+        let facts = StatementFacts::default;
+        memo.get_or_insert(
+            &environment(),
+            &known,
+            known.clone(),
+            &RULE_STATEMENTS,
+            facts,
+        );
+        assert!(!observations.was_absent(&known));
+    }
+
+    /// What is common to all threads answers for the constants it has seen. A constant declared
+    /// since is looked at where it is, because another branch may declare it differently.
+    #[test]
+    fn common_rule_facts_answer_only_for_constants_they_were_read_with() {
+        let env = environment();
+        let table = crate::reducibility::table(&env).unwrap();
+        let facts = RuleFacts::of(&env, &table, &[global("fx", 0), global("later", 1)]);
+        assert_eq!(facts.keys.len(), 1);
+        let mut memo = RuleFactMemo::default();
+        memo.adopt(Anchored::new(env.observed().0, Arc::new(facts)));
+        let mut perm = |env: &Environment, name: &str, compute: Option<bool>| {
+            let name = n(name);
+            let facts = memo.get_or_insert(env, &name, name.clone(), &RULE_STATEMENTS, || {
+                StatementFacts {
+                    permutes: compute.expect("a fact that is known"),
+                    ..StatementFacts::default()
+                }
+            });
+            facts.permutes
+        };
+        assert!(!perm(&env, "fx", None));
+        for value in [true, false] {
+            let branch = with_axiom(&env, "later", eq(c("Nat"), c("Nat"), c("Nat")));
+            assert_eq!(perm(&branch, "later", Some(value)), value);
+            assert_eq!(perm(&branch, "later", None), value);
+            assert!(!perm(&branch, "fx", None));
+        }
+    }
+
+    /// Two threads that select the same registered rules share one index, and each is charged what
+    /// building it cost.
+    #[test]
+    fn threads_share_the_index_of_the_registered_rules() {
+        let env = environment();
+        let selections = [
+            vec![global("fx", 0), global("fne", 1)],
+            vec![global("fne", 0), global("fx", 1)],
+        ];
+        let first = Context::new(&env, Budget::DEFAULT);
+        let common = Arc::clone(&first.simp_key_cache.lock().common);
+        let index = |entries: &[scope::simp::SimpEntry]| {
+            let mut context = Context::new(&env, Budget::DEFAULT);
+            context.simp_key_cache = SimpKeyCache::default();
+            context.simp_key_cache.lock().common = Arc::clone(&common);
+            let rules: Vec<_> = entries.iter().cloned().map(SimpRule::registered).collect();
+            let index = context.build_post_rule_index(&rules).unwrap();
+            let again = context.build_post_rule_index(&rules).unwrap();
+            let at_f = |index: &PostRuleIndex| {
+                let RulesByHead { own, shared } = &index.by_head;
+                let list = own
+                    .get(&n("f"))
+                    .or_else(|| shared.as_ref()?.rules.lists.get(&n("f")));
+                Arc::clone(list.unwrap())
+            };
+            assert!(Arc::ptr_eq(&at_f(&index), &at_f(&again)));
+            let spent = context.txn.budget.heartbeats_consumed;
+            (at_f(&index), spent, common.indexes.lock().unwrap().len())
+        };
+        let (built, cost, kept) = index(&selections[0]);
+        let (shared, charged, still_kept) =
+            std::thread::scope(|scope| scope.spawn(|| index(&selections[0])).join().unwrap());
+        assert!(Arc::ptr_eq(&built, &shared));
+        assert_eq!((cost, kept), (charged, still_kept));
+        let (other, _, kept) = index(&selections[1]);
+        assert!(!Arc::ptr_eq(&built, &other));
+        assert_eq!(kept, still_kept + 1);
+        assert_eq!((built[0].0, other[0].0), (0, 1));
+    }
+
+    /// What the calls share is what a call selects for itself from the same set.
+    #[test]
+    fn the_shared_default_rules_are_those_a_call_selects() {
+        use crate::original_const_kinds::{
+            OriginalConstKind, OriginalConstKindEntry, register_module,
+        };
+        let statement =
+            |env: &Environment, name: &str| env.statement(&n(name)).unwrap().type_.clone();
+        let register = |env: &Environment, name: &str, reverse: bool| {
+            scope::simp::update(env, &n(name), Some((1000, reverse))).unwrap()
+        };
+        let mut env = environment();
+        let type_ = statement(&env, "fx");
+        for name in ["hidden", "both", "later"] {
+            env = with_axiom(&env, name, type_.clone());
+        }
+        // Where its body is visible, `hidden` is a definition to unfold and not a theorem.
+        let kind = OriginalConstKindEntry {
+            declaration: n("hidden"),
+            kind: OriginalConstKind::Defn,
+        };
+        env = register_module(&env, &[kind]).unwrap();
+        for (name, reverse) in [
+            ("fx", false),
+            ("hidden", false),
+            ("both", true),
+            ("both", false),
+            ("fne", false),
+        ] {
+            env = register(&env, name, reverse);
+        }
+        let common = Arc::new(Common::default());
+        let select = |env: &Environment, changed: bool| {
+            let mut context = Context::new(env, Budget::DEFAULT);
+            context.simp_key_cache = SimpKeyCache::default();
+            context.simp_key_cache.lock().common = Arc::clone(&common);
+            if changed {
+                // No rule has this name, but the call can no longer use the shared selection.
+                context.source_scope.local_simp_erased.insert(n("absent"));
+            }
+            let none = Syntax::node(n("null"), Vec::new());
+            let store = SimpRuleStore::default();
+            let before = context.txn.budget.heartbeats_consumed;
+            let call = context.simp_rule_selection(false, false, &none, &none, &store);
+            let call = call.unwrap();
+            let rules = call.rules.iter().filter_map(simp_rule_entry);
+            let rules: Vec<_> = rules
+                .map(|rule| scope::simp::SimpEntry::clone(&rule))
+                .collect();
+            let mut erased = call.erased;
+            erased.remove(&n("absent"));
+            (
+                rules,
+                erased,
+                context.txn.budget.heartbeats_consumed - before,
+            )
+        };
+        let shared = select(&env, false);
+        assert!(!common.unchanged_defaults.0.lock().unwrap().is_empty());
+        assert_eq!(shared, select(&env, true));
+        assert_eq!(shared, select(&env, false));
+        let names = |rules: &[scope::simp::SimpEntry]| -> Vec<Name> {
+            rules.iter().map(|rule| rule.declaration.clone()).collect()
+        };
+        assert!(names(&shared.0).contains(&n("fx")) && !names(&shared.0).contains(&n("hidden")));
+        // A rule registered later is selected, by both ways alike.
+        let env = register(&env, "later", false);
+        let more = select(&env, false);
+        assert!(names(&more.0).contains(&n("later")));
+        assert_eq!(more, select(&env, true));
+    }
+
+    /// All that a call can see of `index`.
+    fn described(index: &PostRuleIndex) -> Vec<String> {
+        let PostRuleIndex {
+            permute,
+            node_permute,
+            global_permute,
+            global_has_perm_rule,
+            by_head: RulesByHead { own, shared },
+            by_fvar,
+            unkeyed,
+            unfold_rules,
+            unfold_rule_defs,
+            premise_unfold_rules,
+            procedure_rules,
+            dsimprocs,
+            prove_rules,
+            pre_theorems,
+            conditionals,
+            conditional_rules,
+            conditional_selections,
+            unfold_def_names,
+            discharger_rule,
+            has_local_assumption,
+            has_decide,
+            has_auto_unfold,
+            groups,
+            local_locations,
+            local_permutes,
+        } = index;
+        let mut all = shared
+            .as_ref()
+            .map_or_else(Vec::new, |shared| shared.rules.described());
+        all.push(format!("{:?}", shared.as_ref().map(|shared| shared.start)));
+        assert!(own.is_empty() && by_fvar.is_empty());
+        assert!(local_locations.is_empty() && local_permutes.is_empty());
+        let permute = [permute, node_permute, global_permute, global_has_perm_rule];
+        let defs: BTreeSet<_> = unfold_rule_defs.iter().collect();
+        let names: BTreeSet<_> = unfold_def_names.iter().collect();
+        let selected: BTreeSet<_> = conditional_selections.definitions.keys().collect();
+        let has = [has_local_assumption, has_decide, has_auto_unfold];
+        all.push(format!("{permute:?} {unkeyed:?} {unfold_rules:?} {defs:?}"));
+        all.push(format!("{premise_unfold_rules:?} {procedure_rules:?}"));
+        all.push(format!("{dsimprocs:?} {prove_rules:?} {pre_theorems:?}"));
+        all.push(format!(
+            "{conditionals:?} {conditional_rules:?} {selected:?}"
+        ));
+        all.push(format!("{names:?} {discharger_rule:?} {has:?} {groups:?}"));
+        all
+    }
+
+    /// What a call of `simp` with the default set, and some rules of its own before it, finds in
+    /// the tables of `cache`, and what the index was charged.
+    fn tables_of_a_call(env: &Environment, cache: &SimpKeyCache, before: usize) -> Vec<String> {
+        let mut context = Context::new(env, Budget::DEFAULT);
+        context.simp_key_cache = cache.clone();
+        let none = Syntax::node(n("null"), Vec::new());
+        let store = SimpRuleStore::default();
+        let call = context.simp_rule_selection(false, false, &none, &none, &store);
+        let call = call.unwrap();
+        let mut rules = vec![SimpRule::Decide; before];
+        rules.extend(call.rules);
+        let erased: BTreeSet<_> = call.erased.into_iter().collect();
+        let entries = registered_entries(&rules);
+        let mut all = vec![format!("{entries:?} {erased:?}")];
+        let spent = context.txn.budget.heartbeats_consumed;
+        let index = context.build_post_rule_index(&rules).unwrap();
+        let spent = context.txn.budget.heartbeats_consumed - spent;
+        all.push(format!("charged {spent}"));
+        all.extend(described(&index));
+        let candidates = context.default_candidates().unwrap();
+        all.extend(candidates.unwrap().described());
+        let set = context.dsimp_set_from_rules(rules, SimpConfig::default(), false);
+        let set = set.unwrap();
+        for (rule, is_reflexive) in &set.rewrites {
+            all.push(format!("{:?} {is_reflexive:?}", simp_rule_entry(rule)));
+        }
+        for heads in [&set.rewrites_by_head, &set.pre_rewrites_by_head] {
+            let heads: std::collections::BTreeMap<_, _> = heads.iter().collect();
+            all.push(format!("{heads:?}"));
+        }
+        let definitions = set.definitions.iter().map(|selected| match selected {
+            unfold::Selection::Global(definition) => Some(&definition.base.name),
+            _ => None,
+        });
+        let definitions: Vec<_> = definitions.collect();
+        let unkeyed = (&set.unkeyed_rewrites, &set.pre_unkeyed_rewrites);
+        all.push(format!(
+            "{definitions:?} {unkeyed:?} {}",
+            set.has_pre_rewrites
+        ));
+        all
+    }
+
+    /// The tables made from earlier ones are those a thread without any makes, after every step
+    /// of a history that registers and erases rules of all kinds and returns to abandoned
+    /// branches.
+    #[test]
+    fn tables_that_follow_the_registered_rules_are_those_made_anew() {
+        use crate::journal_memo::testing::{anew, random};
+        use crate::reducibility::Reducibility;
+        use fln_env::constants::{DefinitionVal, ReducibilityHints};
+
+        let name = |at: usize| n(&format!("rule{at}"));
+        let f = |a: Expr| Expr::app(c("f"), a);
+        let g = |a: Expr, b: Expr| apps(c("g"), &[a, b]);
+        let same = |a: Expr, b: Expr| eq(c("Nat"), a, b);
+        let for_two = |body: Expr| {
+            let inner = pi(c("Nat"), body, BinderInfo::Default);
+            pi(c("Nat"), inner, BinderInfo::Default)
+        };
+        let (a, b) = (bvar(1), bvar(0));
+        let statements = [
+            for_two(same(f(a.clone()), b.clone())),
+            for_two(same(f(Expr::app(c("Nat.succ"), a.clone())), b.clone())),
+            for_two(same(f(c("z")), b.clone())),
+            for_two(Expr::app(c("Not"), same(f(a.clone()), b.clone()))),
+            for_two(same(g(f(a.clone()), b.clone()), b.clone())),
+            // It is a permutation.
+            for_two(same(g(a.clone(), b.clone()), g(b.clone(), a.clone()))),
+            for_two(same(a, b)),
+            // It has no variable.
+            same(f(c("z")), c("z")),
+        ];
+        let declare = |env: &Environment, at: usize, kind: usize| match statements.get(kind) {
+            Some(statement) => with_axiom(env, &format!("rule{at}"), statement.clone()),
+            None => env
+                .add_decl(ConstantInfo::Defn(DefinitionVal {
+                    base: ConstantVal {
+                        name: name(at),
+                        level_params: Vec::new(),
+                        type_: c("Nat"),
+                    },
+                    value: c("z"),
+                    hints: ReducibilityHints::Abbrev,
+                    safety: DefinitionSafety::Safe,
+                    all: vec![name(at)],
+                }))
+                .unwrap(),
+        };
+        let mut random = random();
+        let binary = pi(c("Nat"), c("Nat"), BinderInfo::Default);
+        let binary = pi(c("Nat"), binary, BinderInfo::Default);
+        let mut start = with_axiom(&with_axiom(&environment(), "z", c("Nat")), "g", binary);
+        // Enough rules at `f` for a filter.
+        for at in 0..60 {
+            let kind = if at < 40 {
+                at % 3
+            } else {
+                random(statements.len() + 1)
+            };
+            start = declare(&start, at, kind);
+            start = scope::simp::update(&start, &name(at), Some((1000, false))).unwrap();
+        }
+        let cache = SimpKeyCache::default();
+        let mut history = vec![(start, 60)];
+        let (mut followed, mut registered) = (0, 0);
+        let mut last: Option<Arc<SharedRules>> = None;
+        for step in 0..600 {
+            let from = if random(8) == 0 {
+                random(history.len())
+            } else {
+                history.len() - 1
+            };
+            let (env, mut names) = history[from].clone();
+            let picked = name(random(names));
+            let priority = [100, 1000, 1000, 5000][random(4)];
+            let next = match random(12) {
+                0..=2 => {
+                    names += 1;
+                    Some(declare(&env, names - 1, random(statements.len() + 1)))
+                }
+                3..=6 => {
+                    let rule = (priority, random(4) == 0, random(3) > 0);
+                    scope::simp::update_in_phase(&env, &picked, Some(rule)).ok()
+                }
+                7 => scope::simp::update(&env, &picked, None).ok(),
+                8 => {
+                    let proof = name(random(names));
+                    let post = random(3) > 0;
+                    let register = scope::simp::register_proof_in_phase;
+                    register(&env, &picked, &proof, priority, post).ok()
+                }
+                9 | 10 => scope::simp::defeq::register_imported(&env, &picked).ok(),
+                _ => {
+                    let status = [Reducibility::Reducible, Reducibility::Irreducible][random(2)];
+                    crate::reducibility::register(&env, &picked, status).ok()
+                }
+            };
+            // Some rules cannot be registered in some way.
+            let Some(next) = next else {
+                continue;
+            };
+            registered += 1;
+            let before = random(3);
+            let expected = anew(|| tables_of_a_call(&next, &SimpKeyCache::default(), before));
+            let found = tables_of_a_call(&next, &cache, before);
+            for (found, expected) in found.iter().zip(&expected) {
+                assert_eq!(found, expected, "step {step}");
+            }
+            assert_eq!(found.len(), expected.len(), "step {step}");
+            // A list under some head is the very same one if the index was made from the last.
+            let memo = cache.lock();
+            let index = &memo.default_indexes[0].value.index;
+            let shared = &index.by_head.shared.as_ref().unwrap().rules;
+            if let Some(last) = &last
+                && !Arc::ptr_eq(last, shared)
+                && (shared.lists.iter())
+                    .any(|(head, list)| last.lists.get(head).is_some_and(|l| Arc::ptr_eq(l, list)))
+            {
+                followed += 1;
+            }
+            last = Some(Arc::clone(shared));
+            drop(memo);
+            history.push((next, names));
+        }
+        assert!(registered > 400, "{registered}");
+        assert!(followed > 60, "{followed}");
+    }
+
     #[test]
     fn keys_read_type_arguments_and_leave_instances_proofs_and_offsets_open() {
         let env = environment();
@@ -10061,7 +11317,7 @@ mod tests {
             .lctx
             .add_let(FVarId(n("z")), n("z"), c("Nat"), c("Nat"));
         let rule = |name: &str| {
-            SimpRule::Global(scope::simp::SimpEntry {
+            SimpRule::registered(scope::simp::SimpEntry {
                 declaration: n(name),
                 proof: None,
                 priority: 1000,
@@ -10150,7 +11406,7 @@ mod tests {
             }))
             .unwrap();
         let mut context = Context::new(&env, Budget::DEFAULT);
-        let rule = SimpRule::Global(scope::simp::SimpEntry {
+        let rule = SimpRule::registered(scope::simp::SimpEntry {
             declaration: n("fx"),
             proof: None,
             priority: 1000,
@@ -10237,7 +11493,7 @@ mod tests {
         }))
         .unwrap();
         let rule = |name: &str| {
-            SimpRule::Global(scope::simp::SimpEntry {
+            SimpRule::registered(scope::simp::SimpEntry {
                 declaration: n(name),
                 proof: None,
                 priority: 1000,
@@ -10402,7 +11658,7 @@ mod tests {
             Expr::app(c("f"), Expr::fvar(FVarId(n("x")))),
         );
         let rule = |name: &str| {
-            SimpRule::Global(scope::simp::SimpEntry {
+            SimpRule::registered(scope::simp::SimpEntry {
                 declaration: n(name),
                 proof: None,
                 priority: 1000,
@@ -10492,7 +11748,7 @@ mod tests {
                 .lctx
                 .add_param(FVarId(n(name)), n(name), nat.clone(), BinderInfo::Default);
         }
-        let rule = SimpRule::Global(scope::simp::SimpEntry {
+        let rule = SimpRule::registered(scope::simp::SimpEntry {
             declaration: n("fff"),
             proof: None,
             priority: 1000,
@@ -10678,7 +11934,7 @@ mod tests {
                 .lctx
                 .add_param(FVarId(n(name)), n(name), prop.clone(), BinderInfo::Default);
         }
-        let rule = SimpRule::Global(scope::simp::SimpEntry {
+        let rule = SimpRule::registered(scope::simp::SimpEntry {
             declaration: n("fx"),
             proof: None,
             priority: 1000,
@@ -10688,18 +11944,8 @@ mod tests {
         });
         let key = context.simp_rule_node_key(&rule).unwrap().unwrap();
         let local = |name: &str| Expr::fvar(FVarId(n(name)));
-        let binder = SimpKey {
-            head: simp_arrow_key(),
-            arity: 0,
-            args: Vec::new(),
-            unfolded_head: false,
-        };
-        let other = SimpKey {
-            head: simp_other_key(),
-            arity: 0,
-            args: Vec::new(),
-            unfolded_head: false,
-        };
+        let binder = SimpKey::new(simp_arrow_key(), 0, Vec::new(), false);
+        let other = SimpKey::new(simp_other_key(), 0, Vec::new(), false);
         let wrapped = Expr::app(c("wrap"), local("x"));
         let implication = apps(c("imp"), &[local("p"), local("q")]);
         assert!(context.simp_node_admits(&key, &wrapped).unwrap());
@@ -10791,12 +12037,7 @@ mod tests {
         let q = local("q", prop);
         let h = local("h", Expr::app(Expr::app(c("And"), p), q));
         let node = Expr::proj(n("And"), 0, h);
-        let rule = |head: &str| SimpKey {
-            head: n(head),
-            arity: 3,
-            args: Vec::new(),
-            unfolded_head: false,
-        };
+        let rule = |head: &str| SimpKey::new(n(head), 3, Vec::new(), false);
         assert!(context.simp_node_admits(&rule("And.left"), &node).unwrap());
         assert!(!context.simp_node_admits(&rule("Nat.succ"), &node).unwrap());
         assert!(!context.simp_node_admits(&rule("And.right"), &node).unwrap());
@@ -11253,7 +12494,7 @@ mod tests {
             }))
             .unwrap();
         let mut context = Context::new(&env, Budget::DEFAULT);
-        let global_rule = SimpRule::Global(scope::simp::SimpEntry {
+        let global_rule = SimpRule::registered(scope::simp::SimpEntry {
             declaration: n("id_map_prime"),
             proof: None,
             priority: 1000,
@@ -11270,7 +12511,7 @@ mod tests {
         assert!(!context.simp_node_admits(&key, &const_target).unwrap());
         // Eta-reducible `fun a => const_fn a` keys as `const_fn`, matching `const_map`
         // (analogous to `y >>= fun a => pure a` matching `bind_pure`).
-        let const_rule = SimpRule::Global(scope::simp::SimpEntry {
+        let const_rule = SimpRule::registered(scope::simp::SimpEntry {
             declaration: n("const_map"),
             proof: None,
             priority: 1000,

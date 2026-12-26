@@ -59,15 +59,17 @@ pub(super) fn is_notation(syntax: &Syntax) -> bool {
     syntax.kind().is_some_and(|kind| {
         INDEX_KINDS
             .iter()
-            .any(|index| kind == &Name::from_components([*index]))
-            || RANGE_KINDS.iter().any(|form| kind == &range_kind(form))
-            || kind == &Name::from_components(["term[_]"])
-            || kind == &Name::from_components(["term#[_,]"])
-            || kind == &Name::from_components(["Vector", "term#v[_,]"])
-            || kind == &Name::from_components(["term{_:_//_}"])
-            || kind == &Name::from_components(["term{_}"])
-            || kind == &Name::from_components(["term_::_"])
-            || kind == &parser_kind(&["Term", "tuple"])
+            .any(|index| crate::is_spelled(kind, &[*index]))
+            || RANGE_KINDS
+                .iter()
+                .any(|form| crate::is_spelled(kind, &["Std", "Legacy", "Range", form]))
+            || crate::is_spelled(kind, &["term[_]"])
+            || crate::is_spelled(kind, &["term#[_,]"])
+            || crate::is_spelled(kind, &["Vector", "term#v[_,]"])
+            || crate::is_spelled(kind, &["term{_:_//_}"])
+            || crate::is_spelled(kind, &["term{_}"])
+            || crate::is_spelled(kind, &["term_::_"])
+            || crate::is_parser_kind(kind, &["Term", "tuple"])
     })
 }
 

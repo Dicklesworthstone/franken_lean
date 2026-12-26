@@ -996,7 +996,7 @@ mod tests {
         );
         let lhs = Expr::app(Expr::app(Expr::mvar(function.clone()), nat()), numeral(3));
         let report = txn.unify(&lhs, &numeral(7), budget).unwrap();
-        assert_eq!(report.kernel_checks, 2);
+        assert_eq!(report.kernel_checks, 1, "one for each accepted assignment");
         let value = txn.mvars.get_assigned_expr(&function).unwrap();
         let (domain, body) = lambda_parts(value);
         assert_eq!(domain, &Expr::sort(Level::one()));
@@ -1164,7 +1164,7 @@ mod tests {
         assert!(!family_value.has_fvar());
         assert!(report.expression_assignments.contains(&function));
         assert!(report.expression_assignments.contains(&family));
-        assert!(report.kernel_checks >= 4);
+        assert!(report.kernel_checks >= 2, "one for each of the two");
     }
 
     #[test]

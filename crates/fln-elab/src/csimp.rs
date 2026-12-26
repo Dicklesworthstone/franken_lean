@@ -222,6 +222,7 @@ pub fn bind_body(
     Ok(result)
 }
 
+#[derive(Clone)]
 struct CachedRules {
     base_env: Environment,
     last_env: Environment,
@@ -232,6 +233,12 @@ struct CachedRules {
 thread_local! {
     static CSIMP_CACHE: std::cell::RefCell<[Option<CachedRules>; 2]> =
         const { std::cell::RefCell::new([None, None]) };
+}
+
+/// What this thread has kept, for the threads that call the result ([`crate::warm`]).
+pub(crate) fn hand_over() -> crate::warm::Installer {
+    let kept = CSIMP_CACHE.with_borrow(Clone::clone);
+    Box::new(move || CSIMP_CACHE.set(kept.clone()))
 }
 
 pub fn read(env: &Environment) -> Result<Rules, Error> {

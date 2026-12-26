@@ -32,9 +32,9 @@ impl Getter {
     }
 
     pub(crate) fn from_name(requested: &Name) -> Option<Self> {
-        [Self::Stdout, Self::Stdin, Self::Stderr]
-            .into_iter()
-            .find(|getter| requested == &getter.source_name())
+        static NAMED: crate::spelled::Named<Getter> = crate::spelled::Named::new();
+        let all = [Self::Stdout, Self::Stdin, Self::Stderr];
+        NAMED.find(requested, &all, Self::source_name)
     }
 }
 

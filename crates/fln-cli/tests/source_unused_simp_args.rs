@@ -262,3 +262,55 @@ theorem unmodeled_match (b : Bool) (p q : Prop) (hp : p) (hq : q) :
     );
     assert_eq!(pinned.matches("This simp argument is unused:").count(), 1);
 }
+
+/// A call whose default set the source has not changed takes its rules from a table that all such
+/// calls share; a `[local simp]` rule makes every call build its own list again. The rule here
+/// says nothing about any goal, so both ways have to give the pin's warnings.
+#[test]
+fn a_shared_default_set_gives_the_warnings_of_one_built_for_the_call() {
+    let Some(lib) = pinned_toolchain() else {
+        return;
+    };
+    let root = workspace();
+    let program = "\
+inductive Unrelated : Prop where
+  | intro : Unrelated
+theorem unrelated : Unrelated := .intro
+MARK
+def double (n : Nat) : Nat := n + n
+@[simp] theorem double_zero : double 0 = 0 := rfl
+theorem erases (a : Nat) (h : a = 3) : a + 0 = 3 := by
+  simp [-Nat.add_eq, h, Nat.mul_comm]
+theorem erases_needed (a b : Nat) (h : a + 0 = b) : a + 0 = b := by
+  simp [-Nat.add_zero, h, Nat.add_comm]
+theorem names_default (a b : Nat) (h : a = b) : a + 0 = b := by
+  simp [Nat.add_zero, h]
+theorem names_own (a : Nat) : double 0 + a = a := by
+  simp [double_zero, double]
+theorem unfolds (a : Nat) : double a = a + a := by
+  simp [double, double_zero, Nat.add_assoc]
+theorem with_star (a b : Nat) (h : a = b) (k : b = 2) : a + 0 = 2 := by
+  simp [*, Nat.mul_comm]
+theorem props (p q : Prop) (hp : p) : (p ∧ True) ∨ q := by
+  simp [hp, and_comm, or_comm]
+theorem conditional (p q : Prop) (hq : q) : p → q := by
+  simp [hq, imp_self]
+theorem reversed (a b c : Nat) (h : a = b) : b + c = a + c := by
+  simp [← h, Nat.mul_comm]
+theorem again (a : Nat) (h : a = 3) : a + 0 = 3 := by
+  simp [h, Nat.mul_comm]
+theorem erases_own (a : Nat) : double 0 + a = a := by
+  simp [-double_zero, double, Nat.mul_comm]
+";
+    let shared = program.replace("MARK", "-- the default set as it is");
+    let own = program.replace("MARK", "attribute [local simp] unrelated");
+    let (ours_shared, pinned) = outputs_under(&lib, &root, "default_set", HEADER, &shared);
+    assert_eq!(ours_shared, pinned, "with the shared default set");
+    let (ours_own, pinned) = outputs_under(&lib, &root, "changed_set", HEADER, &own);
+    assert_eq!(ours_own, pinned, "with a default set of the call's own");
+    assert_eq!(
+        ours_shared.replace("default_set.lean", "changed_set.lean"),
+        ours_own
+    );
+    assert!(ours_shared.matches("This simp argument is unused:").count() >= 10);
+}

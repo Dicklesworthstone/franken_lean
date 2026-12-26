@@ -350,7 +350,7 @@ fn later_assignments_reawaken_proof_comparison() {
         .unwrap();
     assert_eq!(tx.mvars.get_assigned_expr(&goal), Some(&h));
     assert_eq!(report.expression_assignments, vec![goal]);
-    assert_eq!(report.kernel_checks, 3);
+    assert_eq!(report.kernel_checks, 2);
 }
 
 #[test]
@@ -463,7 +463,7 @@ fn missing_indices_are_inferred_from_proof_types_in_both_orientations() {
         assert_eq!(report.expression_assignments, vec![index.clone()]);
         assert_eq!(tx.mvars.get_assigned_expr(&index), Some(&num(7)));
         assert_eq!(
-            report.kernel_checks, 3,
+            report.kernel_checks, 2,
             "proof pair and inferred index are both checked"
         );
         assert_eq!(tx.env, env);
@@ -495,7 +495,7 @@ fn proof_types_drive_miller_pattern_inference_without_capturing_locals() {
     assert_eq!(report.expression_assignments, vec![function.clone()]);
     let assigned = tx.mvars.get_assigned_expr(&function).unwrap();
     assert!(!assigned.has_expr_mvar() && !assigned.has_loose_bvars());
-    assert_eq!(report.kernel_checks, 3);
+    assert_eq!(report.kernel_checks, 2);
     // Function binder names are intentionally fresh, so compare by computation.
     tx.unify(&Expr::app(assigned.clone(), num(29)), &num(29), budget())
         .unwrap();
@@ -520,7 +520,7 @@ fn quantified_proof_types_infer_indices_under_a_shared_telescope() {
     let k = local(&mut tx, "k", k_type);
     let report = tx.unify(&h, &k, budget()).unwrap();
     assert_eq!(report.expression_assignments, vec![function.clone()]);
-    assert_eq!(report.kernel_checks, 3);
+    assert_eq!(report.kernel_checks, 2);
     let assigned = tx.mvars.get_assigned_expr(&function).unwrap().clone();
     tx.unify(&Expr::app(assigned, num(13)), &num(13), budget())
         .unwrap();
@@ -659,7 +659,7 @@ fn final_barrier_cancellation_rolls_back_inferred_proof_indices() {
             false
         })
         .unwrap();
-    assert_eq!(report.kernel_checks, 3);
+    assert_eq!(report.kernel_checks, 2);
     let stop = polls.get();
     let polls = Cell::new(0);
     let mut cancelled = initial.clone();

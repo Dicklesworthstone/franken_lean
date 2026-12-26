@@ -504,7 +504,7 @@ fn const_name(expr: &Expr) -> Option<&Name> {
 }
 
 fn is_const(expr: &Expr, name: &[&str]) -> bool {
-    const_name(expr) == Some(&Name::from_components(name.iter().copied()))
+    const_name(expr).is_some_and(|found| crate::is_spelled(found, name))
 }
 
 /// `e = base + offset` read as the pin's `isOffset?`/`evalNat` do: a literal or numeral, `Nat.zero`,

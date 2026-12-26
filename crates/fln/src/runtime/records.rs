@@ -112,6 +112,7 @@ impl Preparation<'_> {
             || self.array_record_forbidden(name)?
             || self.thunk_record_forbidden(name)?
             || self.task_record_forbidden(name)?
+            || self.word_record_forbidden(name)?
         {
             return Ok(None);
         }
@@ -393,6 +394,7 @@ impl Preparation<'_> {
         self.array_value_type(&source)?;
         self.thunk_value_type(&source)?;
         self.task_value_type(&source)?;
+        self.word_value_type(&source)?;
         if let Some((value, _)) = executable_value_type(&source, &self.value_types) {
             if prof_on && self.visited - vt0 >= 50_000 {
                 eprintln!(
@@ -466,6 +468,7 @@ impl Preparation<'_> {
                     self.array_value_type(&source)?;
                     self.thunk_value_type(&source)?;
                     self.task_value_type(&source)?;
+                    self.word_value_type(&source)?;
                     if executable_value_type(&source, &self.value_types).is_some() {
                         continue;
                     }
@@ -1015,6 +1018,60 @@ impl Preparation<'_> {
     /// The class a closed root reads when its normalized declared type has a
     /// scalar representation. Ingress uses it only to unbox an ABI root, such
     /// as a field read from a boxed slot; any other root is unchanged.
+    /// Whether a value of `type_` is data all the way down: no function, thunk, task, reference or
+    /// slot whose type is not known here. A function value names code of the program that made it;
+    /// data means the same to every program compiled against these declarations.
+    pub(crate) fn holds_only_data(&mut self, type_: &Expr) -> Result<bool, IngressError> {
+        let mut seen = HashSet::new();
+        let mut waiting = vec![self.normalize_type(type_)?];
+        while let Some(type_) = waiting.pop() {
+            self.tick()?;
+            if !seen.insert(type_.clone()) {
+                continue;
+            }
+            let Some(value) = self.value_type(&type_)? else {
+                return Ok(false);
+            };
+            match value {
+                ValueType::Unit
+                | ValueType::Bool
+                | ValueType::Nat
+                | ValueType::String
+                | ValueType::Float
+                | ValueType::Float32
+                | ValueType::UInt32
+                | ValueType::UInt64 => {}
+                ValueType::Array => {
+                    let Some((_, element)) = self.array_element_type(&type_)? else {
+                        return Ok(false);
+                    };
+                    reserve(&mut waiting, self.limits.max_nodes)?;
+                    waiting.push(self.normalize_type(&element)?);
+                }
+                ValueType::Constructor => {
+                    let Some(shapes) = self.record_group(&type_)? else {
+                        return Ok(false);
+                    };
+                    for field in shapes
+                        .iter()
+                        .flat_map(|shape| &shape.constructors)
+                        .flat_map(ShapeConstructor::physical_fields)
+                    {
+                        self.tick()?;
+                        reserve(&mut waiting, self.limits.max_nodes)?;
+                        waiting.push(field.clone());
+                    }
+                }
+                ValueType::Ref
+                | ValueType::Thunk
+                | ValueType::Task
+                | ValueType::Closure(_)
+                | ValueType::Abi => return Ok(false),
+            }
+        }
+        Ok(true)
+    }
+
     pub(crate) fn root_result(&self, runtime_type: &Expr) -> Option<ValueType> {
         scalar_type(runtime_type)
     }

@@ -27,7 +27,7 @@ fn tower(n: usize, mut value: Expr) -> Expr {
     }
     value
 }
-fn reference(expr: &Expr) -> HashSet<FVarId> {
+fn reference(expr: &Expr) -> FastSet<FVarId> {
     super::super::facts(expr, &mut meter(&|| false))
         .unwrap()
         .fvars
@@ -208,7 +208,7 @@ fn saturation_is_an_optional_cache_miss_not_lost_scope_information() {
     assert!(cache.scan(&full, &mut meter(&|| false)).unwrap().is_none());
     assert!(cache.entries.len() < MAX_ENTRIES);
     assert!(cache.identities < MAX_IDENTITIES);
-    assert_eq!(reference(&full), HashSet::from([FVarId(name("last"))]));
+    assert_eq!(reference(&full), FastSet::from_iter([FVarId(name("last"))]));
 }
 
 #[test]

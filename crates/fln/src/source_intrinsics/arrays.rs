@@ -68,9 +68,8 @@ impl Operation {
     }
 
     pub(crate) fn from_name(requested: &Name) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|operation| requested == &name(operation.label()))
+        static NAMED: crate::spelled::Named<Operation> = crate::spelled::Named::new();
+        NAMED.find(requested, &Self::ALL, |operation| name(operation.label()))
     }
 
     pub(crate) fn index(self) -> usize {
@@ -160,7 +159,7 @@ fn inventory() -> &'static BTreeMap<&'static str, Expected> {
 }
 
 fn name(label: &str) -> Name {
-    Name::from_components(label.split('.'))
+    crate::spelled::name(label)
 }
 
 fn encoded_name(

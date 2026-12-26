@@ -111,7 +111,7 @@ fn dependent_captured_let_fields_are_checked_and_remain_convertible() {
             txn.unify(&equation.0, &equation.1, budget())
         }
         .unwrap();
-        assert_eq!(report.kernel_checks, 2);
+        assert_eq!(report.kernel_checks, 1);
         assert!(report.residual_metavariables.is_empty());
         assert_eq!(txn.mvars.get_assigned_expr(&goal), Some(&value));
         // Both dependent let fields must still reduce to the captured argument.
@@ -161,7 +161,7 @@ fn unused_invalid_captured_fields_are_rejected_without_publishing() {
                 assert!(txn.budget.heartbeats_consumed > before.budget.heartbeats_consumed,);
                 assert!(!txn.mvars.is_assigned(&goal));
             } else {
-                assert_eq!(result.unwrap().kernel_checks, 2);
+                assert_eq!(result.unwrap().kernel_checks, 1);
                 assert_eq!(txn.mvars.get_assigned_expr(&goal), Some(&numeral(7)));
                 assert_eq!(txn.lctx, before.lctx);
                 assert_eq!(txn.env, before.env);
@@ -186,8 +186,8 @@ fn checked_large_context_assignments_obey_work_limits_and_atomic_cancellation() 
     let goal = hole(&mut base, "result", nat());
     let equations = [(Expr::mvar(goal.clone()), value.clone())];
     let mut limits = budget();
-    // This ceiling includes captured-context validation and both real K1
-    // checks. No context is pruned merely because its fields are unused.
+    // This ceiling includes captured-context validation and the real K1
+    // check. No context is pruned merely because its fields are unused.
     limits.max_steps = 20_000;
     limits.max_visited_nodes = 10_000;
     let polls = Cell::new(0_u64);
@@ -198,7 +198,7 @@ fn checked_large_context_assignments_obey_work_limits_and_atomic_cancellation() 
             false
         })
         .unwrap();
-    assert_eq!(report.kernel_checks, 2);
+    assert_eq!(report.kernel_checks, 1);
     assert_eq!(report.expression_assignments, vec![goal.clone()]);
     assert!(report.residual_metavariables.is_empty());
     assert_eq!(successful.mvars.get_assigned_expr(&goal), Some(&value));

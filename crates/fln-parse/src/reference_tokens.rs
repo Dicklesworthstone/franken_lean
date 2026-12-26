@@ -145,8 +145,7 @@ struct ImplicitInit {
 /// The token half of the grammar census.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TokenCensus {
-    builtin: BTreeSet<String>,
-    header_only: BTreeSet<String>,
+    tokens: TokenRows,
     modules: BTreeMap<Name, CensusModule>,
     // File grammars repeatedly start from the same implicit import. Derive
     // this from this census only, including the error for a missing Init.
@@ -185,74 +184,135 @@ fn declared(
     }
 }
 
+/// The rows that say which tokens there are in every file, and in a header.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct TokenRows {
+    counts: BTreeMap<String, usize>,
+    builtin: BTreeSet<String>,
+    header_only: BTreeSet<String>,
+}
+
+impl TokenRows {
+    /// Rows that say something else are left to the caller.
+    fn read(&mut self, line: usize, fields: &[&str]) -> Result<(), CensusError> {
+        let malformed = |reason| CensusError::Malformed { line, reason };
+        match fields[0] {
+            "count" => {
+                let [_, what, n] = fields else {
+                    return Err(malformed("a count row has three fields"));
+                };
+                let n = n.parse().map_err(|_| malformed("a count is a numeral"))?;
+                self.counts.insert((*what).to_string(), n);
+            }
+            "builtin-token" => {
+                let [_, token, introducers] = fields else {
+                    return Err(malformed("a builtin-token row has three fields"));
+                };
+                if !introducers.starts_with("introducers=") || !is_token(token) {
+                    return Err(malformed(
+                        "a builtin-token row names a token and its introducers",
+                    ));
+                }
+                if !self.builtin.insert((*token).to_string()) {
+                    return Err(CensusError::Duplicate {
+                        line,
+                        what: format!("builtin token {token}"),
+                    });
+                }
+            }
+            "header-token" => {
+                let [_, token] = fields else {
+                    return Err(malformed("a header-token row has two fields"));
+                };
+                if !is_token(token) {
+                    return Err(malformed("a header token is a non-empty token"));
+                }
+                if !self.header_only.insert((*token).to_string()) {
+                    return Err(CensusError::Duplicate {
+                        line,
+                        what: format!("header token {token}"),
+                    });
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Whether they are all there.
+    fn check_counts(&self) -> Result<(), CensusError> {
+        declared(&self.counts, "builtin-tokens", self.builtin.len())?;
+        declared(&self.counts, "header-only-tokens", self.header_only.len())
+    }
+
+    fn check_floor(&self) -> Result<(), CensusError> {
+        if self.builtin.len() < MIN_BUILTIN_TOKENS {
+            return Err(CensusError::TooFewBuiltinTokens {
+                found: self.builtin.len(),
+            });
+        }
+        Ok(())
+    }
+
+    /// The table that a module header is lexed against.
+    fn header_table(&self) -> TokenTable {
+        TokenTable::from_tokens(self.builtin.iter().chain(&self.header_only))
+    }
+
+    /// Only these rows of a census. Every file begins with a header, and the rest of the census,
+    /// which is most of it, is not needed to read one.
+    fn of(text: &str) -> Result<Self, CensusError> {
+        let mut rows = census_rows(text);
+        check_schema(rows.next())?;
+        let mut tokens = Self::default();
+        for (line, row) in rows {
+            let is_wanted = ["count\t", "builtin-token\t", "header-token\t"]
+                .iter()
+                .any(|tag| row.starts_with(tag));
+            if is_wanted {
+                tokens.read(line, &row.split('\t').collect::<Vec<_>>())?;
+            }
+        }
+        tokens.check_counts()?;
+        tokens.check_floor()?;
+        Ok(tokens)
+    }
+}
+
+/// The rows of a census with the numbers of their lines.
+fn census_rows(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    text.lines()
+        .enumerate()
+        .filter(|(_, row)| !row.is_empty() && !row.starts_with('#'))
+        .map(|(index, row)| (index + 1, row))
+}
+
+fn check_schema(first: Option<(usize, &str)>) -> Result<(), CensusError> {
+    match first {
+        Some((_, row)) if row.split('\t').eq(["schema", SCHEMA]) => Ok(()),
+        found => Err(CensusError::Schema {
+            found: found.map(|(_, row)| row.to_string()),
+        }),
+    }
+}
+
 impl TokenCensus {
     /// Parse the rows this crate consumes. Rows for other consumers are skipped; every consumed
     /// row is checked for shape, duplicates and its declared count, so a truncated census is a
     /// refusal and never a smaller table.
     pub fn parse(text: &str) -> Result<TokenCensus, CensusError> {
-        let mut schema_seen = false;
-        let mut counts = BTreeMap::new();
-        let mut builtin = BTreeSet::new();
-        let mut header_only = BTreeSet::new();
+        let mut tokens = TokenRows::default();
         let mut pending: BTreeMap<Name, PendingModule<'_>> = BTreeMap::new();
         // Only checked, unescaped, dot-separated string components enter
         // this index. Equal spellings here imply equal structural names and
         // vice versa. External Name lookups remain structural.
         let mut module_rows: BTreeMap<&str, Name> = BTreeMap::new();
-        for (index, row) in text.lines().enumerate() {
-            let line = index + 1;
-            if row.is_empty() || row.starts_with('#') {
-                continue;
-            }
+        let mut rows = census_rows(text);
+        check_schema(rows.next())?;
+        for (line, row) in rows {
             let fields: Vec<&str> = row.split('\t').collect();
-            if !schema_seen {
-                if fields.as_slice() != ["schema", SCHEMA] {
-                    return Err(CensusError::Schema {
-                        found: Some(row.to_string()),
-                    });
-                }
-                schema_seen = true;
-                continue;
-            }
             let malformed = |reason| CensusError::Malformed { line, reason };
             match fields[0] {
-                "count" => {
-                    let [_, what, n] = fields.as_slice() else {
-                        return Err(malformed("a count row has three fields"));
-                    };
-                    let n = n.parse().map_err(|_| malformed("a count is a numeral"))?;
-                    counts.insert((*what).to_string(), n);
-                }
-                "builtin-token" => {
-                    let [_, token, introducers] = fields.as_slice() else {
-                        return Err(malformed("a builtin-token row has three fields"));
-                    };
-                    if !introducers.starts_with("introducers=") || !is_token(token) {
-                        return Err(malformed(
-                            "a builtin-token row names a token and its introducers",
-                        ));
-                    }
-                    if !builtin.insert((*token).to_string()) {
-                        return Err(CensusError::Duplicate {
-                            line,
-                            what: format!("builtin token {token}"),
-                        });
-                    }
-                }
-                "header-token" => {
-                    let [_, token] = fields.as_slice() else {
-                        return Err(malformed("a header-token row has two fields"));
-                    };
-                    if !is_token(token) {
-                        return Err(malformed("a header token is a non-empty token"));
-                    }
-                    if !header_only.insert((*token).to_string()) {
-                        return Err(CensusError::Duplicate {
-                            line,
-                            what: format!("header token {token}"),
-                        });
-                    }
-                }
                 "module" => {
                     let [_, module, imports] = fields.as_slice() else {
                         return Err(malformed("a module row has three fields"));
@@ -319,15 +379,11 @@ impl TokenCensus {
                         return Err(malformed("a module-tokens scope is global or scoped:<ns>"));
                     }
                 }
-                _ => {}
+                _ => tokens.read(line, &fields)?,
             }
         }
-        if !schema_seen {
-            return Err(CensusError::Schema { found: None });
-        }
-        declared(&counts, "builtin-tokens", builtin.len())?;
-        declared(&counts, "header-only-tokens", header_only.len())?;
-        declared(&counts, "init-std-modules", module_rows.len())?;
+        tokens.check_counts()?;
+        declared(&tokens.counts, "init-std-modules", module_rows.len())?;
         if let Some((orphan, _)) = pending.iter().find(|(_, row)| row.imports.is_none()) {
             // a module-tokens row for a module that has no module row, hence no imports
             return Err(CensusError::OpenClosure {
@@ -335,11 +391,7 @@ impl TokenCensus {
                 import: "<no module row>".to_string(),
             });
         }
-        if builtin.len() < MIN_BUILTIN_TOKENS {
-            return Err(CensusError::TooFewBuiltinTokens {
-                found: builtin.len(),
-            });
-        }
+        tokens.check_floor()?;
         // Resolve in Name order and then in the declared import order, so
         // the first open edge is unchanged even for unsorted census input.
         let mut modules = Vec::with_capacity(pending.len());
@@ -363,12 +415,11 @@ impl TokenCensus {
         let init = [Name::from_components(["Init"])];
         let closure = Self::walk(&modules, BTreeSet::new(), &init);
         let implicit_init = closure.map(|closure| ImplicitInit {
-            tokens: Self::collect_tokens(&modules, &builtin, &closure),
+            tokens: Self::collect_tokens(&modules, &tokens.builtin, &closure),
             closure,
         });
         Ok(TokenCensus {
-            builtin,
-            header_only,
+            tokens,
             modules,
             implicit_init,
         })
@@ -376,12 +427,12 @@ impl TokenCensus {
 
     /// The builtin table: the tokens of every builtin parser in the pinned binary.
     pub fn builtin_tokens(&self) -> impl Iterator<Item = &str> {
-        self.builtin.iter().map(String::as_str)
+        self.tokens.builtin.iter().map(String::as_str)
     }
 
     /// The tokens the module header parser adds for the header only (`prelude`, `module`, …).
     pub fn header_only_tokens(&self) -> impl Iterator<Item = &str> {
-        self.header_only.iter().map(String::as_str)
+        self.tokens.header_only.iter().map(String::as_str)
     }
 
     /// Whether the census describes `module`.
@@ -418,7 +469,11 @@ impl TokenCensus {
             return Ok(self.init()?.tokens.clone());
         }
         let closure = self.closure(prelude, imports)?;
-        Ok(Self::collect_tokens(&self.modules, &self.builtin, &closure))
+        Ok(Self::collect_tokens(
+            &self.modules,
+            &self.tokens.builtin,
+            &closure,
+        ))
     }
 
     /// The reflexive-transitive closure of a header's imports, `Init` included without
@@ -480,7 +535,7 @@ impl TokenCensus {
 
     /// The table the module-header parser lexes against.
     pub fn header_table(&self) -> TokenTable {
-        TokenTable::from_tokens(self.builtin.iter().chain(&self.header_only))
+        self.tokens.header_table()
     }
 }
 
@@ -528,7 +583,12 @@ pub fn production_table() -> &'static TokenTable {
 /// The module-header table: builtin tokens plus the header parser's own.
 pub fn header_table() -> &'static TokenTable {
     static TABLE: OnceLock<TokenTable> = OnceLock::new();
-    TABLE.get_or_init(|| reference_census().header_table())
+    TABLE.get_or_init(|| match TokenRows::of(GRAMMAR_CENSUS) {
+        Ok(rows) => rows.header_table(),
+        Err(error) => {
+            panic!("invariant: contracts/REFERENCE_GRAMMAR_CENSUS.txt is unusable: {error}")
+        }
+    })
 }
 
 #[cfg(test)]
@@ -545,6 +605,32 @@ mod tests {
             text.push_str(&format!("builtin-token\tt{index}\tintroducers=\n"));
         }
         TokenCensus::parse(&text)
+    }
+
+    #[test]
+    fn the_header_is_read_from_its_own_rows_alone() {
+        let rows = TokenRows::of(GRAMMAR_CENSUS).unwrap();
+        assert_eq!(rows, reference_census().tokens);
+        assert_eq!(*header_table(), reference_census().header_table());
+        // They are held to what holds them in the whole census.
+        let token = "header-token\tprelude";
+        assert!(GRAMMAR_CENSUS.contains(token));
+        for (changed, text) in [
+            ("", GRAMMAR_CENSUS.replacen(token, "", 1)),
+            (
+                "twice",
+                GRAMMAR_CENSUS.replacen(token, &[token, token].join("\n"), 1),
+            ),
+            (
+                "no name",
+                GRAMMAR_CENSUS.replacen(token, "header-token\t", 1),
+            ),
+            ("schema", GRAMMAR_CENSUS.replacen(SCHEMA, "another", 1)),
+        ] {
+            let error = TokenRows::of(&text).unwrap_err();
+            assert_eq!(TokenCensus::parse(&text).unwrap_err(), error, "{changed}");
+        }
+        assert_eq!(TokenRows::of(""), Err(CensusError::Schema { found: None }));
     }
 
     #[test]

@@ -864,10 +864,8 @@ pub(super) fn collect_references(
         },
     )?;
     open_constructors(&mut header, budget)?;
-    Ok(header
-        .context
-        .references
-        .expect("collecting inductive references"))
+    let references = header.context.references.take();
+    Ok(references.expect("collecting inductive references"))
 }
 
 fn open_constructors(
@@ -1133,7 +1131,7 @@ fn elaborate_inductive_core(
     };
     Ok(SourceInductive {
         declaration,
-        auxiliary_declarations: context.auxiliary_declarations,
+        auxiliary_declarations: std::mem::take(&mut context.auxiliary_declarations),
     })
 }
 

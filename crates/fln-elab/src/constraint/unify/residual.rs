@@ -133,6 +133,8 @@ fn common_lctx_prefix(
 
 pub(super) struct PreparedValueCheck {
     pub value: PreparedValue,
+    /// A `let` local stands here without its value, so a refusal need not be one of the term.
+    pub hides_value: bool,
     pub reused: usize,
     pub verified_mask: Vec<bool>,
     pub arrow_formed_locals: HashSet<usize>,
@@ -608,7 +610,7 @@ impl Engine<'_> {
         target_depth: u32,
     ) -> Result<(PreparedBinding, Vec<Binding>), UnificationError> {
         self.meter.tick()?;
-        let (prepared, mut dependencies) = match &binding {
+        let (mut prepared, mut dependencies) = match &binding {
             Binding::Local(id) => {
                 let Some(&position) = local_positions.get(id) else {
                     return Err(UnificationError::Deferred(target.escaping()));
@@ -665,11 +667,42 @@ impl Engine<'_> {
         };
         dependencies.extend(self.binding_reads(&prepared.domain)?);
         if let Some(value) = &prepared.value {
-            dependencies.extend(self.binding_reads(value)?);
+            let reads = self.binding_reads(value)?;
+            if self.waits_for_inner_scope(&reads, local_positions)? {
+                prepared.value = None;
+            } else {
+                dependencies.extend(reads);
+            }
         }
         dependencies.sort_by(|left, right| binding_order_in_context(left, right, local_positions));
         dependencies.dedup();
         Ok((prepared, dependencies))
+    }
+
+    /// Whether one of these holes belongs under a binder of the term it occurs in, as those of the
+    /// `5 + 1` in `let r := match n with | _ => 5 + 1` do until the numerals get their type. No
+    /// telescope over the outer locals can state such a value. What holds of a parameter in the
+    /// place of that local holds of the local, so the check can go on without the value.
+    fn waits_for_inner_scope(
+        &mut self,
+        reads: &[Binding],
+        local_positions: &HashMap<FVarId, usize>,
+    ) -> Result<bool, UnificationError> {
+        for read in reads {
+            let Binding::Residual(id) = read else {
+                continue;
+            };
+            self.meter.tick()?;
+            if self.work.mvars.get_decl(id).is_some_and(|hole| {
+                hole.lctx
+                    .decls()
+                    .iter()
+                    .any(|local| !local_positions.contains_key(&local.id))
+            }) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// An unused parameter still has a type-formation obligation. For simple
@@ -761,6 +794,7 @@ impl Engine<'_> {
         let mut validation_store = self.work.mvars.clone_for_validation();
         let mut telescope = LocalContext::new();
         let mut residuals = Vec::new();
+        let mut hides_value = false;
         while let Some(task) = tasks.pop() {
             self.meter.tick()?;
             match task {
@@ -773,6 +807,9 @@ impl Engine<'_> {
                     }
                     let (prepared, dependencies) =
                         self.prepare_binding(binding, target, locals, local_positions, depth)?;
+                    hides_value |= prepared.value.is_none()
+                        && matches!(&prepared.binding, Binding::Local(id)
+                            if locals.find(id).is_some_and(|local| local.is_let()));
                     tasks.push(Task::Exit(prepared));
                     tasks.extend(dependencies.into_iter().rev().map(Task::Enter));
                 }
@@ -841,6 +878,7 @@ impl Engine<'_> {
         let (value, type_) = closure::close(value, type_, &telescope, &mut self.meter)?;
         Ok(PreparedValueCheck {
             value: (value, type_, residuals),
+            hides_value,
             reused: checked,
             verified_mask,
             arrow_formed_locals,
@@ -911,7 +949,7 @@ mod tests {
             .unify(&Expr::mvar(a.clone()), &Expr::mvar(b.clone()), budget())
             .unwrap();
         assert_eq!(report.residual_metavariables, vec![b.clone()]);
-        assert_eq!(report.kernel_checks, 2);
+        assert_eq!(report.kernel_checks, 1, "one for each accepted assignment");
         assert_eq!(
             txn.mvars.get_assigned_expr(&a),
             Some(&Expr::mvar(b.clone()))
@@ -1041,6 +1079,56 @@ mod tests {
         ));
         assert_eq!(txn.mvars, before_mvars);
         assert_eq!(txn.constraints, before_queue);
+    }
+
+    /// `let r := match n with | _ => 5 + 1` before the numerals have a type: the holes of the arm
+    /// have its variable in their context, and `r` is a local of everything after it.
+    fn waiting_let(txn: &mut ElabTxn, type_: Expr) -> FVarId {
+        let outer = txn.lctx.clone();
+        local(txn, "arm", nat());
+        let hole = declare(txn, "numeral", type_.clone(), MetavarKind::Synthetic);
+        txn.lctx = outer;
+        let id = FVarId(name("r"));
+        let value = Expr::app(
+            Expr::lam(name("_"), nat(), Expr::mvar(hole), BinderInfo::Default),
+            number(0),
+        );
+        txn.lctx.add_let(id.clone(), id.0.clone(), type_, value);
+        id
+    }
+
+    #[test]
+    fn a_let_that_waits_for_holes_of_an_inner_scope_refuses_no_other_assignment() {
+        let mut txn = transaction();
+        let r = waiting_let(&mut txn, nat());
+        let a = declare(&mut txn, "a", nat(), MetavarKind::Natural);
+        txn.unify(&Expr::mvar(a.clone()), &number(3), budget())
+            .unwrap();
+        assert_eq!(txn.mvars.get_assigned_expr(&a), Some(&number(3)));
+        // Its type is enough for a term that names it.
+        let endo = Expr::forall_e(name("n"), nat(), nat(), BinderInfo::Default);
+        let f = local(&mut txn, "f", endo);
+        let b = declare(&mut txn, "b", nat(), MetavarKind::Natural);
+        txn.unify(
+            &Expr::mvar(b.clone()),
+            &Expr::app(Expr::fvar(f), Expr::fvar(r)),
+            budget(),
+        )
+        .unwrap();
+        assert!(txn.mvars.is_assigned(&b));
+    }
+
+    #[test]
+    fn a_term_that_needs_the_waiting_value_of_a_let_is_undecided_and_not_refused() {
+        let mut txn = transaction();
+        let r = waiting_let(&mut txn, Expr::sort(Level::one()));
+        let a = declare(&mut txn, "a", Expr::fvar(r), MetavarKind::Natural);
+        let before = txn.mvars.clone();
+        assert!(matches!(
+            txn.unify(&Expr::mvar(a), &number(3), budget()),
+            Err(UnificationError::Deferred(_))
+        ));
+        assert_eq!(txn.mvars, before);
     }
 
     #[test]

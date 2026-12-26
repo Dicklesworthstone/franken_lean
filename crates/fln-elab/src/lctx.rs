@@ -143,6 +143,21 @@ impl LocalContext {
         })
     }
 
+    /// This context without `cleared`. The other declarations keep their order.
+    pub(crate) fn without(&self, cleared: &[FVarId]) -> Self {
+        let mut kept = Self::new();
+        for local in self.decls() {
+            if !cleared.contains(&local.id) {
+                let index = kept.len();
+                kept.push(LocalDecl {
+                    index,
+                    ..local.clone()
+                });
+            }
+        }
+        kept
+    }
+
     /// Pop declarations added past `checkpoint` length.
     pub fn truncate(&mut self, checkpoint: usize) {
         if checkpoint >= self.len() {
@@ -190,5 +205,38 @@ mod tests {
         ctx.add_param(y.clone(), label, ty, BinderInfo::Default);
         assert_eq!(ctx.unique_positions().unwrap()[&y], 0);
         assert!(!ctx.contains(&x));
+    }
+
+    #[test]
+    fn a_context_without_some_locals_is_the_one_built_from_the_others() {
+        let ids: Vec<FVarId> = (0..6)
+            .map(|i| FVarId(Name::from_components([format!("x{i}").as_str()])))
+            .collect();
+        let ty = Expr::sort(Level::one());
+        let build = |kept: &dyn Fn(usize) -> bool| {
+            let mut ctx = LocalContext::new();
+            for (i, id) in ids.iter().enumerate().filter(|(i, _)| kept(*i)) {
+                // Two locals share each name, so leaving out the later one uncovers the earlier.
+                let label = Name::from_components([["a", "b", "c"][i % 3]]);
+                if i == 4 {
+                    ctx.add_let(id.clone(), label, ty.clone(), Expr::fvar(ids[0].clone()));
+                } else {
+                    ctx.add_param(id.clone(), label, ty.clone(), BinderInfo::Default);
+                }
+            }
+            ctx
+        };
+        let all = build(&|_| true);
+        for left_out in 0..1usize << ids.len() {
+            let absent = |i: usize| left_out >> i & 1 == 1;
+            let cleared: Vec<FVarId> = (0..ids.len())
+                .filter(|&i| absent(i))
+                .map(|i| ids[i].clone())
+                .collect();
+            let remaining = all.without(&cleared);
+            assert_eq!(remaining, build(&|i| !absent(i)), "{left_out:#b}");
+            assert!(remaining.unique_positions().is_some());
+        }
+        assert_eq!(all, build(&|_| true));
     }
 }

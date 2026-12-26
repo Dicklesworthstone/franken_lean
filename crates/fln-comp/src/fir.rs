@@ -14,7 +14,7 @@
 
 use crate::flbc;
 use fln_rt::abi;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::fmt;
 
 pub mod aara;
@@ -3868,7 +3868,7 @@ pub fn lower_optimized_with_ownership(
 fn lower_function(
     program: &Program,
     function: &Function,
-    recursive: &BTreeMap<FunctionId, usize>,
+    recursive: &optimize::Cycles,
 ) -> Result<flbc::Function, LoweringError> {
     let binding_count = function
         .blocks
@@ -3997,7 +3997,7 @@ fn has_tail_call(
     program: &Program,
     function: &Function,
     block: &Block,
-    recursive: &BTreeMap<FunctionId, usize>,
+    recursive: &optimize::Cycles,
 ) -> bool {
     let Some(binding) = block.bindings.last() else {
         return false;
@@ -4014,8 +4014,8 @@ fn has_tail_call(
             args,
         } if args.is_empty()
             && recursive
-                .get(target)
-                .is_none_or(|cycle| recursive.get(&function.id) != Some(cycle)) =>
+                .of(*target)
+                .is_none_or(|cycle| recursive.of(function.id) != Some(cycle)) =>
         {
             None
         }

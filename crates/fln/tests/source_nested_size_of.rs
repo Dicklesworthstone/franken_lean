@@ -299,12 +299,9 @@ fn nested_equality_predecessors_are_ordered_and_generation_retains_resource_stop
         matches!(
             &error,
             fln_elab::NatDefinitionElabError::Inference(
-                fln_elab::source::SourceInferenceError::Unification(error)
-            ) if matches!(error.as_ref(),
-                fln_elab::constraint::unify::UnificationError::AssignmentCheck { outcome, .. }
-                    if matches!(outcome.as_ref(), Outcome::Inconclusive(reason)
-                        if matches!(reason.cause, fln_core::outcome::InconclusiveCause::ResourceExhausted { .. }))
-            )
+                fln_elab::source::SourceInferenceError::TypeObligation(outcome)
+            ) if matches!(outcome.as_ref(), Outcome::Inconclusive(reason)
+                if matches!(reason.cause, fln_core::outcome::InconclusiveCause::ResourceExhausted { .. }))
         ),
         "{error}"
     );

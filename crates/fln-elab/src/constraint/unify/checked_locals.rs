@@ -226,6 +226,11 @@ impl CheckedLocals {
         self.env.has_same_snapshot(env)
     }
 
+    #[cfg(test)]
+    pub(super) fn prefix_len(&self) -> usize {
+        self.locals.len()
+    }
+
     pub(crate) fn allow_unsafe(&self) -> bool {
         self.allow_unsafe
     }
@@ -306,6 +311,11 @@ impl Engine<'_> {
         } else {
             decl.type_.clone()
         };
+        if self.budget.direct_types
+            && self.fits_as_stated(id, &inst_value, &inst_expected, &decl.lctx)?
+        {
+            return Ok(());
+        }
         let unrestricted = self.budget.transparency == UnificationTransparency::SafeDefinitions;
         let can_cache = inst_value.approx_depth() >= MIN_CHECKED_VALUE_DEPTH
             && !inst_value.has_expr_mvar()
@@ -336,7 +346,7 @@ impl Engine<'_> {
             let prepared_check =
                 self.prepare_value_check(&target, &value, &decl.type_, &decl.lctx, decl.depth)?;
             let has_residuals = !prepared_check.value.2.is_empty();
-            self.check_prepared_value(&target, prepared_check.value)?;
+            self.check_prepared_value(&target, prepared_check.value, prepared_check.hides_value)?;
             if can_cache && !has_residuals {
                 self.checked_values.insert(
                     &inst_value,
@@ -401,7 +411,7 @@ impl Engine<'_> {
     /// retained set. Previously verified locals whose dependencies remain
     /// unchanged keep their verified status even when an earlier hypothesis is
     /// reordered (e.g. `simp at *` moving a rewritten hypothesis to the end).
-    fn remember_checked_locals(
+    pub(super) fn remember_checked_locals(
         &mut self,
         id: &MVarId,
         reused: usize,

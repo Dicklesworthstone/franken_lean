@@ -160,22 +160,29 @@ impl Engine {
         self.checked_runtime_imports.is_some()
     }
 
-    /// Only the shared sealed layer can answer for all three views. A local
-    /// override must still go through the collision checks in execution_dependency.
+    /// What the sealed index says of the declaration that [`Self::execution_dependency`] reads for
+    /// `name`. The index of a sealed layer covers every declaration of that layer, and those refer
+    /// to nothing outside it. So the layer that holds the implementation answers, and it need not
+    /// be the one that holds the interface. A name the interface has changed or shares with a
+    /// hidden import still goes through the checks there.
     pub(super) fn sealed_sorry_dependency(&self, name: &Name) -> Option<bool> {
-        let base = &self.environment;
-        let dependents = base.base_sorry_dependents()?;
-        if let Some(imports) = &self.checked_runtime_imports {
-            let private = &imports.private.environment;
-            if !imports.public.has_same_base_layer(base)
-                || !private.has_same_base_layer(base)
-                || imports.public.has_delta_constant(name)
-                || private.has_delta_constant(name)
-            {
-                return None;
+        let logical = &self.environment;
+        let read = match &self.checked_runtime_imports {
+            None => logical,
+            Some(imports) => {
+                let as_imported = if imports.public.is_pure_base_constant(name) {
+                    imports.public.has_same_base_layer(logical) && !logical.has_delta_constant(name)
+                } else {
+                    !imports.public.contains(name) && !logical.contains(name)
+                };
+                if !as_imported {
+                    return None;
+                }
+                &imports.private.environment
             }
-        }
-        base.is_pure_base_constant(name)
+        };
+        let dependents = read.base_sorry_dependents()?;
+        read.is_pure_base_constant(name)
             .then(|| dependents.contains(name))
     }
 
@@ -316,6 +323,19 @@ enum OverlayError<E> {
     Unsupported(&'static str),
 }
 
+impl RuntimeEnvironment {
+    /// The compiler's view of this environment, before it has looked at anything.
+    pub(crate) fn preparation(
+        &self,
+        limits: crate::EngineExecutionLimits,
+    ) -> crate::runtime::Preparation<'_> {
+        crate::runtime::Preparation::new(&self.environment, limits.ingress)
+            .with_kernel_budget(limits.kernel)
+            .with_executable_opaques(&self.executable_opaques)
+            .with_runtime_initializers(&self.runtime_initializers)
+    }
+}
+
 impl CheckedRuntimeImports {
     /// Shared by executable preparation and advisory compiler dependency checks.
     /// This returned view never replaces the source context's logical environment.
@@ -379,8 +399,30 @@ fn overlay_declarations<E>(
             OverlayError::Unsupported("could not overlay checked local runtime declaration")
         })
     };
+    // Neither side can redeclare what a sealed layer holds, except as an assumption. So with one
+    // layer below both, its declarations are the same allocations on both sides, and only the
+    // others are left to compare.
+    let sealed = if logical.has_base_layer()
+        && logical.has_same_base_layer(public)
+        && !logical.has_assumptions()
+        && !public.has_assumptions()
+    {
+        logical.len() - logical.delta_constant_names().count()
+    } else {
+        0
+    };
+    let mut above = (sealed != 0).then(|| {
+        logical
+            .delta_constant_names()
+            .filter_map(|name| logical.find(name).map(|declaration| (name, declaration)))
+    });
+    let mut every = (sealed == 0).then(|| logical.constants());
+    let declarations = std::iter::from_fn(|| match &mut above {
+        Some(above) => above.next(),
+        None => every.as_mut()?.next(),
+    });
     let mut retained = 0;
-    for (name, declaration) in logical.constants() {
+    for (name, declaration) in declarations {
         charge(1, 0).map_err(OverlayError::Budget)?;
         // An insertion may interleave with earlier locals, but cannot
         // reorder them. The identical immutable declaration already passed
@@ -421,6 +463,10 @@ fn overlay_declarations<E>(
         }
         environment = append_local(&environment, name)?;
     }
+    for _ in 0..sealed {
+        charge(1, 0).map_err(OverlayError::Budget)?;
+    }
+    retained += sealed;
     if retained != public.len() {
         return Err(OverlayError::Unsupported(
             "removed checked runtime import declaration",
@@ -431,7 +477,7 @@ fn overlay_declarations<E>(
         // exactly the locals already charged above. HAMT iteration depends
         // only on keys, including within full-hash collision buckets.
         environment = private.clone();
-        for (name, _) in logical.constants() {
+        for name in logical.constant_names() {
             if !public.contains(name) && !private.contains(name) {
                 environment = append_local(&environment, name)?;
             }
@@ -741,6 +787,206 @@ mod tests {
                 .map(|name| Name::from_components([name]))
                 .into_iter()
                 .collect()
+        );
+    }
+
+    /// A sealed layer in memory that counts the declarations it has to decode.
+    #[derive(Debug)]
+    struct Layer {
+        rows: Vec<ConstantInfo>,
+        decoded: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl fln_env::base_layer::EnvBaseLayer for Layer {
+        fn base_seal(&self) -> fln_env::base_layer::BaseLayerSeal {
+            unreachable!("nobody asks for the seal here")
+        }
+        fn base_constant_count(&self) -> usize {
+            self.rows.len()
+        }
+        fn base_contains_constant(&self, name: &Name) -> Result<bool, String> {
+            Ok(self.rows.iter().any(|row| row.name() == name))
+        }
+        fn base_get_constant(&self, name: &Name) -> Result<Option<ConstantInfo>, String> {
+            let slot = self.base_lookup_slot(name)?;
+            slot.map(|slot| self.base_decode_slot(slot)).transpose()
+        }
+        fn base_prefix_search(&self, _: &str, _: usize) -> Result<Vec<String>, String> {
+            Err("no search".into())
+        }
+        fn base_lookup_slot(&self, name: &Name) -> Result<Option<u32>, String> {
+            let slot = self.rows.iter().position(|row| row.name() == name);
+            Ok(slot.map(|slot| u32::try_from(slot).unwrap()))
+        }
+        fn base_decode_slot(&self, slot: u32) -> Result<ConstantInfo, String> {
+            self.decoded
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(self.rows[slot as usize].clone())
+        }
+        fn base_slot_name(&self, slot: u32) -> Result<Name, String> {
+            Ok(self.rows[slot as usize].name().clone())
+        }
+        fn base_slot_kind_tag(&self, _: u32) -> Result<u8, String> {
+            Err("no tags".into())
+        }
+        fn base_aux_blobs(&self) -> (&[u8], &[u8]) {
+            (&[], &[])
+        }
+    }
+
+    /// The rows of `env` as a sealed layer, and how many of them have been decoded.
+    fn sealed(env: &Environment) -> (Environment, Arc<std::sync::atomic::AtomicUsize>) {
+        let decoded = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (root, digests) = env.export_declaration_digests_blob();
+        let layer = Layer {
+            rows: env.constants().map(|(_, row)| row.clone()).collect(),
+            decoded: Arc::clone(&decoded),
+        };
+        let sealed = Environment::from_sealed_base_layer(Arc::new(layer), root, digests);
+        sealed.set_base_sorry_dependents(Arc::new(
+            crate::source_execution::compute_sorry_dependent_base_names(env).unwrap(),
+        ));
+        (sealed, decoded)
+    }
+
+    #[test]
+    fn a_layer_below_both_views_is_charged_for_and_not_decoded() {
+        let rows = |labels: &[&str]| {
+            labels.iter().fold(Environment::new(), |env, label| {
+                env.add_decl(axiom(label)).unwrap()
+            })
+        };
+        let interface = rows(&["a", "b", "c"]);
+        let (public, decoded) = sealed(&interface);
+        let (private, implementations) = sealed(&rows(&["a", "b", "c", "hidden"]));
+        let logical = public
+            .add_decl(axiom("x"))
+            .unwrap()
+            .add_decl(axiom("y"))
+            .unwrap();
+        let engine = bind(&public, &private, &logical);
+        let imports = engine.checked_runtime_imports.as_ref().unwrap();
+        for cached in [false, true, true] {
+            let run = |stop: usize| {
+                let base = if cached {
+                    OverlayBase::Predecessor(imports)
+                } else {
+                    OverlayBase::Imports(imports)
+                };
+                let mut visits = 0;
+                let result = overlay_environment(base, &logical, &mut |work, bytes| {
+                    visits += 1;
+                    assert_eq!((work, bytes), (1, 0));
+                    if visits == stop { Err(visits) } else { Ok(()) }
+                });
+                (result, visits)
+            };
+            for stop in 1..=logical.len() {
+                let (result, visits) = run(stop);
+                assert_eq!(visits, stop);
+                assert!(matches!(result, Err(OverlayError::Budget(at)) if at == stop));
+            }
+            let (result, visits) = run(usize::MAX);
+            assert_eq!(visits, logical.len());
+            let view = result.unwrap();
+            assert_eq!(view.len(), private.len() + 2);
+            for label in ["x", "y"] {
+                let name = Name::from_components([label]);
+                assert!(std::ptr::eq(
+                    view.find(&name).unwrap(),
+                    logical.find(&name).unwrap()
+                ));
+            }
+        }
+        for count in [&decoded, &implementations] {
+            assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 0);
+        }
+
+        // Another layer with the same rows is another prefix, and a collision is still one.
+        let refused =
+            |logical: &Environment| match imports.overlay(logical, &mut |_, _| Ok::<_, ()>(())) {
+                Err(OverlayError::Unsupported(reason)) => reason,
+                other => panic!("{other:?}"),
+            };
+        let (other, _) = sealed(&interface);
+        assert_eq!(
+            refused(&other),
+            "changed checked runtime import declaration"
+        );
+        assert_eq!(
+            refused(&public.add_decl(axiom("hidden")).unwrap()),
+            "local declaration collides with a private runtime import"
+        );
+        // Only an assumption can stand in front of a sealed declaration, and then it is compared.
+        let assumed = fln_env::environment::ProvisionalEnvironment::from_admitted(public.clone())
+            .assume_constants(&[axiom("a")])
+            .unwrap();
+        assert_eq!(
+            refused(assumed.as_check_environment()),
+            "changed checked runtime import declaration"
+        );
+    }
+
+    #[test]
+    fn the_layer_that_holds_the_implementation_says_whether_it_uses_sorry() {
+        let uses = |label: &str, target: &str| {
+            ConstantInfo::Thm(TheoremVal {
+                base: ConstantVal {
+                    name: Name::from_components([label]),
+                    level_params: Vec::new(),
+                    type_: Expr::sort(Level::zero()),
+                },
+                value: Expr::const_(Name::from_components([target]), Vec::new()),
+                all: Vec::new(),
+            })
+        };
+        let base = Environment::new().add_decl(axiom("sorryAx")).unwrap();
+        let interface = base
+            .add_decl(axiom("claimed"))
+            .unwrap()
+            .add_decl(axiom("proved"))
+            .unwrap();
+        let implementation = base
+            .add_decl(uses("claimed", "helper"))
+            .unwrap()
+            .add_decl(uses("helper", "sorryAx"))
+            .unwrap()
+            .add_decl(uses("proved", "lemma"))
+            .unwrap()
+            .add_decl(axiom("lemma"))
+            .unwrap();
+        let (public, _) = sealed(&interface);
+        let (private, decoded) = sealed(&implementation);
+        let says = |engine: &Engine, label: &str| {
+            engine.sealed_sorry_dependency(&Name::from_components([label]))
+        };
+
+        let engine = bind(&public, &private, &public.add_decl(axiom("local")).unwrap());
+        // The interface alone would call both of the first two proved.
+        assert_eq!(says(&engine, "claimed"), Some(true));
+        assert_eq!(says(&engine, "helper"), Some(true));
+        assert_eq!(says(&engine, "proved"), Some(false));
+        assert_eq!(says(&engine, "lemma"), Some(false));
+        assert_eq!(says(&engine, "local"), None);
+        assert_eq!(says(&engine, "nowhere"), None);
+        assert_eq!(decoded.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+        // A name taken by a local declaration, and an interface from elsewhere, are not answered.
+        let taken = bind(&public, &private, &public.add_decl(axiom("lemma")).unwrap());
+        assert_eq!(says(&taken, "lemma"), None);
+        let (other, _) = sealed(&interface);
+        assert_eq!(says(&bind(&public, &private, &other), "proved"), None);
+        // Nor is anything the implementation has on top of its sealed layer.
+        let above = private.add_decl(uses("late", "sorryAx")).unwrap();
+        assert_eq!(says(&bind(&public, &above, &public), "late"), None);
+        // Without a separate implementation, the environment's own layer answers.
+        assert_eq!(
+            says(&Engine::from_environment(private.clone()), "claimed"),
+            Some(true)
+        );
+        assert_eq!(
+            says(&Engine::from_environment(public.clone()), "claimed"),
+            Some(false)
         );
     }
 

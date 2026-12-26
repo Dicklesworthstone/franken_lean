@@ -6,24 +6,48 @@
 //! while non-tail recursion still enforces `st.max_depth` (`FL-INV-07`).
 
 use super::*;
-use std::rc::Rc;
+use std::cell::{Cell, OnceCell};
+use std::sync::Arc;
 
 const MAX_VM_FRAMES: usize = 524_288;
 
-#[derive(Clone)]
-enum VmInterp<'a> {
-    Borrowed(&'a BuiltinInterpreter),
-    Owned(Rc<BuiltinInterpreter>),
+/// Values that stay where they are until all are dropped, so that they can be referred to while
+/// others are added. Chunk `n` has room for `2^n`.
+struct Kept<T> {
+    chunks: [OnceCell<Vec<OnceCell<T>>>; 32],
+    len: Cell<usize>,
 }
 
-impl<'a> VmInterp<'a> {
-    #[inline]
-    fn get(&self) -> &BuiltinInterpreter {
-        match self {
-            Self::Borrowed(interp) => interp,
-            Self::Owned(interp) => interp.as_ref(),
+impl<T> Default for Kept<T> {
+    fn default() -> Self {
+        Self {
+            chunks: std::array::from_fn(|_| OnceCell::new()),
+            len: Cell::new(0),
         }
     }
+}
+
+impl<T> Kept<T> {
+    fn keep(&self, value: T) -> &T {
+        let place = self.len.get() + 1;
+        self.len.set(place);
+        let chunk = place.ilog2();
+        let first = 1 << chunk;
+        let values = self.chunks[usize::try_from(chunk).expect("a chunk number")]
+            .get_or_init(|| (0..first).map(|_| OnceCell::new()).collect());
+        values[place - first].get_or_init(|| value)
+    }
+}
+
+/// What a parse makes for itself. Every other operation it follows is part of the grammar that it
+/// was started with, which outlives it. So it can refer to all of them: to count each instead
+/// makes threads that parse with one grammar wait for each other at every step.
+#[derive(Default)]
+struct Made {
+    /// The grammars after an `open` inside a command.
+    grammars: Kept<Arc<BuiltinInterpreter>>,
+    /// The operations of parsers that the syntax itself names.
+    operations: Kept<Arc<ParserOp>>,
 }
 
 enum SepByPhase {
@@ -83,7 +107,7 @@ struct LongestMatchPrev {
 enum Frame<'i, 's> {
     PopDepth,
     Seq {
-        steps: Arc<ParserOp>,
+        steps: &'i ParserOp,
         next_idx: usize,
     },
     Node {
@@ -102,7 +126,7 @@ enum Frame<'i, 's> {
         ini_pos: usize,
     },
     Many {
-        inner: Arc<ParserOp>,
+        inner: &'i ParserOp,
         outer_ini_sz: usize,
         iter_ini_sz: usize,
         iter_ini_pos: usize,
@@ -110,8 +134,8 @@ enum Frame<'i, 's> {
         unbox: bool,
     },
     SepBy {
-        elem: Arc<ParserOp>,
-        sep: Arc<ParserOp>,
+        elem: &'i ParserOp,
+        sep: &'i ParserOp,
         allow_trailing: bool,
         outer_ini_sz: usize,
         phase: SepByPhase,
@@ -135,7 +159,7 @@ enum Frame<'i, 's> {
         saved_cache: ParserCache,
     },
     WithOpenRestore {
-        prev_interp: VmInterp<'i>,
+        prev_interp: &'i BuiltinInterpreter,
         old_drop: usize,
         saved_cache: ParserCache,
         saved_ctx: Option<(
@@ -145,13 +169,13 @@ enum Frame<'i, 's> {
         )>,
     },
     OrElseChain {
-        alts: Arc<ParserOp>,
+        alts: &'i ParserOp,
         ini_sz: usize,
         ini_pos: usize,
         phase: OrElseChainPhase,
     },
     OrElseCore {
-        rhs: Arc<ParserOp>,
+        rhs: &'i ParserOp,
         behavior: OrElseAntiquotBehavior,
         ini_sz: usize,
         ini_pos: usize,
@@ -164,7 +188,7 @@ enum Frame<'i, 's> {
     },
     WithAntiquotSuffixSplice {
         kind: Name,
-        suffix: Arc<ParserOp>,
+        suffix: &'i ParserOp,
         phase: SplicePhase,
     },
     SetExpected {
@@ -181,11 +205,11 @@ enum Frame<'i, 's> {
         module_docs: bool,
     },
     Recover {
-        handler: Arc<ParserOp>,
+        handler: &'i ParserOp,
         phase: RecoverPhase,
     },
     InterpolatedStr {
-        inner: Arc<ParserOp>,
+        inner: &'i ParserOp,
         stack_sz: usize,
         saved_pos_ctx: Option<usize>,
     },
@@ -260,40 +284,31 @@ fn is_tail_category_call(frames: &[Frame<'_, '_>]) -> bool {
 }
 
 impl BuiltinInterpreter {
-    pub(super) fn exec_op<'i, 's>(&'i self, op: &ParserOp, st: &mut RuntimeState<'s>) {
-        self.exec_op_vm(Arc::new(op.clone()), st);
+    pub(super) fn exec_op(&self, op: &ParserOp, st: &mut RuntimeState<'_>) {
+        run_vm(self, Some(op), st, Vec::new(), &Made::default());
     }
 
-    pub(super) fn exec_longest_match_vm<'i, 's>(
-        &'i self,
+    pub(super) fn exec_longest_match_vm(
+        &self,
         left: Option<&VmNode>,
         candidates: &[(usize, u32)],
-        st: &mut RuntimeState<'s>,
+        st: &mut RuntimeState<'_>,
     ) {
-        let mut frames: Vec<Frame<'i, 's>> = Vec::new();
-        let cur_interp = VmInterp::Borrowed(self);
-        let next_op = start_longest_match(
-            cur_interp.get(),
-            left.cloned(),
-            candidates.to_vec(),
-            st,
-            &mut frames,
-        );
-        run_vm(cur_interp, next_op, st, frames);
-    }
-
-    fn exec_op_vm<'i, 's>(&'i self, initial_op: Arc<ParserOp>, st: &mut RuntimeState<'s>) {
-        run_vm(VmInterp::Borrowed(self), Some(initial_op), st, Vec::new());
+        let made = Made::default();
+        let mut frames = Vec::new();
+        let next_op =
+            start_longest_match(self, left.cloned(), candidates.to_vec(), st, &mut frames);
+        run_vm(self, next_op, st, frames, &made);
     }
 }
 
 fn start_longest_match<'i, 's>(
-    interp: &BuiltinInterpreter,
+    interp: &'i BuiltinInterpreter,
     left: Option<VmNode>,
     candidates: Vec<(usize, u32)>,
     st: &mut RuntimeState<'s>,
     frames: &mut Vec<Frame<'i, 's>>,
-) -> Option<Arc<ParserOp>> {
+) -> Option<&'i ParserOp> {
     let Some(&(first_id, first_prio)) = candidates.first() else {
         st.mk_error("longestMatch: empty list");
         return None;
@@ -305,7 +320,7 @@ fn start_longest_match<'i, 's>(
     if let Some(ref l) = left {
         st.push(l.clone());
     }
-    let first_op = Arc::clone(&interp.defs[first_id].op);
+    let first_op = &interp.defs[first_id].op;
     frames.push(Frame::LongestMatch {
         left,
         candidates,
@@ -340,11 +355,11 @@ fn finish_longest_match_run(start_sz: usize, st: &mut RuntimeState<'_>) {
 }
 
 fn start_leading_parser<'i, 's>(
-    interp: &BuiltinInterpreter,
+    interp: &'i BuiltinInterpreter,
     cat_name: Name,
     st: &mut RuntimeState<'s>,
     frames: &mut Vec<Frame<'i, 's>>,
-) -> Option<Arc<ParserOp>> {
+) -> Option<&'i ParserOp> {
     let Some(cat) = interp.categories.get(&cat_name) else {
         st.mk_unexpected_error(
             format!("unknown parser category '{}'", cat_name.to_display_string()),
@@ -375,11 +390,11 @@ fn start_leading_parser<'i, 's>(
 }
 
 fn start_pratt_trailing<'i, 's>(
-    interp: &BuiltinInterpreter,
+    interp: &'i BuiltinInterpreter,
     cat_name: Name,
     st: &mut RuntimeState<'s>,
     frames: &mut Vec<Frame<'i, 's>>,
-) -> Option<Arc<ParserOp>> {
+) -> Option<&'i ParserOp> {
     if st.has_error() || !st.tick() {
         return None;
     }
@@ -408,12 +423,12 @@ fn start_pratt_trailing<'i, 's>(
 }
 
 fn start_category_parser<'i, 's>(
-    interp: &BuiltinInterpreter,
+    interp: &'i BuiltinInterpreter,
     cat: &Name,
     prec: u32,
     st: &mut RuntimeState<'s>,
     frames: &mut Vec<Frame<'i, 's>>,
-) -> Option<Arc<ParserOp>> {
+) -> Option<&'i ParserOp> {
     let saved_prec = st.ctx.prec;
     st.ctx.prec = prec;
     let canonical_cat = if cat.to_display_string() == "syntax" {
@@ -470,7 +485,7 @@ fn start_category_parser<'i, 's>(
     if st.source.as_bytes().get(st.pos) == Some(&b'$') {
         let ini_sz = st.stack_size();
         let ini_pos = st.pos;
-        let antiquot = Arc::clone(&cat_dispatch.antiquot_parser);
+        let antiquot = &cat_dispatch.antiquot_parser;
         frames.push(Frame::PrattAfterAntiquot {
             cat_name: canonical_cat,
             ini_sz,
@@ -484,14 +499,14 @@ fn start_category_parser<'i, 's>(
 }
 
 fn step_interpolated_str<'i, 's>(
-    interp: &BuiltinInterpreter,
-    inner: Arc<ParserOp>,
+    interp: &'i BuiltinInterpreter,
+    inner: &'i ParserOp,
     stack_sz: usize,
     mut chunk_start: usize,
     saved_pos_ctx: Option<usize>,
     st: &mut RuntimeState<'s>,
     frames: &mut Vec<Frame<'i, 's>>,
-) -> Option<Arc<ParserOp>> {
+) -> Option<&'i ParserOp> {
     loop {
         if !st.tick() {
             return None;
@@ -530,7 +545,7 @@ fn step_interpolated_str<'i, 's>(
             }
             st.ctx.saved_pos = None;
             frames.push(Frame::InterpolatedStr {
-                inner: Arc::clone(&inner),
+                inner,
                 stack_sz,
                 saved_pos_ctx,
             });
@@ -542,10 +557,11 @@ fn step_interpolated_str<'i, 's>(
 }
 
 fn run_vm<'i, 's>(
-    mut cur_interp: VmInterp<'i>,
-    mut next_op: Option<Arc<ParserOp>>,
+    mut cur_interp: &'i BuiltinInterpreter,
+    mut next_op: Option<&'i ParserOp>,
     st: &mut RuntimeState<'s>,
     mut frames: Vec<Frame<'i, 's>>,
+    made: &'i Made,
 ) {
     loop {
         if let Some(mut op) = next_op.take() {
@@ -557,18 +573,18 @@ fn run_vm<'i, 's>(
                     stopped = true;
                     break;
                 }
-                let next_wrapped = match op.as_ref() {
+                let next_wrapped: Option<&'i ParserOp> = match op {
                     ParserOp::Ref(id) => {
                         hops += 1;
                         if hops >= st.max_op_depth {
-                            cur_interp.get().exec_depth_exceeded(st);
+                            cur_interp.exec_depth_exceeded(st);
                             stopped = true;
                             break;
                         }
-                        Some(Arc::clone(&cur_interp.get().defs[*id].op))
+                        Some(&cur_interp.defs[*id].op)
                     }
-                    ParserOp::WithoutInfo(inner) => Some(Arc::clone(inner)),
-                    ParserOp::Seq(steps) if steps.len() == 1 => Some(Arc::clone(&steps[0])),
+                    ParserOp::WithoutInfo(inner) => Some(inner),
+                    ParserOp::Seq(steps) if steps.len() == 1 => Some(&steps[0]),
                     ParserOp::IfVerso {
                         module_docs,
                         verso,
@@ -579,12 +595,12 @@ fn run_vm<'i, 's>(
                         } else {
                             st.ctx.verso_docs
                         };
-                        Some(Arc::clone(if enabled { verso } else { plain }))
+                        Some(if enabled { verso } else { plain })
                     }
                     ParserOp::WithAntiquot { body, .. }
                         if st.source.as_bytes().get(st.pos) != Some(&b'$') =>
                     {
-                        Some(Arc::clone(body))
+                        Some(body)
                     }
                     _ => None,
                 };
@@ -599,29 +615,29 @@ fn run_vm<'i, 's>(
             }
 
             if frames.len() >= MAX_VM_FRAMES {
-                cur_interp.get().exec_depth_exceeded(st);
+                cur_interp.exec_depth_exceeded(st);
                 continue;
             }
 
             let counts_recursive_depth = matches!(
-                op.as_ref(),
+                op,
                 ParserOp::CategoryParser { .. } | ParserOp::ParserOfStack { .. }
             );
             if counts_recursive_depth && !is_tail_category_call(&frames) {
                 if st.depth >= st.max_depth {
-                    cur_interp.get().exec_depth_exceeded(st);
+                    cur_interp.exec_depth_exceeded(st);
                     continue;
                 }
                 st.depth += 1;
                 frames.push(Frame::PopDepth);
             }
 
-            let interp = cur_interp.get();
+            let interp = cur_interp;
             // These operations can inspect bytes outside ordinary token
             // reads, change the lexer, or use a name as a parser/option.
             // A speculative read matters even if the parser backtracks.
             if matches!(
-                op.as_ref(),
+                op,
                 ParserOp::RawCh { .. }
                     | ParserOp::RawIdent
                     | ParserOp::HexNum
@@ -638,7 +654,7 @@ fn run_vm<'i, 's>(
             ) {
                 st.command_reads.disable();
             }
-            match op.as_ref() {
+            match op {
                 ParserOp::Ref(_)
                 | ParserOp::WithoutInfo(_)
                 | ParserOp::IfVerso { .. }
@@ -683,7 +699,7 @@ fn run_vm<'i, 's>(
                 | ParserOp::CheckWsBefore(_)
                 | ParserOp::CheckNoWsBefore(_)
                 | ParserOp::CheckLinebreakBefore(_)
-                | ParserOp::CheckNoImmediateColon => interp.exec_check_leaf(op.as_ref(), st),
+                | ParserOp::CheckNoImmediateColon => interp.exec_check_leaf(op, st),
                 ParserOp::CheckStackTop { pred, msg } => {
                     interp.exec_check_stack_top(*pred, msg, st)
                 }
@@ -696,7 +712,7 @@ fn run_vm<'i, 's>(
                     st.ctx.verso_docs = false;
                     st.ctx.verso_module_docs = false;
                     frames.push(Frame::RestoreVerso { docs, module_docs });
-                    next_op = Some(Arc::clone(inner));
+                    next_op = Some(inner);
                 }
                 ParserOp::WithSetOption(inner) => {
                     let pair = match st.back().map(Deref::deref) {
@@ -714,7 +730,7 @@ fn run_vm<'i, 's>(
                     {
                         frames.push(Frame::RestoreVerso { docs, module_docs });
                     }
-                    next_op = Some(Arc::clone(inner));
+                    next_op = Some(inner);
                 }
                 ParserOp::WithSetOptionValue(inner) => {
                     if st.stack_size() >= 3 {
@@ -727,7 +743,7 @@ fn run_vm<'i, 's>(
                             frames.push(Frame::RestoreVerso { docs, module_docs });
                         }
                     }
-                    next_op = Some(Arc::clone(inner));
+                    next_op = Some(inner);
                 }
                 ParserOp::InterpolatedStr(inner) => {
                     let stack_sz = st.stack_size();
@@ -741,7 +757,7 @@ fn run_vm<'i, 's>(
                         let saved_pos_ctx = st.ctx.saved_pos;
                         next_op = step_interpolated_str(
                             interp,
-                            Arc::clone(inner),
+                            inner,
                             stack_sz,
                             start_pos,
                             saved_pos_ctx,
@@ -752,10 +768,9 @@ fn run_vm<'i, 's>(
                 }
                 ParserOp::Seq(steps) => {
                     if let Some(first) = steps.first() {
-                        let first = Arc::clone(first);
                         if steps.len() > 1 {
                             frames.push(Frame::Seq {
-                                steps: Arc::clone(&op),
+                                steps: op,
                                 next_idx: 1,
                             });
                         }
@@ -764,10 +779,9 @@ fn run_vm<'i, 's>(
                 }
                 ParserOp::OrElse(alts) => {
                     if let Some((first, rest)) = alts.split_first() {
-                        let first = Arc::clone(first);
                         if !rest.is_empty() {
                             frames.push(Frame::OrElseChain {
-                                alts: Arc::clone(&op),
+                                alts: op,
                                 ini_sz: st.stack_size(),
                                 ini_pos: st.pos,
                                 phase: OrElseChainPhase::First,
@@ -781,38 +795,38 @@ fn run_vm<'i, 's>(
                         kind: kind.clone(),
                         ini_sz: st.stack_size(),
                     });
-                    next_op = Some(Arc::clone(inner));
+                    next_op = Some(inner);
                 }
                 ParserOp::TrailingNodeAux(kind, inner) => {
                     frames.push(Frame::TrailingNodeAux {
                         kind: kind.clone(),
                         ini_sz: st.stack_size(),
                     });
-                    next_op = Some(Arc::clone(inner));
+                    next_op = Some(inner);
                 }
                 ParserOp::Atomic(inner) => {
                     frames.push(Frame::Atomic { ini_pos: st.pos });
-                    next_op = Some(Arc::clone(inner));
+                    next_op = Some(inner);
                 }
                 ParserOp::Optional(inner) => {
                     frames.push(Frame::Optional {
                         ini_sz: st.stack_size(),
                         ini_pos: st.pos,
                     });
-                    next_op = Some(Arc::clone(inner));
+                    next_op = Some(inner);
                 }
                 ParserOp::Many(inner) => {
                     let outer_ini_sz = st.stack_size();
                     if st.tick() {
                         frames.push(Frame::Many {
-                            inner: Arc::clone(inner),
+                            inner,
                             outer_ini_sz,
                             iter_ini_sz: outer_ini_sz,
                             iter_ini_pos: st.pos,
                             first_of_many1: false,
                             unbox: false,
                         });
-                        next_op = Some(Arc::clone(inner));
+                        next_op = Some(inner);
                     } else {
                         st.mk_node(interp.null_kind.clone(), outer_ini_sz);
                     }
@@ -820,26 +834,26 @@ fn run_vm<'i, 's>(
                 ParserOp::Many1(inner) => {
                     let outer_ini_sz = st.stack_size();
                     frames.push(Frame::Many {
-                        inner: Arc::clone(inner),
+                        inner,
                         outer_ini_sz,
                         iter_ini_sz: outer_ini_sz,
                         iter_ini_pos: st.pos,
                         first_of_many1: true,
                         unbox: false,
                     });
-                    next_op = Some(Arc::clone(inner));
+                    next_op = Some(inner);
                 }
                 ParserOp::Many1Unbox(inner) => {
                     let outer_ini_sz = st.stack_size();
                     frames.push(Frame::Many {
-                        inner: Arc::clone(inner),
+                        inner,
                         outer_ini_sz,
                         iter_ini_sz: outer_ini_sz,
                         iter_ini_pos: st.pos,
                         first_of_many1: true,
                         unbox: true,
                     });
-                    next_op = Some(Arc::clone(inner));
+                    next_op = Some(inner);
                 }
                 ParserOp::SepBy {
                     elem,
@@ -849,8 +863,8 @@ fn run_vm<'i, 's>(
                     let outer_ini_sz = st.stack_size();
                     if st.tick() {
                         frames.push(Frame::SepBy {
-                            elem: Arc::clone(elem),
-                            sep: Arc::clone(sep),
+                            elem,
+                            sep,
                             allow_trailing: *allow_trailing,
                             outer_ini_sz,
                             phase: SepByPhase::WaitElem {
@@ -859,7 +873,7 @@ fn run_vm<'i, 's>(
                                 p_opt: true,
                             },
                         });
-                        next_op = Some(Arc::clone(elem));
+                        next_op = Some(elem);
                     } else {
                         st.mk_node(interp.null_kind.clone(), outer_ini_sz);
                     }
@@ -872,8 +886,8 @@ fn run_vm<'i, 's>(
                     let outer_ini_sz = st.stack_size();
                     if st.tick() {
                         frames.push(Frame::SepBy {
-                            elem: Arc::clone(elem),
-                            sep: Arc::clone(sep),
+                            elem,
+                            sep,
                             allow_trailing: *allow_trailing,
                             outer_ini_sz,
                             phase: SepByPhase::WaitElem {
@@ -882,7 +896,7 @@ fn run_vm<'i, 's>(
                                 p_opt: false,
                             },
                         });
-                        next_op = Some(Arc::clone(elem));
+                        next_op = Some(elem);
                     } else {
                         st.mk_node(interp.null_kind.clone(), outer_ini_sz);
                     }
@@ -892,7 +906,7 @@ fn run_vm<'i, 's>(
                         ini_sz: st.stack_size(),
                         ini_pos: st.pos,
                     });
-                    next_op = Some(Arc::clone(inner));
+                    next_op = Some(inner);
                 }
                 ParserOp::NotFollowedBy(inner, msg) => {
                     frames.push(Frame::NotFollowedBy {
@@ -900,7 +914,7 @@ fn run_vm<'i, 's>(
                         ini_pos: st.pos,
                         msg: msg.clone(),
                     });
-                    next_op = Some(Arc::clone(inner));
+                    next_op = Some(inner);
                 }
                 ParserOp::WithCache(name, inner) => {
                     let key = st.parser_cache_key(name);
@@ -931,7 +945,7 @@ fn run_vm<'i, 's>(
                             init_raw_sz,
                             old_drop,
                         });
-                        next_op = Some(Arc::clone(inner));
+                        next_op = Some(inner);
                     }
                 }
                 ParserOp::WithResetCache(inner) => {
@@ -942,7 +956,7 @@ fn run_vm<'i, 's>(
                         old_drop,
                         saved_cache,
                     });
-                    next_op = Some(Arc::clone(inner));
+                    next_op = Some(inner);
                 }
                 ParserOp::WithAntiquot {
                     antiquot,
@@ -956,40 +970,40 @@ fn run_vm<'i, 's>(
                             OrElseAntiquotBehavior::TakeLongest
                         };
                         frames.push(Frame::OrElseCore {
-                            rhs: Arc::clone(body),
+                            rhs: body,
                             behavior,
                             ini_sz: st.stack_size(),
                             ini_pos: st.pos,
                             phase: OrElseCorePhase::Lhs,
                         });
-                        next_op = Some(Arc::clone(antiquot));
+                        next_op = Some(antiquot);
                     } else {
-                        next_op = Some(Arc::clone(body));
+                        next_op = Some(body);
                     }
                 }
                 ParserOp::TokenWithAntiquot(inner) => {
                     frames.push(Frame::TokenWithAntiquot);
-                    next_op = Some(Arc::clone(inner));
+                    next_op = Some(inner);
                 }
                 ParserOp::WithAntiquotSuffixSplice { kind, body, suffix } => {
                     frames.push(Frame::WithAntiquotSuffixSplice {
                         kind: kind.clone(),
-                        suffix: Arc::clone(suffix),
+                        suffix,
                         phase: SplicePhase::WaitBody,
                     });
-                    next_op = Some(Arc::clone(body));
+                    next_op = Some(body);
                 }
                 ParserOp::SetExpected { expected, body } => {
                     frames.push(Frame::SetExpected {
                         expected: expected.clone(),
                     });
-                    next_op = Some(Arc::clone(body));
+                    next_op = Some(body);
                 }
                 ParserOp::WithPosition(inner) => {
                     let saved = st.ctx.saved_pos;
                     st.ctx.saved_pos = Some(st.pos);
                     frames.push(Frame::RestoreSavedPos { saved });
-                    next_op = Some(Arc::clone(inner));
+                    next_op = Some(inner);
                 }
                 ParserOp::WithPositionAfterLinebreak(inner) => {
                     let saved = st.ctx.saved_pos;
@@ -1000,7 +1014,7 @@ fn run_vm<'i, 's>(
                         st.ctx.saved_pos = Some(st.pos);
                     }
                     frames.push(Frame::RestoreSavedPos { saved });
-                    next_op = Some(Arc::clone(inner));
+                    next_op = Some(inner);
                 }
                 ParserOp::AdaptContext(transform, inner) => {
                     let saved = st.ctx.clone();
@@ -1030,10 +1044,10 @@ fn run_vm<'i, 's>(
                         }
                     }
                     frames.push(Frame::RestoreCtx { saved });
-                    next_op = Some(Arc::clone(inner));
+                    next_op = Some(inner);
                 }
                 ParserOp::WithOpen(inner) | ParserOp::WithOpenDecl(inner) => {
-                    let expect_open_cmd = matches!(op.as_ref(), ParserOp::WithOpen(_));
+                    let expect_open_cmd = matches!(op, ParserOp::WithOpen(_));
                     let open_decl = st.stack.last().and_then(|top| {
                         if expect_open_cmd {
                             if let VmSyntax::Node { kind, args, .. } = &**top
@@ -1097,14 +1111,14 @@ fn run_vm<'i, 's>(
                             st.token_cache = None;
                             st.stack_drop = 0;
                             let prev_interp =
-                                std::mem::replace(&mut cur_interp, VmInterp::Owned(next_interp));
+                                std::mem::replace(&mut cur_interp, made.grammars.keep(next_interp));
                             frames.push(Frame::WithOpenRestore {
                                 prev_interp,
                                 old_drop,
                                 saved_cache,
                                 saved_ctx,
                             });
-                            next_op = Some(Arc::clone(inner));
+                            next_op = Some(inner);
                             switched = true;
                         }
                     }
@@ -1116,7 +1130,7 @@ fn run_vm<'i, 's>(
                             old_drop,
                             saved_cache,
                         });
-                        next_op = Some(Arc::clone(inner));
+                        next_op = Some(inner);
                     }
                 }
                 ParserOp::CategoryParser { cat, prec } => {
@@ -1149,26 +1163,26 @@ fn run_vm<'i, 's>(
                             );
                         } else {
                             let census = crate::extensions::extension_census();
-                            let mut resolved_op: Option<Arc<ParserOp>> = None;
+                            let mut resolved_op: Option<&'i ParserOp> = None;
                             if let Some((_, fg, snap)) = st.open_context.as_ref() {
                                 if let Some(descr) = fg.resolve_abbreviation_in(snap, &name)
                                     && let Ok(compiled) =
                                         interp.compile_descr_op(descr, &census.alias_declarations)
                                 {
-                                    resolved_op = Some(compiled);
+                                    resolved_op = Some(made.operations.keep(compiled));
                                 } else if let Some(resolved) =
                                     fg.resolve_name_in(snap, &name, |n| {
                                         interp.def_index.contains_key(n)
                                     })
                                     && let Some(&id) = interp.def_index.get(&resolved)
                                 {
-                                    resolved_op = Some(Arc::clone(&interp.defs[id].op));
+                                    resolved_op = Some(&interp.defs[id].op);
                                 }
                             }
                             if resolved_op.is_none()
                                 && let Some(&id) = interp.def_index.get(&name)
                             {
-                                resolved_op = Some(Arc::clone(&interp.defs[id].op));
+                                resolved_op = Some(&interp.defs[id].op);
                             }
                             if resolved_op.is_none() {
                                 let alias_key = name.to_display_string();
@@ -1176,7 +1190,7 @@ fn run_vm<'i, 's>(
                                     && let Ok(compiled) =
                                         interp.compile_alias_op(&name, &census.alias_declarations)
                                 {
-                                    resolved_op = Some(compiled);
+                                    resolved_op = Some(made.operations.keep(compiled));
                                 }
                             }
                             if let Some(resolved) = resolved_op {
@@ -1196,10 +1210,10 @@ fn run_vm<'i, 's>(
                 }
                 ParserOp::Recover { parser, handler } => {
                     frames.push(Frame::Recover {
-                        handler: Arc::clone(handler),
+                        handler,
                         phase: RecoverPhase::WaitParser,
                     });
-                    next_op = Some(Arc::clone(parser));
+                    next_op = Some(parser);
                 }
             }
             continue;
@@ -1208,17 +1222,17 @@ fn run_vm<'i, 's>(
         let Some(frame) = frames.pop() else {
             break;
         };
-        let interp = cur_interp.get();
+        let interp = cur_interp;
         match frame {
             Frame::PopDepth => {
                 st.depth = st.depth.saturating_sub(1);
             }
             Frame::Seq { steps, next_idx } => {
                 if !st.has_error()
-                    && let ParserOp::Seq(vec) = steps.as_ref()
+                    && let ParserOp::Seq(vec) = steps
                     && next_idx < vec.len()
                 {
-                    let step = Arc::clone(&vec[next_idx]);
+                    let step = &vec[next_idx];
                     if next_idx + 1 < vec.len() {
                         frames.push(Frame::Seq {
                             steps,
@@ -1261,7 +1275,7 @@ fn run_vm<'i, 's>(
                         let next_sz = st.stack_size();
                         let next_pos = st.pos;
                         frames.push(Frame::Many {
-                            inner: Arc::clone(&inner),
+                            inner,
                             outer_ini_sz,
                             iter_ini_sz: next_sz,
                             iter_ini_pos: next_pos,
@@ -1294,7 +1308,7 @@ fn run_vm<'i, 's>(
                         let next_sz = st.stack_size();
                         let next_pos = st.pos;
                         frames.push(Frame::Many {
-                            inner: Arc::clone(&inner),
+                            inner,
                             outer_ini_sz,
                             iter_ini_sz: next_sz,
                             iter_ini_pos: next_pos,
@@ -1354,7 +1368,7 @@ fn run_vm<'i, 's>(
                         let sep_pos = st.pos;
                         frames.push(Frame::SepBy {
                             elem,
-                            sep: Arc::clone(&sep),
+                            sep,
                             allow_trailing,
                             outer_ini_sz,
                             phase: SepByPhase::WaitSep {
@@ -1381,7 +1395,7 @@ fn run_vm<'i, 's>(
                             let elem_sz = st.stack_size();
                             let elem_pos = st.pos;
                             frames.push(Frame::SepBy {
-                                elem: Arc::clone(&elem),
+                                elem,
                                 sep,
                                 allow_trailing,
                                 outer_ini_sz,
@@ -1464,7 +1478,7 @@ fn run_vm<'i, 's>(
                 ini_pos,
                 phase,
             } => {
-                let ParserOp::OrElse(vec) = alts.as_ref() else {
+                let ParserOp::OrElse(vec) = alts else {
                     continue;
                 };
                 let next_idx = match phase {
@@ -1510,7 +1524,7 @@ fn run_vm<'i, 's>(
                 if let Some(err1) = st.error.take() {
                     if st.pos == ini_pos {
                         st.restore(ini_sz, ini_pos);
-                        let alt = Arc::clone(&vec[next_idx]);
+                        let alt = &vec[next_idx];
                         frames.push(Frame::OrElseChain {
                             alts,
                             ini_sz,
@@ -1532,7 +1546,7 @@ fn run_vm<'i, 's>(
                     let p_back = st.pop_or_missing();
                     let p_pos = st.pos;
                     st.restore(ini_sz, ini_pos);
-                    let alt = Arc::clone(&vec[next_idx]);
+                    let alt = &vec[next_idx];
                     frames.push(Frame::OrElseChain {
                         alts,
                         ini_sz,
@@ -1560,7 +1574,7 @@ fn run_vm<'i, 's>(
                         if st.pos == ini_pos {
                             st.restore(ini_sz, ini_pos);
                             frames.push(Frame::OrElseCore {
-                                rhs: Arc::clone(&rhs),
+                                rhs,
                                 behavior,
                                 ini_sz,
                                 ini_pos,
@@ -1580,7 +1594,7 @@ fn run_vm<'i, 's>(
                         let p_pos = st.pos;
                         st.restore(ini_sz, ini_pos);
                         frames.push(Frame::OrElseCore {
-                            rhs: Arc::clone(&rhs),
+                            rhs,
                             behavior,
                             ini_sz,
                             ini_pos,
@@ -1644,7 +1658,7 @@ fn run_vm<'i, 's>(
                             continue;
                         }
                         frames.push(Frame::TokenAntiquotSuffix { ini_sz, ini_pos });
-                        next_op = Some(Arc::clone(&interp.antiquot_expr_op));
+                        next_op = Some(&interp.antiquot_expr_op);
                     }
                 }
             }
@@ -1670,7 +1684,7 @@ fn run_vm<'i, 's>(
                         let ini_pos = st.pos;
                         frames.push(Frame::WithAntiquotSuffixSplice {
                             kind,
-                            suffix: Arc::clone(&suffix),
+                            suffix,
                             phase: SplicePhase::WaitSuffix { ini_sz, ini_pos },
                         });
                         next_op = Some(suffix);
@@ -1708,7 +1722,7 @@ fn run_vm<'i, 's>(
                         let saved_stack_len = st.raw_stack_len();
                         let saved_lhs = st.lhs_prec;
                         frames.push(Frame::Recover {
-                            handler: Arc::clone(&handler),
+                            handler,
                             phase: RecoverPhase::WaitHandler {
                                 msg,
                                 saved_pos,
@@ -1916,7 +1930,7 @@ fn run_vm<'i, 's>(
                     if let Some(ref l) = left {
                         st.push(l.clone());
                     }
-                    let op = Arc::clone(&interp.defs[def_id].op);
+                    let op = &interp.defs[def_id].op;
                     frames.push(Frame::LongestMatch {
                         left,
                         candidates,
@@ -1969,5 +1983,19 @@ fn apply_set_option_pair(
             Some(saved)
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Kept;
+
+    #[test]
+    fn what_is_kept_stays_while_more_is_added() {
+        let kept = Kept::default();
+        let all: Vec<&String> = (0..1000).map(|n| kept.keep(format!("{n}"))).collect();
+        for (n, value) in all.iter().enumerate() {
+            assert_eq!(**value, format!("{n}"));
+        }
     }
 }

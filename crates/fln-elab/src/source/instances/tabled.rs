@@ -623,7 +623,27 @@ fn collect_ambient_fvar_types(
 
 impl Context {
     fn synth_cache_matches_snapshot(&self) -> bool {
-        let Some((
+        self.synth_instance_cache
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| self.synth_snapshot_is_current(snapshot))
+    }
+
+    /// What an instance search reads besides its goal.
+    pub(super) fn synth_snapshot(&self) -> SynthCacheSnapshot {
+        (
+            self.txn.env.clone(),
+            self.source_scope.instance_scopes.clone(),
+            self.txn.options.clone(),
+            self.instance_max_result_size(),
+            self.tactic_transparency,
+            self.max_synth_pending_depth(),
+            self.synth_pending_depth,
+        )
+    }
+
+    pub(super) fn synth_snapshot_is_current(&self, snapshot: &SynthCacheSnapshot) -> bool {
+        let (
             env,
             scopes,
             options,
@@ -631,10 +651,7 @@ impl Context {
             tactic_transparency,
             max_synth_pending_depth,
             synth_pending_depth,
-        )) = &self.synth_instance_cache.snapshot
-        else {
-            return false;
-        };
+        ) = snapshot;
         env.has_same_snapshot(&self.txn.env)
             && scopes == &self.source_scope.instance_scopes
             && options == &self.txn.options
@@ -660,67 +677,79 @@ impl Context {
             {
                 continue;
             }
-            if local.binder_info == BinderInfo::InstImplicit {
+            if self.may_be_local_instance(local, registry)? {
                 return Ok(true);
             }
-            let mut head = &local.type_;
-            let mut under_forall = false;
-            let mut has_args = false;
-            loop {
-                match head.node() {
-                    ExprNode::ForallE { body, .. } => {
-                        under_forall = true;
-                        has_args = false;
-                        head = body;
-                    }
-                    ExprNode::MData { expr: body, .. } => head = body,
-                    ExprNode::App { f, .. } => {
-                        has_args = true;
-                        head = f;
-                        while let ExprNode::App { f, .. } = head.node() {
-                            head = f;
-                        }
-                        break;
-                    }
-                    _ => break,
-                }
-            }
+        }
+        Ok(false)
+    }
+
+    /// Whether `local` could serve as an instance of some class, or that is not certain.
+    pub(in crate::source) fn may_be_local_instance(
+        &mut self,
+        local: &LocalDecl,
+        registry: &InstanceRegistry,
+    ) -> Result<bool, NatDefinitionElabError> {
+        if local.binder_info == BinderInfo::InstImplicit {
+            return Ok(true);
+        }
+        let mut head = &local.type_;
+        let mut under_forall = false;
+        let mut has_args = false;
+        loop {
             match head.node() {
-                ExprNode::Const { name, .. } => {
-                    if registry.is_class(name) {
-                        return Ok(true);
+                ExprNode::ForallE { body, .. } => {
+                    under_forall = true;
+                    has_args = false;
+                    head = body;
+                }
+                ExprNode::MData { expr: body, .. } => head = body,
+                ExprNode::App { f, .. } => {
+                    has_args = true;
+                    head = f;
+                    while let ExprNode::App { f, .. } = head.node() {
+                        head = f;
                     }
-                    match self.txn.env.find(name) {
-                        Some(ConstantInfo::Defn(def)) => {
-                            let reducible_or_matcher = def.safety == DefinitionSafety::Safe
-                                && ((has_args
-                                    && crate::source::matcher::journal::matcher_shaped(name))
-                                    || UnificationTransparency::Abbreviations
-                                        .can_unfold(&self.txn.env, name, def.hints)
-                                        .map_err(|problem| {
-                                            failure(SourceInferenceError::Unification(Box::new(
-                                                UnificationError::Reducibility(problem),
-                                            )))
-                                        })?);
-                            if reducible_or_matcher {
-                                if under_forall {
-                                    return Ok(true);
-                                }
-                                if self.local_instance_class(&local.type_, registry)?.is_some() {
-                                    return Ok(true);
-                                }
+                    break;
+                }
+                _ => break,
+            }
+        }
+        match head.node() {
+            ExprNode::Const { name, .. } => {
+                if registry.is_class(name) {
+                    return Ok(true);
+                }
+                match self.txn.env.find(name) {
+                    Some(ConstantInfo::Defn(def)) => {
+                        let reducible_or_matcher = def.safety == DefinitionSafety::Safe
+                            && ((has_args
+                                && crate::source::matcher::journal::matcher_shaped(name))
+                                || UnificationTransparency::Abbreviations
+                                    .can_unfold(&self.txn.env, name, def.hints)
+                                    .map_err(|problem| {
+                                        failure(SourceInferenceError::Unification(Box::new(
+                                            UnificationError::Reducibility(problem),
+                                        )))
+                                    })?);
+                        if reducible_or_matcher {
+                            if under_forall {
+                                return Ok(true);
+                            }
+                            if self.local_instance_class(&local.type_, registry)?.is_some() {
+                                return Ok(true);
                             }
                         }
-                        Some(ConstantInfo::Rec(_) | ConstantInfo::Quot(_)) => {
-                            return Ok(true);
-                        }
-                        _ => {}
                     }
+                    Some(ConstantInfo::Rec(_) | ConstantInfo::Quot(_)) => {
+                        return Ok(true);
+                    }
+                    _ => {}
                 }
-                ExprNode::Sort { .. } | ExprNode::Lit { .. } | ExprNode::BVar { .. } => {}
-                ExprNode::FVar { .. } => {}
-                _ => return Ok(true),
             }
+            ExprNode::Sort { .. } | ExprNode::Lit { .. } | ExprNode::BVar { .. } => {}
+            ExprNode::FVar { .. } => {}
+            _ => return Ok(true),
         }
         Ok(false)
     }
@@ -760,24 +789,12 @@ impl Context {
         let Some(fvar_types) = fvar_types else {
             return;
         };
-        let snapshot_matches = self.synth_cache_matches_snapshot();
-        let max_result_size = self.instance_max_result_size();
-        let tactic_transparency = self.tactic_transparency;
-        let max_synth_pending_depth = self.max_synth_pending_depth();
-        let synth_pending_depth = self.synth_pending_depth;
+        let changed = (!self.synth_cache_matches_snapshot()).then(|| self.synth_snapshot());
         let cache = std::sync::Arc::make_mut(&mut self.synth_instance_cache);
-        if !snapshot_matches {
+        if changed.is_some() {
             cache.entries.clear();
             cache.count = 0;
-            cache.snapshot = Some((
-                self.txn.env.clone(),
-                self.source_scope.instance_scopes.clone(),
-                self.txn.options.clone(),
-                max_result_size,
-                tactic_transparency,
-                max_synth_pending_depth,
-                synth_pending_depth,
-            ));
+            cache.snapshot = changed;
         }
         if cache.count >= MAX_SYNTH_CACHE_ENTRIES {
             return;

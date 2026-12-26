@@ -35,6 +35,7 @@ pub mod pratt;
 pub mod recovery;
 pub mod reference_tokens;
 pub mod registry;
+pub mod shares;
 pub mod state;
 
 mod collections;
@@ -989,6 +990,10 @@ impl ParsedSourceCommand {
 
     pub fn syntax(&self) -> &Syntax {
         &self.syntax
+    }
+
+    pub fn into_syntax(self) -> Syntax {
+        self.syntax
     }
 
     fn query_term_index(&self) -> Option<usize> {

@@ -283,6 +283,9 @@ impl Preparation<'_> {
     }
 
     fn float_pack_word(&mut self, type_: ValueType, value: Expr) -> Result<Expr, IngressError> {
+        if self.word_is_native(type_)? {
+            return Ok(value);
+        }
         let layout = self.float_word_layout(type_)?;
         let bits = Expr::proj(
             layout.logical.projection(&layout.logical.constructors[0]),
@@ -305,6 +308,9 @@ impl Preparation<'_> {
     }
 
     fn float_unpack_word(&mut self, type_: ValueType, value: Expr) -> Result<Expr, IngressError> {
+        if self.word_is_native(type_)? {
+            return Ok(value);
+        }
         let layout = self.float_word_layout(type_)?;
         let natural = Expr::app(Expr::const_(layout.to_nat, Vec::new()), value);
         let finite = constructor(

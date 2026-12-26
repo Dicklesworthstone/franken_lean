@@ -90,7 +90,7 @@ fn captured_argument_pruning_retains_formal_positions_not_captured_values() {
         };
         let report = txn.unify(&left, &right, budget()).unwrap();
         assert_eq!(report.expression_assignments, vec![f.clone()]);
-        assert!(report.kernel_checks >= 2);
+        assert!(report.kernel_checks >= 1);
         assert_eq!(report.residual_metavariables.len(), 1);
         let residual = report.residual_metavariables[0].clone();
         let declaration = txn.mvars.get_decl(&residual).unwrap();
@@ -178,7 +178,7 @@ fn dependent_formal_parameters_work_when_the_signature_does_not_capture_them() {
             budget(),
         )
         .unwrap();
-    assert!(report.kernel_checks >= 2);
+    assert!(report.kernel_checks >= 1);
     assert_eq!(report.residual_metavariables.len(), 1);
     let residual = &report.residual_metavariables[0];
     let ExprNode::ForallE {

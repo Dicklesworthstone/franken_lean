@@ -15,6 +15,8 @@
 //! journal is refused, never read as empty, which would silently widen resolution
 //! again.
 use crate::instances::{InstanceRegistryError, read_name, write_name};
+use crate::journal_memo::{JournalMemo, Prefix};
+use crate::ordered::OrdSet;
 use fln_core::name::Name;
 use fln_env::environment::Environment;
 use fln_env::extensions::{
@@ -145,63 +147,43 @@ pub fn register_module(env: &Environment, names: &[Name]) -> Result<Environment,
 /// Every protected declaration the journal records.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProtectedNames {
-    names: BTreeSet<Name>,
+    names: OrdSet<Name>,
+}
+
+thread_local! {
+    static SHARED_PROTECTED: std::cell::RefCell<JournalMemo<std::sync::Arc<ProtectedNames>>> =
+        const { std::cell::RefCell::new(JournalMemo::new()) };
+}
+
+/// What this thread has kept, for the threads that call the result ([`crate::warm`]).
+pub(crate) fn hand_over() -> crate::warm::Installer {
+    let kept = SHARED_PROTECTED.with_borrow(Clone::clone);
+    Box::new(move || SHARED_PROTECTED.set(kept.clone()))
 }
 
 impl ProtectedNames {
     /// The set the journal records. A name the environment does not hold, or one
     /// tagged twice, is refused, never kept or dropped quietly.
-    pub fn read(env: &Environment) -> Result<Self, ProtectedError> {
-        Self::read_arc(env).map(|arc| (*arc).clone())
-    }
-
-    pub(crate) fn read_arc(env: &Environment) -> Result<std::sync::Arc<Self>, ProtectedError> {
-        struct SharedProtectedEntry {
-            base_env: Environment,
-            last_env: Environment,
-            hidden_names: BTreeSet<Name>,
-            names: std::sync::Arc<ProtectedNames>,
+    pub fn read(env: &Environment) -> Result<std::sync::Arc<Self>, ProtectedError> {
+        let journal = extension_name();
+        if let Some(names) = SHARED_PROTECTED.with_borrow_mut(|memo| memo.get(env, &[&journal])) {
+            return Ok(names);
         }
-        thread_local! {
-            static SHARED_PROTECTED: std::cell::RefCell<Option<SharedProtectedEntry>> =
-                const { std::cell::RefCell::new(None) };
-        }
-        let ext_name = extension_name();
-        let exts = [&ext_name];
-        if let Some(hit) = SHARED_PROTECTED.with(|cell| {
-            let mut borrow = cell.borrow_mut();
-            let cached = borrow.as_mut()?;
-            if cached.last_env.has_same_snapshot(env) {
-                return Some(std::sync::Arc::clone(&cached.names));
-            }
-            let ok = (env.preserves_extensions_from(&cached.last_env, &exts)
-                && env.hidden_names_still_absent(&cached.last_env, &cached.hidden_names))
-                || (env.preserves_extensions_from(&cached.base_env, &exts)
-                    && env.hidden_names_still_absent(&cached.base_env, &cached.hidden_names));
-            if !ok {
-                return None;
-            }
-            cached.last_env = env.clone();
-            Some(std::sync::Arc::clone(&cached.names))
-        }) {
-            return Ok(hit);
-        }
-        let (raw, hidden_names) = Self::read_with_hidden_names(env)?;
-        let names = std::sync::Arc::new(raw);
-        SHARED_PROTECTED.with(|cell| {
-            *cell.borrow_mut() = Some(SharedProtectedEntry {
-                base_env: env.clone(),
-                last_env: env.clone(),
-                hidden_names,
-                names: std::sync::Arc::clone(&names),
-            });
-        });
+        let earlier = SHARED_PROTECTED.with_borrow(|memo| memo.prefix(env, [&journal]));
+        let (names, hidden) = Self::read_after(env, earlier)?;
+        let names = std::sync::Arc::new(names);
+        SHARED_PROTECTED
+            .with_borrow_mut(|memo| memo.set(env, hidden, std::sync::Arc::clone(&names)));
         Ok(names)
     }
 
-    fn read_with_hidden_names(env: &Environment) -> Result<(Self, BTreeSet<Name>), ProtectedError> {
+    /// `earlier` with the rows that follow it, and the tagged names `env` does not hold.
+    fn read_after(
+        env: &Environment,
+        earlier: Option<Prefix<std::sync::Arc<Self>, 1>>,
+    ) -> Result<(Self, std::sync::Arc<BTreeSet<Name>>), ProtectedError> {
         let Some(extension) = env.extension(&extension_name()) else {
-            return Ok((Self::default(), BTreeSet::new()));
+            return Ok((Self::default(), std::sync::Arc::default()));
         };
         if extension.descriptor != descriptor() {
             return Err(ProtectedError::Malformed);
@@ -209,8 +191,15 @@ impl ProtectedNames {
         if extension.len() > MAX_ROWS {
             return Err(ProtectedError::Limit);
         }
-        let mut names = BTreeSet::new();
-        for (entry, validation) in env.metadata_validation_entries(&extension_name()) {
+        let ([start], mut hidden, Self { mut names }) = match earlier {
+            Some(earlier) => (earlier.rows, earlier.hidden, (*earlier.table).clone()),
+            None => ([0], std::sync::Arc::default(), Self::default()),
+        };
+        let all_visible = !env.has_imported_metadata_validation();
+        for (entry, validation) in env
+            .metadata_validation_entries(&extension_name())
+            .skip(start)
+        {
             if entry.payload.len() > MAX_ENTRY_BYTES {
                 return Err(ProtectedError::Limit);
             }
@@ -226,7 +215,8 @@ impl ProtectedNames {
             if count == 0 {
                 return Err(ProtectedError::Malformed);
             }
-            if names.len().saturating_add(count) > MAX_NAMES {
+            let tagged = names.len() + hidden.len();
+            if tagged.saturating_add(count) > MAX_NAMES {
                 return Err(ProtectedError::Limit);
             }
             bytes = rest;
@@ -235,24 +225,18 @@ impl ProtectedNames {
                 if !validation.contains(&name) {
                     return Err(ProtectedError::UnknownDeclaration(name));
                 }
-                if names.contains(&name) {
+                if names.contains(&name) || hidden.contains(&name) {
                     return Err(ProtectedError::Duplicate(name));
                 }
-                names.insert(name);
+                if all_visible || env.contains(&name) {
+                    names.insert(name);
+                } else {
+                    std::sync::Arc::make_mut(&mut hidden).insert(name);
+                }
             }
             if !bytes.is_empty() {
                 return Err(ProtectedError::Malformed);
             }
-        }
-        let mut hidden = BTreeSet::new();
-        if env.has_imported_metadata_validation() {
-            names.retain(|name| {
-                let ok = env.contains(name);
-                if !ok {
-                    hidden.insert(name.clone());
-                }
-                ok
-            });
         }
         Ok((Self { names }, hidden))
     }
@@ -264,7 +248,7 @@ impl ProtectedNames {
 
     /// Every protected declaration, in `Name` order.
     pub fn iter(&self) -> impl Iterator<Item = &Name> {
-        self.names.iter()
+        self.names.in_key_order()
     }
 
     pub fn len(&self) -> usize {
@@ -294,7 +278,7 @@ impl ProtectedCache {
         {
             return Ok(std::sync::Arc::clone(names));
         }
-        let names = ProtectedNames::read_arc(env)?;
+        let names = ProtectedNames::read(env)?;
         *self.last.borrow_mut() = Some((env.clone(), std::sync::Arc::clone(&names)));
         Ok(names)
     }

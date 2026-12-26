@@ -111,15 +111,15 @@ pub(super) fn source_scalar(
         match requested.leaf_view() {
             LeafView::Str("hash") => (
                 274,
-                "2a6bce67165ea9d31d0d61e9dd1bbd84a3df1222269328657ff83f613376d2a8",
+                "15236f5a273a8c43074ba7d081b04e32bd995a3da886c149267531d7b5679ad6",
             ),
             LeafView::Str("utf8ByteSize") => (
                 267,
-                "764b7ee258aa77658f6a083716904093829ec33a39bfec786a6df6bef0ce29d6",
+                "a0457441d4beffe1b4a7f5814eda0a15409066b4bf6e17f85ffcbff2b6d58439",
             ),
             LeafView::Str("ofList") => (
                 262,
-                "9b825b16f2da8da60d8457c0ed2164e9912960bc7496580cb34d07809ad0af10",
+                "258469b022c4b2590718ebe7a397c47c1250abb6c0b5b64552a5939ce9047f61",
             ),
             _ => return Ok(false),
         }
@@ -147,7 +147,7 @@ pub(super) fn source_scalar(
             ),
             LeafView::Str("div") => (
                 126,
-                "6d943f322b49122b3c958fbe302e57dd0c56423600e9e891f00307c2953dc8f7",
+                "c27ad320963723de88b62f1164e7d2e7adc4ed6e2a06671389d8f466500cf52c",
             ),
             LeafView::Str("mod") => (
                 128,

@@ -118,7 +118,7 @@ fn retained_haves_rewrite_their_bodies_with_kernel_checked_evidence() {
             .txn
             .unify(&hole, &evidence.value, UnificationBudget::new(ctx.kernel))
             .unwrap();
-        assert!(report.kernel_checks >= 2);
+        assert!(report.kernel_checks >= 1);
     }
 }
 

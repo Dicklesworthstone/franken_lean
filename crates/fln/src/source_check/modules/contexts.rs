@@ -1,6 +1,7 @@
 //! Per-module external worlds assembled only from retained council-checked entries.
 //! Native metadata is replayed in the same mixed source/artifact postorder as
 //! declarations. A sibling's imports are never an ambient source environment.
+use super::base_image_cache::worlds::{WorldSteps, Worlds, world_steps};
 use super::*;
 use fln_env::environment::EnvironmentEntry;
 use std::sync::{Arc, OnceLock};
@@ -62,6 +63,15 @@ pub(super) struct ImportContexts {
     complete_order: Vec<Name>,
     image_replay: Option<ImageReplay>,
     check_limits: Option<OleanCheckLimits>,
+    /// Finished worlds of a `module` file, where a sealed image may hold them.
+    pub(super) worlds: Option<Worlds>,
+}
+
+/// The only source file of a run, for which the worlds it asks for can be ready beforehand.
+#[derive(Clone, Copy)]
+pub struct SourceEntry<'a> {
+    pub module: SourceModuleInput<'a>,
+    pub limits: SourceModuleCheckLimits,
 }
 
 /// Per-module replay can interleave extension entries differently from
@@ -814,17 +824,22 @@ pub(super) fn finish_imports(
     if steps.is_empty() {
         return Ok(Outcome::Complete(logical));
     }
+    let before = (meter.work, meter.bytes);
     let (mut private, complete_external_replayed) = match request.contexts {
-        Some(contexts) => match contexts.project_complete(&steps, meter, request.cancellation)? {
-            Some(Outcome::Complete(engine)) => (engine, true),
-            Some(Outcome::Inconclusive(reason)) => return Ok(Outcome::Inconclusive(reason)),
-            Some(Outcome::InternalFault(fault)) => return Ok(Outcome::InternalFault(fault)),
-            None => match contexts.project(&steps, request.options, meter, request.cancellation)? {
-                Outcome::Complete(engine) => (engine, false),
-                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-            },
-        },
+        Some(contexts) => {
+            match contexts.finished_world(&steps, request.options, meter, request.cancellation)? {
+                Some(Outcome::Complete(engine)) => (engine, true),
+                Some(Outcome::Inconclusive(reason)) => return Ok(Outcome::Inconclusive(reason)),
+                Some(Outcome::InternalFault(fault)) => return Ok(Outcome::InternalFault(fault)),
+                None => {
+                    match contexts.project(&steps, request.options, meter, request.cancellation)? {
+                        Outcome::Complete(engine) => (engine, false),
+                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                    }
+                }
+            }
+        }
         None => (request.base.clone(), false),
     };
     if !complete_external_replayed {
@@ -855,10 +870,21 @@ pub(super) fn finish_imports(
                 Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
             };
         }
+        if let Some(contexts) = request.contexts {
+            contexts.keep_world(&steps, request.options, &private, before, meter);
+        }
     }
-    logical.environment = logical
-        .environment
-        .with_imported_metadata_validation(private.environment());
+    logical.environment = request
+        .contexts
+        .and_then(|contexts| {
+            let worlds = contexts.worlds.as_ref()?;
+            worlds.validated(&logical.environment, private.environment())
+        })
+        .unwrap_or_else(|| {
+            logical
+                .environment
+                .with_imported_metadata_validation(private.environment())
+        });
     let public_base = logical.environment.clone();
     Ok(Outcome::Complete(
         logical.with_checked_runtime_imports(public_base, &private),
@@ -1291,6 +1317,7 @@ impl ImportContexts {
                 .collect(),
             image_replay: None,
             check_limits: None,
+            worlds: None,
         }
     }
 
@@ -1484,6 +1511,7 @@ impl ImportContexts {
             complete_order,
             image_replay: Some(image_replay),
             check_limits: None,
+            worlds: None,
         }
     }
 
@@ -2467,6 +2495,126 @@ impl ImportContexts {
         Ok(Outcome::Complete(()))
     }
 
+    /// Whether these are all modules of the closure in the order of their metadata, each with
+    /// its private part if it has one.
+    fn is_complete(&self, steps: &[Step]) -> bool {
+        steps.len() == self.complete_order.len()
+            && steps
+                .iter()
+                .zip(&self.complete_order)
+                .all(|(step, expected)| {
+                    matches!(
+                        step,
+                        Step::External(name, private)
+                            if name == expected && (*private || !self.modules[name].is_module)
+                    )
+                })
+    }
+
+    /// The worlds that the run of `entry` will ask for beside the complete one, its own first.
+    /// `None` if the run would not get that far.
+    pub(super) fn worlds_for(&self, entry: &SourceEntry<'_>) -> Option<Vec<WorldSteps>> {
+        let modules = [entry.module];
+        let mut meter = Meter {
+            work: 0,
+            bytes: 0,
+            limits: entry.limits,
+        };
+        let plan = graph::Plan::for_targets(
+            &modules,
+            entry.module.name,
+            &[],
+            self.complete.imported_modules(),
+            &mut meter,
+            // A `module` file imports `Init` whatever this says.
+            false,
+        )
+        .ok()?;
+        let mut worlds = Vec::new();
+        if !plan.headers.first()?.module_system {
+            return Some(worlds);
+        }
+        let mut imports = Meter::for_imports(entry.limits);
+        for projection in [
+            Projection::Local,
+            Projection::Exported,
+            Projection::Runtime {
+                exported_roots: false,
+            },
+            Projection::Runtime {
+                exported_roots: true,
+            },
+        ] {
+            let steps = order_in(Some(self), 0, &plan, &modules, &mut imports, projection).ok()?;
+            if steps.is_empty() || self.is_complete(&steps) {
+                continue;
+            }
+            let steps = world_steps(&steps)?;
+            if !worlds.contains(&steps) {
+                worlds.push(steps);
+            }
+        }
+        Some(worlds)
+    }
+
+    /// The finished world of `steps`, if it is ready. Costs what making it was charged.
+    pub(super) fn ready_world(
+        &self,
+        steps: &[Step],
+        options: &KVMap,
+        meter: &mut Meter,
+        cancellation: Option<&dyn CancellationProbe>,
+    ) -> Result<Option<Outcome<Engine>>, SourceModuleCheckError> {
+        let Some(worlds) = self.worlds.as_ref().filter(|_| options.is_empty()) else {
+            return Ok(None);
+        };
+        let admission = meter.limits.source.admission;
+        let Some(world) = world_steps(steps).and_then(|steps| worlds.find(&steps, admission))
+        else {
+            return Ok(None);
+        };
+        meter.work(world.work)?;
+        meter.bytes(world.bytes)?;
+        if cancellation.is_some_and(CancellationProbe::is_cancelled) {
+            return Ok(Some(Outcome::Inconclusive(Inconclusive::cancelled(
+                "source-modules/project-import",
+            ))));
+        }
+        Ok(Some(Outcome::Complete(world.engine)))
+    }
+
+    /// The complete world or one that is ready, if `steps` make up either.
+    pub(super) fn finished_world(
+        &self,
+        steps: &[Step],
+        options: &KVMap,
+        meter: &mut Meter,
+        cancellation: Option<&dyn CancellationProbe>,
+    ) -> Result<Option<Outcome<Engine>>, SourceModuleCheckError> {
+        match self.project_complete(steps, meter, cancellation)? {
+            Some(complete) => Ok(Some(complete)),
+            None => self.ready_world(steps, options, meter, cancellation),
+        }
+    }
+
+    /// `engine` is the finished world of `steps`; making it began at the charge `before`.
+    pub(super) fn keep_world(
+        &self,
+        steps: &[Step],
+        options: &KVMap,
+        engine: &Engine,
+        before: (usize, usize),
+        meter: &Meter,
+    ) {
+        if let Some(worlds) = self.worlds.as_ref().filter(|_| options.is_empty())
+            && !steps.is_empty()
+            && let Some(steps) = world_steps(steps)
+        {
+            let charged = (meter.work - before.0, meter.bytes - before.1);
+            worlds.keep(steps, meter.limits.source.admission, charged, engine);
+        }
+    }
+
     /// Reuse the already-admitted complete world when a module's external
     /// import steps match the exact full closure and metadata replay order
     /// (with private/complete view for every `module`-system import). This
@@ -2478,18 +2626,7 @@ impl ImportContexts {
         meter: &mut Meter,
         cancellation: Option<&dyn CancellationProbe>,
     ) -> Result<Option<Outcome<Engine>>, SourceModuleCheckError> {
-        if steps.len() != self.complete_order.len()
-            || !steps
-                .iter()
-                .zip(&self.complete_order)
-                .all(|(step, expected)| {
-                    matches!(
-                        step,
-                        Step::External(name, private)
-                            if name == expected && (*private || !self.modules[name].is_module)
-                    )
-                })
-        {
+        if !self.is_complete(steps) {
             return Ok(None);
         }
         meter.work(steps.len())?;
@@ -3798,6 +3935,7 @@ mod tests {
             complete_order: vec![n("A"), n("B")],
             image_replay: None,
             check_limits: None,
+            worlds: None,
         };
         let mut limits = SourceModuleCheckLimits::new(SourceCheckLimits::new(
             EngineAdmissionLimits::new(Budget::for_stack_bytes(8 * 1024 * 1024)),

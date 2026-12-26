@@ -77,7 +77,7 @@ impl FastResultKind {
     }
 
     #[inline(always)]
-    fn matches(self, value: &Obj) -> bool {
+    pub(super) fn matches(self, value: &Obj) -> bool {
         match self {
             Self::Owned => !value.is_scalar(),
             Self::Scalar => value.is_scalar(),
@@ -91,7 +91,9 @@ impl FastResultKind {
 #[derive(Clone, Copy, Debug)]
 pub(super) enum FastOp {
     /// `dst = Obj::mk_nat(value)`
-    NatSmall { dst: u16, value: u32 },
+    NatSmall { dst: u16, value: u64 },
+    /// `dst =` a number of one limb that is too large for a tagged scalar.
+    NatBig { dst: u16, value: u64 },
     /// `dst = ` the value of the parameterless function with this id (Slow until it has run)
     Constant { dst: u16, index: u32 },
     /// `dst = clone(src)`
@@ -510,12 +512,20 @@ impl FastProgram {
                 };
                 let op = match instr {
                     Instruction::Nat { dst, value } => {
-                        if let (Some(dst), Ok(v32)) = (reg_ok(*dst), u32::try_from(*value)) {
-                            FastOp::NatSmall { dst, value: v32 }
+                        if let Some(dst) = reg_ok(*dst)
+                            && usize::try_from(*value).is_ok()
+                        {
+                            FastOp::NatSmall { dst, value: *value }
                         } else {
                             FastOp::Slow
                         }
                     }
+                    Instruction::NatBig { dst, limbs_le } => match (reg_ok(*dst), &limbs_le[..]) {
+                        (Some(dst), &[value]) if max_nat_magnitude_bytes >= 8 => {
+                            FastOp::NatBig { dst, value }
+                        }
+                        _ => FastOp::Slow,
+                    },
                     Instruction::Copy { dst, src } => {
                         if let (Some(dst), Some(src)) = (reg_ok(*dst), reg_ok(*src)) {
                             FastOp::Copy { dst, src }
@@ -1032,13 +1042,18 @@ impl FastProgram {
             });
         }
 
+        let tables = word_lane::Tables {
+            natives: &natives,
+            wide: &wide,
+        };
+        let words = WordProgram::of(sources, tables);
         Self {
             functions,
             natives,
             wide,
             makers,
             closures,
-            words: WordProgram::of(sources),
+            words,
             dense_ids,
             sparse_map,
         }
@@ -1196,6 +1211,7 @@ fn apply_intra_block_fbip(raw: &[Instruction], code: &mut [FastOp], base_regs: u
                     }
                 }
                 FastOp::NatSmall { dst, .. }
+                | FastOp::NatBig { dst, .. }
                 | FastOp::ScalarTagTest { dst, .. }
                 | FastOp::CtorTest { dst, .. }
                 | FastOp::CtorLayoutTest { dst, .. }
@@ -1713,46 +1729,52 @@ enum OnWords {
         pc: usize,
         base: usize,
     },
+    /// A native operation of this function refused.
+    Failed {
+        failure: IntrinsicFailure,
+        fn_idx: usize,
+        pc: usize,
+    },
 }
 
-/// Run the call set up at `base` on machine words, if the function and its
-/// arguments allow it. `None` leaves everything as it was.
+/// Run the call set up at `base` in the word lane, if its arguments allow it.
+/// `None` leaves everything as it was.
 fn run_on_words(
     fast: &FastProgram,
     state: &mut FastState,
     fn_idx: usize,
     base: usize,
+    max_nat_magnitude_bytes: u64,
     allowance: &mut word_lane::Allowance,
 ) -> Option<OnWords> {
     let FastState {
         reg_stack,
         call_stack,
+        constants,
         machine,
         ..
     } = state;
-    let registers = base..base + fast.functions[fn_idx].fast_regs;
-    let arity = fast.functions[fn_idx].arity;
-    let arguments = &reg_stack[base..base + arity];
-    if !arguments.iter().flatten().all(Obj::is_scalar) || arguments.iter().any(Option::is_none) {
+    let arguments = &mut reg_stack[base..base + fast.functions[fn_idx].arity];
+    if !fast.words.begin(machine, fn_idx, arguments) {
         return None;
     }
-    for (word, argument) in machine.begin().iter_mut().zip(arguments.iter().flatten()) {
-        *word = argument.unbox();
-    }
+    let surroundings = word_lane::Surroundings {
+        natives: &fast.natives,
+        constants,
+        max_nat_magnitude_bytes,
+    };
     let mut next_base = base;
     let mut running = None;
-    let exit = fast.words.run(machine, fn_idx, allowance, |frame| {
+    let words = &fast.words;
+    let exit = words.run(machine, fn_idx, surroundings, allowance, |mut frame| {
         let function = &fast.functions[frame.function];
         let end = next_base + function.fast_regs;
         if reg_stack.len() < end {
             reg_stack.resize_with(end, || None);
         }
-        let slots = &mut reg_stack[next_base..end];
-        for (slot, word) in slots[..function.base_regs].iter_mut().zip(frame.words) {
-            *slot = Some(Obj::mk_nat(*word));
-        }
-        for (register, value) in frame.literals {
-            slots[usize::from(*register)] = Some(Obj::mk_nat(*value as usize));
+        let slots = &mut reg_stack[next_base..next_base + function.base_regs];
+        for (register, slot) in slots.iter_mut().enumerate() {
+            *slot = Some(frame.take(register));
         }
         match frame.awaits {
             Some(ret_dst) => call_stack.push(FastFrame {
@@ -1765,17 +1787,28 @@ fn run_on_words(
         }
         next_base = end;
     });
+    debug_assert!(machine.is_clear(), "a run on words left an object behind");
     Some(match exit {
         word_lane::Exit::Returned(value) => {
+            let registers = base..base + fast.functions[fn_idx].fast_regs;
             for slot in &mut reg_stack[registers] {
                 *slot = None;
             }
-            OnWords::Returned(Obj::mk_nat(value))
+            OnWords::Returned(value)
         }
         word_lane::Exit::Early => {
             let (fn_idx, pc, base) = running.expect("an early exit hands back the running frame");
             OnWords::Early { fn_idx, pc, base }
         }
+        word_lane::Exit::Failed {
+            failure,
+            function,
+            pc,
+        } => OnWords::Failed {
+            failure,
+            fn_idx: function,
+            pc,
+        },
     })
 }
 
@@ -1925,7 +1958,27 @@ pub(super) fn run_fast_segment(
         };
     }
 
-    // A call has just been set up: numbers alone run faster on machine words.
+    // The run is over: a native operation of this function refused.
+    macro_rules! refused {
+        ($failure:expr, $fn_idx:expr, $pc:expr) => {{
+            *steps = local_steps;
+            *peak_stack_depth = local_peak;
+            if fbip_reuses > 0 {
+                record_fbip_reuses(fbip_reuses);
+            }
+            let location = StepLocation {
+                function: fast.functions[$fn_idx].id,
+                pc: $pc,
+            };
+            clear_fast_state(fast, state, cur_fn_idx, base);
+            return match intrinsic_stopped($failure, local_steps, local_peak, location) {
+                Ok(exit) => FastOutcome::Exit(exit),
+                Err(stop) => FastOutcome::Stop(stop),
+            };
+        }};
+    }
+
+    // A call has just been set up: most run faster in the word lane.
     macro_rules! on_words {
         () => {
             if fast.words.runs(cur_fn_idx) && state.machine.trusts(cur_fn_idx) {
@@ -1938,9 +1991,17 @@ pub(super) fn run_fast_segment(
                     delivers: !state.call_stack.is_empty()
                         || matches!(top_return_to, None | Some(ReturnTo::Store(_))),
                 };
-                if let Some(outcome) = run_on_words(fast, state, cur_fn_idx, base, &mut allowance) {
+                if let Some(outcome) = run_on_words(
+                    fast,
+                    state,
+                    cur_fn_idx,
+                    base,
+                    limits.max_nat_magnitude_bytes,
+                    &mut allowance,
+                ) {
                     local_steps = allowance.steps;
                     local_peak = allowance.peak;
+                    fbip_reuses += std::mem::take(&mut state.machine.reuses);
                     match outcome {
                         OnWords::Returned(value) => deliver!(value),
                         OnWords::Early {
@@ -1954,6 +2015,11 @@ pub(super) fn run_fast_segment(
                             pc = next_pc;
                             base = next_base;
                         }
+                        OnWords::Failed {
+                            failure,
+                            fn_idx,
+                            pc: failed,
+                        } => refused!(failure, fn_idx, failed),
                     }
                 }
             }
@@ -1978,25 +2044,8 @@ pub(super) fn run_fast_segment(
                     Ok(value) => registers[usize::from(dst)] = Some(value),
                     Err(Unfinished::Missing) => fallback!(),
                     Err(Unfinished::Failed(failure)) => {
-                        *steps = observed_steps;
-                        *peak_stack_depth = local_peak;
-                        if fbip_reuses > 0 {
-                            record_fbip_reuses(fbip_reuses);
-                        }
-                        let location = StepLocation {
-                            function: fast.functions[cur_fn_idx].id,
-                            pc,
-                        };
-                        clear_fast_state(fast, state, cur_fn_idx, base);
-                        return match intrinsic_stopped(
-                            failure,
-                            observed_steps,
-                            local_peak,
-                            location,
-                        ) {
-                            Ok(exit) => FastOutcome::Exit(exit),
-                            Err(stop) => FastOutcome::Stop(stop),
-                        };
+                        local_steps = observed_steps;
+                        refused!(failure, cur_fn_idx, pc);
                     }
                 }
                 local_steps = observed_steps;
@@ -2005,6 +2054,12 @@ pub(super) fn run_fast_segment(
             FastOp::NatSmall { dst, value } => {
                 let observed_steps = charge_step!();
                 state.reg_stack[base + usize::from(dst)] = Some(Obj::mk_nat(value as usize));
+                local_steps = observed_steps;
+                pc += 1;
+            }
+            FastOp::NatBig { dst, value } => {
+                let observed_steps = charge_step!();
+                state.reg_stack[base + usize::from(dst)] = Some(Obj::mk_mpz(&[value], false));
                 local_steps = observed_steps;
                 pc += 1;
             }

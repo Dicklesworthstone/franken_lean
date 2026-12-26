@@ -437,15 +437,12 @@ fn boxed_native_word_replay_releases_every_temporary_and_capture() {
                 event.kind,
                 shadow::EventKind::DoubleRelease | shadow::EventKind::ForeignPointer
             )));
-            if wide || captured {
-                // UInt32 arithmetic without a closure uses only immediates;
-                // native UInt64 boxes and captured closures must allocate.
-                assert!(
-                    events
-                        .iter()
-                        .any(|event| event.kind == shadow::EventKind::Alloc)
-                );
-            }
+            // Words of either width stay in registers, so the arithmetic alone allocates nothing.
+            // A closure over one is an object.
+            let allocates = events
+                .iter()
+                .any(|event| event.kind == shadow::EventKind::Alloc);
+            assert_eq!(allocates, captured, "wide {wide}");
         }
     }
 }

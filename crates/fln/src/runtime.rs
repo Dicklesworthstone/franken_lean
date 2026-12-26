@@ -49,6 +49,7 @@ mod thunks;
 mod transport;
 mod variants;
 mod well_founded;
+mod words;
 
 use super::*;
 use fln_comp::ingress::{
@@ -118,6 +119,7 @@ pub(super) struct Preparation<'a> {
     st: st::Store,
     tasks: tasks::Store,
     thunks: thunks::Store,
+    words: words::Store,
     io: io::Store,
     fs: fs::Store,
     floats: floats::Store,
@@ -238,6 +240,7 @@ impl<'a> Preparation<'a> {
             st: st::Store::default(),
             tasks: tasks::Store::default(),
             thunks: thunks::Store::default(),
+            words: words::Store::default(),
             io: io::Store::default(),
             fs: fs::Store::default(),
             floats: floats::Store::default(),
@@ -710,6 +713,10 @@ impl<'a> Preparation<'a> {
                             tasks.push(Task::Visit(value));
                             continue;
                         }
+                        if let Some(value) = self.word_call(&head, &args)? {
+                            tasks.push(Task::Visit(value));
+                            continue;
+                        }
                         if let Some(decision) = self.nat_equality_decision(&head, &args)? {
                             tasks.push(Task::Visit(decision));
                             continue;
@@ -1142,6 +1149,10 @@ impl<'a> Preparation<'a> {
                                 continue;
                             }
                             if let Some(value) = self.char_of_nat_call(&expr, &[])? {
+                                tasks.push(Task::Visit(value));
+                                continue;
+                            }
+                            if let Some(value) = self.word_call(&expr, &[])? {
                                 tasks.push(Task::Visit(value));
                                 continue;
                             }
@@ -1602,7 +1613,7 @@ fn unsupported(kind: &'static str) -> IngressError {
     IngressError::UnsupportedNode { kind }
 }
 fn name(s: &str) -> Name {
-    Name::from_components(s.split('.'))
+    crate::spelled::name(s)
 }
 fn scalar_type(expr: &Expr) -> Option<ValueType> {
     match expr.node() {

@@ -239,7 +239,8 @@ impl ActiveScopes {
                 .ok_or(InstanceRegistryError::Malformed)?;
             if current.descriptor != anchor.descriptor
                 || current.len() < anchor.len()
-                || !anchor.entries().zip(current.entries()).all(|(a, b)| a == b)
+                || !(current.shares_structural_prefix(anchor)
+                    || anchor.entries().zip(current.entries()).all(|(a, b)| a == b))
             {
                 return Err(InstanceRegistryError::Malformed);
             }
@@ -326,7 +327,7 @@ impl InstanceRegistry {
         let mut local_indices: BTreeMap<Name, (SelectionClock, Option<Arc<export::DerivedIndex>>)> =
             BTreeMap::new();
         for (class, rows) in &registry.instances {
-            for row in rows {
+            for row in rows.iter() {
                 let updated = registry
                     .updates
                     .get(&(row.declaration.clone(), None))
@@ -393,7 +394,7 @@ impl InstanceRegistry {
                 continue;
             };
             for (class, rows) in classes {
-                for row in rows {
+                for row in rows.iter() {
                     let updated = registry
                         .updates
                         .get(&(row.declaration.clone(), Some(namespace.clone())))
@@ -423,7 +424,7 @@ impl InstanceRegistry {
         // the first insertion slot and use the last effect's priority. Erasure
         // also leaves the tree slot intact, so restoration follows the same law.
         let mut seen = BTreeSet::new();
-        registry.instances.clear();
+        let mut instances: BTreeMap<Name, Vec<InstanceEntry>> = BTreeMap::new();
         for (order, (_, class, mut row)) in events.into_iter().enumerate() {
             if !seen.insert(row.declaration.clone()) {
                 continue;
@@ -475,15 +476,19 @@ impl InstanceRegistry {
                     .local_indices
                     .insert(row.declaration.clone(), index.clone());
             }
-            registry.instances.entry(class).or_default().push(row);
+            instances.entry(class).or_default().push(row);
         }
-        for rows in registry.instances.values_mut() {
+        for rows in instances.values_mut() {
             rows.sort_by(|a, b| {
                 b.priority
                     .cmp(&a.priority)
                     .then_with(|| b.order.cmp(&a.order))
             });
         }
+        registry.instances = instances
+            .into_iter()
+            .map(|(class, rows)| (class, Arc::new(rows)))
+            .collect();
         Ok(registry)
     }
 }
@@ -732,11 +737,11 @@ mod tests {
         let saved_scope = scopes.clone();
         let before = InstanceRegistry::read_with_scopes(&env, &scopes).unwrap();
         let names_before: BTreeSet<_> = before.native_instances().cloned().collect();
-        assert!(before.is_instance(&global));
+        assert!(before.is_instance(&global) && before.has_active_instance(&global));
 
         scopes.erase(&env, &global).unwrap();
         let after = InstanceRegistry::read_with_scopes(&env, &scopes).unwrap();
-        assert!(!after.is_instance(&global));
+        assert!(!after.is_instance(&global) && !after.has_active_instance(&global));
         assert!(candidate_names(&after).is_empty());
         assert_eq!(env, saved_env, "erasure writes no persistent metadata");
         assert_eq!(

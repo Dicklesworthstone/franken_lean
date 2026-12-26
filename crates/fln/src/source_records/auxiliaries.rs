@@ -379,7 +379,7 @@ impl Engine {
                 Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
             };
         }
-        batch.result_logical_root = batch.engine.logical_root(options);
+        batch.result_logical_root = batch.engine.deferred_root(options);
         Ok(Outcome::Complete(batch))
     }
 
@@ -582,12 +582,12 @@ impl Engine {
                 ),
             ));
         };
-        let root = self.logical_root(options);
+        let root = self.deferred_root(options);
         let mut metadata = AuxiliaryMetadata::default();
         let mut batch = match self.finish_constructor_auxiliaries(
             DeclarationBatchAdmission {
                 engine: self.clone(),
-                base_logical_root: root,
+                base_logical_root: root.clone(),
                 result_logical_root: root,
                 admissions: Vec::new(),
                 local_instance: None,
@@ -610,7 +610,7 @@ impl Engine {
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
         };
         Self::finish_auxiliary_metadata(&mut batch, &metadata)?;
-        batch.result_logical_root = batch.engine.logical_root(options);
+        batch.result_logical_root = batch.engine.deferred_root(options);
         Ok(Outcome::Complete(batch))
     }
 

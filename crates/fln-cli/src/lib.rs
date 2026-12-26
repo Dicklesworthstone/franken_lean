@@ -47,6 +47,10 @@ mod stdout_capture;
 
 pub use output::{enable_cli_process_exit_fast_drop, write_output};
 
+/// What our programs, and the tests of this crate, allocate their memory from.
+#[global_allocator]
+static HEAP: fln_rt::ProcessHeap = fln_rt::ProcessHeap;
+
 /// Install the binary's once-only panic router before starting workers. JSON
 /// execution workers render caught panics themselves; other threads retain
 /// the previously installed hook. Library callers choose their own policy.
@@ -87,6 +91,10 @@ pub const OLEAN_INSPECT_DEFAULT_MAX_BYTES: usize = 512 * 1024 * 1024;
 /// Default aggregate source ceiling for the current bounded source runner.
 pub const SOURCE_RUN_DEFAULT_MAX_BYTES: usize = 1024 * 1024;
 
+/// The most source any front door reads, and what `lean` reads without being asked: the pinned
+/// `lean` has no limit, and generated files pass the 1 MiB of the `fln` verbs.
+const SOURCE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
 /// Native stack provided to the kernel worker used by both source front doors.
 const SOURCE_RUN_KERNEL_STACK_BYTES: usize = 2 * 1024 * 1024;
 /// Stack (and so kernel depth budget) for every thread that admits `.olean`
@@ -112,6 +120,16 @@ fn default_import_jobs() -> std::num::NonZeroUsize {
     std::thread::available_parallelism().map_or(std::num::NonZeroUsize::MIN, |available| {
         available.min(DEFAULT_IMPORT_JOBS_CAP)
     })
+}
+
+/// The `-j` the `lean` door uses when none is given. Its workers check a file's theorems ahead of
+/// their turn, which a large file keeps busy at any count. The last quarter of a machine's threads
+/// makes that no faster, so it is left to others.
+fn default_lean_jobs() -> std::num::NonZeroUsize {
+    let most = std::thread::available_parallelism()
+        .ok()
+        .and_then(|available| std::num::NonZeroUsize::new(available.get() * 3 / 4));
+    most.map_or_else(default_import_jobs, |most| most.max(default_import_jobs()))
 }
 
 /// A `--jobs` value: one positive thread count.
@@ -1063,7 +1081,7 @@ impl SourceBudget {
             .split_once('=')
             .map_or((argument, None), |(name, value)| (name, Some(value)));
         let (slot, ceiling) = match name {
-            "--max-bytes" => (&mut self.bytes, 64 * 1024 * 1024),
+            "--max-bytes" => (&mut self.bytes, SOURCE_MAX_BYTES),
             "--max-modules" => (&mut self.modules, 4096),
             _ => return Ok(false),
         };
@@ -1097,6 +1115,8 @@ impl SourceBudget {
     ) -> fln::source_check::modules::SourceModuleCheckLimits {
         let mut source = fln::SourceCheckLimits::new(admission).with_worker_threads(jobs.get());
         source.max_bytes = self.max_bytes();
+        // A command takes at least a byte, so the bytes are what is limited.
+        source.max_commands = source.max_bytes;
         let mut limits = fln::source_check::modules::SourceModuleCheckLimits::new(source);
         limits.max_modules = self.max_modules();
         limits
@@ -2820,7 +2840,7 @@ fn parse_lean_command(
     }
 
     let mut paths = Vec::new();
-    let mut max_bytes = SOURCE_RUN_DEFAULT_MAX_BYTES;
+    let mut max_bytes = SOURCE_MAX_BYTES;
     let mut max_bytes_seen = false;
     let mut stdin_source = false;
     let mut source_dependencies = false;
@@ -2829,9 +2849,9 @@ fn parse_lean_command(
     let mut olean_output = None;
     let mut ilean_output = None;
     // Every ordinary Lean input imports Init. Default to bounded parallel
-    // admission (`min(available_parallelism, 16)`) so default `lean file.lean`
-    // never stalls serial; explicit `-j 0` / `-j 1` selects serial admission.
-    let mut import_jobs = default_import_jobs();
+    // admission so default `lean file.lean` never stalls serial; explicit
+    // `-j 0` / `-j 1` selects serial admission.
+    let mut import_jobs = default_lean_jobs();
     let mut vm_options = VmLimitOptions::default();
     let mut options = true;
     let mut arguments = std::iter::once(first).chain(arguments);
@@ -16832,8 +16852,8 @@ where
         // above, so evaluation output remains whole-batch atomic.
         return render_lean_evaluation_results(&evaluation_results);
     }
-    let base_root = completed.base_logical_root.to_string();
-    let result_root = completed.result_logical_root.to_string();
+    let base_root = completed.base_logical_root.get().to_string();
+    let result_root = completed.result_logical_root.get().to_string();
     let final_checker = completed
         .source_admissions
         .last()
@@ -22389,7 +22409,7 @@ mod tests {
     #[test]
     fn lean_thread_options_reach_sources_and_stop_before_script_arguments() {
         for (flags, expected) in [
-            (vec![], super::default_import_jobs().get()),
+            (vec![], super::default_lean_jobs().get()),
             (vec!["-j", "0"], 1),
             (vec!["-j3"], 3),
             (vec!["--threads", "2"], 2),

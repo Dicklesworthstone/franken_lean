@@ -156,7 +156,7 @@ impl Context {
             });
         };
         let mut active: Vec<(usize, SimpRule<'_>)> = Vec::new();
-        for &(idx, ref key) in &pi.pre_theorems {
+        for &(idx, ref key) in pi.pre_theorems.iter() {
             let admitted = match (pre_index, key) {
                 (Some(index), Some(key)) => index.admits(key),
                 _ => true,
@@ -390,10 +390,10 @@ impl Context {
         // Collect only the names of selected unfoldable definitions in O(|rules|)
         // without allocating `DefinitionVal` clones or running type inference.
         let owned_defs;
-        let selected_defs: &HashSet<Name> = if let Some(pi) = matched_index {
+        let selected_defs: &FastSet<Name> = if let Some(pi) = matched_index {
             &pi.unfold_def_names
         } else {
-            let mut defs: HashSet<Name> = HashSet::new();
+            let mut defs: FastSet<Name> = FastSet::default();
             for rule in rules {
                 match rule {
                     SimpRule::Global(entry) if entry.proof.is_none() && !entry.reverse => {
@@ -428,7 +428,7 @@ impl Context {
         let dite_name = Name::from_components(["dite"]);
         let dec_rec = Name::from_components(["Decidable", "rec"]);
         let dec_ftc = Name::from_components(["Decidable", "falseTrueCases"]);
-        let mut visited_exprs: HashSet<usize> = HashSet::new();
+        let mut visited_exprs: FastSet<usize> = FastSet::default();
         let mut expanded_defs: HashSet<Name> = HashSet::new();
         let mut expanded_locals: HashSet<FVarId> = HashSet::new();
         let mut retained: Vec<Expr> = Vec::new();

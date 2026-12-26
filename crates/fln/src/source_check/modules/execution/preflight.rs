@@ -5,8 +5,9 @@ use super::*;
 use crate::imported_parsers::SourceParserProjection;
 use crate::source_check::grammar::{PreludeWorld, SourceGrammar, may_declare};
 use fln_parse::command_scope::ScopeCommand;
-use fln_parse::extensions::NativeSyntaxModule;
+use fln_parse::extensions::{ActiveGrammar, NativeSyntaxModule};
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -31,14 +32,58 @@ pub fn preflight_source_library(
     })
 }
 
-pub(super) fn check(
-    modules: &[SourceModuleInput<'_>],
+pub(super) fn check<'a>(
+    modules: &[SourceModuleInput<'a>],
     limits: SourceModuleCheckLimits,
     implicit_init: bool,
-) -> Result<(), SourceModuleCheckError> {
+) -> Result<CheckedSyntax<'a>, SourceModuleCheckError> {
     check_mode(modules, limits, implicit_init, Mode::Program, None, |_| {
         Ok(SourceParserProjection::default())
+    })?;
+    Ok(CheckedSyntax {
+        modules: modules.to_vec(),
+        bounds: bounds(&limits),
+        implicit_init,
     })
+}
+
+/// Sources in which the syntax preflight found nothing to refuse. They stay borrowed, so nothing
+/// has changed them since, and the same check of the same sources need not run again.
+#[derive(Debug, Clone)]
+pub struct CheckedSyntax<'a> {
+    modules: Vec<SourceModuleInput<'a>>,
+    bounds: [usize; 7],
+    implicit_init: bool,
+}
+
+/// The limits that the preflight of a program holds its sources to.
+fn bounds(limits: &SourceModuleCheckLimits) -> [usize; 7] {
+    [
+        limits.source.max_bytes,
+        limits.source.max_commands,
+        limits.max_modules,
+        limits.max_imports,
+        limits.max_name_depth,
+        limits.max_work,
+        limits.max_extension_bytes,
+    ]
+}
+
+impl CheckedSyntax<'_> {
+    /// Whether [`check`] would look at exactly what it has accepted here.
+    pub(super) fn covers(
+        &self,
+        modules: &[SourceModuleInput<'_>],
+        limits: &SourceModuleCheckLimits,
+        implicit_init: bool,
+    ) -> bool {
+        self.implicit_init == implicit_init
+            && self.bounds == bounds(limits)
+            && self.modules.len() == modules.len()
+            && self.modules.iter().zip(modules).all(|(checked, module)| {
+                checked.name == module.name && std::ptr::eq(checked.source, module.source)
+            })
+    }
 }
 
 /// Install each module's checked artifact grammar before the syntax-only pass.
@@ -288,7 +333,8 @@ fn check_mode(
             }
             #[cfg(test)]
             tests::LAST_PREFIX.set(checked);
-            for (command, (at, source)) in commands.into_iter().enumerate().skip(checked) {
+            let mut ahead = ParsedAhead::default();
+            for (command, &(at, source)) in commands.iter().enumerate().skip(checked) {
                 count = count
                     .checked_add(1)
                     .filter(|count| *count <= limits.source.max_commands)
@@ -296,6 +342,14 @@ fn check_mode(
                         resource: "source commands",
                         limit: limits.source.max_commands,
                     })?;
+                if mode == Mode::Program
+                    && ahead.passes(command, &commands, &grammar, limits.source.worker_threads)
+                {
+                    #[cfg(test)]
+                    tests::PASSED_AHEAD.set(tests::PASSED_AHEAD.get() + 1);
+                    meter.work(1)?;
+                    continue;
+                }
                 check_command(
                     module.name,
                     command,
@@ -315,6 +369,81 @@ fn check_mode(
         }
     }
     Ok(())
+}
+
+/// Commands of a program parsed ahead of their turn, on several threads. Most commands neither
+/// change the grammar nor the scope, and need only be parsed; what they do in the grammar in
+/// effect then does not depend on the others. Every other command, and every one that cannot be
+/// parsed, is left to its turn, so errors come in source order as if there had been one thread.
+#[derive(Default)]
+struct ParsedAhead {
+    /// What they were parsed with.
+    grammar: Option<Arc<ActiveGrammar>>,
+    /// The first of them.
+    first: usize,
+    /// Whether each needs nothing more.
+    passes: Vec<bool>,
+}
+
+impl ParsedAhead {
+    /// How many to begin with in a new grammar. It may not stay for long.
+    const LEAST: usize = 256;
+
+    /// Whether `commands[command]` has no error, changes nothing and has its turn in `grammar`.
+    fn passes(
+        &mut self,
+        command: usize,
+        commands: &[(fln_parse::BytePos, &[u8])],
+        grammar: &SourceGrammar,
+        threads: usize,
+    ) -> bool {
+        if threads < 2 {
+            return false;
+        }
+        let active = grammar.active();
+        let unchanged = self
+            .grammar
+            .as_ref()
+            .is_some_and(|before| Arc::ptr_eq(before, &active));
+        if !unchanged || command >= self.first + self.passes.len() {
+            // As long as the grammar stays, ever more: at most a few for each that is used.
+            let most = if unchanged {
+                4 * self.passes.len()
+            } else {
+                Self::LEAST
+            };
+            let mut next =
+                commands[command..commands.len().min(command + most.max(Self::LEAST))].to_vec();
+            self.first = command;
+            self.passes.clear();
+            if next.len() < Self::LEAST / 4 {
+                // The rest of the file is soon done.
+                self.passes.resize(next.len(), false);
+            } else {
+                let last = grammar.last_macro_scope();
+                let passes = crate::shares::in_shares(&mut next, threads - 1, 8, |share| {
+                    share
+                        .iter()
+                        .map(|(_, source)| active.rehearse(last, || parses(source)) == (true, last))
+                        .collect::<Vec<_>>()
+                });
+                self.passes.extend(passes.into_iter().flatten());
+            }
+            self.grammar = Some(active);
+        }
+        self.passes[command - self.first]
+    }
+}
+
+/// Whether [`check_command`] would only parse `source`, and find no error in it.
+fn parses(source: &[u8]) -> bool {
+    !may_declare(source)
+        && matches!(fln_parse::command_scope::parse(source), Ok(None))
+        && match fln_parse::command_scope::mutual::parse(source) {
+            Ok(None) => fln_parse::parse_source_command(source).is_ok(),
+            Ok(Some(_)) => true,
+            Err(_) => false,
+        }
 }
 
 /// The caller has selected the stable prefix within both command and work limits.
@@ -526,12 +655,120 @@ mod tests {
 
     std::thread_local! {
         pub(super) static LAST_PREFIX: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        pub(super) static PASSED_AHEAD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     fn library_limits(jobs: usize) -> SourceModuleCheckLimits {
         let admission =
             crate::EngineAdmissionLimits::new(crate::Budget::for_stack_bytes(2 * 1024 * 1024));
         SourceModuleCheckLimits::new(SourceCheckLimits::new(admission).with_worker_threads(jobs))
+    }
+
+    #[test]
+    fn a_program_parsed_ahead_is_judged_as_if_each_command_had_its_turn() {
+        let name = Name::from_components(["Main"]);
+        let plain = |count: usize| "theorem t (p : Prop) (h : p) : p := h\n".repeat(count);
+        let notation =
+            "notation \"both(\" p \", \" q \")\" => forall (r : Prop), (p -> q -> r) -> r\n";
+        let using = "theorem u (p q : Prop) (h : both(p, q)) : both(p, q) := h\n";
+        let wrong = "theorem t (p : Prop : p := h\n";
+        let run = |source: &str, threads, commands: usize, work: usize| {
+            let mut limits = library_limits(threads);
+            limits.source.max_commands = commands;
+            limits.max_work = work;
+            PASSED_AHEAD.set(0);
+            let module = SourceModuleInput {
+                name: &name,
+                source: source.as_bytes(),
+            };
+            let judged = check(&[module], limits, true)
+                .map(|_| ())
+                .map_err(|error| (error.to_string(), error.disposition()));
+            (judged, PASSED_AHEAD.get())
+        };
+        const NO_LIMIT: usize = 1 << 20;
+        // A file, whether it is accepted, and how many of its commands at least are passed ahead.
+        for (label, file, accepted, ahead) in [
+            ("one grammar", plain(700), true, 700),
+            ("a few commands", plain(20), true, 0),
+            (
+                "an error among them",
+                format!("{}{wrong}{}{wrong}", plain(500), plain(200)),
+                false,
+                500,
+            ),
+            (
+                "an error at the end",
+                format!("{}{wrong}", plain(300)),
+                false,
+                256,
+            ),
+            (
+                "a notation is declared",
+                format!(
+                    "{}{notation}{}{}",
+                    plain(300),
+                    using.repeat(300),
+                    plain(300)
+                ),
+                true,
+                900,
+            ),
+            (
+                "a notation is used too early",
+                format!("{}{using}{notation}{}", plain(300), plain(300)),
+                false,
+                300,
+            ),
+            (
+                "a notation is used after its section",
+                format!(
+                    "{}section\nlocal {notation}{}end\n{}{using}",
+                    plain(100),
+                    using.repeat(300),
+                    plain(300)
+                ),
+                false,
+                600,
+            ),
+            (
+                "scopes and other commands among them",
+                format!(
+                    "{}namespace N\n{}open N in\ntheorem v (p : Prop) (h : p) : p := h\n\
+                     mutual\ntheorem a : True := b\ntheorem b : True := a\nend\n\
+                     #check t\nset_option autoImplicit true\n{}end N\n{}",
+                    plain(100),
+                    plain(300),
+                    plain(300),
+                    plain(300)
+                ),
+                true,
+                800,
+            ),
+        ] {
+            let source = format!("prelude\n{file}");
+            let (in_turn, none) = run(&source, 1, NO_LIMIT, NO_LIMIT);
+            assert_eq!(in_turn.is_ok(), accepted, "{label}: {in_turn:?}");
+            assert_eq!(none, 0, "{label}");
+            for threads in [2, 40] {
+                let (judged, passed) = run(&source, threads, NO_LIMIT, NO_LIMIT);
+                assert_eq!(judged, in_turn, "{label} on {threads} threads");
+                assert!(
+                    passed >= ahead && (ahead > 0 || passed == 0),
+                    "{label}: {passed} passed ahead"
+                );
+            }
+            // A limit ends it at the same command, unless an error comes before that.
+            for limit in [300, 301] {
+                for (commands, work) in [(limit, NO_LIMIT), (NO_LIMIT, limit)] {
+                    assert_eq!(
+                        run(&source, 8, commands, work).0,
+                        run(&source, 1, commands, work).0,
+                        "{label} within {commands} commands and {work} steps"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -807,6 +1044,7 @@ mod tests {
             SourceModuleCheckLimits::new(SourceCheckLimits::new(admission)),
             implicit_init,
         )
+        .map(|_| ())
     }
 
     #[test]

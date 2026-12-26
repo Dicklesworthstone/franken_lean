@@ -6,7 +6,7 @@
 //! class-typed `def` (`Lean/Meta/Instances.lean:281-289`, `Lean/Elab/MutualDef.lean:1246-1256`).
 //! The opt-in missing-documentation linter reads the same source syntax and lexical scopes.
 //! The unused-variables linter has its own module.
-use crate::unused_variables::{linter_value, parser_kind};
+use crate::unused_variables::{is_kind, linter_value};
 use fln_core::expr::{Expr, ExprNode};
 use fln_core::level::{Level, LevelView};
 use fln_core::name::{LeafView, Name};
@@ -40,10 +40,6 @@ fn original_pos(syntax: &Syntax) -> Option<usize> {
         SourceInfo::Original { pos, .. } => Some(pos.0),
         _ => None,
     }
-}
-
-fn is_kind(syntax: &Syntax, kind: &[&str]) -> bool {
-    syntax.kind() == Some(&parser_kind(kind))
 }
 
 fn syntax_at<'a>(syntax: &'a Syntax, path: &[usize]) -> Option<&'a Syntax> {

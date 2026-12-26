@@ -13,7 +13,7 @@
 use super::*;
 
 fn is(syntax: &Syntax, kind: &str) -> bool {
-    syntax.kind() == Some(&parser_kind(&["Term", kind]))
+    (syntax.kind()).is_some_and(|found| crate::is_parser_kind(found, &["Term", kind]))
 }
 
 /// `liftNestedActionDelimiter`: the inside belongs to another do block.

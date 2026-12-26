@@ -5,6 +5,7 @@
 use super::{RecordBudget, RecordError};
 use crate::instances::{InstanceRegistryError, read_name, write_name};
 use crate::journal_memo::JournalMemo;
+use crate::ordered::OrdMap;
 use fln_core::expr::{Expr, ExprNode};
 use fln_core::name::Name;
 use fln_env::constants::ConstantInfo;
@@ -13,7 +14,7 @@ use fln_env::extensions::{
     CheckpointSemantics, ExtensionDescriptor, MergeSemantics, PayloadProvenance,
 };
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 const MAGIC: &[u8] = b"FLNRPAR\x01";
@@ -29,13 +30,25 @@ pub struct RecordParent {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RecordParents {
-    rows: Arc<BTreeMap<Name, Vec<RecordParent>>>,
+    rows: OrdMap<Name, Vec<RecordParent>>,
 }
 
 thread_local! {
-    /// The parents of visible structures, and every row.
-    static VISIBLE: RefCell<JournalMemo<RecordParents>> = const { RefCell::new(JournalMemo::new()) };
-    static ALL: RefCell<JournalMemo<RecordParents>> = const { RefCell::new(JournalMemo::new()) };
+    /// The parents of visible structures, with the rows they are a view of.
+    static VISIBLE: RefCell<JournalMemo<(RecordParents, RecordParents)>> =
+        const { RefCell::new(JournalMemo::new()) };
+    /// Every row, and what validating them left of the budget.
+    static ALL: RefCell<JournalMemo<(RecordParents, usize)>> =
+        const { RefCell::new(JournalMemo::new()) };
+}
+
+pub(super) fn hand_over() -> crate::warm::Installer {
+    let visible = VISIBLE.with_borrow(Clone::clone);
+    let all = ALL.with_borrow(Clone::clone);
+    Box::new(move || {
+        VISIBLE.set(visible.clone());
+        ALL.set(all.clone());
+    })
 }
 
 /// An inherited field is a chain of real constructor projections. Paths contain
@@ -236,20 +249,29 @@ impl RecordParents {
 
     pub fn read(env: &Environment) -> Result<Self, RecordError> {
         let journal = extension_name();
-        if let Some(registry) = VISIBLE.with_borrow(|memo| memo.get(env, &[&journal])) {
-            return Ok(registry);
+        if let Some((view, _)) = VISIBLE.with_borrow_mut(|memo| memo.get(env, &[&journal])) {
+            return Ok(view);
         }
-        let mut registry = Self::read_all(env)?;
-        let mut hidden = BTreeSet::new();
-        Arc::make_mut(&mut registry.rows).retain(|name, _| {
+        let all = Self::read_all(env)?;
+        let earlier = VISIBLE.with_borrow(|memo| memo.prefix(env, [&journal]));
+        let ((before, old), mut hidden) = earlier
+            .map(|earlier| (earlier.table, earlier.hidden))
+            .unwrap_or_default();
+        let rows = all.rows.projected(&old.rows, &before.rows, |name, rows| {
             let visible = env.contains(name);
             if !visible {
-                hidden.insert(name.clone());
+                Arc::make_mut(&mut hidden).insert(name.clone());
             }
-            visible
+            visible.then(|| rows.clone())
         });
-        VISIBLE.with_borrow_mut(|memo| memo.set(env, hidden, registry.clone()));
-        Ok(registry)
+        let view = Self { rows };
+        VISIBLE.with_borrow_mut(|memo| memo.set(env, hidden, (view.clone(), all)));
+        Ok(view)
+    }
+
+    /// The structures whose parents are not those of `earlier`.
+    pub(super) fn changes<'a>(&'a self, earlier: &'a Self) -> impl Iterator<Item = &'a Name> {
+        self.rows.changes(&earlier.rows).map(|(name, ..)| name)
     }
 
     /// Retain inaccessible imported rows while cross-validating the exact
@@ -259,7 +281,7 @@ impl RecordParents {
         let Some(extension) = env.extension(&journal) else {
             return Ok(Self::default());
         };
-        if let Some(registry) = ALL.with_borrow(|memo| memo.get(env, &[&journal])) {
+        if let Some((registry, _)) = ALL.with_borrow_mut(|memo| memo.get(env, &[&journal])) {
             return Ok(registry);
         }
         if extension.descriptor != descriptor() {
@@ -268,25 +290,28 @@ impl RecordParents {
         if extension.len() > MAX_ROWS {
             return Err(RecordError::ResourceLimit);
         }
-        let mut bytes_left = MAX_BYTES;
-        let mut remaining = RecordBudget::default().max_nodes;
-        let mut registry = Self::default();
-        for (entry, validation) in env.metadata_validation_entries(&extension_name()) {
-            bytes_left = bytes_left
-                .checked_sub(entry.payload.len())
-                .ok_or(RecordError::ResourceLimit)?;
+        if extension.payload_bytes() > MAX_BYTES as u128 {
+            return Err(RecordError::ResourceLimit);
+        }
+        let ([start], (mut registry, mut remaining)) = ALL
+            .with_borrow(|memo| memo.prefix(env, [&journal]))
+            .map_or_else(
+                || ([0], (Self::default(), RecordBudget::default().max_nodes)),
+                |earlier| (earlier.rows, earlier.table),
+            );
+        for (entry, validation) in env.metadata_validation_entries(&journal).skip(start) {
             let row = decode(&entry.payload)?;
             validate(validation, &row, &mut remaining)?;
             registry.insert(row)?;
         }
-        ALL.with_borrow_mut(|memo| memo.set(env, BTreeSet::new(), registry.clone()));
+        ALL.with_borrow_mut(|memo| {
+            memo.set(env, Arc::default(), (registry.clone(), remaining));
+        });
         Ok(registry)
     }
 
     fn insert(&mut self, row: RecordParent) -> Result<(), RecordError> {
-        let parents = Arc::make_mut(&mut self.rows)
-            .entry(row.record.clone())
-            .or_default();
+        let parents = self.rows.or_default(row.record.clone());
         if parents
             .iter()
             .any(|p| p.field == row.field || p.parent == row.parent)
@@ -327,18 +352,18 @@ pub(super) struct Registration {
 impl Registration {
     pub(super) fn read(env: &Environment) -> Result<Self, RecordError> {
         let registry = RecordParents::read_all(env)?;
-        let count: usize = registry.rows.values().map(Vec::len).sum();
+        let (rows, bytes) = env
+            .extension(&extension_name())
+            .map_or((0, 0), |extension| {
+                (extension.len(), extension.payload_bytes())
+            });
         let rows_left = MAX_ROWS
-            .checked_sub(count)
+            .checked_sub(rows)
             .ok_or(RecordError::ResourceLimit)?;
-        let mut bytes_left = MAX_BYTES;
-        if let Some(extension) = env.extension(&extension_name()) {
-            for entry in extension.entries() {
-                bytes_left = bytes_left
-                    .checked_sub(entry.payload.len())
-                    .ok_or(RecordError::ResourceLimit)?;
-            }
-        }
+        let bytes_left = usize::try_from(bytes)
+            .ok()
+            .and_then(|bytes| MAX_BYTES.checked_sub(bytes))
+            .ok_or(RecordError::ResourceLimit)?;
         Ok(Self {
             registry,
             rows_left,

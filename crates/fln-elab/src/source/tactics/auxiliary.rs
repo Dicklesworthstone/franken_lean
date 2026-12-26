@@ -3442,15 +3442,16 @@ pub(in crate::source) fn abstract_nested_proofs_in_elaborated(
     if !context.auxiliary_declarations.is_empty() {
         elaborated
             .auxiliary_declarations
-            .extend(context.auxiliary_declarations);
+            .extend(std::mem::take(&mut context.auxiliary_declarations));
+        let visibility = std::mem::take(&mut context.auxiliary_visibility);
         elaborated
             .auxiliary_visibility
             .private_only
-            .extend(context.auxiliary_visibility.private_only);
+            .extend(visibility.private_only);
         elaborated
             .auxiliary_visibility
             .private_bridge
-            .extend(context.auxiliary_visibility.private_bridge);
+            .extend(visibility.private_bridge);
     }
     Ok(())
 }

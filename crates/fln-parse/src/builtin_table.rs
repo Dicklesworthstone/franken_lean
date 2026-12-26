@@ -251,6 +251,106 @@ pub fn reference_builtin_parser_table() -> &'static BuiltinParserTable {
     })
 }
 
+/// A row by itself. Whether another row has its name is for the table to say.
+struct Row {
+    line: usize,
+    /// The name and how it is written, if the row could be read that far.
+    name: Option<(Name, String)>,
+    entry: Result<RowEntry, BuiltinTableError>,
+}
+
+enum RowEntry {
+    Primitive(PrimitiveEntry),
+    Generatable(GeneratableEntry),
+}
+
+impl Row {
+    fn read(line: usize, text: &str) -> Self {
+        let mut name = None;
+        let entry = RowEntry::read(line, text, &mut name);
+        Self { line, name, entry }
+    }
+}
+
+impl RowEntry {
+    fn read(
+        line_no: usize,
+        text: &str,
+        named: &mut Option<(Name, String)>,
+    ) -> Result<Self, BuiltinTableError> {
+        let value = parse_json(text).map_err(|detail| BuiltinTableError::Json {
+            line: line_no,
+            detail,
+        })?;
+        let obj = as_obj(&value, line_no, "row must be a JSON object")?;
+        let kind = req_str(obj, "kind", line_no)?;
+        let mut read_name = || -> Result<Name, BuiltinTableError> {
+            let written = req_str(obj, "name", line_no)?;
+            let name = parse_dotted_name(written);
+            *named = Some((name.clone(), written.to_owned()));
+            Ok(name)
+        };
+        match kind {
+            "primitive" => {
+                let name = read_name()?;
+                let role = match req_str(obj, "role", line_no)? {
+                    "parser_def" => PrimitiveRole::ParserDef,
+                    "combinator" => PrimitiveRole::Combinator,
+                    "fn_helper" => PrimitiveRole::FnHelper,
+                    "type_or_ctor" => PrimitiveRole::TypeOrCtor,
+                    other => {
+                        return Err(BuiltinTableError::MalformedRow {
+                            line: line_no,
+                            detail: format!("unknown primitive role {other:?}"),
+                        });
+                    }
+                };
+                Ok(Self::Primitive(PrimitiveEntry {
+                    name,
+                    role,
+                    is_trailing: req_bool(obj, "is_trailing", line_no)?,
+                    type_arity: req_usize(obj, "type_arity", line_no)?,
+                    registrations: parse_registrations(obj, line_no)?,
+                    used_lean_parser: parse_name_array(obj, "used_lean_parser", line_no)?,
+                }))
+            }
+            "generatable" => {
+                let name = read_name()?;
+                let role = match req_str(obj, "role", line_no)? {
+                    "parser_def" => GeneratableRole::ParserDef,
+                    "helper" => GeneratableRole::Helper,
+                    other => {
+                        return Err(BuiltinTableError::MalformedRow {
+                            line: line_no,
+                            detail: format!("unknown generatable role {other:?}"),
+                        });
+                    }
+                };
+                Ok(Self::Generatable(GeneratableEntry {
+                    name,
+                    role,
+                    is_trailing: req_bool(obj, "is_trailing", line_no)?,
+                    params: parse_string_array(obj, "params", line_no)?,
+                    registrations: parse_registrations(obj, line_no)?,
+                    ast: {
+                        let ast =
+                            obj.get("ast")
+                                .ok_or_else(|| BuiltinTableError::MalformedRow {
+                                    line: line_no,
+                                    detail: "missing 'ast' field".to_owned(),
+                                })?;
+                        parse_ast(ast, line_no)?
+                    },
+                }))
+            }
+            other => Err(BuiltinTableError::MalformedRow {
+                line: line_no,
+                detail: format!("unknown row kind {other:?}"),
+            }),
+        }
+    }
+}
+
 impl BuiltinParserTable {
     /// Parse and validate a `fln.builtin-parser-table/1` JSONL stream.
     pub fn parse(text: &str) -> Result<Self, BuiltinTableError> {
@@ -297,124 +397,41 @@ impl BuiltinParserTable {
         let mut generatables = BTreeMap::new();
         let mut categories: BTreeMap<Name, CategoryRegistrations> = BTreeMap::new();
 
-        for (idx, line) in lines {
-            let line_no = idx + 1;
-            let value = parse_json(line).map_err(|detail| BuiltinTableError::Json {
-                line: line_no,
-                detail,
-            })?;
-            let obj = as_obj(&value, line_no, "row must be a JSON object")?;
-            let kind = req_str(obj, "kind", line_no)?;
-            match kind {
-                "primitive" => {
-                    let raw_name = req_str(obj, "name", line_no)?;
-                    let name = parse_dotted_name(raw_name);
-                    if primitives.contains_key(&name) || generatables.contains_key(&name) {
-                        return Err(BuiltinTableError::DuplicateName {
-                            line: line_no,
-                            name: raw_name.to_owned(),
-                        });
-                    }
-                    let role = match req_str(obj, "role", line_no)? {
-                        "parser_def" => PrimitiveRole::ParserDef,
-                        "combinator" => PrimitiveRole::Combinator,
-                        "fn_helper" => PrimitiveRole::FnHelper,
-                        "type_or_ctor" => PrimitiveRole::TypeOrCtor,
-                        other => {
-                            return Err(BuiltinTableError::MalformedRow {
-                                line: line_no,
-                                detail: format!("unknown primitive role {other:?}"),
-                            });
-                        }
-                    };
-                    let is_trailing = req_bool(obj, "is_trailing", line_no)?;
-                    let type_arity = req_usize(obj, "type_arity", line_no)?;
-                    let registrations = parse_registrations(obj, line_no)?;
-                    let used_lean_parser = parse_name_array(obj, "used_lean_parser", line_no)?;
-                    for reg in &registrations {
-                        let slot = categories.entry(reg.category.clone()).or_default();
-                        let entry = CategoryEntry {
-                            decl: name.clone(),
-                            priority: reg.priority,
-                            is_primitive: true,
-                        };
-                        if reg.leading {
-                            slot.leading.push(entry);
-                        } else {
-                            slot.trailing.push(entry);
-                        }
-                    }
-                    primitives.insert(
-                        name.clone(),
-                        PrimitiveEntry {
-                            name,
-                            role,
-                            is_trailing,
-                            type_arity,
-                            registrations,
-                            used_lean_parser,
-                        },
-                    );
+        let rows = crate::shares::read_rows(lines, 32, |(index, line)| Row::read(index + 1, line));
+        for Row { line, name, entry } in rows {
+            // Found when the name was read, before the rest of the row.
+            if let Some((name, written)) = name
+                && (primitives.contains_key(&name) || generatables.contains_key(&name))
+            {
+                return Err(BuiltinTableError::DuplicateName {
+                    line,
+                    name: written,
+                });
+            }
+            let entry = entry?;
+            let (decl, registrations, is_primitive) = match &entry {
+                RowEntry::Primitive(entry) => (&entry.name, &entry.registrations, true),
+                RowEntry::Generatable(entry) => (&entry.name, &entry.registrations, false),
+            };
+            for registration in registrations {
+                let slot = categories.entry(registration.category.clone()).or_default();
+                let side = if registration.leading {
+                    &mut slot.leading
+                } else {
+                    &mut slot.trailing
+                };
+                side.push(CategoryEntry {
+                    decl: decl.clone(),
+                    priority: registration.priority,
+                    is_primitive,
+                });
+            }
+            match entry {
+                RowEntry::Primitive(entry) => {
+                    primitives.insert(entry.name.clone(), entry);
                 }
-                "generatable" => {
-                    let raw_name = req_str(obj, "name", line_no)?;
-                    let name = parse_dotted_name(raw_name);
-                    if primitives.contains_key(&name) || generatables.contains_key(&name) {
-                        return Err(BuiltinTableError::DuplicateName {
-                            line: line_no,
-                            name: raw_name.to_owned(),
-                        });
-                    }
-                    let role = match req_str(obj, "role", line_no)? {
-                        "parser_def" => GeneratableRole::ParserDef,
-                        "helper" => GeneratableRole::Helper,
-                        other => {
-                            return Err(BuiltinTableError::MalformedRow {
-                                line: line_no,
-                                detail: format!("unknown generatable role {other:?}"),
-                            });
-                        }
-                    };
-                    let is_trailing = req_bool(obj, "is_trailing", line_no)?;
-                    let params = parse_string_array(obj, "params", line_no)?;
-                    let registrations = parse_registrations(obj, line_no)?;
-                    let ast_val =
-                        obj.get("ast")
-                            .ok_or_else(|| BuiltinTableError::MalformedRow {
-                                line: line_no,
-                                detail: "missing 'ast' field".to_owned(),
-                            })?;
-                    let ast = parse_ast(ast_val, line_no)?;
-                    for reg in &registrations {
-                        let slot = categories.entry(reg.category.clone()).or_default();
-                        let entry = CategoryEntry {
-                            decl: name.clone(),
-                            priority: reg.priority,
-                            is_primitive: false,
-                        };
-                        if reg.leading {
-                            slot.leading.push(entry);
-                        } else {
-                            slot.trailing.push(entry);
-                        }
-                    }
-                    generatables.insert(
-                        name.clone(),
-                        GeneratableEntry {
-                            name,
-                            role,
-                            is_trailing,
-                            params,
-                            registrations,
-                            ast,
-                        },
-                    );
-                }
-                other => {
-                    return Err(BuiltinTableError::MalformedRow {
-                        line: line_no,
-                        detail: format!("unknown row kind {other:?}"),
-                    });
+                RowEntry::Generatable(entry) => {
+                    generatables.insert(entry.name.clone(), entry);
                 }
             }
         }

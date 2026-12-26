@@ -15,7 +15,7 @@ type Entry = (Expr, Arc<[FVarId]>, Arc<[Name]>);
 
 #[derive(Default)]
 pub(super) struct Cache {
-    entries: HashMap<usize, Entry>,
+    entries: FastMap<usize, Entry>,
     identities: usize,
 }
 
@@ -58,11 +58,11 @@ impl SharedCache {
 
 fn collect_level_params(
     roots: &[&Level],
-    seen_params: &mut HashSet<Name>,
+    seen_params: &mut FastSet<Name>,
     found_params: &mut Vec<Name>,
     meter: &mut Meter<'_>,
 ) -> Result<(), UnificationError> {
-    let mut seen_levels = HashSet::new();
+    let mut seen_levels = FastSet::default();
     let mut pending: Vec<&Level> = roots.iter().rev().copied().collect();
     while let Some(level) = pending.pop() {
         if !seen_levels.insert(std::ptr::from_ref(level)) {
@@ -116,7 +116,7 @@ impl Cache {
             return Ok(None);
         };
         meter.node()?;
-        let mut fvars = HashSet::new();
+        let mut fvars = FastSet::default();
         for local in locals.iter() {
             meter.node()?;
             fvars.insert(local.clone());
@@ -138,7 +138,7 @@ impl Cache {
         &mut self,
         root: &Expr,
         meter: &mut Meter<'_>,
-    ) -> Result<Option<HashSet<FVarId>>, UnificationError> {
+    ) -> Result<Option<FastSet<FVarId>>, UnificationError> {
         if root.has_level_param() || !root.has_fvar() {
             return Ok(None);
         }
@@ -156,7 +156,7 @@ impl Cache {
         if !self.can_cache(root) {
             return Ok(None);
         }
-        let mut staged: HashMap<usize, Entry> = HashMap::new();
+        let mut staged: FastMap<usize, Entry> = FastMap::default();
         let mut identities = 0usize;
         let mut pending = vec![(root.clone(), false)];
         while let Some((expr, exit)) = pending.pop() {
@@ -177,9 +177,9 @@ impl Cache {
                 continue;
             }
             let mut found = Vec::new();
-            let mut seen = HashSet::new();
+            let mut seen = FastSet::default();
             let mut found_params = Vec::new();
-            let mut seen_params = HashSet::new();
+            let mut seen_params = FastSet::default();
             match expr.node() {
                 ExprNode::FVar { id } => {
                     meter.node()?;
@@ -230,7 +230,7 @@ impl Cache {
             .get(&root.allocation_identity())
             .or_else(|| self.entries.get(&root.allocation_identity()))
             .ok_or(UnificationError::ExpressionScope)?;
-        let mut fvars = HashSet::new();
+        let mut fvars = FastSet::default();
         for local in locals.iter() {
             meter.node()?;
             fvars.insert(local.clone());

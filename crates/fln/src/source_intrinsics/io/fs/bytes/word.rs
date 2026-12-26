@@ -27,9 +27,9 @@ impl PlatformPredicate {
     pub(crate) const ALL: [Self; 4] = [Self::Windows, Self::Osx, Self::Linux, Self::Emscripten];
 
     pub(crate) fn from_name(requested: &Name) -> Option<Self> {
-        [Self::Windows, Self::Osx, Self::Linux, Self::Emscripten]
-            .into_iter()
-            .find(|predicate| requested == &predicate.source_name())
+        static NAMED: crate::spelled::Named<PlatformPredicate> = crate::spelled::Named::new();
+        let all = [Self::Windows, Self::Osx, Self::Linux, Self::Emscripten];
+        NAMED.find(requested, &all, Self::source_name)
     }
 
     pub(crate) fn source_name(self) -> Name {

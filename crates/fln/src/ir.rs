@@ -5458,7 +5458,7 @@ impl<'a> SourceAliases<'a> {
             && base.has_same_metadata_validation(successor)
             && *self
                 .reducibility_valid
-                .get_or_init(|| fln_elab::reducibility::ReducibilityTable::read(base).is_ok())
+                .get_or_init(|| fln_elab::reducibility::ReducibilityTable::validate(base).is_ok())
     }
 
     fn prepare_alias(

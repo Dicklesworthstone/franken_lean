@@ -11,6 +11,55 @@ use crate::source::equation_theorems::capture::{
 };
 
 impl Context {
+    /// Whether a written `match` may become a declared matcher here.
+    fn declares_inline_matchers(&self) -> bool {
+        self.allow_auxiliary_declarations
+            && self.allow_inline_matchers
+            && self.recursion.is_none()
+            && self.declaration_header_probe.is_none()
+            && !self.private_definition_body
+            && !self.private_instance_body
+            && !self.private_auxiliary_declarations
+            && self.txn.env.contains(&name("Unit"))
+            && self.txn.env.contains(&name("Unit.unit"))
+    }
+
+    /// Whether the value of a `let` without a type is a `match` on a local that another local
+    /// depends on. The pin's `match` waits for its type (`waitExpectedTypeAndDiscrs`, vendored
+    /// Lean/Elab/Match.lean:1253), which the `let`'s body may fix, and only then generalizes over
+    /// the other local. The calls of a well-founded recursion are collected in the order of
+    /// elaboration, so there it does not wait.
+    pub(in crate::source) fn let_match_waits(
+        &mut self,
+        value: &Syntax,
+    ) -> Result<bool, NatDefinitionElabError> {
+        if !self.declares_inline_matchers() || self.well_founded_continuation().is_some() {
+            return Ok(false);
+        }
+        let Some((discriminants, _)) = capture::match_parts_with_eqs(value) else {
+            return Ok(false);
+        };
+        for discriminant in discriminants {
+            let Syntax::Ident { val, .. } = discriminant.term else {
+                continue;
+            };
+            let Some(id) = self
+                .txn
+                .lctx
+                .find_by_user_name(val)
+                .map(|local| local.id.clone())
+            else {
+                continue;
+            };
+            for local in self.txn.lctx.clone().decls() {
+                if !local.is_let() && self.elimination_reads(&local.type_)?.contains(&id) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// Whether `patterns.rs::lower_pattern_matrices` should leave `node` as an uncompiled
     /// `Term.match` so [`Self::try_elaborate_inline_matcher`] can elaborate it into a declared
     /// `owner.match_<n>` matcher (falling back to `compile_deferred_pattern_matrix` if refused).
@@ -19,16 +68,8 @@ impl Context {
         node: &Syntax,
         original: &Syntax,
     ) -> bool {
-        self.allow_auxiliary_declarations
-            && self.allow_inline_matchers
-            && self.recursion.is_none()
-            && self.declaration_header_probe.is_none()
-            && !self.private_definition_body
-            && !self.private_instance_body
-            && !self.private_auxiliary_declarations
+        self.declares_inline_matchers()
             && self.root_def_match_syntax != Some(std::ptr::from_ref(original).addr())
-            && self.txn.env.contains(&name("Unit"))
-            && self.txn.env.contains(&name("Unit.unit"))
             && capture::match_parts_with_eqs(node).is_some()
     }
 
@@ -41,25 +82,16 @@ impl Context {
         expected: Option<&Expr>,
         finish: bool,
     ) -> Result<Option<Typed>, NatDefinitionElabError> {
-        if !self.allow_auxiliary_declarations
-            || !self.allow_inline_matchers
-            || self.recursion.is_some()
-            || self.declaration_header_probe.is_some()
-            || self.private_definition_body
-            || self.private_instance_body
-            || self.private_auxiliary_declarations
+        if !self.declares_inline_matchers()
+            || self.root_def_match_syntax == Some(std::ptr::from_ref(syntax).addr())
         {
-            return Ok(None);
-        }
-        if self.root_def_match_syntax == Some(std::ptr::from_ref(syntax).addr()) {
-            return Ok(None);
-        }
-        if !self.txn.env.contains(&name("Unit")) || !self.txn.env.contains(&name("Unit.unit")) {
             return Ok(None);
         }
         let Some((discr_syntaxes, alt_syntaxes)) = capture::match_parts_with_eqs(syntax) else {
             return Ok(None);
         };
+        let generalizes = !matches!(syntax, Syntax::Node { args, .. }
+            if args.get(1).is_some_and(crate::source::matching::is_do_match));
         let owner_name = if self.inline_matcher_as_auxiliary {
             self.aux_names
                 .as_ref()
@@ -104,6 +136,7 @@ impl Context {
             &owner_name,
             &discr_syntaxes,
             &alt_syntaxes,
+            generalizes,
             expected,
             finish,
         ) {
@@ -127,6 +160,7 @@ impl Context {
         owner_name: &Name,
         discr_syntaxes: &[WrittenDiscriminant<'_>],
         alt_syntaxes: &[WrittenAlternative<'_>],
+        generalizes: bool,
         expected: Option<&Expr>,
         finish: bool,
     ) -> Result<Option<Typed>, NatDefinitionElabError> {
@@ -138,7 +172,6 @@ impl Context {
             .filter(|decl| !decl.is_let())
             .map(|decl| decl.id.clone())
             .collect();
-        let expected_inst = expected.map(|e| self.instantiate(e)).transpose()?;
 
         // First pass: elaborate every discriminant expression and its type.
         let mut raw_discrs = Vec::with_capacity(discr_syntaxes.len());
@@ -156,6 +189,13 @@ impl Context {
                 self.infer_inline_column_family(alt_syntaxes, col, &discr_type)?;
                 discr_type = self.instantiate(&discr_type)?;
             }
+            if discr_type.has_expr_mvar()
+                && discr.term.kind() == Some(&Name::from_components(["num"]))
+            {
+                // `match b, 3 with …`: no pattern says more about the numeral than its default.
+                self.resolve_collection_defaults(&discr_type)?;
+                discr_type = self.instantiate(&discr_type)?;
+            }
             if discr_type.has_expr_mvar() {
                 return Ok(None);
             }
@@ -171,23 +211,47 @@ impl Context {
             raw_discrs.push((discr_value, discr_type, discr.h_name.clone()));
             candidate_params.push(candidate);
         }
+        let expected_inst = expected.map(|e| self.instantiate(e)).transpose()?;
+        let written = raw_discrs.len();
+        let mut dependents = self.locals_to_generalize(&raw_discrs)?;
+        // What a recursive definition calls itself through is a local as well, and only the
+        // regular path refines it in every arm: the proof that `k < k + 2` needs the arm's
+        // pattern.
+        let calls = self.well_founded_continuation().map(|local| local.id);
+        if dependents
+            .iter()
+            .any(|local| Some(&local.id) == calls.as_ref() || !self.enclosing_recursions.is_empty())
+        {
+            return Ok(None);
+        }
+        if !generalizes {
+            dependents.clear();
+        }
+        if !dependents.is_empty() {
+            // `expandSimpleMatch`: `match x with | y => e` is a `let`, and generalizes nothing.
+            if let ([_], [(patterns, _)]) = (discr_syntaxes, alt_syntaxes)
+                && let [pattern @ Syntax::Ident { .. }] = patterns.as_slice()
+                && self.is_simple_var_or_hole_pattern(pattern, &raw_discrs[0].1)?
+            {
+                return Ok(None);
+            }
+            // Generalized over a local, an open type becomes a hole applied to that local, which
+            // no longer has the type the hole takes. So the pin's check of the generalized type
+            // fails, and `generalize` leaves the match as written.
+            if self.is_open_over(expected_inst.as_ref(), &dependents) {
+                dependents.clear();
+            }
+        }
 
         // Second pass (right-to-left): generalize a local FVar discriminant as a matcher
-        // parameter when every other local mentioning it is a *later* discriminant that is
-        // itself generalized (so the matcher's dependent motive abstracts them in telescope
-        // order, e.g. `fun | A, value => value` where `value : A`).
+        // parameter unless a discriminant that stays a term mentions it (so the matcher's
+        // dependent motive abstracts them in telescope order, e.g. `fun | A, value => value`
+        // where `value : A`).
         let mut param_positions: Vec<Option<usize>> = vec![None; raw_discrs.len()];
-        let mut promoted_later_ids: Vec<FVarId> = Vec::new();
         for col in (0..raw_discrs.len()).rev() {
             let Some((pos, ref id)) = candidate_params[col] else {
                 continue;
             };
-            let external_dep = self.txn.lctx.decls().iter().any(|decl| {
-                decl.id != *id
-                    && !promoted_later_ids.contains(&decl.id)
-                    && (mentions(&decl.type_, id)
-                        || decl.value.as_ref().is_some_and(|v| mentions(v, id)))
-            });
             let earlier_discr_mentions = raw_discrs[..col]
                 .iter()
                 .any(|(val, ty, _)| mentions(val, id) || mentions(ty, id));
@@ -200,19 +264,14 @@ impl Context {
                         param_positions[later_col].is_none()
                             && (mentions(val, id) || mentions(ty, id))
                     });
-            // A dependent local must become an extra discriminant, even
-            // for a constant result type. Let ordinary matching generalize
-            // that telescope instead of capturing the local as a parameter.
-            if external_dep {
-                return Ok(None);
-            }
             if earlier_discr_mentions || unpromoted_later_discr_mentions {
-                if expected_inst.as_ref().is_some_and(|e| mentions(e, id)) {
+                if expected_inst.as_ref().is_some_and(|e| mentions(e, id))
+                    || dependents.iter().any(|local| mentions(&local.type_, id))
+                {
                     return Ok(None);
                 }
             } else {
                 param_positions[col] = Some(pos);
-                promoted_later_ids.push(id.clone());
             }
         }
 
@@ -248,6 +307,29 @@ impl Context {
             });
             motive_names.push(m_name);
         }
+        for local in &dependents {
+            let Some(position) = locals.iter().position(|id| id == &local.id) else {
+                return Ok(None);
+            };
+            discriminants.push(Discriminant {
+                value: Expr::fvar(local.id.clone()),
+                type_: self.instantiate(&local.type_)?,
+                parameter: Some(position),
+                binder_info: local.binder_info,
+                is_index: false,
+                h_name: None,
+            });
+            motive_names.push(local.user_name.clone());
+        }
+        if !dependents.is_empty()
+            && !self.generalized_type_is_correct(&discriminants, &locals, expected_inst.as_ref())?
+        {
+            dependents.clear();
+            discriminants.truncate(written);
+            motive_names.truncate(written);
+        }
+        let cleared: Vec<FVarId> = dependents.iter().map(|local| local.id.clone()).collect();
+        let outer = (!cleared.is_empty()).then(|| self.txn.lctx.clone());
 
         let mut known_result = expected_inst
             .as_ref()
@@ -259,7 +341,7 @@ impl Context {
 
         for (pat_syntaxes, rhs_syntax) in alt_syntaxes {
             self.tick()?;
-            if pat_syntaxes.len() != discriminants.len() {
+            if pat_syntaxes.len() != written {
                 self.txn.lctx.truncate(opened);
                 return Ok(None);
             }
@@ -310,6 +392,39 @@ impl Context {
                     self.txn.lctx.truncate(opened);
                     return Ok(None);
                 }
+            }
+            for (col, local) in (written..).zip(&dependents) {
+                let mut refined = discriminants[col].type_.clone();
+                for (earlier, pattern) in written_pats.iter().enumerate() {
+                    if let Some(position) = discriminants[earlier].parameter {
+                        refined = replace(&refined, &locals[position], pattern)?;
+                    }
+                }
+                // A pattern variable of the same name, and a later such local, shadow it.
+                let name = &local.user_name;
+                let shadowed =
+                    builder.fields.iter().any(|(id, _)| {
+                        self.txn
+                            .lctx
+                            .find(id)
+                            .is_some_and(|field| &field.user_name == name)
+                    }) || builder.named.iter().any(|(alias, _, equation)| {
+                        alias == name || equation.as_ref() == Some(name)
+                    }) || dependents[col - written + 1..]
+                        .iter()
+                        .any(|later| &later.user_name == name);
+                let shown = if shadowed {
+                    self.fresh_inaccessible(name)?
+                } else {
+                    name.clone()
+                };
+                let id = FVarId(self.fresh_name()?);
+                self.txn
+                    .lctx
+                    .add_param(id.clone(), shown, refined, local.binder_info);
+                builder.fields.push((id.clone(), name.clone()));
+                written_pats.push(Expr::fvar(id.clone()));
+                elaborated_pats.push(Expr::fvar(id));
             }
             let mut h_fields: Vec<Option<FVarId>> = vec![None; discriminants.len()];
             for (col, (discr, pat)) in discriminants.iter().zip(&elaborated_pats).enumerate() {
@@ -407,6 +522,7 @@ impl Context {
                 }
                 None => None,
             };
+            self.clear_generalized(&cleared, arm_expected.as_ref())?;
             let tactic_start = self.postponed_tactics.len();
             let term = self.term(rhs_syntax, arm_expected.clone())?;
             let term = self.finish_term(term, arm_expected.as_ref())?;
@@ -459,7 +575,10 @@ impl Context {
                 local.user_name = field_name.clone();
                 fields.push(local);
             }
-            self.txn.lctx.truncate(opened);
+            match &outer {
+                Some(outer) => self.txn.lctx = outer.clone(),
+                None => self.txn.lctx.truncate(opened),
+            }
             arms.push(Arm {
                 fields,
                 patterns,
@@ -510,6 +629,139 @@ impl Context {
         } else {
             typed
         }))
+    }
+
+    /// The locals `generalize` (vendored `Lean/Elab/Match.lean`) makes further discriminants:
+    /// those whose type depends on a discriminant, or on another such local, in context order
+    /// (`getFVarsToGeneralize`, `Lean/Meta/GeneralizeVars.lean`). Instances, `let`s, and what a
+    /// discriminant itself depends on are left alone.
+    fn locals_to_generalize(
+        &mut self,
+        discriminants: &[(Expr, Expr, Option<Name>)],
+    ) -> Result<Vec<LocalDecl>, NatDefinitionElabError> {
+        let mut depended: HashSet<FVarId> = HashSet::new();
+        let mut reads: HashSet<FVarId> = HashSet::new();
+        for (value, type_, _) in discriminants {
+            if let ExprNode::FVar { id } = value.node() {
+                depended.insert(id.clone());
+            } else {
+                reads.extend(self.elimination_reads(type_)?);
+            }
+        }
+        if depended.is_empty() {
+            return Ok(Vec::new());
+        }
+        let context = self.txn.lctx.clone();
+        let mut pending: Vec<FVarId> = depended.iter().cloned().collect();
+        while let Some(id) = pending.pop() {
+            if reads.insert(id.clone())
+                && let Some(local) = context.find(&id)
+            {
+                pending.extend(self.elimination_reads(&local.type_)?);
+                if let Some(value) = &local.value {
+                    pending.extend(self.elimination_reads(value)?);
+                }
+            }
+        }
+        let mut found = Vec::new();
+        for local in context.decls() {
+            if !local.is_let()
+                && local.binder_info != BinderInfo::InstImplicit
+                && !reads.contains(&local.id)
+                && !self.elimination_reads(&local.type_)?.is_disjoint(&depended)
+            {
+                depended.insert(local.id.clone());
+                found.push(local.clone());
+            }
+        }
+        Ok(found)
+    }
+
+    /// Whether the match's type is unknown, or has a hole that may stand for a term with one of
+    /// `locals` in it.
+    fn is_open_over(&self, expected: Option<&Expr>, locals: &[LocalDecl]) -> bool {
+        expected.is_none_or(|expected| {
+            self.txn.mvars.collect_mvars(expected).iter().any(|hole| {
+                match self.txn.mvars.get_decl(hole) {
+                    Some(declaration) => locals
+                        .iter()
+                        .any(|local| declaration.lctx.contains(&local.id)),
+                    None => true,
+                }
+            })
+        })
+    }
+
+    /// `generalize`'s `isTypeCorrect`: whether the match's type still is one over all the
+    /// discriminants. An instance or a `let` that stays can tie it to the original terms.
+    fn generalized_type_is_correct(
+        &mut self,
+        discriminants: &[Discriminant],
+        locals: &[FVarId],
+        expected: Option<&Expr>,
+    ) -> Result<bool, NatDefinitionElabError> {
+        let Some(expected) = expected else {
+            return Ok(false);
+        };
+        let Some(sort) = self.known_type(expected)? else {
+            return Ok(false);
+        };
+        let (mut motive, mut motive_type) = (expected.clone(), sort);
+        for discriminant in discriminants.iter().rev() {
+            let binder = Name::from_components(["x"]);
+            let domain = self.instantiate(&discriminant.type_)?;
+            let close = |body: &Expr| match discriminant.parameter {
+                Some(position) => body.abstract_fvar(&locals[position], 0),
+                None => Ok(body.clone()),
+            };
+            let scope = |_| failure(SourceInferenceError::Scope);
+            let (body, body_type) = (
+                close(&motive).map_err(scope)?,
+                close(&motive_type).map_err(scope)?,
+            );
+            let style = BinderInfo::Default;
+            motive = Expr::lam(binder.clone(), domain.clone(), body, style);
+            motive_type = Expr::forall_e(binder, domain, body_type, style);
+        }
+        self.motive_well_typed(&motive, &motive_type)
+    }
+
+    /// `withToClear`: an arm sees the refined local, not the one it was generalized from, unless
+    /// the arm's type or another local still depends on that.
+    fn clear_generalized(
+        &mut self,
+        generalized: &[FVarId],
+        expected: Option<&Expr>,
+    ) -> Result<(), NatDefinitionElabError> {
+        if generalized.is_empty() {
+            return Ok(());
+        }
+        let mut needed = match expected {
+            Some(expected) => self.elimination_reads(expected)?,
+            None => HashSet::new(),
+        };
+        let context = self.txn.lctx.clone();
+        let mut cleared: Vec<FVarId> = Vec::new();
+        for id in generalized.iter().rev() {
+            let mut used = needed.contains(id);
+            for local in context.decls() {
+                if used || &local.id == id || cleared.contains(&local.id) {
+                    continue;
+                }
+                used = self.elimination_reads(&local.type_)?.contains(id)
+                    || match &local.value {
+                        Some(value) => self.elimination_reads(value)?.contains(id),
+                        None => false,
+                    };
+            }
+            if used {
+                needed.insert(id.clone());
+            } else {
+                cleared.push(id.clone());
+            }
+        }
+        self.txn.lctx = context.without(&cleared);
+        Ok(())
     }
 
     fn expose_inline_matcher(&mut self, matcher: Matcher) -> Result<(), NatDefinitionElabError> {

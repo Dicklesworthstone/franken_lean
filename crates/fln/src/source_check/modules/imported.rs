@@ -6022,7 +6022,7 @@ pub(super) mod tests {
                     use fln_elab::source::scope::simp::defeq;
                     assert_eq!(
                         defeq::read_backward(imported.engine.environment(), || Ok(())).unwrap(),
-                        BTreeSet::from([declaration.clone()]),
+                        fln_elab::ordered::OrdSet::from_iter([declaration.clone()]),
                     );
                 }
                 for entries in [
@@ -6256,11 +6256,11 @@ pub(super) mod tests {
             let env = imported.engine.environment().clone();
             assert_eq!(
                 defeq::read(&env, || Ok(())).unwrap(),
-                BTreeSet::from([n("strict")])
+                fln_elab::ordered::OrdSet::from_iter([n("strict")])
             );
             assert_eq!(
                 defeq::read_backward(&env, || Ok(())).unwrap(),
-                BTreeSet::from([n("strict"), n("backward")])
+                fln_elab::ordered::OrdSet::from_iter([n("strict"), n("backward")])
             );
             // The strict tag already implies its backward flag, so the native
             // journal holds two events instead of three duplicated selections.

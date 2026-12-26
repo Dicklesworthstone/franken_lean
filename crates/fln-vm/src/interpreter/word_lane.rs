@@ -1,34 +1,59 @@
-//! Machine-word execution of functions that only handle small numbers.
+//! Execution on machine words and bare object handles.
 //!
-//! A loop over `Nat`, `Bool` or fixed-width integers never touches the heap while
-//! its numbers stay small, yet the general loops move every one of them through a
-//! reference-counted handle. Here such a function runs on plain words: dropping
-//! is free, literals sit inside the instructions, a comparison and the branch on
-//! it are one instruction, and a call copies its arguments and nothing else.
+//! The general loops keep every value in an optional reference-counted handle and
+//! look at one instruction at a time. Here each register is known in advance to
+//! hold either a plain word or an object. Dropping a word is free, literals sit
+//! inside the instructions, a comparison and the branch on it are one instruction,
+//! a loop's next turn moves only what changed, and an array of numbers is read and
+//! written without touching a reference count. A word is a small number or an integer
+//! of 64 bits, which the general loops keep in a box of its own.
 //!
 //! The answer, the step count, the peak depth and every stop are those of the
 //! general loop. Steps are charged for a whole block when it is entered. Whatever
-//! this loop does not do itself (a number that outgrows a word, the last steps or
-//! frames of an allowance) leaves before it happens: the frames go back to the
-//! general loop as they stand, and that loop performs the instruction. A register
-//! handed back may hold a number the program has already dropped; validated code
+//! this loop does not do itself (a number that outgrows a word, an index outside
+//! its array, an instruction it does not know, the last steps or frames of an
+//! allowance) leaves before it happens: the frames go back to the general loop as
+//! they stand, and that loop performs the instruction. A register handed back may
+//! hold a number where the program has already dropped its value; validated code
 //! never reads it again.
 
-use super::MAX_SMALL_NAT_USIZE;
 use super::fast_loop::{
     FastNatBinOp, FastNatUnOp, FastOp, FastResultKind, eval_fast_nat_binop, eval_fast_nat_unop,
 };
+use super::native_call::NativeCall;
+use super::{IntrinsicFailure, MAX_SMALL_NAT_USIZE, abi, floats, nat_from_u64};
+use fixed::{Alone, Arithmetic};
+use fln_rt::obj::Obj;
+use kinds::{Body, Kinds, RegisterSet};
+use plan::{Home, Literal, Plan};
 use std::collections::BTreeMap;
+use translate::{ANY_TAG, Builder};
 
+mod cells;
+mod fixed;
+mod kinds;
+mod plan;
 #[cfg(test)]
 mod tests;
+mod translate;
+
+pub(super) use fixed::{Fixed, Width};
+pub(super) use kinds::Tables;
+
+/// Functions with more registers, or with more registers times instructions, are left
+/// alone: planning them would take too long.
+const MANY_REGISTERS: usize = 4_096;
+const LARGE: usize = 1 << 24;
 
 /// Registers one frame can name. A frame is read through an array of exactly this
 /// length, so a one-byte register number is always inside it.
 const WINDOW: usize = 1 << u8::BITS;
 
-/// After this many early exits a function's numbers are evidently not small.
+/// After this many runs that left early and achieved little, a function is left alone.
 const PATIENCE: u8 = 16;
+
+/// A run of so many steps was worth its beginning and end.
+const WORTHWHILE: u64 = 256;
 
 type Reg = u8;
 type BlockId = u16;
@@ -38,6 +63,11 @@ enum Op {
     Set {
         dst: Reg,
         value: u32,
+    },
+    /// One of the program's large words.
+    SetLarge {
+        dst: Reg,
+        index: u32,
     },
     Copy {
         dst: Reg,
@@ -102,6 +132,43 @@ enum Op {
         dst: Reg,
         a: Reg,
     },
+    Fixed {
+        op: Arithmetic,
+        width: Width,
+        dst: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    /// The right operand is one of the program's large words.
+    FixedImm {
+        op: Arithmetic,
+        width: Width,
+        dst: Reg,
+        a: Reg,
+        index: u32,
+    },
+    FixedUnary {
+        op: Alone,
+        width: Width,
+        dst: Reg,
+        a: Reg,
+    },
+    /// The low bits of a word.
+    Narrow {
+        width: Width,
+        dst: Reg,
+        a: Reg,
+    },
+    /// The word must be an integer of this width.
+    Within {
+        width: Width,
+        a: Reg,
+    },
+    /// The word must be small enough for a number.
+    Small {
+        dst: Reg,
+        a: Reg,
+    },
     Goto {
         block: BlockId,
     },
@@ -148,7 +215,7 @@ enum Op {
     },
     Call {
         dst: Reg,
-        /// Registers of the calling frame, less one.
+        /// Registers of the calling frame.
         frame: u8,
         args: [Reg; 4],
         entry: BlockId,
@@ -164,6 +231,202 @@ enum Op {
     ReturnImm {
         value: u32,
     },
+    /// An integer of 64 bits, to a caller that wants the word.
+    ReturnWide {
+        src: Reg,
+    },
+    /// An integer of 64 bits, to a caller that wants an object.
+    ReturnBoxed {
+        src: Reg,
+    },
+    /// The object must be a small number.
+    Unbox {
+        dst: Reg,
+        src: Reg,
+    },
+    Box {
+        dst: Reg,
+        src: Reg,
+    },
+    /// The object must be a box of 64 bits.
+    UnboxWide {
+        dst: Reg,
+        src: Reg,
+    },
+    BoxWide {
+        dst: Reg,
+        src: Reg,
+    },
+    SetObj {
+        dst: Reg,
+        value: u32,
+    },
+    /// The number that is one of the program's large words.
+    SetObjLarge {
+        dst: Reg,
+        index: u32,
+    },
+    SetObjWide {
+        dst: Reg,
+        index: u32,
+    },
+    MoveObj {
+        dst: Reg,
+        src: Reg,
+    },
+    CloneObj {
+        dst: Reg,
+        src: Reg,
+    },
+    DropObj {
+        src: Reg,
+    },
+    Constant {
+        dst: Reg,
+        index: u32,
+    },
+    TestTag {
+        dst: Reg,
+        a: Reg,
+        number: u32,
+    },
+    IfTag {
+        a: Reg,
+        number: u32,
+        yes: BlockId,
+        no: BlockId,
+    },
+    /// `bytes` is zero when the size does not matter.
+    TestConstructor {
+        dst: Reg,
+        a: Reg,
+        tag: u8,
+        fields: u8,
+        bytes: u16,
+    },
+    IfConstructor {
+        a: Reg,
+        tag: u8,
+        fields: u8,
+        bytes: u16,
+        yes: BlockId,
+        no: BlockId,
+    },
+    Field {
+        dst: Reg,
+        object: Reg,
+        tag: u8,
+        fields: u8,
+        field: u8,
+    },
+    FieldWord {
+        dst: Reg,
+        object: Reg,
+        tag: u8,
+        fields: u8,
+        field: u8,
+    },
+    AnyField {
+        dst: Reg,
+        object: Reg,
+        field: u16,
+    },
+    AnyFieldWord {
+        dst: Reg,
+        object: Reg,
+        field: u16,
+    },
+    /// Move the fields out of a constructor that is dropped.
+    Open {
+        object: Reg,
+        site: u32,
+    },
+    /// Drop a constructor, keeping its memory for one of the same size.
+    Empty {
+        src: Reg,
+        cell: Reg,
+        fields: u8,
+    },
+    MakeEmpty {
+        dst: Reg,
+        tag: u8,
+    },
+    Make {
+        dst: Reg,
+        site: u32,
+    },
+    /// Make a constructor in the memory that waits in `cell`, if any does.
+    Remake {
+        dst: Reg,
+        cell: Reg,
+        site: u32,
+    },
+    Size {
+        dst: Reg,
+        array: Reg,
+    },
+    Load {
+        dst: Reg,
+        array: Reg,
+        index: Reg,
+    },
+    LoadWord {
+        dst: Reg,
+        array: Reg,
+        index: Reg,
+    },
+    StoreImm {
+        dst: Reg,
+        array: Reg,
+        index: Reg,
+        value: u32,
+    },
+    StoreWord {
+        dst: Reg,
+        array: Reg,
+        index: Reg,
+        value: Reg,
+    },
+    StoreWide {
+        dst: Reg,
+        array: Reg,
+        index: Reg,
+        value: Reg,
+    },
+    StoreObj {
+        dst: Reg,
+        array: Reg,
+        index: Reg,
+        value: Reg,
+    },
+    PushWord {
+        dst: Reg,
+        array: Reg,
+        value: Reg,
+    },
+    PushWide {
+        dst: Reg,
+        array: Reg,
+        value: Reg,
+    },
+    PushObj {
+        dst: Reg,
+        array: Reg,
+        value: Reg,
+    },
+    Native {
+        dst: Reg,
+        site: u32,
+    },
+    CallSite {
+        site: u32,
+    },
+    ReturnObj {
+        src: Reg,
+        kind: FastResultKind,
+    },
+    /// The general loop performs the instruction.
+    Leave,
 }
 
 const _: () = assert!(std::mem::size_of::<Op>() <= 12);
@@ -185,6 +448,78 @@ struct Block {
     function: u32,
 }
 
+/// How a value reaches the callee, constructor or native operation that receives it.
+#[derive(Clone, Copy, Debug)]
+enum Passed {
+    /// A word as a word.
+    Word(Reg),
+    Literal(u32),
+    /// One of the program's large words.
+    Large(u32),
+    /// The word that was in the box in this register, which is dropped.
+    Emptied(Reg),
+    /// A number as an object.
+    Boxed(Reg),
+    BoxedLiteral(u32),
+    BoxedLarge(u32),
+    /// An integer of 64 bits as an object.
+    BoxedWide(Reg),
+    BoxedWideLiteral(u32),
+    Moved(Reg),
+    Cloned(Reg),
+}
+
+struct Make {
+    tag: u8,
+    arity: u8,
+    values: [Passed; 4],
+}
+
+struct Open {
+    tag: u8,
+    fields: u8,
+    /// Each field that is read, and the register it goes to.
+    words: Box<[(u8, Reg)]>,
+    objects: Box<[(u8, Reg)]>,
+    /// Where the memory waits for a constructor of the same size.
+    cell: Option<Reg>,
+}
+
+struct NativeSite {
+    native: u32,
+    values: Box<[Passed]>,
+    /// Where the operation itself stands, for one that fails.
+    pc: u32,
+    /// The steps already charged for its block that belong to what follows it.
+    refund: u32,
+}
+
+struct CallSite {
+    dst: Reg,
+    /// Registers of the calling frame.
+    frame: u8,
+    entry: BlockId,
+    next: BlockId,
+    values: Box<[Passed]>,
+}
+
+/// What a frame of one function looks like.
+#[derive(Default)]
+struct Shape {
+    arity: usize,
+    /// The registers in which empty constructors wait.
+    cells: std::ops::Range<usize>,
+    /// The parameters it wants as words, and those of them that are no numbers.
+    words: RegisterSet,
+    wide: RegisterSet,
+    /// By register of the program, where its value is.
+    homes: Vec<Home>,
+    /// By instruction before which a run may leave: the registers that hold objects.
+    held: BTreeMap<u32, Box<[u16]>>,
+    /// By instruction after a call: the register that receives its result.
+    awaits: BTreeMap<u32, u16>,
+}
+
 /// One function as the general loop decodes it, before any instructions are fused.
 pub(super) struct Source {
     pub(super) code: Vec<FastOp>,
@@ -199,8 +534,14 @@ pub(super) struct WordProgram {
     blocks: Vec<Block>,
     /// By function index: its first block, when it runs here.
     entries: Vec<Option<BlockId>>,
-    /// By function index: the literals its instructions carry instead of reading them.
-    literals: Vec<Vec<(Reg, u32)>>,
+    /// By function index.
+    shapes: Vec<Shape>,
+    makes: Vec<Make>,
+    opens: Vec<Open>,
+    natives: Vec<NativeSite>,
+    calls: Vec<CallSite>,
+    /// Words that do not fit into an instruction.
+    large: Vec<u64>,
 }
 
 /// A frame whose call has not returned.
@@ -213,8 +554,13 @@ struct Caller {
 
 #[derive(Default)]
 pub(super) struct Machine {
+    /// A frame is a window into `words` and the same window into `objects`, which are
+    /// equally long. An object register that is empty holds the number 0.
     words: Vec<usize>,
+    objects: Vec<Obj>,
     callers: Vec<Caller>,
+    /// How many constructors were made in the memory of another.
+    pub(super) reuses: u64,
     /// By function index: how often a run that began there left early.
     exits: Vec<u8>,
 }
@@ -225,14 +571,51 @@ pub(super) struct Handed<'a> {
     pub(super) pc: usize,
     /// The caller's register awaiting the result; `None` for the running frame.
     pub(super) awaits: Option<u16>,
-    pub(super) words: &'a [usize],
-    pub(super) literals: &'a [(Reg, u32)],
+    words: &'a [usize],
+    objects: &'a mut [Obj],
+    homes: &'a [Home],
+    held: &'a [u16],
+}
+
+impl Handed<'_> {
+    /// Take what `register` holds. One that nothing reads again yields anything.
+    pub(super) fn take(&mut self, register: usize) -> Obj {
+        match self.homes[register] {
+            Home::Literal(Literal::Number(number)) => nat_from_u64(number),
+            Home::Literal(Literal::Wide(bits)) => boxed(bits as usize),
+            Home::Word(place) => match self.words[usize::from(place)] {
+                number @ 0..=MAX_SMALL_NAT_USIZE => Obj::mk_nat(number),
+                // Left there by an integer of 64 bits that shared the place.
+                _ => Obj::mk_nat(0),
+            },
+            Home::Wide(place) => boxed(self.words[usize::from(place)]),
+            Home::Object(place) if self.held.contains(&(register as u16)) => {
+                take(&mut self.objects[usize::from(place)])
+            }
+            Home::Object(_) => Obj::mk_nat(0),
+        }
+    }
 }
 
 pub(super) enum Exit {
-    Returned(usize),
+    Returned(Obj),
     /// Every frame stands before the instruction it names.
     Early,
+    /// A native operation refused, which ends the program.
+    Failed {
+        failure: IntrinsicFailure,
+        function: usize,
+        pc: usize,
+    },
+}
+
+/// What instructions use besides the frames.
+#[derive(Clone, Copy)]
+pub(super) struct Surroundings<'a> {
+    pub(super) natives: &'a [NativeCall],
+    /// The value of each parameterless function that has run, by function id.
+    pub(super) constants: &'a [Option<Obj>],
+    pub(super) max_nat_magnitude_bytes: u64,
 }
 
 /// What the run may still use, and what it has used.
@@ -247,115 +630,54 @@ pub(super) struct Allowance {
     pub(super) delivers: bool,
 }
 
-fn runs_here(op: &FastOp) -> bool {
-    match op {
-        FastOp::NatSmall { .. }
-        | FastOp::Copy { .. }
-        | FastOp::Move { .. }
-        | FastOp::Drop { .. }
-        | FastOp::Jump { .. }
-        | FastOp::JumpIfZero { .. }
-        | FastOp::ScalarTagTest { .. }
-        | FastOp::NatBinOp { .. }
-        | FastOp::NatUnOp { .. }
-        | FastOp::CallSmall { .. }
-        | FastOp::TailCallSmall { .. } => true,
-        // An owned result is a heap object, which no word is.
-        FastOp::Return { result_kind, .. } => !matches!(result_kind, FastResultKind::Owned),
-        _ => false,
-    }
-}
-
 impl Source {
-    /// Whether every instruction works on words, leaving the callees to be judged.
+    /// Whether a run beginning with this function could do anything.
     pub(super) fn is_candidate(code: &[FastOp], registers: usize) -> bool {
-        registers <= WINDOW && !code.is_empty() && code.iter().all(runs_here)
+        registers <= MANY_REGISTERS
+            && registers * code.len() <= LARGE
+            && !matches!(code.first(), None | Some(FastOp::Slow))
     }
-
-    fn callees(&self) -> impl Iterator<Item = usize> + '_ {
-        self.code.iter().filter_map(|op| match op {
-            FastOp::CallSmall { func, .. } | FastOp::TailCallSmall { func, .. } => {
-                Some(usize::from(*func))
-            }
-            _ => None,
-        })
-    }
-}
-
-/// A comparison whose only reader may be the branch that follows it.
-#[derive(Clone, Copy)]
-struct Comparison {
-    op: FastNatBinOp,
-    dst: Reg,
-    a: Reg,
-    right: Operand,
-    pc: u32,
-    before: u32,
-}
-
-#[derive(Clone, Copy)]
-enum Operand {
-    Register(Reg),
-    Literal(u32),
-}
-
-struct Builder<'a> {
-    program: &'a mut WordProgram,
-    function: u32,
-    source: &'a Source,
-    literal: [Option<u32>; WINDOW],
-    reads: [u32; WINDOW],
-    /// Ways to reach each instruction.
-    arrivals: Vec<u32>,
-    blocks: BTreeMap<u32, BlockId>,
-    pending: Vec<(u32, BlockId)>,
 }
 
 impl WordProgram {
-    /// Translate the functions that, with everything they call, stay on words.
-    pub(super) fn of(mut sources: Vec<Option<Source>>) -> Self {
-        let mut callers: Vec<Vec<usize>> = Vec::new();
-        callers.resize_with(sources.len(), Vec::new);
-        let mut refused = Vec::new();
-        for (index, source) in sources.iter().enumerate() {
-            match source {
-                None => refused.push(index),
-                Some(source) => {
-                    for callee in source.callees() {
-                        if let Some(list) = callers.get_mut(callee) {
-                            list.push(index);
-                        }
-                    }
-                }
-            }
-        }
-        while let Some(index) = refused.pop() {
-            for caller in std::mem::take(&mut callers[index]) {
-                if sources[caller].take().is_some() {
-                    refused.push(caller);
-                }
-            }
-        }
+    /// Translate every function there is room for. A call of any other leaves the lane.
+    pub(super) fn of(mut sources: Vec<Option<Source>>, tables: Tables<'_>) -> Self {
         // Every block starts at its own instruction, so block numbers fit too.
-        let size: usize = sources
-            .iter()
-            .flatten()
-            .map(|source| source.code.len())
-            .sum();
-        if size == 0 || size > usize::from(BlockId::MAX) {
-            return Self::default();
+        let mut room = usize::from(BlockId::MAX);
+        for source in &mut sources {
+            match source {
+                Some(there) if there.code.len() <= room => room -= there.code.len(),
+                _ => *source = None,
+            }
         }
+        let bodies: Vec<_> = sources
+            .iter()
+            .map(|source| source.as_ref().map(|source| Body::of(source, tables)))
+            .collect();
+        let kinds = Kinds::of(&bodies);
         let mut program = Self::default();
-        program.literals.resize_with(sources.len(), Vec::new);
-        for (index, source) in sources.iter().enumerate() {
-            let entry = source
+        let mut plans: Vec<_> = bodies
+            .iter()
+            .zip(kinds.words.iter().zip(&kinds.wide))
+            .map(|(body, (words, wide))| Plan::of(body.as_ref()?, words, wide, tables))
+            .collect();
+        for (index, plan) in plans.iter().enumerate() {
+            let entry = plan
                 .as_ref()
                 .map(|_| program.reserve_block(index as u32, 0));
             program.entries.push(entry);
+            program.shapes.push(Shape {
+                arity: sources[index].as_ref().map_or(0, |source| source.arity),
+                words: kinds.words[index].clone(),
+                wide: kinds.wide[index].clone(),
+                ..Shape::default()
+            });
         }
-        for (index, source) in sources.iter().enumerate() {
-            if let (Some(source), Some(entry)) = (source, program.entries[index]) {
-                Builder::new(&mut program, index as u32, source).translate(entry);
+        for (index, plan) in plans.iter_mut().enumerate() {
+            if let (Some(plan), Some(source), Some(entry)) =
+                (plan.take(), &sources[index], program.entries[index])
+            {
+                Builder::new(&mut program, tables, &kinds, index, source, plan).translate(entry);
             }
         }
         program
@@ -377,379 +699,97 @@ impl WordProgram {
     }
 }
 
-impl<'a> Builder<'a> {
-    fn new(program: &'a mut WordProgram, function: u32, source: &'a Source) -> Self {
-        let mut defined = [0u32; WINDOW];
-        let mut value = [None; WINDOW];
-        let mut reads = [0u32; WINDOW];
-        let mut arrivals = vec![0u32; source.code.len() + 1];
-        arrivals[0] = 1;
-        defined[..source.arity].fill(1);
-        let read = |reads: &mut [u32; WINDOW], register: u16| reads[usize::from(register)] += 1;
-        for (pc, op) in source.code.iter().enumerate() {
-            let mut falls_through = true;
-            match *op {
-                FastOp::NatSmall { dst, value: number } => {
-                    defined[usize::from(dst)] += 1;
-                    value[usize::from(dst)] = Some(number);
-                }
-                FastOp::Copy { dst, src } | FastOp::Move { dst, src } => {
-                    defined[usize::from(dst)] += 1;
-                    read(&mut reads, src);
-                }
-                FastOp::ScalarTagTest { dst, src, .. } => {
-                    defined[usize::from(dst)] += 1;
-                    read(&mut reads, src);
-                }
-                FastOp::NatBinOp { dst, a, b, .. } => {
-                    defined[usize::from(dst)] += 1;
-                    read(&mut reads, a);
-                    read(&mut reads, b);
-                }
-                FastOp::NatUnOp { dst, a, .. } => {
-                    defined[usize::from(dst)] += 1;
-                    read(&mut reads, a);
-                }
-                FastOp::CallSmall {
-                    dst, arity, args, ..
-                } => {
-                    defined[usize::from(dst)] += 1;
-                    for register in &args[..usize::from(arity)] {
-                        read(&mut reads, *register);
-                    }
-                }
-                FastOp::TailCallSmall { arity, args, .. } => {
-                    for register in &args[..usize::from(arity)] {
-                        read(&mut reads, *register);
-                    }
-                    falls_through = false;
-                }
-                FastOp::Return { src, .. } => {
-                    read(&mut reads, src);
-                    falls_through = false;
-                }
-                FastOp::Jump { target } => {
-                    arrivals[target as usize] += 1;
-                    falls_through = false;
-                }
-                FastOp::JumpIfZero {
-                    cond,
-                    zero,
-                    nonzero,
-                } => {
-                    read(&mut reads, cond);
-                    arrivals[zero as usize] += 1;
-                    arrivals[nonzero as usize] += 1;
-                    falls_through = false;
-                }
-                _ => {}
-            }
-            arrivals[pc + 1] += u32::from(falls_through);
-        }
-        // A register written once, by a literal, holds it wherever it is read.
-        let mut literal = [None; WINDOW];
-        for register in 0..WINDOW {
-            if defined[register] == 1 {
-                literal[register] = value[register];
-            }
-        }
-        program.literals[function as usize] = literal
-            .iter()
-            .enumerate()
-            .filter_map(|(register, number)| number.map(|number| (register as Reg, number)))
-            .collect();
-        Self {
-            program,
-            function,
-            source,
-            literal,
-            reads,
-            arrivals,
-            blocks: BTreeMap::new(),
-            pending: Vec::new(),
-        }
-    }
-
-    fn translate(mut self, entry: BlockId) {
-        self.blocks.insert(0, entry);
-        self.pending.push((0, entry));
-        while let Some((pc, id)) = self.pending.pop() {
-            self.block(pc, id);
-        }
-    }
-
-    fn block_at(&mut self, pc: u32) -> BlockId {
-        if let Some(id) = self.blocks.get(&pc) {
-            return *id;
-        }
-        let id = self.program.reserve_block(self.function, pc);
-        self.blocks.insert(pc, id);
-        self.pending.push((pc, id));
-        id
-    }
-
-    /// Until its block is complete, an origin's `refund` counts the steps before it.
-    fn emit(&mut self, pc: u32, before: u32, op: Op) {
-        self.program.ops.push(op);
-        self.program.origins.push(Origin {
-            pc,
-            refund: before,
-            function: self.function,
-        });
-    }
-
-    /// The register itself, holding its literal if it has one.
-    fn register(&mut self, pc: u32, before: u32, register: u16) -> Reg {
-        let dst = register as Reg;
-        if let Some(value) = self.literal[usize::from(dst)] {
-            self.emit(pc, before, Op::Set { dst, value });
-        }
-        dst
-    }
-
-    fn arguments(&mut self, pc: u32, before: u32, args: [u16; 4], arity: u8) -> [Reg; 4] {
-        let mut registers = [0; 4];
-        for (slot, register) in registers.iter_mut().zip(&args[..usize::from(arity)]) {
-            *slot = self.register(pc, before, *register);
-        }
-        registers
-    }
-
-    fn binary(&mut self, pc: u32, before: u32, op: FastNatBinOp, dst: Reg, a: Reg, right: Operand) {
-        let op = match (op, right) {
-            (FastNatBinOp::Add, Operand::Register(b)) => Op::Add { dst, a, b },
-            (FastNatBinOp::Add, Operand::Literal(imm)) => Op::AddImm { dst, a, imm },
-            (FastNatBinOp::Sub, Operand::Register(b)) => Op::Sub { dst, a, b },
-            (FastNatBinOp::Sub, Operand::Literal(imm)) => Op::SubImm { dst, a, imm },
-            (FastNatBinOp::Mul, Operand::Register(b)) => Op::Mul { dst, a, b },
-            (FastNatBinOp::Mul, Operand::Literal(imm)) => Op::MulImm { dst, a, imm },
-            (FastNatBinOp::Div, Operand::Literal(imm)) if imm != 0 => Op::DivImm { dst, a, imm },
-            (FastNatBinOp::Mod, Operand::Literal(imm)) if imm != 0 => Op::ModImm { dst, a, imm },
-            (op, Operand::Register(b)) => Op::Binary { op, dst, a, b },
-            (op, Operand::Literal(imm)) => Op::BinaryImm { op, dst, a, imm },
-        };
-        self.emit(pc, before, op);
-    }
-
-    fn settle(&mut self, waiting: &mut Option<Comparison>) {
-        if let Some(comparison) = waiting.take() {
-            self.binary(
-                comparison.pc,
-                comparison.before,
-                comparison.op,
-                comparison.dst,
-                comparison.a,
-                comparison.right,
-            );
-        }
-    }
-
-    fn block(&mut self, start: u32, id: BlockId) {
-        let source = self.source;
-        let first = self.program.ops.len();
-        let mut waiting: Option<Comparison> = None;
-        let mut cost = 0u32;
-        let mut pc = start;
-        loop {
-            let before = cost;
-            cost += 1;
-            match source.code[pc as usize] {
-                FastOp::Drop { .. } => {}
-                FastOp::NatSmall { dst, value } => {
-                    if self.literal[usize::from(dst)].is_none() {
-                        self.settle(&mut waiting);
-                        let dst = dst as Reg;
-                        self.emit(pc, before, Op::Set { dst, value });
-                    }
-                }
-                FastOp::Copy { dst, src } | FastOp::Move { dst, src } => {
-                    self.settle(&mut waiting);
-                    let src = self.register(pc, before, src);
-                    let dst = dst as Reg;
-                    self.emit(pc, before, Op::Copy { dst, src });
-                }
-                FastOp::ScalarTagTest {
-                    dst,
-                    src,
-                    expected_tag,
-                } => {
-                    self.settle(&mut waiting);
-                    let a = self.register(pc, before, src);
-                    waiting = Some(Comparison {
-                        op: FastNatBinOp::Beq,
-                        dst: dst as Reg,
-                        a,
-                        right: Operand::Literal(expected_tag),
-                        pc,
-                        before,
-                    });
-                }
-                FastOp::NatBinOp { dst, a, b, op, .. } => {
-                    self.settle(&mut waiting);
-                    let swaps = matches!(
-                        op,
-                        FastNatBinOp::Add | FastNatBinOp::Mul | FastNatBinOp::Beq
-                    );
-                    let (a, b) = if swaps && self.literal[usize::from(a)].is_some() {
-                        (b, a)
-                    } else {
-                        (a, b)
-                    };
-                    let right = match self.literal[usize::from(b)] {
-                        Some(value) => Operand::Literal(value),
-                        None => Operand::Register(b as Reg),
-                    };
-                    let a = self.register(pc, before, a);
-                    let dst = dst as Reg;
-                    if matches!(op, FastNatBinOp::Beq | FastNatBinOp::Ble | FastNatBinOp::Lt) {
-                        waiting = Some(Comparison {
-                            op,
-                            dst,
-                            a,
-                            right,
-                            pc,
-                            before,
-                        });
-                    } else {
-                        self.binary(pc, before, op, dst, a, right);
-                    }
-                }
-                FastOp::NatUnOp { dst, a, op, .. } => {
-                    self.settle(&mut waiting);
-                    let a = self.register(pc, before, a);
-                    let dst = dst as Reg;
-                    self.emit(pc, before, Op::Unary { op, dst, a });
-                }
-                FastOp::Jump { target } => {
-                    if self.arrivals[target as usize] == 1 {
-                        pc = target;
-                        continue;
-                    }
-                    self.settle(&mut waiting);
-                    let block = self.block_at(target);
-                    self.emit(pc, before, Op::Goto { block });
-                    break;
-                }
-                FastOp::JumpIfZero {
-                    cond,
-                    zero,
-                    nonzero,
-                } => {
-                    let yes = self.block_at(nonzero);
-                    let no = self.block_at(zero);
-                    let fused = waiting.filter(|comparison| {
-                        u16::from(comparison.dst) == cond && self.reads[usize::from(cond)] == 1
-                    });
-                    let op = if let Some(Comparison { op, a, right, .. }) = fused {
-                        match (op, right) {
-                            (FastNatBinOp::Lt, Operand::Register(b)) => {
-                                Op::IfLess { a, b, yes, no }
-                            }
-                            (FastNatBinOp::Lt, Operand::Literal(imm)) => {
-                                Op::IfLessImm { a, imm, yes, no }
-                            }
-                            (FastNatBinOp::Ble, Operand::Register(b)) => {
-                                Op::IfAtMost { a, b, yes, no }
-                            }
-                            (FastNatBinOp::Ble, Operand::Literal(imm)) => {
-                                Op::IfAtMostImm { a, imm, yes, no }
-                            }
-                            (_, Operand::Register(b)) => Op::IfEqual { a, b, yes, no },
-                            (_, Operand::Literal(imm)) => Op::IfEqualImm { a, imm, yes, no },
-                        }
-                    } else {
-                        self.settle(&mut waiting);
-                        let a = self.register(pc, before, cond);
-                        Op::IfZero {
-                            a,
-                            yes: no,
-                            no: yes,
-                        }
-                    };
-                    self.emit(pc, before, op);
-                    break;
-                }
-                FastOp::CallSmall {
-                    dst,
-                    func,
-                    arity,
-                    args,
-                    ..
-                } => {
-                    self.settle(&mut waiting);
-                    let args = self.arguments(pc, before, args, arity);
-                    let entry = self.program.entries[usize::from(func)]
-                        .expect("a function runs here only with everything it calls");
-                    let next = self.block_at(pc + 1);
-                    let frame = (source.registers.max(1) - 1) as u8;
-                    let dst = dst as Reg;
-                    self.emit(
-                        pc,
-                        before,
-                        Op::Call {
-                            dst,
-                            frame,
-                            args,
-                            entry,
-                            next,
-                        },
-                    );
-                    break;
-                }
-                FastOp::TailCallSmall {
-                    func, arity, args, ..
-                } => {
-                    self.settle(&mut waiting);
-                    let args = self.arguments(pc, before, args, arity);
-                    let entry = self.program.entries[usize::from(func)]
-                        .expect("a function runs here only with everything it calls");
-                    self.emit(pc, before, Op::TailCall { args, entry });
-                    break;
-                }
-                FastOp::Return { src, .. } => {
-                    self.settle(&mut waiting);
-                    let op = match self.literal[usize::from(src)] {
-                        Some(value) => Op::ReturnImm { value },
-                        None => Op::Return { src: src as Reg },
-                    };
-                    self.emit(pc, before, op);
-                    break;
-                }
-                _ => unreachable!("only functions made of word instructions are translated"),
-            }
-            pc += 1;
-        }
-        for origin in &mut self.program.origins[first..] {
-            origin.refund = cost - origin.refund;
-        }
-        self.program.blocks[usize::from(id)] = Block {
-            start: first as u32,
-            cost,
-            pc: start,
-            function: self.function,
-        };
-    }
-}
-
 fn window(words: &mut [usize], base: usize) -> &mut [usize; WINDOW] {
     (&mut words[base..base + WINDOW])
         .try_into()
         .expect("a slice of exactly one window")
 }
 
+/// Leave the register empty.
+#[inline(always)]
+fn take(register: &mut Obj) -> Obj {
+    std::mem::replace(register, Obj::mk_nat(0))
+}
+
+/// An integer of 64 bits as every other loop keeps it.
+#[inline(always)]
+fn boxed(bits: usize) -> Obj {
+    Obj::mk_ctor_inline(0, &mut [], &(bits as u64).to_ne_bytes())
+}
+
+/// The word in a box of 64 bits.
+#[inline(always)]
+fn unboxed(value: &Obj) -> Option<usize> {
+    floats::boxed_bits(value).map(|bits| bits as usize)
+}
+
+impl Passed {
+    /// The value as an object.
+    #[inline(always)]
+    fn object(self, words: &[usize], objects: &mut [Obj], base: usize, large: &[u64]) -> Obj {
+        match self {
+            Self::Boxed(register) | Self::Word(register) | Self::Emptied(register) => {
+                Obj::mk_nat(words[base + usize::from(register)])
+            }
+            Self::BoxedLiteral(value) | Self::Literal(value) => Obj::mk_nat(value as usize),
+            Self::BoxedLarge(index) | Self::Large(index) => nat_from_u64(large[index as usize]),
+            Self::BoxedWide(register) => boxed(words[base + usize::from(register)]),
+            Self::BoxedWideLiteral(index) => boxed(large[index as usize] as usize),
+            Self::Moved(register) => take(&mut objects[base + usize::from(register)]),
+            Self::Cloned(register) => objects[base + usize::from(register)].clone_ref(),
+        }
+    }
+}
+
+impl Make {
+    #[inline(always)]
+    fn fields<'a>(
+        &self,
+        fields: &'a mut [Option<Obj>; 4],
+        words: &[usize],
+        objects: &mut [Obj],
+        large: &[u64],
+    ) -> &'a mut [Option<Obj>] {
+        let fields = &mut fields[..usize::from(self.arity)];
+        for (field, value) in fields.iter_mut().zip(self.values) {
+            *field = Some(value.object(words, objects, 0, large));
+        }
+        fields
+    }
+}
+
+/// `bytes` is zero when the size does not matter.
+#[inline(always)]
+fn is_constructor(value: &Obj, tag: u8, fields: u8, bytes: u16) -> bool {
+    if value.is_scalar() {
+        return false;
+    }
+    let header = value.header();
+    let is_tagged = if tag == ANY_TAG {
+        header.tag <= abi::TAG_MAX_CTOR_TAG
+    } else {
+        header.tag == tag
+    };
+    is_tagged && header.other == fields && (bytes == 0 || value.byte_size() == usize::from(bytes))
+}
+
 impl Machine {
-    /// Whether a run may begin with `function`, whose numbers have been small so far.
+    /// Whether a run may begin with `function`, which has been worthwhile so far.
     pub(super) fn trusts(&self, function: usize) -> bool {
         self.exits.get(function).copied().unwrap_or(0) < PATIENCE
     }
 
-    /// Place the arguments of the next run.
-    pub(super) fn begin(&mut self) -> &mut [usize; WINDOW] {
-        self.callers.clear();
-        if self.words.len() < WINDOW {
-            self.words.resize(WINDOW, 0);
+    /// Whether the registers of the outermost frame are empty, as they have to be
+    /// between two runs: a run answers with, hands back or drops all it holds.
+    pub(super) fn is_clear(&self) -> bool {
+        self.objects.iter().take(WINDOW).all(Obj::is_scalar)
+    }
+
+    fn make_room(&mut self, length: usize) {
+        if self.words.len() < length {
+            self.words.resize(length, 0);
+            self.objects.resize_with(length, || Obj::mk_nat(0));
         }
-        window(&mut self.words, 0)
     }
 
     fn left_early(&mut self, function: usize) {
@@ -761,20 +801,58 @@ impl Machine {
 }
 
 impl WordProgram {
-    /// Run `function` on the arguments placed by [`Machine::begin`].
+    /// Move the arguments of a call of `function` into the machine for the next run.
+    /// Unless every one of them is there and of the kind the function wants, nothing
+    /// happens.
+    pub(super) fn begin(
+        &self,
+        machine: &mut Machine,
+        function: usize,
+        arguments: &mut [Option<Obj>],
+    ) -> bool {
+        let shape = &self.shapes[function];
+        let suits = |(index, argument): (usize, &Option<Obj>)| {
+            argument.as_ref().is_some_and(|value| {
+                if shape.wide.contains(index as u16) {
+                    unboxed(value).is_some()
+                } else {
+                    value.is_scalar() || !shape.words.contains(index as u16)
+                }
+            })
+        };
+        if arguments.len() != shape.arity || !arguments.iter().enumerate().all(suits) {
+            return false;
+        }
+        machine.callers.clear();
+        machine.make_room(WINDOW);
+        for (index, argument) in arguments.iter_mut().enumerate() {
+            if shape.wide.contains(index as u16) {
+                machine.words[index] = argument.take().as_ref().and_then(unboxed).unwrap_or(0);
+            } else if shape.words.contains(index as u16) {
+                machine.words[index] = argument.as_ref().map_or(0, Obj::unbox);
+            } else if let Some(value) = argument.take() {
+                machine.objects[index] = value;
+            }
+        }
+        true
+    }
+
+    /// Run `function` on the arguments placed by [`Self::begin`].
     ///
     /// On an early exit `hand` receives every frame, oldest first.
     pub(super) fn run(
         &self,
         machine: &mut Machine,
         function: usize,
+        surroundings: Surroundings<'_>,
         allowance: &mut Allowance,
         mut hand: impl FnMut(Handed<'_>),
     ) -> Exit {
         let Some(entry) = self.entries.get(function).copied().flatten() else {
             unreachable!("the caller asked whether this function runs here");
         };
-        let mut left = allowance.max_steps.saturating_sub(allowance.steps);
+        let available = allowance.max_steps.saturating_sub(allowance.steps);
+        let mut left = available;
         let mut peak = allowance.peak;
         let room = usize::try_from(allowance.max_depth.saturating_sub(allowance.depth))
             .unwrap_or(usize::MAX);
@@ -842,21 +920,78 @@ impl WordProgram {
                     enter!(target)
                 }};
             }
-            macro_rules! deliver {
+            macro_rules! finish {
                 ($value:expr) => {{
+                    if !allowance.delivers {
+                        leave!();
+                    }
+                    allowance.steps = allowance.max_steps - left;
+                    allowance.peak = peak.max(allowance.depth + deepest as u64);
+                    return Exit::Returned($value);
+                }};
+            }
+            macro_rules! deliver {
+                ($value:expr, $object:path) => {{
                     let value = $value;
                     let Some(caller) = machine.callers.pop() else {
-                        if !allowance.delivers {
-                            leave!();
-                        }
-                        allowance.steps = allowance.max_steps - left;
-                        allowance.peak = peak.max(allowance.depth + deepest as u64);
-                        return Exit::Returned(value);
+                        finish!($object(value));
                     };
                     base = caller.base as usize;
                     frame = window(&mut machine.words, base);
                     frame[usize::from(caller.dst)] = value;
                     enter!(caller.next)
+                }};
+            }
+            macro_rules! object {
+                ($register:expr) => {
+                    machine.objects[base + usize::from($register)]
+                };
+            }
+            macro_rules! number {
+                ($dst:expr, $value:expr) => {{
+                    let Some(value) = $value else {
+                        leave!();
+                    };
+                    frame[usize::from($dst)] = value;
+                    ip += 1;
+                }};
+            }
+            macro_rules! part {
+                ($dst:expr, $value:expr) => {{
+                    let Some(value) = $value else {
+                        leave!();
+                    };
+                    object!($dst) = value;
+                    ip += 1;
+                }};
+            }
+            // The array moves to the destination once the change is made.
+            macro_rules! changed {
+                ($dst:expr, $array:expr) => {{
+                    if $dst != $array {
+                        let array = take(&mut object!($array));
+                        object!($dst) = array;
+                    }
+                    ip += 1;
+                }};
+            }
+            macro_rules! callee_frame {
+                ($registers:expr, $dst:expr, $next:expr) => {{
+                    let depth = machine.callers.len() + 1;
+                    let callee = base + usize::from($registers);
+                    if depth > room || callee > u32::MAX as usize {
+                        leave!();
+                    }
+                    machine.callers.push(Caller {
+                        base: base as u32,
+                        next: $next,
+                        dst: $dst,
+                    });
+                    deepest = deepest.max(depth);
+                    if machine.words.len() < callee + WINDOW {
+                        machine.make_room((callee + WINDOW).max(2 * machine.words.len()));
+                    }
+                    callee
                 }};
             }
 
@@ -870,6 +1005,10 @@ impl WordProgram {
                 match self.ops[ip] {
                     Op::Set { dst, value } => {
                         frame[usize::from(dst)] = value as usize;
+                        ip += 1;
+                    }
+                    Op::SetLarge { dst, index } => {
+                        frame[usize::from(dst)] = self.large[index as usize] as usize;
                         ip += 1;
                     }
                     Op::Copy { dst, src } => {
@@ -931,6 +1070,43 @@ impl WordProgram {
                         frame[usize::from(dst)] = eval_fast_nat_unop(op, frame[usize::from(a)]);
                         ip += 1;
                     }
+                    Op::Fixed {
+                        op,
+                        width,
+                        dst,
+                        a,
+                        b,
+                    } => {
+                        frame[usize::from(dst)] =
+                            op.on(width, frame[usize::from(a)], frame[usize::from(b)]);
+                        ip += 1;
+                    }
+                    Op::FixedImm {
+                        op,
+                        width,
+                        dst,
+                        a,
+                        index,
+                    } => {
+                        let b = self.large[index as usize] as usize;
+                        frame[usize::from(dst)] = op.on(width, frame[usize::from(a)], b);
+                        ip += 1;
+                    }
+                    Op::FixedUnary { op, width, dst, a } => {
+                        frame[usize::from(dst)] = op.on(width, frame[usize::from(a)]);
+                        ip += 1;
+                    }
+                    Op::Narrow { width, dst, a } => {
+                        frame[usize::from(dst)] = frame[usize::from(a)] & width.largest();
+                        ip += 1;
+                    }
+                    Op::Within { width, a } => {
+                        if frame[usize::from(a)] > width.largest() {
+                            leave!();
+                        }
+                        ip += 1;
+                    }
+                    Op::Small { dst, a } => small!(dst, frame[usize::from(a)]),
                     Op::Goto { block } => enter!(block),
                     Op::IfZero { a, yes, no } => branch!(frame[usize::from(a)] == 0, yes, no),
                     Op::IfLess { a, b, yes, no } => {
@@ -958,23 +1134,8 @@ impl WordProgram {
                         entry,
                         next,
                     } => {
-                        let depth = machine.callers.len() + 1;
-                        let callee = base + usize::from(registers) + 1;
-                        if depth > room || callee > u32::MAX as usize {
-                            leave!();
-                        }
                         let values = read!(args);
-                        machine.callers.push(Caller {
-                            base: base as u32,
-                            next,
-                            dst,
-                        });
-                        deepest = deepest.max(depth);
-                        base = callee;
-                        if machine.words.len() < base + WINDOW {
-                            let length = (base + WINDOW).max(2 * machine.words.len());
-                            machine.words.resize(length, 0);
-                        }
+                        base = callee_frame!(registers, dst, next);
                         frame = window(&mut machine.words, base);
                         write!(values);
                         enter!(entry)
@@ -984,8 +1145,356 @@ impl WordProgram {
                         write!(values);
                         enter!(entry)
                     }
-                    Op::Return { src } => deliver!(frame[usize::from(src)]),
-                    Op::ReturnImm { value } => deliver!(value as usize),
+                    Op::Return { src } => deliver!(frame[usize::from(src)], Obj::mk_nat),
+                    Op::ReturnImm { value } => deliver!(value as usize, Obj::mk_nat),
+                    Op::ReturnWide { src } => deliver!(frame[usize::from(src)], boxed),
+                    Op::ReturnBoxed { src } => {
+                        let value = frame[usize::from(src)];
+                        let Some(caller) = machine.callers.pop() else {
+                            finish!(boxed(value));
+                        };
+                        base = caller.base as usize;
+                        object!(caller.dst) = boxed(value);
+                        frame = window(&mut machine.words, base);
+                        enter!(caller.next)
+                    }
+                    Op::Unbox { dst, src } => {
+                        let value = &object!(src);
+                        if !value.is_scalar() {
+                            leave!();
+                        }
+                        frame[usize::from(dst)] = value.unbox();
+                        ip += 1;
+                    }
+                    Op::Box { dst, src } => {
+                        object!(dst) = Obj::mk_nat(frame[usize::from(src)]);
+                        ip += 1;
+                    }
+                    Op::UnboxWide { dst, src } => number!(dst, unboxed(&object!(src))),
+                    Op::BoxWide { dst, src } => {
+                        object!(dst) = boxed(frame[usize::from(src)]);
+                        ip += 1;
+                    }
+                    Op::SetObj { dst, value } => {
+                        object!(dst) = Obj::mk_nat(value as usize);
+                        ip += 1;
+                    }
+                    Op::SetObjLarge { dst, index } => {
+                        object!(dst) = nat_from_u64(self.large[index as usize]);
+                        ip += 1;
+                    }
+                    Op::SetObjWide { dst, index } => {
+                        object!(dst) = boxed(self.large[index as usize] as usize);
+                        ip += 1;
+                    }
+                    Op::MoveObj { dst, src } => {
+                        let value = take(&mut object!(src));
+                        object!(dst) = value;
+                        ip += 1;
+                    }
+                    Op::CloneObj { dst, src } => {
+                        let value = object!(src).clone_ref();
+                        object!(dst) = value;
+                        ip += 1;
+                    }
+                    Op::DropObj { src } => {
+                        object!(src) = Obj::mk_nat(0);
+                        ip += 1;
+                    }
+                    Op::Constant { dst, index } => {
+                        let value = surroundings.constants.get(index as usize);
+                        part!(dst, value.and_then(|v| v.as_ref().map(Obj::clone_ref)));
+                    }
+                    Op::TestTag { dst, a, number } => {
+                        let value = &object!(a);
+                        frame[usize::from(dst)] =
+                            usize::from(value.is_scalar() && value.unbox() == number as usize);
+                        ip += 1;
+                    }
+                    Op::IfTag { a, number, yes, no } => {
+                        let value = &object!(a);
+                        let holds = value.is_scalar() && value.unbox() == number as usize;
+                        branch!(holds, yes, no)
+                    }
+                    Op::TestConstructor {
+                        dst,
+                        a,
+                        tag,
+                        fields,
+                        bytes,
+                    } => {
+                        let holds = is_constructor(&object!(a), tag, fields, bytes);
+                        frame[usize::from(dst)] = usize::from(holds);
+                        ip += 1;
+                    }
+                    Op::IfConstructor {
+                        a,
+                        tag,
+                        fields,
+                        bytes,
+                        yes,
+                        no,
+                    } => {
+                        let holds = is_constructor(&object!(a), tag, fields, bytes);
+                        branch!(holds, yes, no)
+                    }
+                    Op::Field {
+                        dst,
+                        object,
+                        tag,
+                        fields,
+                        field,
+                    } => part!(
+                        dst,
+                        object!(object).ctor_checked_field(tag, fields.into(), field.into())
+                    ),
+                    Op::FieldWord {
+                        dst,
+                        object,
+                        tag,
+                        fields,
+                        field,
+                    } => number!(dst, object!(object).ctor_word(tag, fields, field)),
+                    Op::AnyField { dst, object, field } => {
+                        part!(dst, object!(object).try_ctor_child(field.into()));
+                    }
+                    Op::AnyFieldWord { dst, object, field } => number!(
+                        dst,
+                        object!(object)
+                            .try_ctor_child(field.into())
+                            .filter(Obj::is_scalar)
+                            .map(|field| field.unbox())
+                    ),
+                    Op::Open { object, site } => {
+                        let open = &self.opens[site as usize];
+                        let objects = &mut machine.objects[base..base + WINDOW];
+                        let object = usize::from(object);
+                        if !is_constructor(&objects[object], open.tag, open.fields, 0) {
+                            leave!();
+                        }
+                        // Only a field that is no number can still make the run leave.
+                        for (field, dst) in &open.words {
+                            let held = &objects[object];
+                            let Some(word) = held.ctor_word(open.tag, open.fields, *field) else {
+                                leave!();
+                            };
+                            frame[usize::from(*dst)] = word;
+                        }
+                        let mut held = take(&mut objects[object]);
+                        let is_ours = held.is_exclusive_ctor(open.tag, open.fields);
+                        for (field, dst) in &open.objects {
+                            let field = usize::from(*field);
+                            objects[usize::from(*dst)] = if is_ours {
+                                held.take_ctor_child(field)
+                            } else {
+                                held.try_ctor_child(field)
+                            }
+                            .expect("a constructor has the fields of its shape");
+                        }
+                        if let Some(cell) = open.cell
+                            && is_ours
+                            && let Some(empty) = held.try_reset_ctor(open.fields, 0)
+                        {
+                            objects[usize::from(cell)] = empty;
+                        }
+                        ip += 1;
+                    }
+                    Op::Empty { src, cell, fields } => {
+                        let held = take(&mut object!(src));
+                        if let Some(empty) = held.try_reset_ctor(fields, 0) {
+                            object!(cell) = empty;
+                        }
+                        ip += 1;
+                    }
+                    Op::MakeEmpty { dst, tag } => {
+                        object!(dst) = Obj::mk_ctor_inline(tag, &mut [], &[]);
+                        ip += 1;
+                    }
+                    Op::Make { dst, site } => {
+                        let make = &self.makes[site as usize];
+                        let mut fields = [const { None }; 4];
+                        let objects = &mut machine.objects[base..];
+                        let fields = make.fields(&mut fields, frame, objects, &self.large);
+                        object!(dst) = Obj::mk_ctor_inline(make.tag, fields, &[]);
+                        ip += 1;
+                    }
+                    Op::Remake { dst, cell, site } => {
+                        let make = &self.makes[site as usize];
+                        let mut fields = [const { None }; 4];
+                        let objects = &mut machine.objects[base..];
+                        let fields = make.fields(&mut fields, frame, objects, &self.large);
+                        let cell = take(&mut object!(cell));
+                        let (made, reused) =
+                            Obj::reuse_or_mk_ctor_inline(Some(cell), make.tag, fields, &[]);
+                        machine.reuses += u64::from(reused);
+                        object!(dst) = made;
+                        ip += 1;
+                    }
+                    Op::Size { dst, array } => number!(
+                        dst,
+                        object!(array)
+                            .try_array_view()
+                            .map(|(size, _)| size)
+                            .filter(|size| *size <= MAX_SMALL_NAT_USIZE)
+                    ),
+                    Op::Load { dst, array, index } => {
+                        let index = frame[usize::from(index)];
+                        part!(dst, object!(array).try_array_child(index));
+                    }
+                    Op::LoadWord { dst, array, index } => {
+                        let index = frame[usize::from(index)];
+                        number!(dst, object!(array).array_word(index));
+                    }
+                    Op::StoreImm {
+                        dst,
+                        array,
+                        index,
+                        value,
+                    } => {
+                        let index = frame[usize::from(index)];
+                        let value = Obj::mk_nat(value as usize);
+                        if object!(array).store_array_child(index, value).is_err() {
+                            leave!();
+                        }
+                        changed!(dst, array);
+                    }
+                    Op::StoreWord {
+                        dst,
+                        array,
+                        index,
+                        value,
+                    } => {
+                        let index = frame[usize::from(index)];
+                        let value = Obj::mk_nat(frame[usize::from(value)]);
+                        if object!(array).store_array_child(index, value).is_err() {
+                            leave!();
+                        }
+                        changed!(dst, array);
+                    }
+                    Op::StoreWide {
+                        dst,
+                        array,
+                        index,
+                        value,
+                    } => {
+                        let index = frame[usize::from(index)];
+                        let value = boxed(frame[usize::from(value)]);
+                        if object!(array).store_array_child(index, value).is_err() {
+                            leave!();
+                        }
+                        changed!(dst, array);
+                    }
+                    Op::StoreObj {
+                        dst,
+                        array,
+                        index,
+                        value,
+                    } => {
+                        let index = frame[usize::from(index)];
+                        let element = take(&mut object!(value));
+                        if let Err(back) = object!(array).store_array_child(index, element) {
+                            object!(value) = back;
+                            leave!();
+                        }
+                        changed!(dst, array);
+                    }
+                    Op::PushWord { dst, array, value } => {
+                        let value = Obj::mk_nat(frame[usize::from(value)]);
+                        if object!(array).push_array_child(value).is_err() {
+                            leave!();
+                        }
+                        changed!(dst, array);
+                    }
+                    Op::PushWide { dst, array, value } => {
+                        let value = boxed(frame[usize::from(value)]);
+                        if object!(array).push_array_child(value).is_err() {
+                            leave!();
+                        }
+                        changed!(dst, array);
+                    }
+                    Op::PushObj { dst, array, value } => {
+                        let element = take(&mut object!(value));
+                        if let Err(back) = object!(array).push_array_child(element) {
+                            object!(value) = back;
+                            leave!();
+                        }
+                        changed!(dst, array);
+                    }
+                    Op::Native { dst, site } => {
+                        let site = &self.natives[site as usize];
+                        let objects = &mut machine.objects[base..];
+                        let values = site
+                            .values
+                            .iter()
+                            .map(|value| value.object(frame, objects, 0, &self.large))
+                            .collect();
+                        let native = &surroundings.natives[site.native as usize];
+                        match native.perform_on(values, surroundings.max_nat_magnitude_bytes) {
+                            Ok(value) => object!(dst) = value,
+                            Err(failure) => {
+                                left += u64::from(site.refund);
+                                allowance.steps = allowance.max_steps - left;
+                                allowance.peak = peak.max(allowance.depth + deepest as u64);
+                                for object in &mut machine.objects[..base + WINDOW] {
+                                    *object = Obj::mk_nat(0);
+                                }
+                                return Exit::Failed {
+                                    failure,
+                                    function: self.origins[ip].function as usize,
+                                    pc: site.pc as usize,
+                                };
+                            }
+                        }
+                        ip += 1;
+                    }
+                    Op::CallSite { site } => {
+                        let site = &self.calls[site as usize];
+                        let callee = callee_frame!(site.frame, site.dst, site.next);
+                        for (parameter, value) in (callee..).zip(&site.values) {
+                            match *value {
+                                Passed::Word(register) => {
+                                    let number = machine.words[base + usize::from(register)];
+                                    machine.words[parameter] = number;
+                                }
+                                Passed::Literal(number) => {
+                                    machine.words[parameter] = number as usize;
+                                }
+                                Passed::Large(index) => {
+                                    machine.words[parameter] = self.large[index as usize] as usize;
+                                }
+                                Passed::Emptied(register) => {
+                                    let word = machine.words[base + usize::from(register)];
+                                    machine.words[parameter] = word;
+                                    object!(register) = Obj::mk_nat(0);
+                                }
+                                value => {
+                                    machine.objects[parameter] = value.object(
+                                        &machine.words,
+                                        &mut machine.objects,
+                                        base,
+                                        &self.large,
+                                    );
+                                }
+                            }
+                        }
+                        base = callee;
+                        frame = window(&mut machine.words, base);
+                        enter!(site.entry)
+                    }
+                    Op::ReturnObj { src, kind } => {
+                        if !kind.matches(&object!(src)) {
+                            leave!();
+                        }
+                        let Some(caller) = machine.callers.pop() else {
+                            finish!(take(&mut object!(src)));
+                        };
+                        let value = take(&mut object!(src));
+                        base = caller.base as usize;
+                        object!(caller.dst) = value;
+                        frame = window(&mut machine.words, base);
+                        enter!(caller.next)
+                    }
+                    Op::Leave => leave!(),
                 }
             }
         };
@@ -993,26 +1502,36 @@ impl WordProgram {
         peak = peak.max(allowance.depth + deepest as u64);
         allowance.steps = allowance.max_steps - left;
         allowance.peak = peak;
-        machine.left_early(function);
-        for index in 0..machine.callers.len() {
-            let caller = machine.callers[index];
-            let block = &self.blocks[usize::from(caller.next)];
-            hand(Handed {
-                function: block.function as usize,
-                pc: block.pc as usize,
-                awaits: Some(u16::from(caller.dst)),
-                words: &machine.words[caller.base as usize..],
-                literals: &self.literals[block.function as usize],
-            });
+        if available - left < WORTHWHILE {
+            machine.left_early(function);
         }
-        machine.callers.clear();
-        hand(Handed {
-            function: function_at as usize,
-            pc: pc_at as usize,
-            awaits: None,
-            words: &machine.words[base..],
-            literals: &self.literals[function_at as usize],
-        });
+        let Machine {
+            words,
+            objects,
+            callers,
+            ..
+        } = machine;
+        let mut hand_back = |function: u32, pc: u32, awaits: Option<u16>, base: usize| {
+            let shape = &self.shapes[function as usize];
+            for cell in &mut objects[base..][shape.cells.clone()] {
+                *cell = Obj::mk_nat(0);
+            }
+            hand(Handed {
+                function: function as usize,
+                pc: pc as usize,
+                awaits,
+                words: &words[base..],
+                objects: &mut objects[base..],
+                homes: &shape.homes,
+                held: shape.held.get(&pc).map_or(&[], |held| held),
+            });
+        };
+        for caller in callers.drain(..) {
+            let block = &self.blocks[usize::from(caller.next)];
+            let awaits = self.shapes[block.function as usize].awaits[&block.pc];
+            hand_back(block.function, block.pc, Some(awaits), caller.base as usize);
+        }
+        hand_back(function_at, pc_at, None, base);
         Exit::Early
     }
 }

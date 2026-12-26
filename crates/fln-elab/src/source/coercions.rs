@@ -10,6 +10,7 @@ mod function;
 mod monad;
 mod postponed;
 mod result_hint;
+mod settled;
 
 pub(super) use postponed::PostponedCoercion;
 
@@ -116,6 +117,7 @@ impl Context {
         budget.solve_self_max = true;
         budget.univ_approx = allow_univ_approx;
         budget.infer_alias_levels = true;
+        budget.direct_types = true;
         // The pin's `isDefEq` here synthesizes an instance its unification has
         // determined (`change 5 = 5` meets `(2 : Int) + 3 = 5` with `?α := Int`).
         match self.unify_pending(&[(actual.clone(), expected.clone())], budget)? {
@@ -319,9 +321,19 @@ impl Context {
                 .max_heartbeats
                 .saturating_sub(self.txn.budget.heartbeats_consumed)
         };
+        let equation = settled::Equation {
+            left,
+            right,
+            unfold_all,
+            allow_unsafe: self.txn.allow_unsafe,
+        };
         let kernel = self
             .kernel
             .narrowed(self.kernel.steps.min(remaining), self.kernel.depth);
+        if let Some(steps) = settled::steps(&self.txn.env, self.kernel, kernel, &equation) {
+            self.spend(steps)?;
+            return Ok(Conversion::Equal);
+        }
         let none = std::collections::BTreeSet::new();
         let reducibility = crate::reducibility::table(&self.txn.env).map_err(|error| {
             failure(SourceInferenceError::Unification(Box::new(
@@ -331,8 +343,8 @@ impl Context {
         let outcome = fln_kernel::check_def_eq_with_unfolding(
             &self.txn.env,
             &params.into_iter().collect::<Vec<_>>(),
-            &left,
-            &right,
+            &equation.left,
+            &equation.right,
             kernel,
             fln_kernel::DefEqUnfolding {
                 opaque_definitions: if unfold_all {
@@ -365,15 +377,12 @@ impl Context {
                         consumption.steps_used
                     }
                 };
-                self.txn.budget.heartbeats_consumed = self
-                    .txn
-                    .budget
-                    .heartbeats_consumed
-                    .checked_add(consumed)
-                    .ok_or_else(|| failure(SourceInferenceError::ResourceLimit))?;
-                self.tick()?;
+                self.spend(consumed)?;
                 Ok(match verdict {
-                    Verdict::Accepted { .. } => Conversion::Equal,
+                    Verdict::Accepted { .. } => {
+                        settled::keep(&self.txn.env, self.kernel, equation, consumed);
+                        Conversion::Equal
+                    }
                     rejected @ Verdict::Rejected { .. } => Conversion::Refuted(rejected),
                 })
             }
@@ -381,6 +390,16 @@ impl Context {
                 outcome,
             )))),
         }
+    }
+
+    /// Charge the `steps` of one decided kernel query.
+    fn spend(&mut self, steps: u64) -> Result<(), NatDefinitionElabError> {
+        let budget = &mut self.txn.budget;
+        budget.heartbeats_consumed = budget
+            .heartbeats_consumed
+            .checked_add(steps)
+            .ok_or_else(|| failure(SourceInferenceError::ResourceLimit))?;
+        self.tick()
     }
 
     /// The last argument can constrain a polymorphic result, but this is only
@@ -695,6 +714,15 @@ impl Context {
         term: Typed,
         expected: &Expr,
     ) -> Result<Typed, NatDefinitionElabError> {
+        // Equal types without holes need no coercion and settle nothing else.
+        if self.tactic_transparency.is_none() && !self.has_waiting_instances(0, false) {
+            let actual = self.instantiate(&term.type_)?;
+            let target = self.instantiate(expected)?;
+            if !has_holes(&actual) && !has_holes(&target) && actual.is_alpha_equiv(&target) {
+                self.tick()?;
+                return Ok(term);
+            }
+        }
         // An ascribed argument can constrain an applied expected hole such
         // as `?m sigma`. Preserve its named carrier before type conversion
         // opens a function-backed definition into an anonymous telescope.

@@ -199,7 +199,7 @@ impl Engine {
             scope.source_site = Some(source_check::source_site(&parsed.reconstruct_original())?);
         }
         let name = fresh_generated_command_name(self.environment(), command_index)?;
-        let (declaration, auxiliary_declarations, traces) =
+        let (observed, shown_in) =
             match elaboration_outcome(fln_elab::source::trace::elaborate_example_with_auxiliaries(
                 parsed.syntax(),
                 name,
@@ -211,13 +211,18 @@ impl Engine {
                 Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
                 Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
             };
+        let fln_elab::source::trace::ObservedExample {
+            declaration,
+            auxiliary_declarations,
+            traces,
+        } = observed;
         let Declaration::Defn(definition) = &declaration else {
             return Err(EngineExecutionError::UnexpectedPublication {
                 detail: "observed example returned a non-definition candidate",
             });
         };
         let checked_type = definition.base.type_.clone();
-        let environment_root = self.logical_root(options);
+        let environment_root = self.deferred_root(options);
         let scratch = if auxiliary_declarations.is_empty() {
             None
         } else {
@@ -248,7 +253,7 @@ impl Engine {
                         section_variables: Vec::new(),
                         query_metavariables: 0,
                         notations: Default::default(),
-                        rendering_environment: None,
+                        rendering_environment: Some(Box::new(shown_in)),
                     },
                     traces,
                 )

@@ -12,6 +12,7 @@ mod reduce;
 mod rules;
 #[cfg(test)]
 mod tests;
+pub(super) use rules::DsimpRules;
 
 pub(super) struct DsimpSet<'a> {
     pub(super) definitions: Vec<Selection>,
@@ -35,7 +36,7 @@ pub(super) struct DsimpSet<'a> {
     /// True when any rewrite in `rewrites` is a pre-order rule (`!rule.post()`).
     pub(super) has_pre_rewrites: bool,
     /// The `rfl`-tagged declarations a classification reads.
-    tagged: Arc<std::collections::BTreeSet<Name>>,
+    tagged: Arc<crate::ordered::OrdSet<Name>>,
     /// The call's procedures, of which `dsimp` runs the `dsimproc`s (`dpostDefault`).
     pub(super) procedures: super::NatSimprocs,
     /// `failIfUnchanged`: a call that changes nothing fails, rather than leaving its goal.
@@ -56,7 +57,7 @@ impl Default for DsimpSet<'_> {
             pre_unkeyed_rewrites: Vec::new(),
             indexed: false,
             has_pre_rewrites: false,
-            tagged: Arc::new(std::collections::BTreeSet::new()),
+            tagged: Arc::new(crate::ordered::OrdSet::new()),
             procedures: super::NatSimprocs::default(),
             fail_if_unchanged: true,
             unfold_partial_app: false,
@@ -203,7 +204,8 @@ impl Context {
             },
             "definitional simplification",
         )?;
-        let set = self.dsimp_set(args)?;
+        let store = SimpRuleStore::default();
+        let set = self.dsimp_set(args, &store)?;
         let original = self.instantiate(expression)?;
         self.dsimp_expression(&original, &set)
     }
@@ -226,7 +228,8 @@ impl Context {
             "definitional simplification",
         )?;
         self.txn.lctx = goal.lctx.clone();
-        let set = self.dsimp_set(args)?;
+        let store = SimpRuleStore::default();
+        let set = self.dsimp_set(args, &store)?;
         let previous_reductions = self.simp_reductions.replace(set.reductions);
         let result = (|| {
             let locations = self.rewrite_locations(location)?;

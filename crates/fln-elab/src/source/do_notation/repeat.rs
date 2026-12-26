@@ -8,7 +8,7 @@ use super::*;
 mod until;
 
 fn is(syntax: &Syntax, kind: &str) -> bool {
-    syntax.kind() == Some(&parser_kind(&["Term", kind]))
+    (syntax.kind()).is_some_and(|found| crate::is_parser_kind(found, &["Term", kind]))
 }
 
 pub(in crate::source) fn is_while_loop(syntax: &Syntax) -> bool {

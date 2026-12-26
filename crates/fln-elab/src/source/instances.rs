@@ -13,6 +13,7 @@ mod parameters;
 mod reconcile;
 mod table;
 mod tabled;
+pub(super) mod waiting;
 
 #[cfg(test)]
 mod index_tests;
@@ -224,10 +225,9 @@ pub(super) fn registry_error(error: InstanceRegistryError) -> NatDefinitionElabE
 
 impl Context {
     fn instance_max_result_size(&self) -> u64 {
-        self.txn.options.get_nat(
-            &Name::from_components(["synthInstance", "maxSize"]),
-            DEFAULT_MAX_RESULT_SIZE,
-        )
+        static OPTION: std::sync::LazyLock<Name> =
+            std::sync::LazyLock::new(|| Name::from_components(["synthInstance", "maxSize"]));
+        self.txn.options.get_nat(&OPTION, DEFAULT_MAX_RESULT_SIZE)
     }
 
     /// The current environment's instance registry, read once per change of
@@ -259,29 +259,14 @@ impl Context {
         Ok(())
     }
 
-    /// Source and imported instances share one ordered index. Computing native
-    /// paths spends this command's heartbeats, including unsuccessful work;
-    /// exhaustion cannot silently switch back to a different candidate order.
+    /// Source and imported instances share one ordered index. Running out of work for native
+    /// paths cannot silently switch back to a different candidate order.
     fn instance_search_index<'r>(
         &mut self,
         registry: &'r InstanceRegistry,
     ) -> Result<&'r crate::instances::discr_tree::InstanceIndex, NatDefinitionElabError> {
         self.tick()?;
-        let budget = &mut self.txn.budget;
-        let ceiling = if budget.max_heartbeats == 0 {
-            u64::MAX
-        } else {
-            budget.max_heartbeats
-        };
-        let available = ceiling.saturating_sub(budget.heartbeats_consumed);
-        let initial = usize::try_from(available).unwrap_or(usize::MAX);
-        let mut remaining = initial;
-        let result = registry.instance_index(&self.txn.env, &mut remaining);
-        budget.heartbeats_consumed = budget
-            .heartbeats_consumed
-            .checked_add((initial - remaining) as u64)
-            .ok_or_else(|| failure(SourceInferenceError::ResourceLimit))?;
-        result.map_err(registry_error)
+        registry.search_index(&self.txn.env).map_err(registry_error)
     }
 }
 
@@ -978,13 +963,18 @@ impl Context {
             let bound = self.bound_metavars.remove(index);
             for local in bound.locals.iter().rev() {
                 self.tick()?;
+                let body = value
+                    .abstract_fvar(&local.id, 0)
+                    .map_err(|_| failure(SourceInferenceError::Scope))?;
+                // The pin's `mkLambdaFVars` leaves out a `let` that nothing uses (`usedLetOnly`):
+                // an instance found late reads like one found at once.
+                if bound.preserve_lets && local.value.is_some() && !body.has_loose_bvar(0) {
+                    continue;
+                }
                 let domain = self
                     .txn
                     .instantiate_expr(&local.type_)
                     .map_err(|error| failure(SourceInferenceError::Universe(error)))?;
-                let body = value
-                    .abstract_fvar(&local.id, 0)
-                    .map_err(|_| failure(SourceInferenceError::Scope))?;
                 value = if bound.preserve_lets
                     && let Some(local_value) = &local.value
                 {
@@ -1202,19 +1192,23 @@ impl Context {
         self.resolve_instances_from(0, false, final_pass)
     }
 
+    /// Whether [`Self::resolve_instances_from`] has anything to do.
+    pub(super) fn has_waiting_instances(&self, start: usize, scoped: bool) -> bool {
+        let goals = self.instance_goals.get(start..).unwrap_or(&[]);
+        !goals.iter().all(|id| self.txn.mvars.is_assigned(id))
+            || !(scoped
+                || (self.postponed_coercions.is_empty()
+                    && self.postponed_fields.is_empty()
+                    && self.postponed_substs.is_empty()))
+    }
+
     pub(super) fn resolve_instances_from(
         &mut self,
         start: usize,
         scoped: bool,
         final_pass: bool,
     ) -> Result<(), NatDefinitionElabError> {
-        let slice = self.instance_goals.get(start..).unwrap_or(&[]);
-        if slice.iter().all(|id| self.txn.mvars.is_assigned(id))
-            && (scoped
-                || (self.postponed_coercions.is_empty()
-                    && self.postponed_fields.is_empty()
-                    && self.postponed_substs.is_empty()))
-        {
+        if !self.has_waiting_instances(start, scoped) {
             return Ok(());
         }
         self.flush(false)?;
@@ -1235,6 +1229,10 @@ impl Context {
             for id in goals {
                 self.tick()?;
                 if self.txn.mvars.is_assigned(&id) {
+                    continue;
+                }
+                let seen = self.seen_by_search(&id)?;
+                if seen.as_ref().is_some_and(|seen| self.still_waits(seen)) {
                     continue;
                 }
                 let mut trial = self.clone();
@@ -1262,6 +1260,9 @@ impl Context {
                     Ok(SearchResult::Stuck) => {
                         self.txn.adopt_checked_locals(&trial.txn);
                         self.synth_instance_cache = trial.synth_instance_cache;
+                        if let Some(seen) = seen {
+                            self.note_waiting(seen, &registry)?;
+                        }
                     }
                     Ok(SearchResult::Failed) => {
                         self.txn.adopt_checked_locals(&trial.txn);
@@ -1360,6 +1361,81 @@ impl Context {
             self.resolve_instances(false)?;
         }
         Ok(())
+    }
+
+    /// The defaults that decide the type of a loop's collection, before the loop's body is
+    /// checked against its element type. Every other numeral waits for the body, which may still
+    /// decide it: after `let mut sum := 0`, the loop over a `List Int` makes `sum` an `Int`. The
+    /// pin's `elabDoFor` (Lean/Elab/BuiltinDo/For.lean) applies no default at this point at all.
+    pub(super) fn resolve_collection_defaults(
+        &mut self,
+        type_: &Expr,
+    ) -> Result<(), NatDefinitionElabError> {
+        self.resolve_instances(false)?;
+        loop {
+            let deciding = self.goals_deciding(type_)?;
+            if deciding.is_empty() {
+                break;
+            }
+            let all = std::mem::replace(&mut self.instance_goals, deciding);
+            let resolved = self.resolve_next_default_instance();
+            // A default leaves its own instance arguments behind as new goals.
+            for id in std::mem::replace(&mut self.instance_goals, all) {
+                if !self.instance_goals.contains(&id) {
+                    self.instance_goals.push(id);
+                }
+            }
+            if !resolved? {
+                break;
+            }
+            self.flush(false)?;
+            self.resolve_instances(false)?;
+        }
+        if self.instantiate(type_)?.has_expr_mvar() {
+            // Only something outside the goals above can still decide the type.
+            self.resolve_instances_with_defaults()?;
+        }
+        Ok(())
+    }
+
+    /// The open instance goals that share an undecided part with `type_`, directly or through one
+    /// another, in their own order.
+    fn goals_deciding(&mut self, type_: &Expr) -> Result<Vec<MVarId>, NatDefinitionElabError> {
+        let mut reached = self.txn.mvars.collect_mvars(type_);
+        let mut waiting = Vec::new();
+        for id in self.instance_goals.clone() {
+            self.tick()?;
+            if self.txn.mvars.is_assigned(&id) {
+                continue;
+            }
+            let decl = self
+                .txn
+                .mvars
+                .get_decl(&id)
+                .ok_or_else(|| failure(SourceInferenceError::Scope))?;
+            let mut mentioned = self.txn.mvars.collect_mvars(&decl.type_);
+            mentioned.insert(id);
+            waiting.push(mentioned);
+        }
+        loop {
+            let before = waiting.len();
+            waiting.retain(|mentioned| {
+                let apart = mentioned.is_disjoint(&reached);
+                if !apart {
+                    reached.extend(mentioned.iter().cloned());
+                }
+                apart
+            });
+            if waiting.len() == before {
+                break;
+            }
+        }
+        Ok(self
+            .instance_goals
+            .iter()
+            .filter(|id| reached.contains(id) && !self.txn.mvars.is_assigned(id))
+            .cloned()
+            .collect())
     }
 
     /// Let the source worklist resume newly available arguments between
@@ -1476,7 +1552,16 @@ impl Context {
         let mut trial = self.clone();
         let saved = trial.txn.lctx.clone();
         let suspended = std::mem::take(&mut trial.equations);
-        let result = trial.search_instance_mode(id.clone(), registry, Some(declaration));
+        // The pin compares the goal with the default under `withAssignableSyntheticOpaque`:
+        // `refine (7 : ?_)` takes `Nat` for its hole.
+        let asked = trial.txn.mvars.get_decl(id).map(|goal| goal.type_.clone());
+        let apply =
+            |trial: &mut Self| trial.search_instance_mode(id.clone(), registry, Some(declaration));
+        let result = if trial.holds_synthetic_opaque(&asked)? {
+            trial.assigning_synthetic_opaque(apply)
+        } else {
+            apply(&mut trial)
+        };
         self.txn.budget.heartbeats_consumed = trial.txn.budget.heartbeats_consumed;
         if result? != SearchResult::Solved {
             self.synth_instance_cache = trial.synth_instance_cache;

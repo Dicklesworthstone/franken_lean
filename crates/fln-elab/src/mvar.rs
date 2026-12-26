@@ -5,9 +5,11 @@
 //! and targeted wake-up dependency tracking.
 
 use crate::lctx::{LocalContext, LocalDecl};
+use crate::shared_table::{SharedSet, SharedTable};
 use fln_core::expr::{Expr, ExprNode, FVarId, MVarId};
+use fln_core::fast_map::{FastMap, FastSet};
 use fln_core::name::Name;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 /// The kind of metavariable (Lean.MetavarKind).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -111,25 +113,27 @@ impl std::fmt::Display for MetavarError {
 impl std::error::Error for MetavarError {}
 
 /// Metavariable store managing declarations, assignments, and dependency graph.
+/// A copy shares its tables, so that keeping the state before an attempt costs the same
+/// whether ten metavariables are declared or ten thousand.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MetavarStore {
-    decls: HashMap<MVarId, MetavarDecl>,
+    decls: SharedTable<MVarId, MetavarDecl>,
     /// Operational index of declarations whose `kind == MetavarKind::SyntheticOpaque`,
     /// kept in exact sync with `decls` on declaration, kind changes, and trial rollback.
-    synthetic_opaque: HashSet<MVarId>,
+    synthetic_opaque: SharedSet<MVarId>,
     /// Index from non-generated user-facing metavariable names (`user_name != id.0`)
     /// to their most recently declared `MVarId`, mirroring Lean 4's `MetavarContext.userNames`
     /// (`Lean/MetavarContext.lean:860`) for `elabSyntheticHole` (`?name`).
-    user_names: HashMap<Name, MVarId>,
-    assignments: HashMap<MVarId, MetavarAssignment>,
+    user_names: SharedTable<Name, MVarId>,
+    assignments: SharedTable<MVarId, MetavarAssignment>,
     /// In a temporary metavariable scope, only declarations created inside it
     /// are assignable. Checkpoints carry this permission set with their store.
-    assignment_scope: Option<HashSet<MVarId>>,
+    assignment_scope: Option<SharedSet<MVarId>>,
     /// A replacement declaration retires only its own type and telescope edges.
     /// An assignment or explicit read can require the very same edge.
-    declaration_readers: HashMap<MVarId, HashSet<MVarId>>,
+    declaration_readers: SharedTable<MVarId, SharedSet<MVarId>>,
     /// Reverse edges from assignment values and explicit reads.
-    readers: HashMap<MVarId, HashSet<MVarId>>,
+    readers: SharedTable<MVarId, SharedSet<MVarId>>,
     /// The next index the unifier may use for a fresh local (`_fln_unify_local.N`).
     unify_locals: FreshLocalCounter,
     /// Monotone counter incremented on every accepted metavariable assignment.
@@ -231,7 +235,7 @@ fn expression_children(expr: &Expr) -> [Option<&Expr>; 3] {
 
 /// `f a₁ … aₙ`'s arguments, in order, when its head `f` is an assigned metavariable.
 fn assigned_head<'a>(
-    assignments: &'a HashMap<MVarId, MetavarAssignment>,
+    assignments: &'a SharedTable<MVarId, MetavarAssignment>,
     expr: &'a Expr,
 ) -> Option<(&'a MetavarAssignment, Vec<&'a Expr>)> {
     let mut arguments = Vec::new();
@@ -282,22 +286,13 @@ fn apply_beta(f: &Expr, arguments: &[Expr]) -> Result<Expr, fln_core::expr::TooM
     }
 }
 
-fn remove_reader(graph: &mut HashMap<MVarId, HashSet<MVarId>>, read: &MVarId, reader: &MVarId) {
-    if let Some(readers) = graph.get_mut(read) {
-        readers.remove(reader);
-        if readers.is_empty() {
-            graph.remove(read);
-        }
-    }
-}
-
 impl MetavarStore {
     pub fn new() -> Self {
         Self::default()
     }
 
     pub(crate) fn restrict_assignments_to_new(&mut self) {
-        self.assignment_scope = Some(HashSet::new());
+        self.assignment_scope = Some(SharedSet::default());
     }
 
     /// A private substitution store for closing residual metavariables into
@@ -310,10 +305,15 @@ impl MetavarStore {
         copy
     }
 
+    /// Whether only holes made since some point may be assigned.
+    pub(crate) fn restricts_assignments(&self) -> bool {
+        self.assignment_scope.is_some()
+    }
+
     pub(crate) fn assignment_permitted(&self, id: &MVarId) -> bool {
         self.assignment_scope
             .as_ref()
-            .is_none_or(|fresh| fresh.contains(id))
+            .is_none_or(|fresh| fresh.contains_key(id))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -324,12 +324,12 @@ impl MetavarStore {
         self.decls.len()
     }
 
-    pub fn decls(&self) -> &HashMap<MVarId, MetavarDecl> {
+    pub fn decls(&self) -> &SharedTable<MVarId, MetavarDecl> {
         &self.decls
     }
 
     pub(crate) fn synthetic_opaque_ids(&self) -> impl Iterator<Item = &MVarId> {
-        self.synthetic_opaque.iter()
+        self.synthetic_opaque.keys()
     }
 
     /// Whether `id` is declared, appears in any declaration's type or local
@@ -342,7 +342,7 @@ impl MetavarStore {
             || self.readers.contains_key(id)
     }
 
-    pub fn assignments(&self) -> &HashMap<MVarId, MetavarAssignment> {
+    pub fn assignments(&self) -> &SharedTable<MVarId, MetavarAssignment> {
         &self.assignments
     }
 
@@ -410,7 +410,7 @@ impl MetavarStore {
                     match prev_decl {
                         Some(decl) => {
                             if decl.kind == MetavarKind::SyntheticOpaque {
-                                self.synthetic_opaque.insert(id.clone());
+                                self.synthetic_opaque.insert(id.clone(), ());
                             } else {
                                 self.synthetic_opaque.remove(&id);
                             }
@@ -426,14 +426,11 @@ impl MetavarStore {
                     }
                     for read in added_readers {
                         undone += 1;
-                        remove_reader(&mut self.declaration_readers, &read, &id);
+                        self.declaration_readers.remove_member(&read, &id);
                     }
                     for read in removed_readers {
                         undone += 1;
-                        self.declaration_readers
-                            .entry(read)
-                            .or_default()
-                            .insert(id.clone());
+                        self.declaration_readers.insert_member(&read, &id);
                     }
                 }
                 MVarUndo::Assigned {
@@ -445,7 +442,7 @@ impl MetavarStore {
                     self.revision = AssignmentRevision(prev_revision);
                     for dep in added_readers {
                         undone += 1;
-                        remove_reader(&mut self.readers, &dep, &id);
+                        self.readers.remove_member(&dep, &id);
                     }
                 }
             }
@@ -497,28 +494,29 @@ impl MetavarStore {
         }
         let dependencies =
             Self::collect_from(std::iter::once(&local.type_).chain(&local.value), None);
-        self.decls
-            .get_mut(id)
-            .ok_or_else(|| MetavarError::NotDeclared { id: id.clone() })?
-            .lctx = lctx;
+        self.change_decl(id, |declaration| declaration.lctx = lctx)?;
         for read in dependencies {
-            self.declaration_readers
-                .entry(read)
-                .or_default()
-                .insert(id.clone());
+            self.declaration_readers.insert_member(&read, id);
         }
         Ok(true)
+    }
+
+    fn change_decl(
+        &mut self,
+        id: &MVarId,
+        change: impl FnOnce(&mut MetavarDecl),
+    ) -> Result<(), MetavarError> {
+        self.decls
+            .change(id, change)
+            .ok_or_else(|| MetavarError::NotDeclared { id: id.clone() })
     }
 
     /// Change inference policy without replacing scope, dependencies, or assignments.
     pub(crate) fn set_kind(&mut self, id: &MVarId, kind: MetavarKind) -> Result<(), MetavarError> {
         debug_assert_eq!(self.undo.active, 0);
-        self.decls
-            .get_mut(id)
-            .ok_or_else(|| MetavarError::NotDeclared { id: id.clone() })?
-            .kind = kind;
+        self.change_decl(id, |declaration| declaration.kind = kind)?;
         if kind == MetavarKind::SyntheticOpaque {
-            self.synthetic_opaque.insert(id.clone());
+            self.synthetic_opaque.insert(id.clone(), ());
         } else {
             self.synthetic_opaque.remove(id);
         }
@@ -527,20 +525,12 @@ impl MetavarStore {
 
     pub(crate) fn mark_instance_typed(&mut self, id: &MVarId) -> Result<(), MetavarError> {
         debug_assert_eq!(self.undo.active, 0);
-        self.decls
-            .get_mut(id)
-            .ok_or_else(|| MetavarError::NotDeclared { id: id.clone() })?
-            .instance_typed = true;
-        Ok(())
+        self.change_decl(id, |declaration| declaration.instance_typed = true)
     }
 
     pub(crate) fn set_scope_args(&mut self, id: &MVarId, count: usize) -> Result<(), MetavarError> {
         debug_assert_eq!(self.undo.active, 0);
-        self.decls
-            .get_mut(id)
-            .ok_or_else(|| MetavarError::NotDeclared { id: id.clone() })?
-            .scope_args = Some(count);
-        Ok(())
+        self.change_decl(id, |declaration| declaration.scope_args = Some(count))
     }
 
     pub fn is_declared(&self, id: &MVarId) -> bool {
@@ -596,7 +586,7 @@ impl MetavarStore {
         let added_to_scope = if !self.decls.contains_key(&id)
             && let Some(fresh) = &mut self.assignment_scope
         {
-            fresh.insert(id.clone())
+            fresh.insert(id.clone(), ()).is_none()
         } else {
             false
         };
@@ -605,7 +595,7 @@ impl MetavarStore {
         if let Some(previous) = self.decls.get(&id) {
             for read in Self::declaration_reads(&previous.type_, &previous.lctx) {
                 if !read_mvars.contains(&read) {
-                    remove_reader(&mut self.declaration_readers, &read, &id);
+                    self.declaration_readers.remove_member(&read, &id);
                     if self.undo.active > 0 {
                         removed_readers.push(read);
                     }
@@ -614,11 +604,7 @@ impl MetavarStore {
         }
         let mut added_readers = Vec::new();
         for read in read_mvars {
-            let inserted = self
-                .declaration_readers
-                .entry(read.clone())
-                .or_default()
-                .insert(id.clone());
+            let inserted = self.declaration_readers.insert_member(&read, &id);
             if inserted && self.undo.active > 0 {
                 added_readers.push(read);
             }
@@ -645,7 +631,7 @@ impl MetavarStore {
             },
         );
         if kind == MetavarKind::SyntheticOpaque {
-            self.synthetic_opaque.insert(id.clone());
+            self.synthetic_opaque.insert(id.clone(), ());
         } else {
             self.synthetic_opaque.remove(&id);
         }
@@ -707,11 +693,7 @@ impl MetavarStore {
         let wake_ups = self.targeted_wake_up(&id);
         let mut added_readers = Vec::new();
         for dependency in dependencies {
-            let inserted = self
-                .readers
-                .entry(dependency.clone())
-                .or_default()
-                .insert(id.clone());
+            let inserted = self.readers.insert_member(&dependency, &id);
             if inserted && self.undo.active > 0 {
                 added_readers.push(dependency);
             }
@@ -738,7 +720,7 @@ impl MetavarStore {
     /// Register a dependency: `reader` reads / depends on `read`.
     pub fn register_reader(&mut self, read: MVarId, reader: MVarId) {
         debug_assert_eq!(self.undo.active, 0);
-        self.readers.entry(read).or_default().insert(reader);
+        self.readers.insert_member(&read, &reader);
     }
 
     /// Return the transitive reverse-dependency closure, excluding the changed
@@ -753,7 +735,7 @@ impl MetavarStore {
                 .get(current)
                 .into_iter()
                 .chain(self.readers.get(current))
-                .flatten()
+                .flat_map(SharedSet::keys)
             {
                 if reader != id && affected.insert(reader.clone()) {
                     pending.push(reader);
@@ -781,34 +763,38 @@ impl MetavarStore {
         if self.assignments.is_empty() || !expr.has_expr_mvar() {
             return expr.clone();
         }
-        let mut done: HashMap<*const ExprNode, Expr> = HashMap::new();
+        // A term without unknowns is its own result, and is never entered here.
+        let mut done: FastMap<*const ExprNode, Expr> = FastMap::default();
         let mut pending = vec![(expr, false)];
         while let Some((current, exit)) = pending.pop() {
             let key = std::ptr::from_ref(current.node());
             if done.contains_key(&key) {
                 continue;
             }
-            if !current.has_expr_mvar() {
-                done.insert(key, current.clone());
-                continue;
-            }
             if !exit {
                 pending.push((current, true));
                 match current.node() {
                     ExprNode::MVar { id } => {
-                        if let Some(assignment) = self.assignments.get(id) {
+                        if let Some(assignment) = self.assignments.get(id)
+                            && assignment.expr.has_expr_mvar()
+                        {
                             pending.push((&assignment.expr, false));
                         }
                     }
                     _ => {
                         for child in expression_children(current).into_iter().flatten() {
-                            pending.push((child, false));
+                            if child.has_expr_mvar() {
+                                pending.push((child, false));
+                            }
                         }
                     }
                 }
                 continue;
             }
             let child = |input: &Expr| {
+                if !input.has_expr_mvar() {
+                    return input.clone();
+                }
                 done.get(&std::ptr::from_ref(input.node()))
                     .expect("postorder substitution finishes each child first")
                     .clone()
@@ -914,10 +900,10 @@ impl MetavarStore {
 
     fn collect_from<'a>(
         roots: impl IntoIterator<Item = &'a Expr>,
-        assignments: Option<&'a HashMap<MVarId, MetavarAssignment>>,
+        assignments: Option<&'a SharedTable<MVarId, MetavarAssignment>>,
     ) -> HashSet<MVarId> {
         let mut mvars = HashSet::new();
-        let mut visited = HashSet::new();
+        let mut visited = FastSet::default();
         let mut roots = roots.into_iter();
         let mut pending = Vec::new();
         while let Some(current) = pending.pop().or_else(|| roots.next()) {
@@ -1002,12 +988,15 @@ mod tests {
             3,
             Some(Name::from_components(["origin"])),
         );
-        let declaration = store.decls.get_mut(&inside).unwrap();
-        declaration.delayed = Some(DelayedAssignment {
-            fvars: vec![anchor.clone()],
-            val: Expr::fvar(anchor.clone()),
-        });
-        declaration.scope_args = Some(2);
+        store
+            .change_decl(&inside, |declaration| {
+                declaration.delayed = Some(DelayedAssignment {
+                    fvars: vec![anchor.clone()],
+                    val: Expr::fvar(anchor.clone()),
+                });
+                declaration.scope_args = Some(2);
+            })
+            .unwrap();
         let original_inside = store.get_decl(&inside).unwrap().clone();
         let original_outside = store.get_decl(&outside).unwrap().clone();
         let assignments = store.assignments().clone();

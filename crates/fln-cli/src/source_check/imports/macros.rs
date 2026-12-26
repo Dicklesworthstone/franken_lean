@@ -583,19 +583,7 @@ impl Loaded {
                 .map_err(partition_failure)?;
             return Ok(None);
         }
-        let inputs: Vec<_> = oleans
-            .iter()
-            .map(|import| {
-                let [exported, server, private] = &import.parts;
-                fln::OleanModuleInput {
-                    name: &import.name,
-                    artifact: exported,
-                    server_artifact: (!server.is_empty()).then_some(server.as_slice()),
-                    private_artifact: (!private.is_empty()).then_some(private.as_slice()),
-                }
-            })
-            .collect();
-        let limits = discovery_limits(inputs.len());
+        let limits = discovery_limits(oleans.len());
         let saved = library.and_then(|library| {
             // Lake's admission allows more roots than automatic discovery.
             // Enforce both before reusing the admission's validated journals.
@@ -603,9 +591,10 @@ impl Loaded {
                 return None;
             }
             let resolved = reuse::Resolved::new_with_base_image(library.posture, true);
+            let modules: Vec<_> = oleans.iter().map(OleanImport::digests).collect();
             let (receipt, report, candidates) =
                 fln::source_check::modules::reuse::try_discover_complete_image(
-                    &inputs,
+                    &modules,
                     &self.olean_roots,
                     &fln::KVMap::new(),
                     SourceOleanImportLimits {
@@ -617,10 +606,13 @@ impl Loaded {
             library.image = Some(Box::new((receipt, report)));
             Some(candidates)
         });
-        let candidates = saved.map_or_else(
-            || discover_extension_candidates(&inputs, &self.olean_roots, limits),
-            Ok,
-        );
+        let candidates = match saved {
+            Some(candidates) => Ok(candidates),
+            None => {
+                let inputs = oleans::inputs(oleans)?;
+                discover_extension_candidates(&inputs, &self.olean_roots, limits)
+            }
+        };
         // One-shot discovery needs no execution capability if every
         // registration belongs to the census. Editor workers keep their
         // verified index. Policy errors still precede journal errors.
@@ -690,7 +682,7 @@ impl Loaded {
         let mut names = Vec::new();
         let mut total = 0usize;
         for artifact in self.oleans()? {
-            let path = artifact.artifact_path.with_extension("ir");
+            let path = artifact.artifact_path().with_extension("ir");
             if !macro_artifact_present(&path, "IR")? {
                 continue;
             }
@@ -698,7 +690,7 @@ impl Loaded {
             let bytes =
                 read_bounded_cumulative(&path, &mut total, config.max_bytes, "imported-macro IR")
                     .map_err(read_failure)?;
-            let sig_path = artifact.artifact_path.with_extension("ir.sig");
+            let sig_path = artifact.artifact_path().with_extension("ir.sig");
             let sig = if macro_artifact_present(&sig_path, "IR signature")? {
                 let sig_bytes = read_bounded_cumulative(
                     &sig_path,

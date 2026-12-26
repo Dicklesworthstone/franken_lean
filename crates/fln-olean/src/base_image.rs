@@ -35,13 +35,14 @@ use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{PoisonError, RwLock};
 
 use fln_core::arena::{
     ArenaBudget, ArenaExprNode, ArenaLevelNode, ArenaNameNode, ExprArena, ExprId, LevelId, NameId,
 };
 use fln_core::expr::{BinderInfo, Expr, FVarId, Literal, MVarId, NatLit};
+use fln_core::fast_map::FastMap;
 use fln_core::level::Level;
 use fln_core::name::Name;
 use fln_core::options::{DataValue, KVMap, SyntaxHandle};
@@ -1738,39 +1739,71 @@ pub struct MappedBaseImage {
 
 /// The answers of [`MappedBaseImage::lookup_slot`]. The mapping never changes, so neither do
 /// they; finding one anew hashes the whole name cryptographically and compares it with the image.
+///
+/// All threads ask for the same few names most of the time, so they would wait for each other at
+/// the lock of a table that is chosen by name. Each asks a table of its own first. Threads whose
+/// numbers are far apart can have the same one; it holds the same answers for both.
 struct SlotMemo {
-    shards: [RwLock<HashMap<Name, Option<u32>>>; Self::SHARDS],
+    by_thread: [SlotShard; Self::SHARDS],
+    by_name: [SlotShard; Self::SHARDS],
+}
+
+/// With a cache line of its own, since taking the lock writes to it.
+#[derive(Default)]
+#[repr(align(64))]
+struct SlotShard(RwLock<FastMap<Name, Option<u32>>>);
+
+impl SlotShard {
+    /// Entries kept per shard. Later names are looked up elsewhere each time.
+    const ENTRIES: usize = 4_096;
+
+    fn get(&self, name: &Name) -> Option<Option<u32>> {
+        let shard = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        shard.get(name).copied()
+    }
+
+    fn insert(&self, name: &Name, slot: Option<u32>) {
+        let mut shard = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        if shard.len() < Self::ENTRIES {
+            shard.insert(name.clone(), slot);
+        }
+    }
 }
 
 impl SlotMemo {
     const SHARDS: usize = 64;
-    /// Entries kept per shard. Later names are looked up in the image each time.
-    const SHARD_ENTRIES: usize = 4_096;
 
     fn new() -> Self {
         Self {
-            shards: std::array::from_fn(|_| RwLock::default()),
+            by_thread: std::array::from_fn(|_| SlotShard::default()),
+            by_name: std::array::from_fn(|_| SlotShard::default()),
         }
     }
 
-    fn shard(&self, name: &Name) -> &RwLock<HashMap<Name, Option<u32>>> {
-        &self.shards[usize::from(name.hash().to_le_bytes()[0]) % Self::SHARDS]
+    fn of_this_thread(&self) -> &SlotShard {
+        static THREADS: AtomicUsize = AtomicUsize::new(0);
+        thread_local! {
+            static NUMBER: usize = THREADS.fetch_add(1, Ordering::Relaxed);
+        }
+        &self.by_thread[NUMBER.with(|number| *number) % Self::SHARDS]
+    }
+
+    fn of_name(&self, name: &Name) -> &SlotShard {
+        &self.by_name[usize::from(name.hash().to_le_bytes()[0]) % Self::SHARDS]
     }
 
     fn get(&self, name: &Name) -> Option<Option<u32>> {
-        let shard = self.shard(name).read();
-        shard
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(name)
-            .copied()
+        let own = self.of_this_thread();
+        own.get(name).or_else(|| {
+            let slot = self.of_name(name).get(name)?;
+            own.insert(name, slot);
+            Some(slot)
+        })
     }
 
     fn insert(&self, name: &Name, slot: Option<u32>) {
-        let shard = self.shard(name).write();
-        let mut shard = shard.unwrap_or_else(PoisonError::into_inner);
-        if shard.len() < Self::SHARD_ENTRIES {
-            shard.insert(name.clone(), slot);
-        }
+        self.of_this_thread().insert(name, slot);
+        self.of_name(name).insert(name, slot);
     }
 }
 
@@ -2132,7 +2165,7 @@ impl MappedBaseImage {
             Ok((kind, a, b))
         };
 
-        let mut built: HashMap<u32, Level> = HashMap::new();
+        let mut built: FastMap<u32, Level> = FastMap::default();
         let mut stack: Vec<(u32, bool)> = vec![(level_id, false)];
         let mut steps = 0usize;
         while let Some((cur, exiting)) = stack.pop() {
@@ -2204,7 +2237,7 @@ impl MappedBaseImage {
             Ok(SliceReader::new(&records[off..]))
         };
 
-        let mut built: HashMap<u32, Expr> = HashMap::new();
+        let mut built: FastMap<u32, Expr> = FastMap::default();
         let mut stack: Vec<(u32, bool)> = vec![(root_id, false)];
         let mut steps = 0usize;
         while let Some((cur, exiting)) = stack.pop() {

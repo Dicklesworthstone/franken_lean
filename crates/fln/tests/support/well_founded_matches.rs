@@ -116,6 +116,19 @@ decreasing_by
   exact h"#,
         "laterCall 42",
     ),
+    (
+        "laterThanHave",
+        r#"def laterThanHave (n : Nat) : Nat :=
+  if h : 0 < n then
+    have x := match n with | 0 => 0 | k + 1 => laterThanHave 0
+    x + laterThanHave 0 + 42
+  else 0
+termination_by n
+decreasing_by
+  exact Nat.succ_pos k
+  exact h"#,
+        "laterThanHave 42",
+    ),
 ];
 
 const REFUSALS: &[&str] = &[

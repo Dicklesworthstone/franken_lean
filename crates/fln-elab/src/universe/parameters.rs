@@ -2,9 +2,9 @@
 //! parameters appearing inside replacement levels are never substituted again.
 //! The caller supplies its work counter and typed malformed-input error.
 use fln_core::expr::{Expr, ExprNode};
+use fln_core::fast_map::FastMap;
 use fln_core::level::{Level, LevelView};
 use fln_core::name::Name;
-use std::collections::HashMap;
 
 /// Simultaneously substitute universe parameters on a metered, heap-walked DAG.
 /// Replacements are not recursively substituted; malformed parameter maps fail
@@ -22,7 +22,7 @@ pub fn instantiate<E>(
     if params.is_empty() {
         return Ok(expr.clone());
     }
-    let mut substitutions = HashMap::new();
+    let mut substitutions = FastMap::default();
     let mut is_identity = true;
     for (param, level) in params.iter().zip(levels) {
         tick()?;
@@ -34,10 +34,10 @@ pub fn instantiate<E>(
     if is_identity || !expr.has_level_param() {
         return Ok(expr.clone());
     }
-    let mut done = HashMap::<usize, Expr>::new();
+    let mut done = FastMap::<usize, Expr>::default();
     // The borrowed expression pins the entire input DAG. Separate sort and
     // constant fields may hold different handles to the same level node.
-    let mut level_done = HashMap::<usize, Level>::new();
+    let mut level_done = FastMap::<usize, Level>::default();
     let mut pending = vec![(expr, false)];
     while let Some((current, exit)) = pending.pop() {
         tick()?;
@@ -159,8 +159,8 @@ fn instantiate_param_level<E>(
     tick: &mut impl FnMut() -> Result<(), E>,
     scope: &impl Fn() -> E,
     level: &Level,
-    substitutions: &HashMap<&Name, &Level>,
-    done: &mut HashMap<usize, Level>,
+    substitutions: &FastMap<&Name, &Level>,
+    done: &mut FastMap<usize, Level>,
 ) -> Result<Level, E> {
     let mut pending = vec![(level, false)];
     while let Some((current, exit)) = pending.pop() {

@@ -74,7 +74,14 @@ pub(crate) use reduce::{can_unfold_at_matcher, cleanup_nat_offset_major_in_env};
 pub mod size_of;
 mod tactics;
 pub use tactics::TacticError;
-pub(crate) use tactics::fun_ind_target;
+pub(crate) use tactics::{CommonTables, fun_ind_target};
+
+pub(crate) use scope::simp::ReplayAhead;
+
+/// The tables `simp` reads, for [`crate::warm`].
+pub(crate) fn simp_tables() -> crate::warm::Installer {
+    tactics::SimpKeyCache::hand_over()
+}
 pub mod trace;
 
 use super::*;
@@ -82,6 +89,7 @@ use crate::constraint::unify::{
     UnificationBudget, UnificationDeferred, UnificationError, UnificationReport,
     UnificationTransparency,
 };
+use crate::on_write::OnWrite;
 use fln_core::expr::{FVarId, MVarId};
 use fln_core::level::{LMVarId, Level};
 use fln_core::options::KVMap;
@@ -823,8 +831,8 @@ struct SourceEquation {
 /// Rollback restores this with the rest of the context.
 #[derive(Clone)]
 struct StalledFlush {
-    mvar_assignments: std::collections::HashMap<MVarId, crate::mvar::MetavarAssignment>,
-    universe_assignments: std::collections::HashMap<LMVarId, Level>,
+    mvar_assignments: crate::shared_table::SharedTable<MVarId, crate::mvar::MetavarAssignment>,
+    universe_assignments: crate::shared_table::SharedTable<LMVarId, Level>,
     lctx: crate::lctx::LocalContext,
     equations: Vec<((Expr, Expr), EquationPolicy)>,
 }
@@ -954,12 +962,218 @@ struct SynthInstanceCache {
 
 #[derive(Clone)]
 struct Context {
+    seldom: OnWrite<Seldom>,
+    goal_tags: std::collections::HashMap<MVarId, Name>,
+    trace_local_function_replay: bool,
+    private_definition_body: bool,
+    /// A frozen public instance header does not itself imply a private body:
+    /// an explicitly exposed proof is checked in the public predecessor.
+    private_instance_body: bool,
+    // Completion may observe only a resolved declaration header. The value is
+    // returned at that boundary; no body or declaration is constructed.
+    declaration_header_probe: Option<bool>,
+    source_scope: OnWrite<SourceScope>,
+    // Speculative tactics must observe rigid typing failures before choosing
+    // their successful alternative. Outside speculation, ordinary final K1
+    // admission retains its existing error boundary.
+    attempt_depth: usize,
+    // Custom simp dischargers reenter the ordinary proof driver. Keep their
+    // host evaluator nesting bounded independently of the tactic worklist.
+    simp_discharge_depth: usize,
+    // Host-owned generated trees nest only while their evaluator is alive.
+    tactic_macro_depth: usize,
+    // Owned imported autoParam tactic trees may enter nested term evaluators.
+    // Keep this host nesting bounded independently of each proof worklist.
+    auto_param_depth: usize,
+    // Per-snapshot cache of the checked runtime implementation view and its
+    // extern/implemented_by journals for closed autoParam quotation decoding.
+    auto_param_runtime_cache: Option<std::sync::Arc<optional::AutoParamRuntimeCache>>,
+    // Term macro dispatch is active inside by proofs, including native tactics.
+    tactic_macro_terms: usize,
+    // Rejection-model checks observe actual macro expansions without executing
+    // providers ahead of the ordinary term worklist or retaining borrowed trees.
+    application_syntax: pattern_typing::ApplicationSyntax,
+    txn: ElabTxn,
+    kernel: Budget,
+    next: u64,
+    equations: Vec<SourceEquation>,
+    stalled_flush: Option<StalledFlush>,
+    instance_goals: Vec<MVarId>,
+    /// Natural metavariables belonging to a `simp` rule's `[..]` parameters that
+    /// unification may synthesize via `synthPending` when a class projection is
+    /// stuck on them (`Lean/Meta/SynthInstance.lean:949-959`), without making
+    /// them `SyntheticOpaque` or forcing synthesis before matching.
+    pending_synth_holes: std::collections::HashSet<MVarId>,
+    instance_origins: std::collections::HashMap<MVarId, instances::InstanceGoalOrigin>,
+    // Generated untyped binders can acquire a class type only after their
+    // introduction, without becoming local instances. Ordinary typed locals
+    // remain eligible; deriving marks just those late-inferred arguments.
+    excluded_local_instances: std::collections::HashSet<FVarId>,
+    // Inference/instance goals closed over before they were solved (`instances.rs`).
+    bound_metavars: Vec<instances::BoundMetavar>,
+    // Nesting of pending instance synthesis started by unification, the pin's
+    // `synthPendingDepth`. Bounded by `maxSynthPendingDepth`.
+    synth_pending_depth: u64,
+    // Nesting of overload trials (`overload.rs`). Bounded by `MAX_OVERLOAD_DEPTH`.
+    overload_depth: u8,
+    explicit_levels: usize,
+    infer_level_params: bool,
+    // Active `where finally` refinement frame depth whose synthetic holes (`?_`/`?x`)
+    // are discharged right after `definition_body` returns, before final declaration closure.
+    where_finally_refinement_depth: Option<usize>,
+    // The instance registry, re-read only when it can have changed: every
+    // numeric literal, operator and coercion asks it.
+    registry_cache: crate::instances::RegistryCache,
+    // Bounded cross-call cache of ground, local-instance-free `SynthInstance`
+    // answers (mirroring Lean 4's `Meta.Cache.synthInstance`). Copy-on-write
+    // via `Arc::make_mut` so speculative `Context::clone()` is O(1) and
+    // rollback / control-vs-limited budget runs stay completely isolated.
+    synth_instance_cache: std::sync::Arc<SynthInstanceCache>,
+    // Open instance goals whose search would again find that an input is not known.
+    waiting_goals: instances::waiting::WaitingGoals,
+    // Imported `export` aliases, re-read only when the journal or the constants
+    // change: every unresolved identifier consults them.
+    alias_cache: crate::aliases::AliasCache,
+    // Imported `protected` declarations, re-read on the same terms: an atomic
+    // identifier never reaches one through a namespace or an alias.
+    protected_cache: crate::protected_names::ProtectedCache,
+    // Only explicitly generated/imported auxiliary declarations receive the
+    // pin's eliminator elaboration; a declaration's suffix is insufficient.
+    auxiliary_cache: crate::aux_recursors::AuxRecursorCache,
+    // Explicit elab_as_elim tags do not grant auxiliary reduction or codegen behavior.
+    eliminator_tag_cache: crate::eliminator_tags::ElabAsElimCache,
+    // `@[deprecated]` declarations, re-read on the same terms as the protected set.
+    deprecation_cache: crate::deprecations::DeprecationCache,
+    // Per-tactic-call usage masks for `linter.unusedSimpArgs`. Restored with the
+    // context on backtracking; flushed into `source_scope.simp_arg_lint` only on
+    // completed elaboration.
+    simp_arg_lints: Vec<scope::simp::lint::SimpCallLint>,
+    // The pin's `Term.Context.checkDeprecated`: off in the header and body of a declaration that
+    // is itself `@[deprecated]` (`withDeprecationContextFromAttrs`).
+    check_deprecated: bool,
+    // Registered simp rules' discrimination keys, shared by speculative snapshots.
+    simp_key_cache: tactics::SimpKeyCache,
+    // While simp chooses among its rules as the pin's traversal does, the post-order ordinal
+    // of the earliest rewrite found so far: the next rule's occurrence search reads it once and
+    // stops past it (`aclt.rs`, `simp_first_rewrite`).
+    simp_reach_limit: Option<usize>,
+    refinements: Vec<tactics::RefinementFrame>,
+    // The declaration whose body is being elaborated (`definition_body`), so that field
+    // notation naming it (`l.size` inside `T.size`) is recognized as a recursive reference
+    // before the recursion context exists, as a direct `T.size l` already is.
+    defining: Option<Name>,
+    // Set only after a top-level well-founded lowering succeeds. The source
+    // declaration result carries this status to post-admission metadata.
+    well_founded_definition: bool,
+    // Set once the definition's body refers to the definition itself, so it is
+    // lowered as a recursion: the pin's `recExt` tag (`Lean/Meta/RecExt.lean`).
+    recursive_definition: bool,
+    // A supported compiler refusal suppressed by a noncomputable section.
+    // Only the successful declaration result can carry it to post-admission metadata.
+    noncomputable_definition: bool,
+    // Whether the enclosing declaration itself carries an explicit `noncomputable` modifier
+    // (`Lean/Elab/BuiltinTerm.lean:477`: `elabPrivateDecl` checks `isNoncomputable`, not
+    // `[extern]`/`[macro_inline]`).
+    declaration_is_noncomputable: bool,
+    // Set while the `unfold` tactic expands a selection. The pin's `unfold` rewrites by the
+    // unfold equation, so an occurrence whose match is stuck becomes a `match`, which a
+    // compiled recursor application does not print as.
+    unfold_tactic: bool,
+    // Per-invocation simp settings, restored after nested simplifier and discharger calls.
+    simp_unfold_partial_app: bool,
+    // The simplifier's reduction policy also constrains its definitional matching.
+    // Ordinary elaboration keeps its existing reduction settings outside this scope.
+    simp_reductions: Option<reduce::SimpReductionConfig>,
+    // Activated only by simplifier reduction queries, never by rule elaboration.
+    simp_active_reductions: Option<reduce::SimpReductionConfig>,
+    // The ambient transparency `with_reducible`, `with_reducible_and_instances` and
+    // `with_unfolding_none` set for the tactics they run (`withReducible` &c., vendored
+    // src/Lean/Elab/Tactic/BuiltinTactic.lean). `None` is the elaborator's own default.
+    tactic_transparency: Option<UnificationTransparency>,
+    // Field notation whose receiver type is awaiting a later constraint.
+    postponed_fields: Vec<record_terms::PostponedField>,
+    // Coercions whose value was still open (`mkCoe`'s `.undef`), resumed by
+    // instance synthesis and refused, as they were found, on its final pass.
+    postponed_coercions: Vec<coercions::PostponedCoercion>,
+    // `h ▸ e` substitutions whose expected type still held metavariables.
+    postponed_substs: Vec<subst::PostponedSubst>,
+    forcing_postponed_tactic: bool,
+    postpone_simpa_tactics: usize,
+    postpone_simpa_lctx_len: Option<usize>,
+    postponed_tactic_base_lctx: Option<usize>,
+    in_auto_bound_header: bool,
+    allow_binder_postpone: bool,
+    binder_suspension: Option<MVarId>,
+    // Set only after an unnamed WF conditional retained evidence while source
+    // inference was incomplete. Its private marker is reconsidered after
+    // ordinary metavariable instantiation; other declarations skip that walk.
+    deferred_conditional_forms: bool,
+    // Pure results for already-instantiated expressions. Immutable keys retain
+    // their inputs, and speculative contexts share this bounded optimization.
+    deferred_conditional_cache:
+        std::sync::Arc<std::sync::Mutex<std::collections::HashMap<Expr, Expr>>>,
+    // Argument queues borrow syntax from their term worklist. Nested overload
+    // trials cannot own those queues, but must know that pending synthetic work
+    // may still reveal a function type before establishing terminal failure.
+    pending_source_arguments: bool,
+    // `no_implicit_lambda% e` around a term a tactic elaborates (`term_without_implicit_lambda`):
+    // read and cleared by the next term worklist, which visits its root term without it.
+    block_root_implicit_lambda: bool,
+    // Depth of default recursive `simp` premise discharging (`maxDischargeDepth = 2`).
+    simp_premise_depth: usize,
+    // Internal flag allowing `simp` root-matching to detect `noImplicitLambda`
+    // annotation-stripping no-op rules (`ge_iff_le` / `gt_iff_lt`).
+    simp_allow_root_noop: bool,
+    // Hypothesis local currently being simplified (`simp_all` / `simp at h`):
+    // excluded from `SimpRule::Local`, `simp_selected_proof`, and local premise
+    // discharge so `PostRuleIndex` stays aligned without cloning `rules`.
+    simp_excluded_local: Option<FVarId>,
+    // Only entry points that return all ordered effects may create auxiliaries.
+    allow_auxiliary_declarations: bool,
+    // Only entry points that admit matchers (or scratch-admit example auxiliaries) may emit
+    // declared matchers for inline `match` expressions.
+    allow_inline_matchers: bool,
+    // Inside `example`, inline matchers are scratch-only auxiliaries (pushed to
+    // `auxiliary_declarations`) rather than persistent module matchers.
+    inline_matcher_as_auxiliary: bool,
+    // Pointer identity of a `def` body's root `Term.match` so `capture_equation_info` remains
+    // its sole matcher/equation producer (preserving `compiled_value` and `equation_info`).
+    root_def_match_syntax: Option<usize>,
+    // A public owner's hidden body creates private auxiliaries even though the
+    // owner's declaration scope still exports its frozen public signature.
+    private_auxiliary_declarations: bool,
+    aux_lemma_cache: tactics::AuxLemmaCache,
+    private_proof_cache: tactics::auxiliary::PrivateProofCache,
+    fun_ind_cache: tactics::FunIndCache,
+    /// Reducing a matcher's discriminants below default transparency: `canUnfoldAtMatcher`'s
+    /// definitions unfold too (`reduce::matcher`).
+    matcher_unfold: bool,
+    /// Active when `simp +singlePass` is set: replacement subtrees produced by
+    /// earlier rule applications in the same `simp` call are frozen so neither
+    /// they nor their subterms are re-simplified in the same pass.
+    simp_single_pass: bool,
+    /// Active when `simp +contextual` is set: propositional antecedents of
+    /// implications are added as local simp rules when simplifying their body.
+    simp_contextual: bool,
+    /// Active when `simp` has `dsimp := true` (default): definitional
+    /// simplification (including `rfl` lemmas on fixed/dependent arguments).
+    simp_dsimp: bool,
+    /// Only the definition body's root match is watched. Its borrowed syntax
+    /// stays alive through equation capture, and the watch is cleared before
+    /// definition elaboration returns. No owned macro allocation is registered.
+    equation_pattern_source: Option<usize>,
+    equation_macro_work: Option<std::sync::Arc<equation_theorems::macro_replay::Work>>,
+}
+
+/// The state of a [`Context`] that few steps change. Speculation copies contexts all the time, and
+/// the copies share this until one of them changes any of it.
+#[derive(Clone)]
+struct Seldom {
     inspection: Option<inspect::Probe>,
     references: Option<inspect::ReferenceCollector>,
     traces: trace::TraceLog,
     // Information messages (`trace::Context::log_info`): elaboration state, restored with it.
     infos: Vec<trace::SourceTrace>,
-    goal_tags: std::collections::HashMap<MVarId, Name>,
     // Conversion goals `lhs = ?rhs`, which the pin annotates as `lhs` (`mkLHSGoalRaw`, vendored
     // Lean/Elab/Tactic/Conv/Basic.lean) and a goal display shows as `| lhs`.
     conv_goals: std::collections::HashSet<MVarId>,
@@ -979,7 +1193,6 @@ struct Context {
     // `mkForallFVars`, which head-beta-reduces each domain (`MkBinding.mkBinding`,
     // vendored `MetavarContext.lean:1169`), and opens it again for the body.
     header_parameters: std::collections::HashSet<FVarId>,
-    trace_local_function_replay: bool,
     // Declared Pi binder names for equation-column and opened-lambda locals whose
     // `lctx` names are inaccessible or renamed (`| 0 => ...`, `fun y => ...`).
     // Recursive self-references consult this table so named calls `(n := ...)`
@@ -1009,40 +1222,12 @@ struct Context {
     // This snapshot is consulted only by name generation.
     generated_name_environment: Option<Environment>,
     public_theorem_signature: Option<ConstantVal>,
-    private_definition_body: bool,
     public_definition_header: Option<public_body::Header>,
     public_instance_signature: Option<instance_command::PublicHeader>,
-    /// A frozen public instance header does not itself imply a private body:
-    /// an explicitly exposed proof is checked in the public predecessor.
-    private_instance_body: bool,
-    // Completion may observe only a resolved declaration header. The value is
-    // returned at that boundary; no body or declaration is constructed.
-    declaration_header_probe: Option<bool>,
-    source_scope: Box<SourceScope>,
     /// The pin's `getDeclName?`, independent of recursion's temporary owner.
     diagnostic_declaration: Option<Name>,
     guarded_binding_decision: Option<GuardedBindingDecision>,
     guarded_instance: Option<GuardedInstanceRecovery>,
-    // Speculative tactics must observe rigid typing failures before choosing
-    // their successful alternative. Outside speculation, ordinary final K1
-    // admission retains its existing error boundary.
-    attempt_depth: usize,
-    // Custom simp dischargers reenter the ordinary proof driver. Keep their
-    // host evaluator nesting bounded independently of the tactic worklist.
-    simp_discharge_depth: usize,
-    // Host-owned generated trees nest only while their evaluator is alive.
-    tactic_macro_depth: usize,
-    // Owned imported autoParam tactic trees may enter nested term evaluators.
-    // Keep this host nesting bounded independently of each proof worklist.
-    auto_param_depth: usize,
-    // Per-snapshot cache of the checked runtime implementation view and its
-    // extern/implemented_by journals for closed autoParam quotation decoding.
-    auto_param_runtime_cache: Option<std::sync::Arc<optional::AutoParamRuntimeCache>>,
-    // Term macro dispatch is active inside by proofs, including native tactics.
-    tactic_macro_terms: usize,
-    // Rejection-model checks observe actual macro expansions without executing
-    // providers ahead of the ordinary term worklist or retaining borrowed trees.
-    application_syntax: pattern_typing::ApplicationSyntax,
     // Opaque assertions remain parameter assumptions until their continuations
     // have been checked. Visibility comes from lctx, including after rollback.
     opaque_locals: std::collections::HashSet<FVarId>,
@@ -1054,33 +1239,8 @@ struct Context {
     // declaration has completed all source constraints.
     deferred_local_functions: Vec<local_functions::Deferred>,
     local_function_lifting: local_functions::lifting::Lifting,
-    txn: ElabTxn,
-    kernel: Budget,
-    next: u64,
     header_hygiene: Option<Box<header_hygiene::HeaderHygiene>>,
-    equations: Vec<SourceEquation>,
-    stalled_flush: Option<StalledFlush>,
-    instance_goals: Vec<MVarId>,
-    /// Natural metavariables belonging to a `simp` rule's `[..]` parameters that
-    /// unification may synthesize via `synthPending` when a class projection is
-    /// stuck on them (`Lean/Meta/SynthInstance.lean:949-959`), without making
-    /// them `SyntheticOpaque` or forcing synthesis before matching.
-    pending_synth_holes: std::collections::HashSet<MVarId>,
-    instance_origins: std::collections::HashMap<MVarId, instances::InstanceGoalOrigin>,
-    // Generated untyped binders can acquire a class type only after their
-    // introduction, without becoming local instances. Ordinary typed locals
-    // remain eligible; deriving marks just those late-inferred arguments.
-    excluded_local_instances: std::collections::HashSet<FVarId>,
-    // Inference/instance goals closed over before they were solved (`instances.rs`).
-    bound_metavars: Vec<instances::BoundMetavar>,
-    // Nesting of pending instance synthesis started by unification, the pin's
-    // `synthPendingDepth`. Bounded by `maxSynthPendingDepth`.
-    synth_pending_depth: u64,
-    // Nesting of overload trials (`overload.rs`). Bounded by `MAX_OVERLOAD_DEPTH`.
-    overload_depth: u8,
     level_params: Vec<Name>,
-    explicit_levels: usize,
-    infer_level_params: bool,
     // Stable private names link raw IHs to checked specializations. Actual
     // declarations in the local context decide visibility, including rollback.
     induction_specializations: Vec<(Name, Name)>,
@@ -1089,9 +1249,6 @@ struct Context {
     // makes those positions inaccessible, so a match binds nothing there, and a
     // source name the pattern matrix aliased to such a column is refused.
     inaccessible_columns: std::collections::HashSet<Name>,
-    // Active `where finally` refinement frame depth whose synthetic holes (`?_`/`?x`)
-    // are discharged right after `definition_body` returns, before final declaration closure.
-    where_finally_refinement_depth: Option<usize>,
     // Only compiler-generated aliases may expose their already checked referent.
     matrix_aliases: std::collections::HashMap<FVarId, Expr>,
     // Synthetic let bindings produced by record-pattern projection destructuring
@@ -1118,55 +1275,16 @@ struct Context {
     // inputs in order and the alternatives' patterns, typed as the pin types them once that
     // binder is in scope (`pattern_typing`).
     pattern_typing_checks: std::collections::HashMap<Name, (Vec<Name>, Vec<Syntax>)>,
-    // The instance registry, re-read only when it can have changed: every
-    // numeric literal, operator and coercion asks it.
-    registry_cache: crate::instances::RegistryCache,
-    // Bounded cross-call cache of ground, local-instance-free `SynthInstance`
-    // answers (mirroring Lean 4's `Meta.Cache.synthInstance`). Copy-on-write
-    // via `Arc::make_mut` so speculative `Context::clone()` is O(1) and
-    // rollback / control-vs-limited budget runs stay completely isolated.
-    synth_instance_cache: std::sync::Arc<SynthInstanceCache>,
-    // Imported `export` aliases, re-read only when the journal or the constants
-    // change: every unresolved identifier consults them.
-    alias_cache: crate::aliases::AliasCache,
-    // Imported `protected` declarations, re-read on the same terms: an atomic
-    // identifier never reaches one through a namespace or an alias.
-    protected_cache: crate::protected_names::ProtectedCache,
-    // Only explicitly generated/imported auxiliary declarations receive the
-    // pin's eliminator elaboration; a declaration's suffix is insufficient.
-    auxiliary_cache: crate::aux_recursors::AuxRecursorCache,
-    // Explicit elab_as_elim tags do not grant auxiliary reduction or codegen behavior.
-    eliminator_tag_cache: crate::eliminator_tags::ElabAsElimCache,
-    // `@[deprecated]` declarations, re-read on the same terms as the protected set.
-    deprecation_cache: crate::deprecations::DeprecationCache,
     // Each resolution of a deprecated constant, in elaboration order (`deprecated.rs`). Rollback
     // restores it with the rest of the context, as the pin's `SavedState.restore` restores the
     // message log; a completed elaboration publishes it.
     deprecated_uses: Vec<crate::deprecations::DeprecatedUse>,
-    // Per-tactic-call usage masks for `linter.unusedSimpArgs`. Restored with the
-    // context on backtracking; flushed into `source_scope.simp_arg_lint` only on
-    // completed elaboration.
-    simp_arg_lints: Vec<scope::simp::lint::SimpCallLint>,
-    // The pin's `Term.Context.checkDeprecated`: off in the header and body of a declaration that
-    // is itself `@[deprecated]` (`withDeprecationContextFromAttrs`).
-    check_deprecated: bool,
-    // Registered simp rules' discrimination keys, shared by speculative snapshots.
-    simp_key_cache: tactics::SimpKeyCache,
-    // While simp chooses among its rules as the pin's traversal does, the post-order ordinal
-    // of the earliest rewrite found so far: the next rule's occurrence search reads it once and
-    // stops past it (`aclt.rs`, `simp_first_rewrite`).
-    simp_reach_limit: Option<usize>,
     // The declaration(s) being elaborated that are `protected`, held back from
     // atomic self-references just as the pin's `applyVisibility` holds them back.
     protected_declarations: Vec<Name>,
-    refinements: Vec<tactics::RefinementFrame>,
     /// Synthetic-hole user names belong to the declaration's metavariable
     /// context, not to one refine call (pin BuiltinTerm.lean:81).
     named_refinement_holes: std::collections::HashMap<Name, tactics::ProofGoal>,
-    // The declaration whose body is being elaborated (`definition_body`), so that field
-    // notation naming it (`l.size` inside `T.size`) is recognized as a recursive reference
-    // before the recursion context exists, as a direct `T.size l` already is.
-    defining: Option<Name>,
     // The initial ordinary body sees the declaration's typed auxiliary local,
     // before surviving self references select structural/WF compilation.
     predefinition: Option<recursion::Predefinition>,
@@ -1184,15 +1302,9 @@ struct Context {
     mutual_member: Option<recursion::MutualMember>,
     /// One member of a shared-family structural SCC, using a checked below dictionary.
     mutual_structural_member: Option<recursion::StructuralMember>,
-    // Set only after a top-level well-founded lowering succeeds. The source
-    // declaration result carries this status to post-admission metadata.
-    well_founded_definition: bool,
     // A successful singleton well-founded lowering's executable body. It is
     // closed and checked separately from the safe logical fixpoint.
     well_founded_executable: Option<recursion::WellFoundedExecutable>,
-    // Set once the definition's body refers to the definition itself, so it is
-    // lowered as a recursion: the pin's `recExt` tag (`Lean/Meta/RecExt.lean`).
-    recursive_definition: bool,
     // Definitions whose structural lowering succeeded through the `brecOn` dictionary
     // (`recursion/course.rs`). Each is compiled from its original body, as the pin compiles
     // a structural pre-definition (`recursion::structural_companion`).
@@ -1200,28 +1312,6 @@ struct Context {
     // Enabled only by the batch-only partial-definition entry point. A recursive
     // body needs its opaque logical interface AND its executable companion.
     partial: Option<partial::State>,
-    // A supported compiler refusal suppressed by a noncomputable section.
-    // Only the successful declaration result can carry it to post-admission metadata.
-    noncomputable_definition: bool,
-    // Whether the enclosing declaration itself carries an explicit `noncomputable` modifier
-    // (`Lean/Elab/BuiltinTerm.lean:477`: `elabPrivateDecl` checks `isNoncomputable`, not
-    // `[extern]`/`[macro_inline]`).
-    declaration_is_noncomputable: bool,
-    // Set while the `unfold` tactic expands a selection. The pin's `unfold` rewrites by the
-    // unfold equation, so an occurrence whose match is stuck becomes a `match`, which a
-    // compiled recursor application does not print as.
-    unfold_tactic: bool,
-    // Per-invocation simp settings, restored after nested simplifier and discharger calls.
-    simp_unfold_partial_app: bool,
-    // The simplifier's reduction policy also constrains its definitional matching.
-    // Ordinary elaboration keeps its existing reduction settings outside this scope.
-    simp_reductions: Option<reduce::SimpReductionConfig>,
-    // Activated only by simplifier reduction queries, never by rule elaboration.
-    simp_active_reductions: Option<reduce::SimpReductionConfig>,
-    // The ambient transparency `with_reducible`, `with_reducible_and_instances` and
-    // `with_unfolding_none` set for the tactics they run (`withReducible` &c., vendored
-    // src/Lean/Elab/Tactic/BuiltinTactic.lean). `None` is the elaborator's own default.
-    tactic_transparency: Option<UnificationTransparency>,
     // A local recursive helper suspends its parent's structural compiler.
     // Complete parent calls still lower against that parent's hypotheses
     // before the helper closes over them as an opaque value.
@@ -1229,48 +1319,19 @@ struct Context {
     // Eliminator applications waiting for their expected type (`elabAsElim`'s
     // postponement), resumed after default instances run.
     postponed_eliminators: Vec<eliminator::PostponedEliminator>,
-    // Field notation whose receiver type is awaiting a later constraint.
-    postponed_fields: Vec<record_terms::PostponedField>,
-    // Coercions whose value was still open (`mkCoe`'s `.undef`), resumed by
-    // instance synthesis and refused, as they were found, on its final pass.
-    postponed_coercions: Vec<coercions::PostponedCoercion>,
-    // `h ▸ e` substitutions whose expected type still held metavariables.
-    postponed_substs: Vec<subst::PostponedSubst>,
     // `by ...` tactic blocks postponed during `simpa using ...` or when their
     // expected type still holds open expression metavariables.
     postponed_tactics: Vec<PostponedTactic>,
-    forcing_postponed_tactic: bool,
-    postpone_simpa_tactics: usize,
-    postpone_simpa_lctx_len: Option<usize>,
-    postponed_tactic_base_lctx: Option<usize>,
     // Declaration binder types awaiting a later constraint on an auto-bound
     // head's type (e.g. `(x : m (Except ε α)) : ... ExceptT ε m α`).
     postponed_binder_types: Vec<PostponedBinderType>,
-    in_auto_bound_header: bool,
     auto_bound_own_names: Vec<Name>,
     header_deferred_error: Option<NatDefinitionElabError>,
     header_deferred_holes: Vec<MVarId>,
-    allow_binder_postpone: bool,
-    binder_suspension: Option<MVarId>,
-    // Set only after an unnamed WF conditional retained evidence while source
-    // inference was incomplete. Its private marker is reconsidered after
-    // ordinary metavariable instantiation; other declarations skip that walk.
-    deferred_conditional_forms: bool,
-    // Pure results for already-instantiated expressions. Immutable keys retain
-    // their inputs, and speculative contexts share this bounded optimization.
-    deferred_conditional_cache:
-        std::sync::Arc<std::sync::Mutex<std::collections::HashMap<Expr, Expr>>>,
     // Resumed argument failures are delayed source diagnostics, just like the
     // pin's synthetic metavariable errors. Tactic/recursion rollback restores
     // them; a selected declaration can never discard them or admit its holes.
     postponed_application_errors: Vec<NatDefinitionElabError>,
-    // Argument queues borrow syntax from their term worklist. Nested overload
-    // trials cannot own those queues, but must know that pending synthetic work
-    // may still reveal a function type before establishing terminal failure.
-    pending_source_arguments: bool,
-    // `no_implicit_lambda% e` around a term a tactic elaborates (`term_without_implicit_lambda`):
-    // read and cleared by the next term worklist, which visits its root term without it.
-    block_root_implicit_lambda: bool,
     // The expected types of the `no_implicit_lambda%` terms being elaborated. The pin's
     // annotation stays on that type (`mkNoImplicitLambdaAnnotation`, vendored
     // `Lean/Elab/BuiltinTerm.lean:208-209`), so every term elaborated against it, and every goal
@@ -1280,15 +1341,6 @@ struct Context {
     // (`annotateFirstHoleWithType`, `Lean/Elab/Calc.lean:63-74`), keyed by the
     // exact syntax node address so sibling `_` holes are unaffected.
     calc_leading_hole: Option<(usize, Expr)>,
-    // Depth of default recursive `simp` premise discharging (`maxDischargeDepth = 2`).
-    simp_premise_depth: usize,
-    // Internal flag allowing `simp` root-matching to detect `noImplicitLambda`
-    // annotation-stripping no-op rules (`ge_iff_le` / `gt_iff_lt`).
-    simp_allow_root_noop: bool,
-    // Hypothesis local currently being simplified (`simp_all` / `simp at h`):
-    // excluded from `SimpRule::Local`, `simp_selected_proof`, and local premise
-    // discharge so `PostRuleIndex` stays aligned without cloning `rules`.
-    simp_excluded_local: Option<FVarId>,
     // Recursors the source names directly, which a compiled declaration may not apply
     // (`codegen.rs`). Rollback restores them with the rest of the context.
     source_recursors: Vec<Name>,
@@ -1300,23 +1352,6 @@ struct Context {
     // candidates for independent engine admission, never publication receipts.
     auxiliary_declarations: Vec<Declaration>,
     auxiliary_visibility: AuxiliaryVisibility,
-    // Only entry points that return all ordered effects may create auxiliaries.
-    allow_auxiliary_declarations: bool,
-    // Only entry points that admit matchers (or scratch-admit example auxiliaries) may emit
-    // declared matchers for inline `match` expressions.
-    allow_inline_matchers: bool,
-    // Inside `example`, inline matchers are scratch-only auxiliaries (pushed to
-    // `auxiliary_declarations`) rather than persistent module matchers.
-    inline_matcher_as_auxiliary: bool,
-    // Pointer identity of a `def` body's root `Term.match` so `capture_equation_info` remains
-    // its sole matcher/equation producer (preserving `compiled_value` and `equation_info`).
-    root_def_match_syntax: Option<usize>,
-    // A public owner's hidden body creates private auxiliaries even though the
-    // owner's declaration scope still exports its frozen public signature.
-    private_auxiliary_declarations: bool,
-    aux_lemma_cache: tactics::AuxLemmaCache,
-    private_proof_cache: tactics::auxiliary::PrivateProofCache,
-    fun_ind_cache: tactics::FunIndCache,
     // The pin's `DeclNameGenerator` for the declaration being elaborated (`mkAuxDeclName`).
     aux_names: Option<tactics::AuxNames>,
     // Header quotations share their own generator before the body starts its
@@ -1327,31 +1362,31 @@ struct Context {
     equation_info: Option<equation_theorems::journal::Record>,
     /// Boxed so `Context` stays compact on small host stacks.
     matcher_state: Option<Box<MatcherState>>,
-    /// Reducing a matcher's discriminants below default transparency: `canUnfoldAtMatcher`'s
-    /// definitions unfold too (`reduce::matcher`).
-    matcher_unfold: bool,
     /// Enclosing binder types (outermost to innermost) while reducing beneath
     /// un-opened binders in `simp_unfold_selected` / `source_eta_types_equal`,
     /// so `source_structure_eta_iota` can typecheck loose `BVar` majors.
     source_bvar_types: Vec<Expr>,
-    /// Active when `simp +singlePass` is set: replacement subtrees produced by
-    /// earlier rule applications in the same `simp` call are frozen so neither
-    /// they nor their subterms are re-simplified in the same pass.
-    simp_single_pass: bool,
     simp_single_pass_frozen: Vec<Expr>,
-    /// Active when `simp +contextual` is set: propositional antecedents of
-    /// implications are added as local simp rules when simplifying their body.
-    simp_contextual: bool,
-    /// Active when `simp` has `dsimp := true` (default): definitional
-    /// simplification (including `rfl` lemmas on fixed/dependent arguments).
-    simp_dsimp: bool,
-    /// Only the definition body's root match is watched. Its borrowed syntax
-    /// stays alive through equation capture, and the watch is cleared before
-    /// definition elaboration returns. No owned macro allocation is registered.
-    equation_pattern_source: Option<usize>,
     equation_patterns: Option<std::sync::Arc<Vec<Syntax>>>,
     equation_macros: Option<equation_theorems::macro_replay::Rows>,
-    equation_macro_work: Option<std::sync::Arc<equation_theorems::macro_replay::Work>>,
+}
+
+impl std::ops::Deref for Context {
+    type Target = Seldom;
+
+    fn deref(&self) -> &Seldom {
+        &self.seldom
+    }
+}
+
+impl std::ops::DerefMut for Context {
+    fn deref_mut(&mut self) -> &mut Seldom {
+        &mut self.seldom
+    }
+}
+
+fn has_holes(expression: &Expr) -> bool {
+    expression.has_expr_mvar() || expression.has_level_mvar()
 }
 
 fn failure(reason: SourceInferenceError) -> NatDefinitionElabError {
@@ -1375,12 +1410,11 @@ impl Context {
         let mut txn = ElabTxn::new(env.clone(), KVMap::new(), 0);
         txn.budget.max_heartbeats = crate::txn::ElabBudget::command_heartbeats(&txn.options);
         let registry_cache = txn.registry_cache.clone();
-        Self {
+        let seldom = Seldom {
             inspection: None,
             references: None,
             traces: trace::TraceLog::default(),
             infos: Vec::new(),
-            goal_tags: std::collections::HashMap::new(),
             conv_goals: std::collections::HashSet::new(),
             discarded_lets: std::collections::HashSet::new(),
             trace_local_names: std::collections::HashMap::new(),
@@ -1392,7 +1426,6 @@ impl Context {
             trace_hidden_columns: std::collections::HashSet::new(),
             trace_body_binders: std::collections::HashSet::new(),
             header_parameters: std::collections::HashSet::new(),
-            trace_local_function_replay: false,
             declared_binder_names: std::collections::HashMap::new(),
             unnamed_fields: std::collections::HashSet::new(),
             match_reintroduced_discriminants: std::collections::HashSet::new(),
@@ -1402,46 +1435,20 @@ impl Context {
             auto_bound_private_names: None,
             generated_name_environment: None,
             public_theorem_signature: None,
-            private_definition_body: false,
             public_definition_header: None,
             public_instance_signature: None,
-            private_instance_body: false,
-            declaration_header_probe: None,
-            source_scope: Box::default(),
             diagnostic_declaration: None,
             guarded_binding_decision: None,
             guarded_instance: None,
-            attempt_depth: 0,
-            simp_discharge_depth: 0,
-            tactic_macro_depth: 0,
-            auto_param_depth: 0,
-            auto_param_runtime_cache: None,
-            tactic_macro_terms: 0,
-            application_syntax: pattern_typing::ApplicationSyntax::default(),
             opaque_locals: std::collections::HashSet::new(),
             hidden_generated_locals: std::collections::HashSet::new(),
             deferred_local_functions: Vec::new(),
             local_function_lifting: local_functions::lifting::Lifting::default(),
-            txn,
-            kernel,
-            next: 0,
             header_hygiene: None,
-            equations: Vec::new(),
-            stalled_flush: None,
-            instance_goals: Vec::new(),
-            pending_synth_holes: std::collections::HashSet::new(),
-            instance_origins: std::collections::HashMap::new(),
-            excluded_local_instances: Default::default(),
-            bound_metavars: Vec::new(),
-            synth_pending_depth: 0,
-            overload_depth: 0,
             level_params: Vec::new(),
-            explicit_levels: 0,
-            infer_level_params: false,
             induction_specializations: Vec::new(),
             matrix_rows: std::collections::HashSet::new(),
             inaccessible_columns: std::collections::HashSet::new(),
-            where_finally_refinement_depth: None,
             matrix_aliases: std::collections::HashMap::new(),
             pattern_projection_locals: std::collections::HashSet::new(),
             pattern_equality_aliases: std::collections::HashSet::new(),
@@ -1452,22 +1459,9 @@ impl Context {
             matrix_refined_indices: std::collections::HashSet::new(),
             matrix_ownership: None,
             pattern_typing_checks: std::collections::HashMap::new(),
-            registry_cache,
-            synth_instance_cache: std::sync::Arc::new(SynthInstanceCache::default()),
-            alias_cache: crate::aliases::AliasCache::default(),
-            protected_cache: crate::protected_names::ProtectedCache::default(),
-            auxiliary_cache: crate::aux_recursors::AuxRecursorCache::default(),
-            eliminator_tag_cache: crate::eliminator_tags::ElabAsElimCache::default(),
-            deprecation_cache: crate::deprecations::DeprecationCache::default(),
             deprecated_uses: Vec::new(),
-            simp_arg_lints: Vec::new(),
-            check_deprecated: true,
-            simp_key_cache: tactics::SimpKeyCache::of_this_thread(),
-            simp_reach_limit: None,
             protected_declarations: Vec::new(),
-            refinements: Vec::new(),
             named_refinement_holes: std::collections::HashMap::new(),
-            defining: None,
             predefinition: None,
             private_self_ids: std::collections::HashSet::new(),
             omitted_results: Vec::new(),
@@ -1475,11 +1469,78 @@ impl Context {
             well_founded: None,
             mutual_member: None,
             mutual_structural_member: None,
-            well_founded_definition: false,
             well_founded_executable: None,
-            recursive_definition: false,
             course_definitions: Vec::new(),
             partial: None,
+            enclosing_recursions: Vec::new(),
+            postponed_eliminators: Vec::new(),
+            postponed_tactics: Vec::new(),
+            postponed_binder_types: Vec::new(),
+            auto_bound_own_names: Vec::new(),
+            header_deferred_error: None,
+            header_deferred_holes: Vec::new(),
+            postponed_application_errors: Vec::new(),
+            no_implicit_lambda_types: Vec::new(),
+            calc_leading_hole: None,
+            source_recursors: Vec::new(),
+            native: None,
+            auxiliary_declarations: Vec::new(),
+            auxiliary_visibility: AuxiliaryVisibility::default(),
+            aux_names: None,
+            header_aux_names: None,
+            equation_info: None,
+            matcher_state: None,
+            source_bvar_types: Vec::new(),
+            simp_single_pass_frozen: Vec::new(),
+            equation_patterns: None,
+            equation_macros: None,
+        };
+        Self {
+            seldom: OnWrite::new(seldom),
+            goal_tags: std::collections::HashMap::new(),
+            trace_local_function_replay: false,
+            private_definition_body: false,
+            private_instance_body: false,
+            declaration_header_probe: None,
+            source_scope: OnWrite::default(),
+            attempt_depth: 0,
+            simp_discharge_depth: 0,
+            tactic_macro_depth: 0,
+            auto_param_depth: 0,
+            auto_param_runtime_cache: None,
+            tactic_macro_terms: 0,
+            application_syntax: pattern_typing::ApplicationSyntax::default(),
+            txn,
+            kernel,
+            next: 0,
+            equations: Vec::new(),
+            stalled_flush: None,
+            instance_goals: Vec::new(),
+            pending_synth_holes: std::collections::HashSet::new(),
+            instance_origins: std::collections::HashMap::new(),
+            excluded_local_instances: Default::default(),
+            bound_metavars: Vec::new(),
+            synth_pending_depth: 0,
+            overload_depth: 0,
+            explicit_levels: 0,
+            infer_level_params: false,
+            where_finally_refinement_depth: None,
+            registry_cache,
+            synth_instance_cache: std::sync::Arc::new(SynthInstanceCache::default()),
+            waiting_goals: instances::waiting::WaitingGoals::default(),
+            alias_cache: crate::aliases::AliasCache::default(),
+            protected_cache: crate::protected_names::ProtectedCache::default(),
+            auxiliary_cache: crate::aux_recursors::AuxRecursorCache::default(),
+            eliminator_tag_cache: crate::eliminator_tags::ElabAsElimCache::default(),
+            deprecation_cache: crate::deprecations::DeprecationCache::default(),
+            simp_arg_lints: Vec::new(),
+            check_deprecated: true,
+            simp_key_cache: tactics::SimpKeyCache::of_this_thread(),
+            simp_reach_limit: None,
+            refinements: Vec::new(),
+            defining: None,
+            well_founded_definition: false,
+            recursive_definition: false,
             noncomputable_definition: false,
             declaration_is_noncomputable: false,
             unfold_tactic: false,
@@ -1487,37 +1548,23 @@ impl Context {
             simp_reductions: None,
             simp_active_reductions: None,
             tactic_transparency: None,
-            enclosing_recursions: Vec::new(),
-            postponed_eliminators: Vec::new(),
             postponed_fields: Vec::new(),
             postponed_coercions: Vec::new(),
             postponed_substs: Vec::new(),
-            postponed_tactics: Vec::new(),
             forcing_postponed_tactic: false,
             postpone_simpa_tactics: 0,
             postpone_simpa_lctx_len: None,
             postponed_tactic_base_lctx: None,
-            postponed_binder_types: Vec::new(),
             in_auto_bound_header: false,
-            auto_bound_own_names: Vec::new(),
-            header_deferred_error: None,
-            header_deferred_holes: Vec::new(),
             allow_binder_postpone: false,
             binder_suspension: None,
             deferred_conditional_forms: false,
             deferred_conditional_cache: Default::default(),
-            postponed_application_errors: Vec::new(),
             pending_source_arguments: false,
             block_root_implicit_lambda: false,
-            no_implicit_lambda_types: Vec::new(),
-            calc_leading_hole: None,
             simp_premise_depth: 0,
             simp_allow_root_noop: false,
             simp_excluded_local: None,
-            source_recursors: Vec::new(),
-            native: None,
-            auxiliary_declarations: Vec::new(),
-            auxiliary_visibility: AuxiliaryVisibility::default(),
             allow_auxiliary_declarations: false,
             allow_inline_matchers: false,
             inline_matcher_as_auxiliary: false,
@@ -1526,19 +1573,11 @@ impl Context {
             aux_lemma_cache: Default::default(),
             private_proof_cache: Default::default(),
             fun_ind_cache: Default::default(),
-            aux_names: None,
-            header_aux_names: None,
-            equation_info: None,
-            matcher_state: None,
             matcher_unfold: false,
-            source_bvar_types: Vec::new(),
             simp_single_pass: false,
-            simp_single_pass_frozen: Vec::new(),
             simp_contextual: false,
             simp_dsimp: true,
             equation_pattern_source: None,
-            equation_patterns: None,
-            equation_macros: None,
             equation_macro_work: None,
         }
     }
@@ -2665,6 +2704,7 @@ impl Context {
         let mut budget = UnificationBudget::new(self.kernel);
         budget.solve_self_max = true;
         budget.infer_alias_levels = true;
+        budget.direct_types = true;
         if rewrite {
             // A `rw` occurrence query is the pin's `kabstract` `isDefEq` under
             // `Rewrite.Config`: reducible transparency, offset constraints on.
@@ -2731,10 +2771,10 @@ impl Context {
     }
 
     fn max_synth_pending_depth(&self) -> u64 {
-        self.txn.options.get_nat(
-            &Name::from_components(["maxSynthPendingDepth"]),
-            u64::from(instances::MAX_SYNTH_PENDING_DEPTH),
-        )
+        static OPTION: std::sync::LazyLock<Name> =
+            std::sync::LazyLock::new(|| Name::from_components(["maxSynthPendingDepth"]));
+        let default = u64::from(instances::MAX_SYNTH_PENDING_DEPTH);
+        self.txn.options.get_nat(&OPTION, default)
     }
 
     /// One source unification request. A fixed point blocked on one of this
@@ -3417,11 +3457,10 @@ impl Context {
             // checks inferred type first (pin App.lean:651, TermElabM.lean:1310).
             // That order decides which of two holes remains an obligation.
             // A failed hint inserts no coercion and does not replace the check.
+            // Between types without holes there is nothing it could tell.
             if matches!(term.value.node(), ExprNode::App { .. })
-                && (term.type_.has_expr_mvar()
-                    || expected.has_expr_mvar()
-                    || term.type_.has_level_mvar()
-                    || expected.has_level_mvar())
+                && (has_holes(&self.instantiate(&term.type_)?)
+                    || has_holes(&self.instantiate(expected)?))
             {
                 self.coercion_eq(expected, &term.type_)?;
             }
@@ -3842,7 +3881,7 @@ impl Context {
         }
         enum Task<'a> {
             RestoreOptions(KVMap),
-            RestoreScope(Box<SourceScope>, usize),
+            RestoreScope(OnWrite<SourceScope>, usize),
             RestoreMacroTerms(usize),
             EquationRhs,
             ApplicationTyping(&'a Syntax, pattern_typing::ApplicationCheck),
@@ -3936,6 +3975,9 @@ impl Context {
             /// An operator's result and the holes of its postponed leaves, whose values are
             /// the last ones visited.
             PostponedLeaves(Typed, Vec<Expr>),
+            /// A `let`'s value that waited for the body to fix its type, and the holes that stand
+            /// for it and for that type ([`Context::let_match_waits`]).
+            LetMatch(&'a Syntax, Expr, Expr),
             Arrow(Option<Expr>),
             BinderNext(binders::Telescope<'a>),
             BinderDomain(binders::Telescope<'a>),
@@ -5749,6 +5791,23 @@ impl Context {
                                                 Some(self.type_expected()?),
                                                 true,
                                             ));
+                                        } else if self.let_match_waits(value)? {
+                                            let sort = self.type_expected()?;
+                                            let type_ = self.hole(sort)?;
+                                            let hole = self.hole(type_.clone())?;
+                                            tasks.push(Task::LetMatch(
+                                                value,
+                                                hole.clone(),
+                                                type_.clone(),
+                                            ));
+                                            tasks.push(Task::LetValue(
+                                                name,
+                                                None,
+                                                body,
+                                                expected,
+                                                binding_kind,
+                                            ));
+                                            values.push(Typed { value: hole, type_ });
                                         } else {
                                             tasks.push(Task::LetValue(
                                                 name,
@@ -5806,9 +5865,10 @@ impl Context {
                                     {
                                         let tree = self.operator_tree(syntax, notation)?;
                                         let leaves = tree.leaves.clone();
+                                        let in_order = self.well_founded_continuation().is_some();
                                         let postponed: Vec<bool> = leaves
                                             .iter()
-                                            .map(|leaf| operators::postponed_leaf(leaf))
+                                            .map(|leaf| operators::postponed_leaf(leaf, in_order))
                                             .collect();
                                         tasks.push(Task::Operator(
                                             tree,
@@ -7543,7 +7603,7 @@ impl Context {
                                 // Numeric defaults must precede dependent callback
                                 // checking, so the admitted ForIn' dictionary can
                                 // supply the element and membership proof types.
-                                self.resolve_instances_with_defaults()?;
+                                self.resolve_collection_defaults(&collection.type_)?;
                                 values.push(self.finish_term(collection, expected.as_ref())?);
                             }
                             Task::NamedNext(mut state) => {
@@ -7844,6 +7904,12 @@ impl Context {
                                         tasks.push(Task::Visit(syntax, Some(expected), true));
                                     }
                                 }
+                            }
+                            Task::LetMatch(syntax, hole, type_) => {
+                                let result = values.pop().expect("let of a waiting match");
+                                let expected = self.instantiate(&type_)?;
+                                tasks.push(Task::PostponedLeaves(result, vec![hole]));
+                                tasks.push(Task::Visit(syntax, Some(expected), true));
                             }
                             Task::PostponedLeaves(result, holes) => {
                                 let start = values
@@ -9711,7 +9777,7 @@ impl Context {
                                         context.txn.budget.heartbeats_consumed = spent;
                                         let sort = context.type_expected()?;
                                         let hole = context.hole(sort)?;
-                                        context.postponed_binder_types.push(PostponedBinderType {
+                                        let postponed = PostponedBinderType {
                                             hole: hole.clone(),
                                             syntax: type_syntax.clone(),
                                             lctx: context.txn.lctx.clone(),
@@ -9719,7 +9785,8 @@ impl Context {
                                             source_scope: (*context.source_scope).clone(),
                                             blocker,
                                             problem,
-                                        });
+                                        };
+                                        context.postponed_binder_types.push(postponed);
                                         Ok(hole)
                                     } else {
                                         Err(problem)
@@ -10732,7 +10799,7 @@ impl Context {
                 hole = Expr::app(hole, Expr::fvar(local.id.clone()));
             }
         }
-        self.postponed_tactics.push(PostponedTactic {
+        let postponed = PostponedTactic {
             id,
             target: target.clone(),
             lctx: self.txn.lctx.clone(),
@@ -10740,7 +10807,8 @@ impl Context {
             options: self.txn.options.clone(),
             syntax: syntax.clone(),
             tactic_macro_terms: self.tactic_macro_terms,
-        });
+        };
+        self.postponed_tactics.push(postponed);
         Ok(Typed {
             value: hole,
             type_: target,
@@ -10918,7 +10986,7 @@ impl Context {
                 let saved_options =
                     std::mem::replace(&mut self.txn.options, record.options.clone());
                 let saved_scope =
-                    std::mem::replace(self.source_scope.as_mut(), record.source_scope.clone());
+                    std::mem::replace(&mut *self.source_scope, record.source_scope.clone());
                 let saved_allow = self.allow_binder_postpone;
                 self.allow_binder_postpone = true;
                 self.binder_suspension = None;
@@ -12140,10 +12208,8 @@ fn definition_elaboration(
     // The pin cleans the ambient section locals as well as the freshly opened
     // header domains when it enters the declaration's value (MutualDef.lean).
     if context.traces.enabled() {
-        let locals = context.txn.lctx.decls();
-        context
-            .trace_body_binders
-            .extend(locals.iter().map(|local| local.id.clone()));
+        let locals = context.txn.lctx.decls().iter();
+        (context.seldom.trace_body_binders).extend(locals.map(|local| local.id.clone()));
     }
     if let Some(recovery) = &mut context.guarded_instance {
         recovery.in_body = true;
@@ -12592,8 +12658,10 @@ fn definition_elaboration(
         {
             context.equation_info = captured.record;
             // A definition with lifted local functions keeps its value: the lifting reads it.
+            // So does an example: nobody declares a matcher that only its equations would need.
             if let Some(built) = captured.matcher
                 && context.local_function_lifting.roots().next().is_none()
+                && !context.inline_matcher_as_auxiliary
             {
                 if !captured.recursive {
                     let state = context
@@ -12825,7 +12893,7 @@ pub(super) fn check_with_auxiliaries(
         ));
     }
     let mut query = query_in(syntax, name, &mut context, false)?;
-    query.auxiliary_declarations = context.auxiliary_declarations;
+    query.auxiliary_declarations = std::mem::take(&mut context.auxiliary_declarations);
     Ok(query)
 }
 

@@ -196,8 +196,42 @@ fn header_validation_rejects_invalid_motives_and_optional_parameters() {
     }
     let mut no_work = 0;
     assert_eq!(
-        validation::eliminator_type(&env, env.find(&n("ordinary")).unwrap(), &mut no_work),
+        validation::eliminator_type(&env, env.statement(&n("ordinary")).unwrap(), &mut no_work),
         Err(EliminatorTagError::Limit)
+    );
+}
+
+/// A recursive definition declares its smart unfolding, which no earlier eliminator can mention.
+#[test]
+fn the_smart_unfolding_of_a_later_definition_leaves_the_tags_as_they_were() {
+    let env = fixture();
+    let env = definition(&env, "Header", Expr::sort(Level::one()), eliminator(false));
+    let env = axiom(&env, "aliasElim", c("Header"));
+    let env = register_module(&env, TagKind::ElabAsElim, &[n("aliasElim")]).unwrap();
+    let kept = read_arc(&env, TagKind::ElabAsElim).unwrap();
+    let env = definition(&env, "later", Expr::sort(Level::one()), c("A"));
+    let env = axiom(&env, "later._sunfold", Expr::sort(Level::one()));
+    let found = read_arc(&env, TagKind::ElabAsElim).unwrap();
+    assert!(Arc::ptr_eq(&kept, &found));
+    // The definition is given a status too, as every recursive one is.
+    let irreducible = crate::reducibility::Reducibility::Irreducible;
+    let env = crate::reducibility::register(&env, &n("ordinary"), irreducible).unwrap();
+    let kept = read_arc(&env, TagKind::ElabAsElim).unwrap();
+    let env = definition(&env, "latest", Expr::sort(Level::one()), c("A"));
+    let env = crate::reducibility::register(&env, &n("latest"), irreducible).unwrap();
+    let found = read_arc(&env, TagKind::ElabAsElim).unwrap();
+    assert!(Arc::ptr_eq(&kept, &found));
+    // That of what the eliminator mentions is not overlooked, also after one that is.
+    let opaque = crate::reducibility::register(&env, &n("Header"), irreducible).unwrap();
+    assert_eq!(
+        read_arc(&opaque, TagKind::ElabAsElim),
+        Err(EliminatorTagError::UnsupportedEliminator(n("aliasElim")))
+    );
+    // That of a definition which the eliminator does mention is not overlooked.
+    let smart = axiom(&env, "Header._sunfold", Expr::sort(Level::one()));
+    assert_eq!(
+        read_arc(&smart, TagKind::ElabAsElim),
+        Err(EliminatorTagError::UnsupportedEliminator(n("aliasElim")))
     );
 }
 

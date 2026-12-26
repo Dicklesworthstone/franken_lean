@@ -63,6 +63,7 @@ impl imported::SourceOleanImport {
         let result = self
             .execute_source_modules_with_implicit_init(
                 modules,
+                None,
                 targets.first,
                 options,
                 limits,

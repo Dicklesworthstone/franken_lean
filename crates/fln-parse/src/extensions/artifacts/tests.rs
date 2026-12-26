@@ -394,7 +394,7 @@ fn late_refusal_preserves_categories_tokens_names_and_cached_grammar() {
         Err("artifact parser dependencies must be resolved from checked descriptions")
     );
     assert_eq!(file.generation, generation);
-    assert!(Rc::ptr_eq(&before, &file.grammar()));
+    assert!(Arc::ptr_eq(&before, &file.grammar()));
     assert!(!file.grammar().table().contains("mustNotLeak!"));
     assert!(!file.categories.contains_key(&name("artifactItem")));
     assert!(!file.constants.contains(&name("Library.itemCategory")));
@@ -501,7 +501,7 @@ fn artifact_categories_do_not_acquire_an_unregistered_quotation_parser() {
         })
         .is_err()
     );
-    assert!(Rc::ptr_eq(&before, &file.grammar()));
+    assert!(Arc::ptr_eq(&before, &file.grammar()));
     assert!(!file.grammar().table().contains("quotationMustNotLeak!"));
 }
 
@@ -587,12 +587,12 @@ fn imported_quotation_parser_activation_is_lexical_and_independent_of_token_rows
     assert!(parse(&file, source).is_err());
     let in_scope = file.grammar_opening(&[name("QuoteScope")]);
     assert!(with_grammar(&in_scope, || crate::parse_source_command(source.as_bytes())).is_ok());
-    assert!(Rc::ptr_eq(&before, &file.grammar()));
+    assert!(Arc::ptr_eq(&before, &file.grammar()));
     file.apply(&ScopeCommand::Section(None));
     file.apply(&ScopeCommand::OpenScoped(vec![name("QuoteScope")]));
     assert!(parse(&file, source).is_ok());
     file.apply(&ScopeCommand::End(None));
-    assert!(Rc::ptr_eq(&before, &file.grammar()));
+    assert!(Arc::ptr_eq(&before, &file.grammar()));
     assert!(parse(&file, source).is_err());
 
     let mut without_token = grammar();
@@ -668,7 +668,7 @@ fn imported_quoters_cannot_bypass_an_ambiguous_native_category_suffix() {
         file.import_artifact(&product),
         Err("artifact quotation overlaps a native source category quoter")
     );
-    assert!(Rc::ptr_eq(&before, &file.grammar()));
+    assert!(Arc::ptr_eq(&before, &file.grammar()));
     assert!(!file.grammar().table().contains("categoryJournalMarker!"));
 }
 
@@ -732,7 +732,7 @@ fn malformed_imported_category_quoters_refuse_the_entire_journal() {
             .is_err(),
             "accepted malformed quotation {fault}"
         );
-        assert!(Rc::ptr_eq(&before, &file.grammar()));
+        assert!(Arc::ptr_eq(&before, &file.grammar()));
         assert!(!file.grammar().table().contains("mustNotLeak!"));
         assert!(!file.grammar().table().contains("`(artifactItem|"));
         assert!(

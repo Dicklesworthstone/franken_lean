@@ -180,11 +180,15 @@ impl ClosureStamp {
         let settled = i64::try_from(started.as_secs()).ok()? - SETTLED_SECONDS;
         let mut files = Vec::with_capacity(oleans.len());
         for import in oleans {
-            let parts = part_stamps(&import.artifact_path);
+            let parts = part_stamps(import.artifact_path());
             if parts[0].is_none() || parts.iter().flatten().any(|part| part.changed.0 >= settled) {
                 return None;
             }
-            files.push((import.name.clone(), import.artifact_path.clone(), parts));
+            files.push((
+                import.name.clone(),
+                import.artifact_path().to_path_buf(),
+                parts,
+            ));
         }
         Some(Self {
             roots: roots.to_vec(),

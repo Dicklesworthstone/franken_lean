@@ -69,10 +69,10 @@ impl Engine {
         limits: EngineAdmissionLimits,
     ) -> Result<Outcome<DeclarationBatchAdmission>, EngineExecutionError> {
         if declarations.is_empty() {
-            let root = self.logical_root(options);
+            let root = self.deferred_root(options);
             return Ok(Outcome::Complete(DeclarationBatchAdmission {
                 engine: self.clone(),
-                base_logical_root: root,
+                base_logical_root: root.clone(),
                 result_logical_root: root,
                 admissions: Vec::new(),
                 local_instance: None,
@@ -117,7 +117,7 @@ impl Engine {
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
         };
         let mut public_engine = public.clone();
-        let base_logical_root = public_engine.logical_root(options);
+        let base_logical_root = public_engine.deferred_root(options);
         let mut public_admissions = Vec::new();
         if !declarations.is_empty()
             && (!hidden
@@ -289,7 +289,7 @@ impl Engine {
                 public_admissions.extend(step.admissions);
             }
         }
-        let result_logical_root = public_engine.logical_root(options);
+        let result_logical_root = public_engine.deferred_root(options);
         let public = DeclarationBatchAdmission {
             engine: public_engine,
             base_logical_root,
@@ -421,7 +421,7 @@ impl Engine {
                 .cloned()
             {
                 record_equation_info(&mut private.engine, &Declaration::Defn(def), record)?;
-                private.result_logical_root = private.engine.logical_root(options);
+                private.result_logical_root = private.engine.deferred_root(options);
             }
         }
         // PublicWorld replays the owner's metadata after both successors have
@@ -805,7 +805,7 @@ impl Engine {
                 .map_err(DefinitionFrontendError::Elaborate)
                 .map_err(EngineExecutionError::Frontend)?;
             private_implementation.result_logical_root =
-                private_implementation.engine.logical_root(options);
+                private_implementation.engine.deferred_root(options);
         }
         Ok(
             match auxiliaries

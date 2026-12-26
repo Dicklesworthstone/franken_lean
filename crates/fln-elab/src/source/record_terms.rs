@@ -565,7 +565,7 @@ impl Context {
             locals,
             lctx: self.txn.lctx.clone(),
             options: self.txn.options.clone(),
-            scope: self.source_scope.as_ref().clone(),
+            scope: (*self.source_scope).clone(),
             local_parent: self.local_function_lifting.parent.clone(),
             matrix_row: self.local_function_lifting.active_matrix_row.clone(),
             local_self,

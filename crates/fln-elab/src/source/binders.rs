@@ -1005,15 +1005,15 @@ fn exists_kind() -> Name {
 fn binder_notation(kind: &Name) -> Option<(&'static str, Name)> {
     if kind == &exists_kind() {
         Some(("∃", Name::from_components(["Exists"])))
-    } else if kind == &Name::str(Name::anonymous(), "termExists_,_") {
+    } else if crate::is_spelled(kind, &["termExists_,_"]) {
         Some(("exists", Name::from_components(["Exists"])))
-    } else if kind == &Name::str(Name::anonymous(), "termΣ_,_") {
+    } else if crate::is_spelled(kind, &["termΣ_,_"]) {
         Some(("Σ", Name::from_components(["_root_", "Sigma"])))
-    } else if kind == &Name::str(Name::anonymous(), "termΣ'_,_") {
+    } else if crate::is_spelled(kind, &["termΣ'_,_"]) {
         Some(("Σ'", Name::from_components(["_root_", "PSigma"])))
-    } else if kind == &Name::str(Name::anonymous(), "term_×__1") {
+    } else if crate::is_spelled(kind, &["term_×__1"]) {
         Some(("×", Name::from_components(["_root_", "Sigma"])))
-    } else if kind == &Name::str(Name::anonymous(), "term_×'__1") {
+    } else if crate::is_spelled(kind, &["term_×'__1"]) {
         Some(("×'", Name::from_components(["_root_", "PSigma"])))
     } else {
         None
@@ -1213,8 +1213,8 @@ impl Context {
 /// The binder-predicate quantifiers `∀ x ∈ s, p` and `∃ x < n, p` (`Init/BinderPredicates.lean`).
 pub(super) fn is_binder_predicate(syntax: &Syntax) -> bool {
     syntax.kind().is_some_and(|kind| {
-        kind == &Name::from_components(["Lean", "term∀__,_"])
-            || kind == &Name::from_components(["Lean", "term∃__,_"])
+        crate::is_spelled(kind, &["Lean", "term∀__,_"])
+            || crate::is_spelled(kind, &["Lean", "term∃__,_"])
     })
 }
 

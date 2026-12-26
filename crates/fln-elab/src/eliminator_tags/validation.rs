@@ -4,7 +4,7 @@
 //! the telescope; the ordinary elaborator and checkers validate each use.
 use super::*;
 use fln_core::expr::{BinderInfo, ExprNode};
-use fln_env::constants::{DefinitionSafety, ReducibilityHints};
+use fln_env::constants::{ConstantVal, DefinitionSafety, ReducibilityHints};
 
 type Binder = (Name, Expr, BinderInfo);
 
@@ -206,13 +206,13 @@ fn close(binders: Vec<Binder>, mut result: Expr) -> Expr {
 
 pub(super) fn eliminator_type(
     env: &Environment,
-    info: &ConstantInfo,
+    statement: &ConstantVal,
     remaining: &mut usize,
 ) -> Result<Expr, EliminatorTagError> {
-    let name = info.name();
+    let ConstantVal { name, type_, .. } = statement;
     let invalid = || EliminatorTagError::InvalidEliminator(name.clone());
-    scan(&info.constant_val().type_, remaining)?;
-    let (mut binders, result) = telescope(env, name, &info.constant_val().type_, remaining)?;
+    scan(type_, remaining)?;
+    let (mut binders, result) = telescope(env, name, type_, remaining)?;
     // `hasOptAutoParams` inspects each original binder domain syntactically.
     for (_, domain, _) in &binders {
         let (head, arity) = app_head_arity(domain, remaining)?;

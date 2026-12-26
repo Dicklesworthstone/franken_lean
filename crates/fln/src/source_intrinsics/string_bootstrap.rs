@@ -286,9 +286,8 @@ impl Operation {
     }
 
     pub(crate) fn from_name(requested: &Name) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|operation| requested == &operation.source_name())
+        static NAMED: crate::spelled::Named<Operation> = crate::spelled::Named::new();
+        NAMED.find(requested, &Self::ALL, Self::source_name)
     }
 
     /// The generated census row's declaration kind and defining module.
@@ -481,7 +480,7 @@ impl Operation {
 }
 
 fn name(label: &str) -> Name {
-    Name::from_components(label.split('.'))
+    crate::spelled::name(label)
 }
 
 fn dependency_name(

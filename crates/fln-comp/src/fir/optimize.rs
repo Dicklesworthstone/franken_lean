@@ -70,6 +70,115 @@ const ABSORPTIONS_PER_ROUND: usize = 16;
 /// grow an operand-heavy program without an independent, explicit bound.
 const OWNERSHIP_ALIASES: usize = 65_536;
 
+/// Something known about some values of a function. Values are numbered from zero with few gaps
+/// while their function is rewritten, so this is an array.
+pub(super) struct ValueMap<T> {
+    slots: Vec<Option<T>>,
+    len: usize,
+}
+
+impl<T> ValueMap<T> {
+    pub(super) const fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            len: 0,
+        }
+    }
+
+    /// Room for every value `function` has now.
+    pub(super) fn for_values_of(function: &Function) -> Self {
+        let mut map = Self::new();
+        map.slots
+            .resize_with(next_value_id(function) as usize, || None);
+        map
+    }
+
+    pub(super) const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub(super) fn get(&self, value: ValueId) -> Option<&T> {
+        self.slots.get(value.index()?)?.as_ref()
+    }
+
+    pub(super) fn contains(&self, value: ValueId) -> bool {
+        self.get(value).is_some()
+    }
+
+    pub(super) fn insert(&mut self, value: ValueId, item: T) {
+        let Some(index) = value.index() else {
+            return;
+        };
+        if index >= self.slots.len() {
+            self.slots.resize_with(index + 1, || None);
+        }
+        self.len += usize::from(self.slots[index].replace(item).is_none());
+    }
+}
+
+impl<T> FromIterator<(ValueId, T)> for ValueMap<T> {
+    fn from_iter<I: IntoIterator<Item = (ValueId, T)>>(items: I) -> Self {
+        let mut map = Self::new();
+        for (value, item) in items {
+            map.insert(value, item);
+        }
+        map
+    }
+}
+
+/// How often each function of the program has been rewritten.
+pub(super) struct Versions(Vec<u32>);
+
+impl Versions {
+    /// The function at `index` is not what it was, or is new.
+    pub(super) fn touch(&mut self, index: usize) {
+        if index >= self.0.len() {
+            self.0.resize(index + 1, 0);
+        }
+        self.0[index] = self.0[index].wrapping_add(1);
+    }
+
+    fn of(&self, index: usize) -> u32 {
+        self.0.get(index).copied().unwrap_or_default()
+    }
+}
+
+/// All that the function-local rewrites read of a callee: which version of it, how many calls the
+/// caller holds if it holds them all, and whether it is recursive.
+type Callee = (FunctionId, u32, Option<usize>, bool);
+
+/// A function to which no local rewrite applied, as long as these stay what they were.
+struct Settled {
+    version: u32,
+    callees: Vec<Callee>,
+}
+
+fn callees<'a>(
+    function: &'a Function,
+    versions: &'a Versions,
+    recursive: &'a Cycles,
+    graph: &'a CallGraph,
+) -> impl Iterator<Item = Callee> + 'a {
+    function
+        .blocks
+        .iter()
+        .flat_map(|block| &block.bindings)
+        .filter_map(move |binding| match &binding.operation {
+            Operation::Call {
+                function: target, ..
+            }
+            | Operation::Closure {
+                function: target, ..
+            } => Some((
+                *target,
+                target.index().map_or(0, |index| versions.of(index)),
+                graph.only_called_from(*target, function.id),
+                recursive.of(*target).is_some(),
+            )),
+            _ => None,
+        })
+}
+
 /// Simplify every function of `program`, then validate the result.
 pub fn optimize(
     program: &ValidatedProgram,
@@ -78,23 +187,31 @@ pub fn optimize(
     let mut work = program.program.clone();
     release_operands(&mut work);
     let size_limit = loops::size_limit(&work);
+    let mut versions = Versions(vec![0; work.functions.len()]);
+    let mut settled = Vec::new();
     for _ in 0..PROGRAM_ROUNDS {
         let graph = CallGraph::of(&work);
-        loops::retire_unreached(&mut work, &graph);
+        loops::retire_unreached(&mut work, &graph, &mut versions);
         // Absorbing copies a body, so it never adds a call-graph edge the program
         // lacked; the cycles found here are all the cycles this round will meet.
         let recursive = recursive_components(&work);
-        let mut changed = simplify_functions(&mut work, &recursive, &graph);
+        let mut changed =
+            simplify_functions(&mut work, &recursive, &graph, &mut versions, &mut settled);
         // Absorbing a last caller leaves its callee unreached, still calling others as they were.
         let graph = CallGraph::of(&work);
-        loops::retire_unreached(&mut work, &graph);
-        changed |= loops::unpack_arguments(&mut work, &graph);
-        changed |= loops::drop_unread_parameters(&mut work, &graph);
+        loops::retire_unreached(&mut work, &graph, &mut versions);
+        changed |= loops::unpack_arguments(&mut work, &graph, &mut versions);
+        changed |= loops::drop_unread_parameters(&mut work, &graph, &mut versions);
         let recursive = recursive_components(&work);
         let graph = CallGraph::of(&work);
-        changed |= loops::split_continuations(&mut work, size_limit, &|program, caller, target| {
-            absorbable(program, &recursive, &graph, caller, target).is_some()
-        });
+        changed |= loops::split_continuations(
+            &mut work,
+            size_limit,
+            &mut versions,
+            &|program, caller, target| {
+                absorbable(program, &recursive, &graph, caller, target).is_some()
+            },
+        );
         if !changed {
             break;
         }
@@ -162,43 +279,53 @@ fn operands_mut(operation: &mut Operation) -> &mut [ValueId] {
 /// Pass each consumed operand itself rather than a copy made only to be consumed.
 fn release_operands(program: &mut Program) {
     for index in 0..program.functions.len() {
-        let mut function = program.functions[index].clone();
-        let mut uses: BTreeMap<ValueId, usize> = BTreeMap::new();
-        let mut copies = BTreeMap::new();
-        for block in &function.blocks {
-            for binding in &block.bindings {
-                for value in binding.operation.reads() {
-                    *uses.entry(value).or_default() += 1;
-                }
-                if let Operation::Alias(source) = binding.operation {
-                    copies.insert(binding.id, source);
-                }
-            }
-            for value in block.terminator.reads() {
-                *uses.entry(*value).or_default() += 1;
-            }
-        }
+        let function = &program.functions[index];
+        let copies: ValueMap<ValueId> = function
+            .blocks
+            .iter()
+            .flat_map(|block| &block.bindings)
+            .filter_map(|binding| match binding.operation {
+                Operation::Alias(source) => Some((binding.id, source)),
+                _ => None,
+            })
+            .collect();
         if copies.is_empty() {
             continue;
         }
-        for binding in function
-            .blocks
-            .iter_mut()
-            .flat_map(|block| &mut block.bindings)
-        {
+        let uses = uses_of(function);
+        // Only the signatures of other functions are read meanwhile.
+        let mut blocks = std::mem::take(&mut program.functions[index].blocks);
+        for binding in blocks.iter_mut().flat_map(|block| &mut block.bindings) {
             let consumed = consumed_operands(program, &binding.operation);
             let operands = operands_mut(&mut binding.operation);
             for position in consumed {
                 if let Some(operand) = operands.get_mut(position)
-                    && uses.get(operand) == Some(&1)
-                    && let Some(source) = copies.get(operand)
+                    && let Some(source) = copies.get(*operand)
+                    && operand.index().and_then(|index| uses.get(index)) == Some(&1)
                 {
                     *operand = *source;
                 }
             }
         }
-        program.functions[index] = function;
+        program.functions[index].blocks = blocks;
     }
+}
+
+/// How often each value of `function` is read.
+fn uses_of(function: &Function) -> Vec<u32> {
+    let mut uses = vec![0u32; next_value_id(function) as usize];
+    let mut read = |value: ValueId| {
+        if let Some(uses) = value.index().and_then(|index| uses.get_mut(index)) {
+            *uses += 1;
+        }
+    };
+    for block in &function.blocks {
+        for binding in &block.bindings {
+            binding.operation.reads().for_each(&mut read);
+        }
+        block.terminator.reads().iter().copied().for_each(&mut read);
+    }
+    uses
 }
 
 /// Give each consumed operand a copy of its own. FLBC's ownership pass turns the copy of a value
@@ -209,11 +336,12 @@ fn protect_operands(program: &mut Program, limits: ValidationLimits) -> bool {
         .min(limits.max_operations);
     let mut aliases = 0usize;
     for index in 0..program.functions.len() {
-        let mut function = program.functions[index].clone();
-        let types = loops::value_types(&function);
-        let mut next = next_value_id(&function);
+        let types = loops::value_types(&program.functions[index]);
+        let mut next = next_value_id(&program.functions[index]);
         let mut touched = false;
-        for block in &mut function.blocks {
+        // Only the signatures of other functions are read meanwhile.
+        let mut blocks = std::mem::take(&mut program.functions[index].blocks);
+        for block in &mut blocks {
             let mut bindings = Vec::with_capacity(block.bindings.len());
             for mut binding in std::mem::take(&mut block.bindings) {
                 for position in consumed_operands(program, &binding.operation) {
@@ -221,7 +349,7 @@ fn protect_operands(program: &mut Program, limits: ValidationLimits) -> bool {
                     else {
                         return false;
                     };
-                    let Some(ty) = types.get(operand) else {
+                    let Some(ty) = types.get(*operand) else {
                         return false;
                     };
                     aliases += 1;
@@ -241,24 +369,36 @@ fn protect_operands(program: &mut Program, limits: ValidationLimits) -> bool {
             }
             block.bindings = bindings;
         }
+        program.functions[index].blocks = blocks;
         if touched {
-            renumber(&mut function);
-            program.functions[index] = function;
+            renumber(&mut program.functions[index]);
         }
     }
     true
 }
 
-/// The function-local rewrites, on every function until none applies.
+/// The function-local rewrites, on every function until none applies. One whose last visit ended
+/// that way is passed over while neither it nor anything these read of its callees changes.
 fn simplify_functions(
     work: &mut Program,
-    recursive: &BTreeMap<FunctionId, usize>,
+    recursive: &Cycles,
     graph: &CallGraph,
+    versions: &mut Versions,
+    settled: &mut Vec<Option<Settled>>,
 ) -> bool {
     let mut any = false;
-    for index in 0..work.functions.len() {
-        let mut function = work.functions[index].clone();
+    settled.resize_with(work.functions.len(), || None);
+    for (index, settled) in settled.iter_mut().enumerate() {
+        let current = &work.functions[index];
+        if settled.as_ref().is_some_and(|settled| {
+            settled.version == versions.of(index)
+                && callees(current, versions, recursive, graph).eq(settled.callees.iter().copied())
+        }) {
+            continue;
+        }
+        let mut function = current.clone();
         let mut touched = false;
+        let mut finished = false;
         for _ in 0..ROUNDS {
             let mut changed = direct_calls(work, &mut function);
             changed |= inline_calls(work, recursive, graph, &mut function);
@@ -269,14 +409,20 @@ fn simplify_functions(
             changed |= loops::sink_allocations(&mut function);
             touched |= changed;
             if !changed {
+                finished = true;
                 break;
             }
         }
         if touched {
             renumber(&mut function);
             work.functions[index] = function;
+            versions.touch(index);
             any = true;
         }
+        *settled = finished.then(|| Settled {
+            version: versions.of(index),
+            callees: callees(&work.functions[index], versions, recursive, graph).collect(),
+        });
     }
     any
 }
@@ -705,16 +851,20 @@ pub(super) struct KnownCallable {
     pub(super) prefix: Vec<ValueId>,
 }
 
-pub(super) fn known_callables(
-    program: &Program,
-    function: &Function,
-) -> BTreeMap<ValueId, KnownCallable> {
-    let mut known = BTreeMap::new();
+pub(super) fn known_callables(program: &Program, function: &Function) -> ValueMap<KnownCallable> {
+    let mut known = ValueMap::new();
     let bindings = || function.blocks.iter().flat_map(|block| &block.bindings);
     if !bindings().any(|binding| matches!(binding.operation, Operation::Closure { .. })) {
         return known;
     }
-    let constructors: BTreeMap<_, _> = bindings()
+    let candidates: Vec<&Binding> = bindings()
+        .filter(|binding| match binding.operation {
+            Operation::Closure { .. } | Operation::Apply { .. } => true,
+            Operation::Project { .. } => matches!(binding.ty, ValueType::Closure(_)),
+            _ => false,
+        })
+        .collect();
+    let constructors: ValueMap<_> = bindings()
         .filter_map(|binding| match &binding.operation {
             Operation::Ctor {
                 constructor,
@@ -726,9 +876,9 @@ pub(super) fn known_callables(
     // Bindings may sit in table order after their uses' blocks, so iterate
     // until the map stops growing; each pass adds at least one entry or ends.
     loop {
-        let before = known.len();
-        for binding in bindings() {
-            if known.contains_key(&binding.id) {
+        let mut grew = false;
+        for binding in &candidates {
+            if known.contains(binding.id) {
                 continue;
             }
             let entry = match &binding.operation {
@@ -746,16 +896,16 @@ pub(super) fn known_callables(
                 Operation::Project { projection, value }
                     if matches!(binding.ty, ValueType::Closure(_)) =>
                 {
-                    constructors.get(value).and_then(|(constructor, fields)| {
+                    constructors.get(*value).and_then(|(constructor, fields)| {
                         let slot = program.projections.get(projection.index()?)?;
                         if slot.constructor != *constructor {
                             return None;
                         }
-                        known.get(fields.get(usize::from(slot.field))?).cloned()
+                        known.get(*fields.get(usize::from(slot.field))?).cloned()
                     })
                 }
                 Operation::Apply { closure, args, .. } => {
-                    known.get(closure).and_then(|inner: &KnownCallable| {
+                    known.get(*closure).and_then(|inner: &KnownCallable| {
                         let arity = function_at(program, inner.target)?.parameters.len();
                         let prefix: Vec<ValueId> =
                             inner.prefix.iter().chain(args).copied().collect();
@@ -769,9 +919,10 @@ pub(super) fn known_callables(
             };
             if let Some(entry) = entry {
                 known.insert(binding.id, entry);
+                grew = true;
             }
         }
-        if known.len() == before {
+        if !grew {
             return known;
         }
     }
@@ -803,7 +954,7 @@ fn direct_calls(program: &Program, function: &mut Function) -> bool {
             else {
                 continue;
             };
-            let Some(callable) = known.get(closure) else {
+            let Some(callable) = known.get(*closure) else {
                 continue;
             };
             let Some(callee) = function_at(program, callable.target) else {
@@ -854,7 +1005,7 @@ fn direct_calls(program: &Program, function: &mut Function) -> bool {
 /// The callee body, with parameters replaced by `args` and every binding given
 /// a fresh id from `next_value`. Block ids are left as the callee's own.
 pub(super) fn instantiate(callee: &Function, args: &[ValueId], next_value: &mut u32) -> Vec<Block> {
-    let mut map: BTreeMap<ValueId, ValueId> = BTreeMap::new();
+    let mut map = ValueMap::for_values_of(callee);
     for (index, arg) in args.iter().enumerate() {
         if let Ok(raw) = u32::try_from(index) {
             map.insert(ValueId::new(raw), *arg);
@@ -864,7 +1015,7 @@ pub(super) fn instantiate(callee: &Function, args: &[ValueId], next_value: &mut 
         map.insert(binding.id, ValueId::new(*next_value));
         *next_value = next_value.saturating_add(1);
     }
-    let rename = |value: ValueId| map.get(&value).copied().unwrap_or(value);
+    let rename = |value: ValueId| map.get(value).copied().unwrap_or(value);
     callee
         .blocks
         .iter()
@@ -880,9 +1031,18 @@ pub(super) fn instantiate(callee: &Function, args: &[ValueId], next_value: &mut 
         .collect()
 }
 
+/// Which cycle of calls each function of a program is on, if any.
+pub(super) struct Cycles(Vec<Option<usize>>);
+
+impl Cycles {
+    pub(super) fn of(&self, function: FunctionId) -> Option<usize> {
+        self.0.get(function.index()?).copied().flatten()
+    }
+}
+
 /// Functions on a cycle of direct calls and closure constructions. Absorbing
 /// one would unroll its recursion into the caller; it is called instead.
-pub(super) fn recursive_components(program: &Program) -> BTreeMap<FunctionId, usize> {
+pub(super) fn recursive_components(program: &Program) -> Cycles {
     let edges: Vec<Vec<usize>> = program
         .functions
         .iter()
@@ -912,7 +1072,7 @@ pub(super) fn recursive_components(program: &Program) -> BTreeMap<FunctionId, us
     let mut on_stack = vec![false; count];
     let mut stack = Vec::new();
     let mut next_index = 0usize;
-    let mut recursive = BTreeMap::new();
+    let mut recursive = vec![None; count];
     for root in 0..count {
         if index_of[root] != usize::MAX {
             continue;
@@ -954,26 +1114,24 @@ pub(super) fn recursive_components(program: &Program) -> BTreeMap<FunctionId, us
                 let cyclic = component.len() > 1 || edges[node].contains(&node);
                 if cyclic {
                     for member in component {
-                        if let Ok(raw) = u32::try_from(member) {
-                            recursive.insert(FunctionId::new(raw), node);
-                        }
+                        recursive[member] = Some(node);
                     }
                 }
             }
         }
     }
-    recursive
+    Cycles(recursive)
 }
 
-fn absorbable(
-    program: &Program,
-    recursive: &BTreeMap<FunctionId, usize>,
+fn absorbable<'a>(
+    program: &'a Program,
+    recursive: &Cycles,
     graph: &CallGraph,
     caller: &Function,
     target: FunctionId,
-) -> Option<Function> {
+) -> Option<&'a Function> {
     let merging = graph.only_called_from(target, caller.id);
-    if target == caller.id || (merging.is_none() && recursive.contains_key(&target)) {
+    if target == caller.id || (merging.is_none() && recursive.of(target).is_some()) {
         return None;
     }
     let (blocks, bindings) = if merging == Some(1) {
@@ -987,7 +1145,7 @@ fn absorbable(
     (callee.blocks.len() <= blocks
         && binding_count(callee) <= bindings
         && (once || !callee.parameters.is_empty() || repeatable(callee)))
-    .then(|| callee.clone())
+    .then_some(callee)
 }
 
 /// Whether to build the value of this parameterless function anew at each use. A callable, or a
@@ -1038,16 +1196,17 @@ fn targets_entry(blocks: &[Block]) -> bool {
 /// callee, any other call by a single-block callee ending in `Return`.
 fn inline_calls(
     program: &Program,
-    recursive: &BTreeMap<FunctionId, usize>,
+    recursive: &Cycles,
     graph: &CallGraph,
     function: &mut Function,
 ) -> bool {
     let mut changed = false;
+    let mut size = binding_count(function);
     let mut block_index = 0;
     let mut absorptions = 0;
     let mut absorbed: BTreeSet<(usize, FunctionId)> = BTreeSet::new();
     while block_index < function.blocks.len() {
-        if binding_count(function) >= CALLER_BINDINGS || absorptions >= ABSORPTIONS_PER_ROUND {
+        if size >= CALLER_BINDINGS || absorptions >= ABSORPTIONS_PER_ROUND {
             break;
         }
         let block = &function.blocks[block_index];
@@ -1093,7 +1252,7 @@ fn inline_calls(
         absorbed.insert((block_index, callee.id));
         absorptions += 1;
         let mut next_value = next_value_id(function);
-        let mut body = instantiate(&callee, &args, &mut next_value);
+        let mut body = instantiate(callee, &args, &mut next_value);
         let entry = body.remove(0);
         let returned = match entry.terminator {
             Terminator::Return { value } => Some(value),
@@ -1127,6 +1286,7 @@ fn inline_calls(
             rename_function(function, &rename);
         }
         changed = true;
+        size = binding_count(function);
         // Revisit this block: the absorbed body may itself end in a call.
     }
     changed
@@ -1180,10 +1340,10 @@ fn movable(program: &Program, operation: &Operation) -> bool {
 /// outside it, a checkpoint, an unknown intrinsic or an indirect call anywhere
 /// in the cycle disqualifies all its members. A successful first call therefore
 /// determines the result of the second, even if a different input could panic.
-fn share_recursive_results(program: &mut Program, recursive: &BTreeMap<FunctionId, usize>) {
+fn share_recursive_results(program: &mut Program, recursive: &Cycles) {
     let mut excluded = BTreeSet::new();
     for function in &program.functions {
-        let Some(&component) = recursive.get(&function.id) else {
+        let Some(component) = recursive.of(function.id) else {
             continue;
         };
         if !function_is_plain(program, function)
@@ -1192,7 +1352,7 @@ fn share_recursive_results(program: &mut Program, recursive: &BTreeMap<FunctionI
                 .iter()
                 .flat_map(|block| &block.bindings)
                 .all(|binding| match &binding.operation {
-                    Operation::Call { function, .. } => recursive.get(function) == Some(&component),
+                    Operation::Call { function, .. } => recursive.of(*function) == Some(component),
                     Operation::Project { .. } => true,
                     operation => movable(program, operation),
                 })
@@ -1202,8 +1362,8 @@ fn share_recursive_results(program: &mut Program, recursive: &BTreeMap<FunctionI
     }
     for function in &mut program.functions {
         if recursive
-            .get(&function.id)
-            .is_none_or(|id| excluded.contains(id))
+            .of(function.id)
+            .is_none_or(|id| excluded.contains(&id))
         {
             continue;
         }
@@ -1294,56 +1454,66 @@ fn expose_tail_calls(program: &Program, function: &mut Function) -> bool {
 /// program as written performs, and the engine's evaluation-count tests hold
 /// it to performing it.
 fn drop_dead(program: &Program, function: &mut Function) -> bool {
+    let mut uses = uses_of(function);
+    let mut dead = vec![false; uses.len()];
     let mut changed = false;
+    let mut partial = None;
     loop {
-        // `known_callables` admits an `Apply` only when it supplies fewer
-        // arguments than its known target takes: it allocates and runs nothing.
-        let partial: BTreeSet<ValueId> = known_callables(program, function).into_keys().collect();
-        let mut uses: BTreeMap<ValueId, usize> = BTreeMap::new();
-        for block in &function.blocks {
-            for binding in &block.bindings {
-                for value in binding.operation.reads() {
-                    *uses.entry(value).or_default() += 1;
-                }
-            }
-            for value in block.terminator.reads() {
-                *uses.entry(*value).or_default() += 1;
-            }
-        }
         let mut removed = false;
-        for block in &mut function.blocks {
-            block.bindings.retain(|binding| {
-                let dead = !uses.contains_key(&binding.id)
-                    && match &binding.operation {
-                        Operation::Unit
-                        | Operation::Bool(_)
-                        | Operation::Nat(_)
-                        | Operation::NatBig(_)
-                        | Operation::String(_)
-                        | Operation::Alias(_)
-                        | Operation::Box(_)
-                        | Operation::Unbox { .. }
-                        | Operation::Ctor { .. }
-                        | Operation::CtorTest { .. }
-                        | Operation::CtorLayoutTest { .. }
-                        | Operation::CtorShapeTest { .. }
-                        | Operation::ScalarTagTest { .. }
-                        | Operation::Array { .. }
-                        | Operation::Closure { .. } => true,
-                        Operation::Apply { .. } => partial.contains(&binding.id),
-                        _ => false,
-                    };
-                if dead {
-                    removed = true;
+        let bindings = function.blocks.iter().rev();
+        for binding in bindings.flat_map(|block| block.bindings.iter().rev()) {
+            let Some(index) = binding.id.index() else {
+                continue;
+            };
+            if uses[index] != 0 || dead[index] {
+                continue;
+            }
+            let droppable = match &binding.operation {
+                Operation::Unit
+                | Operation::Bool(_)
+                | Operation::Nat(_)
+                | Operation::NatBig(_)
+                | Operation::String(_)
+                | Operation::Alias(_)
+                | Operation::Box(_)
+                | Operation::Unbox { .. }
+                | Operation::Ctor { .. }
+                | Operation::CtorTest { .. }
+                | Operation::CtorLayoutTest { .. }
+                | Operation::CtorShapeTest { .. }
+                | Operation::ScalarTagTest { .. }
+                | Operation::Array { .. }
+                | Operation::Closure { .. } => true,
+                // `known_callables` admits an `Apply` only when it supplies fewer arguments than
+                // its known target takes: it allocates and runs nothing.
+                Operation::Apply { .. } => partial
+                    .get_or_insert_with(|| known_callables(program, function))
+                    .contains(binding.id),
+                _ => false,
+            };
+            if droppable {
+                dead[index] = true;
+                removed = true;
+                for value in binding.operation.reads() {
+                    if let Some(uses) = value.index().and_then(|index| uses.get_mut(index)) {
+                        *uses -= 1;
+                    }
                 }
-                !dead
-            });
+            }
         }
         if !removed {
-            return changed;
+            break;
         }
         changed = true;
     }
+    if changed {
+        for block in &mut function.blocks {
+            block
+                .bindings
+                .retain(|binding| !binding.id.index().is_some_and(|index| dead[index]));
+        }
+    }
+    changed
 }
 
 pub(super) fn rename_operation(operation: &mut Operation, rename: &impl Fn(ValueId) -> ValueId) {
@@ -1428,19 +1598,24 @@ pub(super) fn rename_function(function: &mut Function, rename: &impl Fn(ValueId)
 /// Restore canonical numbering: parameters first, then bindings in
 /// block-table order; blocks keep their table positions.
 pub(super) fn renumber(function: &mut Function) {
-    let mut map: BTreeMap<ValueId, ValueId> = BTreeMap::new();
+    let mut map = ValueMap::for_values_of(function);
     let mut next = u32::try_from(function.parameters.len()).unwrap_or(u32::MAX);
+    let mut renamed = false;
     for binding in function
         .blocks
         .iter_mut()
         .flat_map(|block| &mut block.bindings)
     {
-        map.insert(binding.id, ValueId::new(next));
-        binding.id = ValueId::new(next);
+        let id = ValueId::new(next);
+        renamed |= binding.id != id;
+        map.insert(binding.id, id);
+        binding.id = id;
         next = next.saturating_add(1);
     }
-    let rename = |value: ValueId| map.get(&value).copied().unwrap_or(value);
-    rename_function(function, &rename);
+    if renamed {
+        let rename = |value: ValueId| map.get(value).copied().unwrap_or(value);
+        rename_function(function, &rename);
+    }
     for (position, block) in function.blocks.iter_mut().enumerate() {
         block.id = BlockId::new(u32::try_from(position).unwrap_or(u32::MAX));
     }

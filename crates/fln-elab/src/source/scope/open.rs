@@ -231,7 +231,7 @@ impl crate::source::Context {
     pub(in crate::source) fn enter_source_open<'a>(
         &mut self,
         args: &'a [Syntax],
-    ) -> Result<(&'a Syntax, Box<SourceScope>), NatDefinitionElabError> {
+    ) -> Result<(&'a Syntax, OnWrite<SourceScope>), NatDefinitionElabError> {
         let [keyword, decl, separator, body] = args else {
             return Err(malformed());
         };
@@ -368,8 +368,8 @@ impl crate::source::Context {
                 else {
                     return Err(failure(SourceInferenceError::UnknownConstant(from.clone())));
                 };
-                next.explicit_opens
-                    .push((next.opened.len(), to.clone(), declaration));
+                let before = next.opened.len();
+                next.explicit_opens.push((before, to.clone(), declaration));
             }
         } else {
             return Err(malformed());

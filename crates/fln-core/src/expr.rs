@@ -21,59 +21,11 @@
 //! * `Nat` hash = the value mod 2^64 (src/Init/Data/Hashable.lean:15-16); `List` hash
 //!   = left fold of `mixHash` from seed 7 (Hashable.lean:37-38).
 
-use std::collections::{HashMap, HashSet};
-use std::hash::{BuildHasherDefault, Hasher};
+use std::collections::HashMap;
 use std::sync::Arc;
 
-/// Fast non-cryptographic hasher for ephemeral, non-escaping per-call memo tables
-/// (`expr_eq_impl`, `lift_loose`, `subst_loose`, `abstract_fvar`).
-#[derive(Default)]
-struct FastLocalHasher(u64);
-
-impl FastLocalHasher {
-    #[inline]
-    fn mix(&mut self, word: u64) {
-        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-}
-
-impl Hasher for FastLocalHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        let (chunks, rest) = bytes.as_chunks::<8>();
-        for chunk in chunks {
-            self.mix(u64::from_le_bytes(*chunk));
-        }
-        if !rest.is_empty() {
-            let mut tail = [0u8; 8];
-            tail[..rest.len()].copy_from_slice(rest);
-            self.mix(u64::from_le_bytes(tail));
-        }
-    }
-
-    #[inline]
-    fn write_u32(&mut self, value: u32) {
-        self.mix(u64::from(value));
-    }
-
-    #[inline]
-    fn write_u64(&mut self, value: u64) {
-        self.mix(value);
-    }
-
-    #[inline]
-    fn write_usize(&mut self, value: usize) {
-        self.mix(value as u64);
-    }
-}
-
-type FastHashBuild = BuildHasherDefault<FastLocalHasher>;
-
 use crate::debug_walk::FlatDebug;
+use crate::fast_map::{FastMap, FastSet};
 use crate::lean_hash::{mix_hash, string_hash};
 use crate::level::Level;
 use crate::name::Name;
@@ -763,8 +715,7 @@ impl Expr {
             return true;
         }
 
-        let mut visited: HashSet<(*const ExprInner, *const ExprInner), FastHashBuild> =
-            HashSet::with_hasher(FastHashBuild::default());
+        let mut visited: FastSet<(*const ExprInner, *const ExprInner)> = FastSet::default();
         let mut pending: Vec<(&Expr, &Expr)> = Vec::from(&small[..small_len]);
         while let Some((left, right)) = pending.pop() {
             if Arc::ptr_eq(left.node_arc(), right.node_arc()) {
@@ -1257,8 +1208,7 @@ impl Expr {
         if amount == 0 || self.loose_bvar_range() <= cutoff {
             return Ok(self.clone());
         }
-        let mut done: HashMap<(Expr, u32), Expr, FastHashBuild> =
-            HashMap::with_hasher(FastHashBuild::default());
+        let mut done: FastMap<(Expr, u32), Expr> = FastMap::default();
         let mut stack = vec![(self.clone(), cutoff, false)];
         while let Some((current, cut, exit)) = stack.pop() {
             if amount == 0 || current.loose_bvar_range() <= cut {
@@ -1420,8 +1370,7 @@ impl Expr {
         if n == 0 || self.loose_bvar_range() <= k {
             return Ok(self.clone());
         }
-        let mut done: HashMap<(Expr, u32), Expr, FastHashBuild> =
-            HashMap::with_hasher(FastHashBuild::default());
+        let mut done: FastMap<(Expr, u32), Expr> = FastMap::default();
         let mut stack = vec![(self.clone(), k, false)];
         while let Some((current, cut, exit)) = stack.pop() {
             if current.loose_bvar_range() <= cut {
@@ -1584,8 +1533,7 @@ impl Expr {
         if !self.has_fvar() {
             return Ok(self.clone());
         }
-        let mut done: HashMap<(Expr, u32), Expr, FastHashBuild> =
-            HashMap::with_hasher(FastHashBuild::default());
+        let mut done: FastMap<(Expr, u32), Expr> = FastMap::default();
         let mut stack = vec![(self.clone(), k, false)];
         while let Some((current, cut, exit)) = stack.pop() {
             if !current.has_fvar() {
@@ -1737,7 +1685,7 @@ impl Expr {
         // One allocation can occur at several binder depths. Remember the
         // effective index as well, or a miss outside a binder could hide a hit
         // inside it. The borrowed root keeps every identity live for this walk.
-        let mut visited = HashSet::new();
+        let mut visited = FastSet::default();
         let mut stack = vec![(self, idx)];
         while let Some((current, i)) = stack.pop() {
             if current.loose_bvar_range() <= i {

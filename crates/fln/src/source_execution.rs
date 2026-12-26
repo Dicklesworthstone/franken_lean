@@ -2,6 +2,7 @@
 //! fabricated VM results. Module visibility includes every generated constant,
 //! constructor telescope, projection, recursor rule and retained theorem proof.
 use super::*;
+use fln_core::fast_map::FastSet;
 use fln_env::constants::ConstantVal;
 
 // Minimal Init.Prelude declarations for the native source runner.
@@ -137,6 +138,60 @@ fn parts<'a>(
     Ok(())
 }
 
+/// What the warnings and linters after a stream ask of a declaration's terms.
+pub(super) struct Terms {
+    /// [`uses_sorry`]; an error is the size of an allocation that failed.
+    uses_sorry: Result<bool, usize>,
+    /// Whether one of its values applies a well-founded fixpoint
+    /// ([`unused_variables::applies_well_founded_fixpoint`]).
+    pub(super) applies_fixpoint: bool,
+}
+
+impl Terms {
+    pub(super) fn uses_sorry(&self) -> Result<bool, EngineExecutionError> {
+        self.uses_sorry.map_err(sorry_walk_failure)
+    }
+
+    fn of(declaration: &Declaration) -> Self {
+        let sorry = Name::from_components(["sorryAx"]);
+        let values: Vec<&Expr> = match declaration {
+            Declaration::Defn(value) => vec![&value.value],
+            Declaration::Thm(value) => vec![&value.value],
+            Declaration::Opaque(value) => vec![&value.value],
+            Declaration::Mutual(values) => values.iter().map(|value| &value.value).collect(),
+            Declaration::Axiom(_) | Declaration::Quotient(_) | Declaration::Inductive(_) => {
+                Vec::new()
+            }
+        };
+        Self {
+            uses_sorry: mentions_in(declaration, &sorry),
+            applies_fixpoint: values
+                .into_iter()
+                .any(unused_variables::applies_well_founded_fixpoint),
+        }
+    }
+
+    /// Those of each of `declarations`, read on up to `workers` threads besides this one.
+    pub(super) fn of_all(declarations: &mut [(usize, &Declaration)], workers: usize) -> Vec<Self> {
+        shares::in_shares(declarations, workers, 64, |share| {
+            share
+                .iter()
+                .map(|(_, declaration)| Self::of(declaration))
+                .collect::<Vec<_>>()
+        })
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+}
+
+fn sorry_walk_failure(requested: usize) -> EngineExecutionError {
+    EngineExecutionError::AllocationFailure {
+        resource: "sorry detection worklist",
+        requested,
+    }
+}
+
 /// Whether `declaration` mentions `sorryAx` anywhere, the pin's `Declaration.hasSorry`
 /// (`Lean/Util/Sorry.lean`), which decides its "declaration uses `sorry`" warning
 /// (`warnIfUsesSorry`, `Lean/AddDecl.lean`).
@@ -145,33 +200,71 @@ fn parts<'a>(
 /// kernel already admitted once. It must not spend the command's ingress budget, or a
 /// small one would stop here rather than at the preparation it bounds.
 pub(super) fn uses_sorry(declaration: &Declaration) -> Result<bool, EngineExecutionError> {
-    let limit = usize::MAX;
-    let sorry = Name::from_components(["sorryAx"]);
-    let mut found = false;
-    let mut spent = 0;
-    parts(declaration, &mut |part| {
+    mentions_in(declaration, &Name::from_components(["sorryAx"])).map_err(sorry_walk_failure)
+}
+
+/// Whether `constant` occurs in a term of `declaration`. An error is as [`mentions`] has it.
+fn mentions_in(declaration: &Declaration, constant: &Name) -> Result<bool, usize> {
+    let mut found = Ok(false);
+    let mut seen = FastSet::default();
+    let visited = parts(declaration, &mut |part| {
         if let Part::Expression(expr) = part
-            && !found
+            && found == Ok(false)
         {
-            let mut references = BTreeSet::new();
-            collect_constant_references(expr, &mut references, &mut spent, limit).map_err(
-                |error| match error {
-                    ConstantReferenceCollectionError::PresentationLimit { observed, limit } => {
-                        EngineExecutionError::SourceDependencyPresentationLimit { observed, limit }
-                    }
-                    ConstantReferenceCollectionError::AllocationFailure { requested } => {
-                        EngineExecutionError::AllocationFailure {
-                            resource: "sorry detection worklist",
-                            requested,
-                        }
-                    }
-                },
-            )?;
-            found = references.contains(&sorry);
+            found = mentions(expr, constant, &mut seen);
         }
         Ok(())
-    })?;
-    Ok(found)
+    });
+    debug_assert!(visited.is_ok(), "the visitor never fails");
+    found
+}
+
+/// Whether `constant` occurs in `expr`, outside the nodes in `seen`, to which it adds those it
+/// visits. An error is the size of an allocation that failed.
+fn mentions<'a>(
+    expr: &'a Expr,
+    constant: &Name,
+    seen: &mut FastSet<*const ExprNode>,
+) -> Result<bool, usize> {
+    let mut pending: Vec<&'a Expr> = vec![expr];
+    while let Some(expr) = pending.pop() {
+        let node = expr.node();
+        // A leaf is looked at faster than it is looked up.
+        match node {
+            ExprNode::Const { name, .. } => {
+                if name == constant {
+                    return Ok(true);
+                }
+                continue;
+            }
+            ExprNode::BVar { .. }
+            | ExprNode::FVar { .. }
+            | ExprNode::MVar { .. }
+            | ExprNode::Sort { .. }
+            | ExprNode::Lit { .. } => continue,
+            _ => {}
+        }
+        seen.try_reserve(1).map_err(|_| seen.len() + 1)?;
+        if !seen.insert(std::ptr::from_ref(node)) {
+            continue;
+        }
+        pending.try_reserve(3).map_err(|_| pending.len() + 3)?;
+        match node {
+            ExprNode::App { f, a } => pending.extend([a, f]),
+            ExprNode::Lam {
+                binder_type, body, ..
+            }
+            | ExprNode::ForallE {
+                binder_type, body, ..
+            } => pending.extend([body, binder_type]),
+            ExprNode::LetE {
+                type_, value, body, ..
+            } => pending.extend([body, value, type_]),
+            ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => pending.push(expr),
+            _ => {}
+        }
+    }
+    Ok(false)
 }
 
 fn collect_constant_info_sorry_edges(

@@ -221,7 +221,7 @@ fn incompatible_custom_category_overlaps_still_refuse_transactionally() {
         }),
         Err("overlapping artifact parser productions")
     );
-    assert!(Rc::ptr_eq(&before, &file.grammar()));
+    assert!(Arc::ptr_eq(&before, &file.grammar()));
     assert_eq!(file.generation, generation);
     assert_eq!(file.artifact.work, work);
     assert!(!file.constants.contains(&name("Library.incompatible")));
@@ -247,7 +247,7 @@ fn assert_overlap_refused(first: ImportedSyntaxEntry, second: ImportedSyntaxEntr
         }),
         Err("overlapping artifact parser productions")
     );
-    assert!(Rc::ptr_eq(&before, &file.grammar()));
+    assert!(Arc::ptr_eq(&before, &file.grammar()));
     assert_eq!(file.generation, generation);
     assert_eq!(file.artifact.work, work);
     assert!(!file.constants.contains(&rejected));
@@ -407,10 +407,10 @@ fn shared_scoped_imports_activate_and_restore_independently() {
     assert!(contains(&second, "Library.second"));
     assert!(!contains(&second, "Library.first"));
     file.apply(&ScopeCommand::End(None));
-    assert!(Rc::ptr_eq(&first, &file.grammar()));
+    assert!(Arc::ptr_eq(&first, &file.grammar()));
     assert!(contains(&parse(&file, source).unwrap(), "Library.first"));
     file.apply(&ScopeCommand::End(None));
-    assert!(Rc::ptr_eq(&inactive, &file.grammar()));
+    assert!(Arc::ptr_eq(&inactive, &file.grammar()));
     assert!(parse(&file, source).is_err());
 }
 
@@ -525,7 +525,7 @@ fn every_existing_shared_candidate_is_checked_before_import_mutation() {
             }),
             Err("overlapping artifact parser productions")
         );
-        assert!(Rc::ptr_eq(&before, &file.grammar()));
+        assert!(Arc::ptr_eq(&before, &file.grammar()));
         assert_eq!(file.artifact.work, work);
         assert!(!file.constants.contains(&name("Library.third")));
         assert!(!file.grammar().table().contains("mustNotLeak!"));

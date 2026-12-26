@@ -3,16 +3,18 @@
 //! `fln::source_check::modules::reuse`; this file only decides where records are
 //! kept and who is checking, so moving the store elsewhere changes no trust semantics.
 use super::*;
+use fln::source_check::modules::imported::SourceOleanImportLimits;
 use fln::source_check::modules::persisted::{
     ModuleDecision, ModuleProvenance, ModuleRecordWrite, PersistedModules, SourceModuleKey,
     SourceModuleStore,
 };
 use fln::source_check::modules::reuse::{
-    CheckerIdentity, ImportClosureKey, ImportPosture, ImportPostureReport, ImportPostureRequest,
-    ImportReuseStore, RecordLookup, RecordWrite, ReuseVerified,
+    Ahead, CheckerIdentity, Expected, ForeseenImage, ImportClosureKey, ImportPosture,
+    ImportPostureReport, ImportPostureRequest, ImportReuseStore, RecordLookup, RecordWrite,
+    ReuseVerified, WorldKey,
 };
 use fln_hash::domain::{Digest, Domain, DomainHasher};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 /// The largest record read back. `Init`'s is well under a megabyte.
 const MAX_RECORD_BYTES: usize = 64 * 1024 * 1024;
@@ -131,6 +133,149 @@ impl ImportReuseStore for RecordDirectory {
 
     fn base_image_directory(&self) -> Option<&std::path::Path> {
         self.base_image_enabled.then_some(self.dir.as_path())
+    }
+}
+
+/// Which closure the same imports stood for last time, one small file per list of imports.
+///
+/// The file is a guess about what to prepare while the closure is still being read and hashed.
+/// It is never evidence: whatever it says, an import uses only what its own key names
+/// ([`ForeseenImage`]). A missing, damaged or outdated file costs that head start, nothing else.
+struct LastClosure {
+    path: PathBuf,
+    /// The key of the closure, then those of the worlds that a `module` file made of it.
+    keys: Vec<[u8; 32]>,
+}
+
+/// More worlds than a file has.
+const MAX_LAST_KEYS: usize = 8;
+
+/// What a source file imports.
+#[derive(Clone, Copy)]
+pub(in crate::source_check) struct Imports<'a> {
+    pub(in crate::source_check) roots: &'a [Name],
+    /// The text of the header, where it matters how the modules are imported.
+    pub(in crate::source_check) header: &'a [u8],
+}
+
+impl LastClosure {
+    fn of(
+        directory: &RecordDirectory,
+        checker: CheckerIdentity,
+        imports: Imports<'_>,
+    ) -> Option<Self> {
+        let directory = directory.base_image_directory()?;
+        let mut hash = DomainHasher::new(Domain::CacheKey);
+        let mut field = |bytes: &[u8]| {
+            hash.update(&(bytes.len() as u64).to_le_bytes());
+            hash.update(bytes);
+        };
+        field(b"fln.last-closure/2");
+        field(&checker.digest().0);
+        field(imports.header);
+        for root in imports.roots {
+            field(&fln_hash::canon::Canonical::to_canonical_bytes(root));
+        }
+        for library in olean_search_path() {
+            field(library.as_os_str().as_encoded_bytes());
+        }
+        let path = directory.join(format!("{}.last", hash.finalize()));
+        let bytes = read_bounded(&path, 32 * MAX_LAST_KEYS, "last closure").unwrap_or_default();
+        let (keys, rest) = bytes.as_chunks::<32>();
+        let keys = if rest.is_empty() {
+            keys.to_vec()
+        } else {
+            Vec::new()
+        };
+        Some(Self { path, keys })
+    }
+
+    fn remember(&self, closure: ImportClosureKey, worlds: &[WorldKey]) {
+        let keys: Vec<[u8; 32]> = std::iter::once(closure.0.0)
+            .chain(worlds.iter().map(|world| world.0.0))
+            .collect();
+        if self.keys != keys {
+            // The next run only misses its head start if this fails.
+            let _ = fln::publish_file_atomic(keys.as_flattened(), &self.path);
+        }
+    }
+}
+
+/// The image of the closure these imports stood for last time, being opened on another thread.
+pub(in crate::source_check) struct Foresight {
+    last: LastClosure,
+    image: Option<std::thread::JoinHandle<Option<ForeseenImage>>>,
+    /// Still being read when the import is done.
+    _ahead: Arc<Ahead>,
+}
+
+impl Foresight {
+    /// Nothing is foreseen where no sealed image could be used. `mentions` says whether one of
+    /// some words is in the source.
+    pub(in crate::source_check) fn start(
+        posture: ImportPosture,
+        imports: Imports<'_>,
+        limits: SourceOleanImportLimits,
+        admission: fln::EngineAdmissionLimits,
+        mentions: impl Fn(&[&str]) -> bool,
+    ) -> Option<Self> {
+        let Resolved::Reuse(checker, directory) = Resolved::new_with_base_image(posture, true)
+        else {
+            return None;
+        };
+        let last = LastClosure::of(&directory, checker, imports)?;
+        let ahead = Arc::new(Ahead::new(
+            mentions(&["simp"]),
+            mentions(&["structure", "class", "inductive"]),
+        ));
+        let tables = Arc::clone(&ahead);
+        let image = last.keys.split_first().and_then(|(closure, worlds)| {
+            let closure = ImportClosureKey(Digest(*closure));
+            let worlds: Vec<_> = worlds.iter().map(|key| WorldKey(Digest(*key))).collect();
+            std::thread::Builder::new()
+                .name("fln-foreseen-image".to_owned())
+                .stack_size(limits.jobs.worker_stack_bytes)
+                .spawn(move || {
+                    let store = &directory;
+                    let reuse = ReuseVerified { checker, store };
+                    let expected = Expected {
+                        closure,
+                        worlds: &worlds,
+                        admission,
+                    };
+                    ForeseenImage::open(expected, &fln::KVMap::new(), limits, &reuse, Some(&tables))
+                })
+                .ok()
+        });
+        Some(Self {
+            last,
+            image,
+            _ahead: ahead,
+        })
+    }
+
+    /// Wait for the image. A reader that failed has foreseen nothing.
+    pub(in crate::source_check) fn image(&mut self) -> Option<ForeseenImage> {
+        self.image.take()?.join().ok()?
+    }
+
+    /// Keep the keys for the next run, if there is an image under the first of them.
+    pub(in crate::source_check) fn settle(
+        &self,
+        report: &ImportPostureReport,
+        worlds: &[WorldKey],
+    ) {
+        let sealed =
+            report.record == RecordLookup::Hit || report.record_write == RecordWrite::Stored;
+        if let Some(key) = report.key.filter(|_| sealed) {
+            self.last.remember(key, worlds);
+        }
+    }
+}
+
+impl Drop for Foresight {
+    fn drop(&mut self) {
+        let _ = self.image();
     }
 }
 

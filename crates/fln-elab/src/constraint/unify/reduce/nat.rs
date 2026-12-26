@@ -65,13 +65,13 @@ pub(in crate::constraint::unify) enum ClassOffset {
     Equation(Expr, Expr),
 }
 
-/// An `evalNat` operation: its operation, `Nat`'s function, class, method, monomorphic
-/// instance, and the heterogeneous instance wrapping it (empty for `NatPow`).
+/// An `evalNat` operation: its operation, `Nat`'s function, the class method, the monomorphic
+/// instance, and the heterogeneous method and the instance wrapping it (empty for `NatPow`).
 type ClassOperation = (
     NatOperation,
     &'static str,
-    &'static str,
-    &'static str,
+    &'static [&'static str],
+    &'static [&'static str],
     &'static [&'static str],
     &'static [&'static str],
 );
@@ -112,7 +112,7 @@ fn is_class_instance(
     let Some((name, arguments)) = class_spine(expression) else {
         return false;
     };
-    name == &Name::from_components(path.iter().copied())
+    crate::is_spelled(name, path)
         && arguments.len() == arity
         && inner.iter().all(|(index, path)| {
             arguments
@@ -989,7 +989,7 @@ impl Engine<'_> {
         match cursor.node() {
             ExprNode::Sort { .. } | ExprNode::ForallE { .. } => arity == 0,
             ExprNode::Const { name, levels } => {
-                if *name == Name::from_components(["Nat"]) {
+                if crate::is_spelled(name, &["Nat"]) {
                     return false;
                 }
                 let Some(ConstantInfo::Induct(family)) = self.work.env.find(name) else {
@@ -1046,7 +1046,7 @@ impl Engine<'_> {
                     {
                         return Ok(false);
                     }
-                    let is = |path: &[&str]| name == &Name::from_components(path.iter().copied());
+                    let is = |path: &[&str]| crate::is_spelled(name, path);
                     let matched = match arity {
                         0 => is(&["Nat", "zero"]),
                         1 => is(&["Nat", "succ"]),
@@ -1301,7 +1301,7 @@ impl Engine<'_> {
             let Some((name, arguments)) = class_spine(&base) else {
                 break;
             };
-            let add = |path: &[&str]| name == &Name::from_components(path.iter().copied());
+            let add = |path: &[&str]| crate::is_spelled(name, path);
             let (next, operand, instance_check) = if add(&["Nat", "succ"]) && arguments.len() == 1 {
                 (arguments[0].clone(), None, None)
             } else if add(&["Nat", "add"]) && arguments.len() == 2 {
@@ -1408,7 +1408,7 @@ impl Engine<'_> {
             let Some((name, arguments)) = class_spine(stripped) else {
                 return Ok(None);
             };
-            let is = |path: &[&str]| name == &Name::from_components(path.iter().copied());
+            let is = |path: &[&str]| crate::is_spelled(name, path);
             if arguments.is_empty() && is(&["Nat", "zero"]) {
                 values.push(NatLit::from_u64(0));
                 continue;
@@ -1426,27 +1426,61 @@ impl Engine<'_> {
                 continue;
             }
             const BINARY: [ClassOperation; 6] = [
-                (Add, "add", "Add", "add", &["instAddNat"], &["instHAdd"]),
-                (Sub, "sub", "Sub", "sub", &["instSubNat"], &["instHSub"]),
-                (Mul, "mul", "Mul", "mul", &["instMulNat"], &["instHMul"]),
-                (Div, "div", "Div", "div", &["Nat", "instDiv"], &["instHDiv"]),
-                (Mod, "mod", "Mod", "mod", &["Nat", "instMod"], &["instHMod"]),
-                (Pow, "pow", "NatPow", "pow", &["instNatPowNat"], &[]),
+                (
+                    Add,
+                    "add",
+                    &["Add", "add"],
+                    &["instAddNat"],
+                    &["HAdd", "hAdd"],
+                    &["instHAdd"],
+                ),
+                (
+                    Sub,
+                    "sub",
+                    &["Sub", "sub"],
+                    &["instSubNat"],
+                    &["HSub", "hSub"],
+                    &["instHSub"],
+                ),
+                (
+                    Mul,
+                    "mul",
+                    &["Mul", "mul"],
+                    &["instMulNat"],
+                    &["HMul", "hMul"],
+                    &["instHMul"],
+                ),
+                (
+                    Div,
+                    "div",
+                    &["Div", "div"],
+                    &["Nat", "instDiv"],
+                    &["HDiv", "hDiv"],
+                    &["instHDiv"],
+                ),
+                (
+                    Mod,
+                    "mod",
+                    &["Mod", "mod"],
+                    &["Nat", "instMod"],
+                    &["HMod", "hMod"],
+                    &["instHMod"],
+                ),
+                (Pow, "pow", &["NatPow", "pow"], &["instNatPowNat"], &[], &[]),
             ];
             let mut operation = None;
-            for (kind, function, class, method, instance, heterogeneous) in BINARY {
-                let class_method = [class, method];
-                let heterogeneous_class = format!("H{class}");
-                let heterogeneous_method = format!("h{class}");
+            for (kind, function, class_method, instance, heterogeneous_method, heterogeneous) in
+                BINARY
+            {
                 let operands = if is(&["Nat", function]) && arguments.len() == 2 {
                     Some((arguments[0], arguments[1]))
-                } else if is(&class_method)
+                } else if is(class_method)
                     && arguments.len() == 4
                     && is_class_instance(arguments[1], instance, 0, &[])
                 {
                     Some((arguments[2], arguments[3]))
                 } else if !heterogeneous.is_empty()
-                    && is(&[heterogeneous_class.as_str(), heterogeneous_method.as_str()])
+                    && is(heterogeneous_method)
                     && arguments.len() == 6
                     && is_class_instance(arguments[3], heterogeneous, 2, &[(1, instance)])
                 {
@@ -1461,7 +1495,7 @@ impl Engine<'_> {
                     && is(&["HPow", "hPow"])
                     && arguments.len() == 6
                     && class_spine(arguments[3]).is_some_and(|(name, inner)| {
-                        name == &Name::from_components(["instHPow"])
+                        crate::is_spelled(name, &["instHPow"])
                             && inner.len() == 3
                             && is_class_instance(inner[2], &["instPowNat"], 2, &[(1, instance)])
                     })

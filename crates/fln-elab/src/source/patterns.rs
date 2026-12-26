@@ -520,15 +520,14 @@ fn pipeline_parts(syntax: &Syntax) -> Option<(usize, usize)> {
     let Syntax::Node { kind, args, .. } = syntax else {
         return None;
     };
-    let (function, argument) = if kind == &Name::from_components(["term_<|_"])
-        || kind == &Name::from_components(["term_$__"])
-    {
-        (0, 2)
-    } else if kind == &Name::from_components(["term_|>_"]) {
-        (2, 0)
-    } else {
-        return None;
-    };
+    let (function, argument) =
+        if crate::is_spelled(kind, &["term_<|_"]) || crate::is_spelled(kind, &["term_$__"]) {
+            (0, 2)
+        } else if crate::is_spelled(kind, &["term_|>_"]) {
+            (2, 0)
+        } else {
+            return None;
+        };
     (args.len() == 3 && args[function].kind() == Some(&parser_kind(&["Term", "app"])))
         .then_some((function, argument))
 }
@@ -571,13 +570,13 @@ fn sequence_parts(syntax: &Syntax) -> Option<[&'static str; 2]> {
     let Syntax::Node { kind, args, .. } = syntax else {
         return None;
     };
-    let (spelling, function) = [
-        ("<*>", ["Seq", "seq"]),
-        ("<*", ["SeqLeft", "seqLeft"]),
-        ("*>", ["SeqRight", "seqRight"]),
+    let (_, spelling, function) = [
+        ("term_<*>_", "<*>", ["Seq", "seq"]),
+        ("term_<*_", "<*", ["SeqLeft", "seqLeft"]),
+        ("term_*>_", "*>", ["SeqRight", "seqRight"]),
     ]
     .into_iter()
-    .find(|(spelling, _)| kind == &Name::str(Name::anonymous(), format!("term_{spelling}_")))?;
+    .find(|(notation, ..)| crate::is_spelled(kind, &[*notation]))?;
     (args.len() == 3 && matches!(&args[1], Syntax::Atom { val, .. } if val == spelling))
         .then_some(function)
 }
@@ -777,6 +776,9 @@ impl Context {
             "alternatives",
         )?;
         let alts = expect_null_args(&alts[0], "alternatives")?;
+        if self.has_constructor_fields(alts)? {
+            return Ok(true);
+        }
         // Only an actual scoped tag overrides the ordinary flat constructor
         // lane. Relative constructors retain their existing indexed behavior.
         let discriminants = sequence(&parts[3])?;
@@ -786,6 +788,61 @@ impl Context {
             self.pattern_column_families(&discriminants)?
         };
         self.has_definition_patterns_with_families(alts, &column_families)
+    }
+
+    /// Whether a field of a constructor pattern is a constructor itself, as in `(_, false)`.
+    /// [`flat`] takes every identifier there for a variable; the pin asks what it names
+    /// (`processId`, vendored `Lean/Elab/PatternVar.lean`).
+    fn has_constructor_fields(
+        &mut self,
+        alternatives: &[Syntax],
+    ) -> Result<bool, NatDefinitionElabError> {
+        for alternative in alternatives {
+            let Syntax::Node { args, .. } = alternative else {
+                continue;
+            };
+            let Some(Syntax::Node { args: rows, .. }) = args.get(1) else {
+                continue;
+            };
+            for row in rows {
+                let Syntax::Node { args: row, .. } = row else {
+                    continue;
+                };
+                for pattern in row {
+                    let Syntax::Node { kind, args, .. } = pattern else {
+                        continue;
+                    };
+                    let [_, Syntax::Node { args: fields, .. }] = args.as_slice() else {
+                        continue;
+                    };
+                    if kind != &parser_kind(&["Term", "app"]) {
+                        continue;
+                    }
+                    for field in fields {
+                        self.tick()?;
+                        let Syntax::Ident { val, .. } = field else {
+                            continue;
+                        };
+                        let resolved = match self.resolve_source_name(val) {
+                            Ok(resolved) => resolved,
+                            // A generated binder has no source spelling. It is a variable.
+                            Err(NatDefinitionElabError::Inference(
+                                SourceInferenceError::NameScope(scope::ScopeError::InvalidName),
+                            )) => continue,
+                            Err(problem) => return Err(problem),
+                        };
+                        let name = resolved.as_ref().unwrap_or(val);
+                        if matches!(self.txn.env.find(name), Some(ConstantInfo::Ctor(_)))
+                            || name == &Name::from_components(["true"])
+                            || name == &Name::from_components(["false"])
+                        {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Compile a `Term.match` deferred past `rewrite_syntax` (once enclosing
@@ -2570,9 +2627,15 @@ impl Context {
     /// witnesses remain authoritative for the new match.
     pub(super) fn lower_do_pattern_match(
         &mut self,
-        syntax: Syntax,
+        mut syntax: Syntax,
     ) -> Result<Syntax, NatDefinitionElabError> {
         self.tick()?;
+        if let Syntax::Node { args, .. } = &mut syntax
+            && let Some(slot) = args.get_mut(1)
+            && matches!(slot, Syntax::Node { args, .. } if args.is_empty())
+        {
+            *slot = matching::do_match_mark();
+        }
         // The ordinary flat-match checker already owns exhaustive constructor
         // arms and discriminant equality binders. Use the identical selection
         // as the surrounding pattern walk, rather than forcing those matches
@@ -2694,6 +2757,10 @@ impl Context {
         let mut local_roots = HashSet::new();
         while let Some(node) = scan.pop() {
             self.tick()?;
+            // Everything that is looked for is a node.
+            if !matches!(node, Syntax::Node { .. }) {
+                continue;
+            }
             if node.kind() == Some(&parser_kind(&["Term", "localRecValue"]))
                 || node.kind() == Some(&parser_kind(&["Term", "binderTactic"]))
                 || super::syntax_quot::is_quotation_syntax(node)
@@ -2714,11 +2781,19 @@ impl Context {
                 || node.kind() == Some(&parser_kind(&["Term", "binderDefault"]))
                 || record_terms::is_field_notation(node)
                 || self.fun_patterns(node)?
-                || node.kind() == Some(&Name::from_components(["term‹_›"]))
-                || node.kind() == Some(&Name::from_components(["BitVec", "term__#__"]))
-                || node.kind() == Some(&Name::from_components(["termIfLet"]))
+                || node
+                    .kind()
+                    .is_some_and(|kind| crate::is_spelled(kind, &["term‹_›"]))
+                || node
+                    .kind()
+                    .is_some_and(|kind| crate::is_spelled(kind, &["BitVec", "term__#__"]))
+                || node
+                    .kind()
+                    .is_some_and(|kind| crate::is_spelled(kind, &["termIfLet"]))
                 || let_pattern(node)
-                || node.kind() == Some(&Name::from_components(["Lean", "term_Matches_|"]))
+                || node
+                    .kind()
+                    .is_some_and(|kind| crate::is_spelled(kind, &["Lean", "term_Matches_|"]))
                 || node.kind() == Some(&parser_kind(&["Term", "structInstFieldEqns"]))
                 || node.kind() == Some(&parser_kind(&["Term", "do"]))
                 || do_notation::is_term_block(node)
@@ -2797,6 +2872,8 @@ impl Context {
                             || kind == &parser_kind(&["Term", "letPatDecl"])
                         {
                             pattern || index == 0
+                        } else if kind == &parser_kind(&["Term", "doLetElse"]) {
+                            index == 3
                         } else if kind == &parser_kind(&["Term", "typeAscription"]) {
                             pattern && index == 1
                         } else {

@@ -390,7 +390,7 @@ enum Reading {
 /// spelling or elaborated value.
 pub(super) fn syntax_alternatives(syntax: &Syntax) -> Option<&[Syntax]> {
     match syntax {
-        Syntax::Node { kind, args, .. } if kind == &Name::from_components(["choice"]) => Some(args),
+        Syntax::Node { kind, args, .. } if crate::is_spelled(kind, &["choice"]) => Some(args),
         _ => None,
     }
 }

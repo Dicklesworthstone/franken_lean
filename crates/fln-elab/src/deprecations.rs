@@ -556,6 +556,17 @@ impl UseSink {
         }
     }
 
+    /// What was published since the last call, for [`republish`] on another thread.
+    pub fn take_published(&self) -> Vec<Vec<DeprecatedUse>> {
+        SINK.with(|sink| {
+            sink.borrow_mut()
+                .as_mut()
+                .map(std::mem::take)
+                .unwrap_or_default()
+                .published
+        })
+    }
+
     /// The uses published since the last call, as the pin logs them for one command. Each
     /// elaboration's own uses are kept as it recorded them, a repeat included (the pin checks a
     /// `match`'s identifier discriminant twice). This engine may elaborate a command's syntax
@@ -593,6 +604,12 @@ impl Drop for UseSink {
         let previous = self.previous.take();
         SINK.with(|sink| *sink.borrow_mut() = previous);
     }
+}
+
+/// Hand over what elaborations on another thread published there, as if they had run on this one.
+/// `false` when the sink would exceed its bound.
+pub fn republish(published: &[Vec<DeprecatedUse>]) -> bool {
+    published.iter().all(|uses| publish(uses))
 }
 
 /// Hand a completed elaboration's uses to the installed sink, if any. `false` when the sink

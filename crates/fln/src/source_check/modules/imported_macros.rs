@@ -810,6 +810,7 @@ impl imported::SourceOleanImport {
         let cancellation = cancellation.map(ModuleCancellation);
         let outcome = match self.execute_source_modules_with_implicit_init(
             modules,
+            None,
             entry,
             options,
             limits,

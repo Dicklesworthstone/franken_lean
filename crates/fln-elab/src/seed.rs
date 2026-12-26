@@ -727,6 +727,12 @@ pub fn source_seed_declarations() -> Vec<Declaration> {
     source_seed_declarations_iter().collect()
 }
 
+/// The same sequence, built once, for readers that compare something with it.
+pub fn source_seed() -> &'static [Declaration] {
+    static SEED: std::sync::OnceLock<Vec<Declaration>> = std::sync::OnceLock::new();
+    SEED.get_or_init(source_seed_declarations)
+}
+
 /// Construct the same canonical source sequence one bounded batch at a time.
 ///
 /// Runtime contract checks run inside nested type/proof preparation. Returning

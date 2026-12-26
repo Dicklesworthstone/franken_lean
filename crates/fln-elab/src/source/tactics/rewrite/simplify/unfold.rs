@@ -268,7 +268,7 @@ impl Context {
         &mut self,
         root: &Expr,
     ) -> Result<Expr, NatDefinitionElabError> {
-        let mut done: HashMap<usize, Expr> = HashMap::new();
+        let mut done: FastMap<usize, Expr> = FastMap::default();
         let mut retained = Vec::new();
         let mut work = vec![(root.clone(), false)];
         while let Some((term, exit)) = work.pop() {
@@ -452,7 +452,7 @@ impl Context {
         if !root.has_fvar() || !self.has_matrix_aliases() {
             return Ok(root.clone());
         }
-        let mut done: HashMap<usize, Expr> = HashMap::new();
+        let mut done: FastMap<usize, Expr> = FastMap::default();
         let mut retained = Vec::new();
         let mut work = vec![(root.clone(), false)];
         while let Some((term, exit)) = work.pop() {
@@ -1422,7 +1422,7 @@ impl Context {
             })?;
             let mut keys = simp_type_keys(&self.txn.env, &table, &term.type_, false, true);
             for key in keys.iter_mut().flatten() {
-                key.args.clear();
+                key.leave_arguments_open();
             }
             Ok(Some(Arc::new(PreelaboratedSimpRule {
                 level_params: Vec::new(),

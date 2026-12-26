@@ -372,41 +372,70 @@ impl BuiltinInterpreter {
         let mut needs_first_tokens = Vec::new();
         let mut newly_compiled_census: Vec<(usize, usize)> = Vec::new();
         {
-            // One finalized definition index for the whole batch, including
-            // forward references. Never retain a file's syntax in this map.
-            let mut nodes = CensusNodes::new();
             let guard = use_census_cache.then(|| {
                 census_compiled_cache()
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
             });
-            for (offset, declaration) in declarations.iter().enumerate() {
-                let ptr = Arc::as_ptr(declaration) as usize;
-                let is_census = census_ptrs.is_some_and(|set| set.contains(&ptr));
-                if is_census && let Some(cached) = guard.as_ref().and_then(|map| map.get(&ptr)) {
-                    out.defs.push(cached.clone());
-                    continue;
+            let compiled = guard.as_deref();
+            let mut rows: Vec<_> = declarations
+                .iter()
+                .map(|declaration| {
+                    let ptr = Arc::as_ptr(declaration) as usize;
+                    let census = census_ptrs.is_some_and(|set| set.contains(&ptr));
+                    let census = census.then_some(ptr);
+                    let known = census.and_then(|ptr| compiled?.get(&ptr));
+                    (declaration, census, known)
+                })
+                .collect();
+            let is_worthwhile = rows.iter().filter(|(_, _, known)| known.is_none()).count() >= 64;
+            let readers = if is_worthwhile {
+                crate::shares::readers()
+            } else {
+                0
+            };
+            // One finalized definition index for the whole batch, including
+            // forward references.
+            let indices = &out.def_index;
+            let parts = crate::shares::in_shares(&mut rows, readers, 16, |share| {
+                // Never retain a file's syntax in this map.
+                let mut nodes = CensusNodes::new();
+                let mut parsers = Vec::with_capacity(share.len());
+                for &mut (declaration, census, known) in share {
+                    if let Some(known) = known {
+                        parsers.push((known.clone(), None));
+                        continue;
+                    }
+                    let ast = descr_ast(&declaration.descr, aliases, 0)?;
+                    let value = eval_ast(
+                        reference_calls(),
+                        &mut EvalDefinitions {
+                            indices,
+                            census_nodes: census.is_some().then_some(&mut nodes),
+                        },
+                        &declaration.decl,
+                        &ast,
+                        &mut Vec::new(),
+                        0,
+                    )?;
+                    let parser = CompiledParser {
+                        op: expect_parser(&declaration.decl, value)?,
+                        first_tokens: FirstTokens::Unknown,
+                    };
+                    parsers.push((parser, Some(census)));
                 }
-                let ast = descr_ast(&declaration.descr, aliases, 0)?;
-                let value = eval_ast(
-                    reference_calls(),
-                    &mut EvalDefinitions {
-                        indices: &out.def_index,
-                        census_nodes: is_census.then_some(&mut nodes),
-                    },
-                    &declaration.decl,
-                    &ast,
-                    &mut Vec::new(),
-                    0,
-                )?;
-                let id = first_new + offset;
-                out.defs.push(CompiledParser {
-                    op: expect_parser(&declaration.decl, value)?,
-                    first_tokens: FirstTokens::Unknown,
-                });
-                needs_first_tokens.push(id);
-                if is_census {
-                    newly_compiled_census.push((ptr, id));
+                Ok(parsers)
+            });
+            // Of several declarations that cannot be compiled, the first is reported.
+            let parts = parts
+                .into_iter()
+                .collect::<Result<Vec<_>, CompileError>>()?;
+            for (parser, new) in parts.into_iter().flatten() {
+                let id = out.defs.len();
+                out.defs.push(parser);
+                if let Some(census) = new {
+                    needs_first_tokens.push(id);
+                    newly_compiled_census.extend(census.map(|ptr| (ptr, id)));
                 }
             }
         }
@@ -421,7 +450,7 @@ impl BuiltinInterpreter {
                 .iter()
                 .enumerate()
                 .map(|(i, d)| {
-                    if needs_first_tokens.contains(&i) {
+                    if needs_first_tokens.binary_search(&i).is_ok() {
                         None
                     } else {
                         Some(d.first_tokens.clone())

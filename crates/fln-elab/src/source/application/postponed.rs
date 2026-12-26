@@ -27,7 +27,7 @@ pub(in crate::source) struct Argument<'a> {
     lctx: LocalContext,
     private_world: bool,
     options: KVMap,
-    source_scope: Box<SourceScope>,
+    source_scope: OnWrite<SourceScope>,
     hole: Expr,
 }
 
@@ -178,7 +178,7 @@ pub(in crate::source) struct Checkpoint<'a> {
     context: Box<Context>,
     queue: Queue<'a>,
     options: KVMap,
-    source_scope: Box<SourceScope>,
+    source_scope: OnWrite<SourceScope>,
     pub syntax: &'a Syntax,
     pub expected: Expr,
     pub hole: Option<Expr>,

@@ -409,7 +409,9 @@ const LANE_CITED_ROWS: usize = 1;
 /// 275 -> 280 in the v4.36 error-decoder landing (bead fln-zq5l4): 0280 and 0361 leave prose for
 /// `the_error_decoders_match_the_measured_contract`, which the new rows 0735 and 0736 cite too; new
 /// row 0737 cites `export_string_extract_owns_its_result_for_huge_indices`.
-const SYMBOL_RESOLVED_ROWS: usize = 280;
+/// 280 -> 286 with the process allocator (bead fln-8w8): 0738 through 0743, each citing the tests of
+/// `heap.rs` that reach its site.
+const SYMBOL_RESOLVED_ROWS: usize = 286;
 
 /// Every citation token, across all rows, that resolves to a boundary-crate function.
 ///
@@ -499,7 +501,9 @@ const SYMBOL_RESOLVED_ROWS: usize = 280;
 /// boundary crates that reaches the row's site, and no row lost a resolving citation.
 /// 370 -> 375 in the v4.36 error-decoder landing: one token each on 0280, 0361, 0735, 0736 and
 /// 0737. Rows 0366, 0624, 0644, 0662 and 0672 follow tests renamed there, one name for one name.
-const RESOLVING_CITATION_TOKENS: usize = 375;
+/// 375 -> 389 with the process allocator: three tokens each on 0738 and 0743, two each on 0739
+/// through 0742, all of them the four tests of `heap.rs`.
+const RESOLVING_CITATION_TOKENS: usize = 389;
 
 /// Rows whose evidence is prose — the permanent, named remainder.
 ///
@@ -553,8 +557,8 @@ const PROSE_EVIDENCE_ROWS: usize = 445;
 /// Why prose stays prose, and what that costs.
 const EVIDENCE_REMAINDER_REASON: &str = "\
 Decided 2026-07-26 (option (b) on the parked question in \
-franken_lean-d3-safety-note-unenforced-cdbg). 726 rows: 1 cites an e2e lane, 280 carry \
-symbol-resolved evidence, and 445 remain prose; 375 individual tokens resolve. The exact \
+franken_lean-d3-safety-note-unenforced-cdbg). 732 rows: 1 cites an e2e lane, 286 carry \
+symbol-resolved evidence, and 445 remain prose; 389 individual tokens resolve. The exact \
 counts live in the constants above and move only with a named, commit-anchored cause. The \
 resolvable ones are ratcheted; the prose is a \
 declared, COUNTED remainder rather than a rewrite.\n\

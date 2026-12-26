@@ -288,14 +288,14 @@ fn single_source_admission_retains_every_real_checker_transition() {
     let admitted = base.admit_source_declaration(b"def owner : Nat := let rec first : Nat := 3; let rec second : Nat := 4; first + second", &KVMap::new(), EngineAdmissionLimits::new(budget())).unwrap().into_complete().unwrap();
     assert_eq!(admitted.admissions.len(), 3);
     assert_eq!(admitted.base_logical_root, root);
-    let mut previous = root;
+    let mut previous = fln::DeferredRoot::from(root);
     for receipt in &admitted.admissions {
         assert_eq!(receipt.base_logical_root, previous);
         assert_eq!(
             receipt.result_logical_root,
             receipt.engine.logical_root(&KVMap::new())
         );
-        previous = receipt.result_logical_root;
+        previous = receipt.result_logical_root.clone();
     }
     assert_eq!(previous, admitted.result_logical_root);
     assert_eq!(

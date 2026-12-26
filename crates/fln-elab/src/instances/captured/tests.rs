@@ -179,15 +179,15 @@ fn captured_models_preserve_attribute_epochs_search_slots_and_export_work() {
 fn captured_scoped_and_local_overrides_keep_native_identity_and_original_path() {
     let initial = fixture();
     let env = scoped::register(&initial, &n("Feature"), &n("before"), 1000).unwrap();
-    let original_slot =
-        InstanceRegistry::read(&env).unwrap().scoped[&n("Feature")][&n("Pick")][0].order;
+    let slot = |registry: &InstanceRegistry| {
+        let classes = registry.scoped.get(&n("Feature")).unwrap();
+        classes.get(&n("Pick")).unwrap()[0].order
+    };
+    let original_slot = slot(&InstanceRegistry::read(&env).unwrap());
     let env = scoped::register(&env, &n("Feature"), &n("before"), 2000).unwrap();
     let dormant = InstanceRegistry::read(&env).unwrap();
     assert!(dormant.candidates(&n("Pick")).is_empty());
-    assert_eq!(
-        dormant.scoped[&n("Feature")][&n("Pick")][0].order,
-        original_slot
-    );
+    assert_eq!(slot(&dormant), original_slot);
     assert_eq!(
         dormant.native_instances().collect::<Vec<_>>(),
         [&n("before")]

@@ -5,6 +5,7 @@
 use super::*;
 use std::collections::HashSet;
 mod instance_args;
+mod same_shape;
 
 type KnownTypePair = (Option<Expr>, Option<Expr>);
 
@@ -637,6 +638,19 @@ impl Context {
     }
 
     fn match_rewrite_occurrence(
+        &mut self,
+        pattern: &Expr,
+        alpha: &Expr,
+        occurrence: &Expr,
+        rewrite: bool,
+    ) -> Result<bool, NatDefinitionElabError> {
+        if self.match_same_shape(pattern, alpha, occurrence)? {
+            return Ok(true);
+        }
+        self.match_by_unification(pattern, alpha, occurrence, rewrite)
+    }
+
+    fn match_by_unification(
         &mut self,
         pattern: &Expr,
         alpha: &Expr,
@@ -2705,7 +2719,7 @@ fn reflexive_pattern(pattern: &Expr) -> bool {
 mod outcome_tests {
     use super::*;
 
-    fn context() -> Context {
+    pub(super) fn context() -> Context {
         use fln_env::environment::DeclarationBudget;
         use fln_env::pmap::CollisionBudget;
         use fln_kernel::capability::{Published, admit};

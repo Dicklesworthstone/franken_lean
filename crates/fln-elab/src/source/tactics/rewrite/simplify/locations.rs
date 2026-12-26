@@ -172,14 +172,10 @@ impl Context {
                 .get(&idx)
                 .cloned()
                 .or_else(|| simp_rule_entry(rule).map(|entry| entry.declaration.clone()));
-            if let Some(head) = unfold_head
-                && let Some(theorems) = post_index.by_head.get(&head)
-            {
-                let mut earlier: Vec<(usize, &SimpKey)> = theorems
-                    .iter()
-                    .filter(|(i, _)| *i < idx)
-                    .map(|(i, key)| (*i, key))
-                    .collect();
+            if let Some(head) = unfold_head {
+                let theorems = post_index.by_head.rules(&head);
+                let mut earlier: Vec<(usize, &SimpKey)> =
+                    theorems.filter(|(i, _)| *i < idx).collect();
                 if !earlier.is_empty() {
                     if earlier.len() > 1 {
                         let priority_of = |i: usize| match &rules[i] {
@@ -355,7 +351,7 @@ impl Context {
     fn simp_rule_reflexive(
         &mut self,
         rule: &SimpRule<'_>,
-        tagged: &mut Option<Arc<std::collections::BTreeSet<Name>>>,
+        tagged: &mut Option<Arc<crate::ordered::OrdSet<Name>>>,
     ) -> Result<bool, NatDefinitionElabError> {
         // A linear normalization's or a decision's proof is a reflection proof, not `rfl`; a
         // procedure's definitional rewrite comes as an unfolding, so one reaching here has a proof.
@@ -429,8 +425,15 @@ impl Context {
             no_location,
         ];
         self.txn.lctx = initial.lctx.clone();
-        let (mut rules, config) = self.simp_selection(&selection)?;
+        let store = SimpRuleStore::default();
+        let (mut rules, config) = self.simp_selection(&selection, &store)?;
         let mut hypothesis_ids = Vec::new();
+        // Every fact is a rule, but only one that nothing depends on is simplified
+        // (`initEntries`, vendored Lean/Meta/Tactic/Simp/SimpAll.lean:39-54).
+        let nondependent: HashSet<FVarId> = self
+            .dsimp_nondependent_hypotheses(&initial)?
+            .into_iter()
+            .collect();
         let mut selected = HashSet::new();
         for rule in &rules {
             self.tick()?;
@@ -463,9 +466,10 @@ impl Context {
                 rules.insert(local_position, SimpRule::Local(local.id.clone()));
                 local_position += 1;
             }
-            // `SimpAll` simplifies every propositional local by `FVarId`,
-            // including inaccessible hypotheses introduced by `split`/`cases`.
-            hypothesis_ids.push(local.id.clone());
+            // By `FVarId`, including inaccessible hypotheses introduced by `split`/`cases`.
+            if nondependent.contains(&local.id) {
+                hypothesis_ids.push(local.id.clone());
+            }
         }
         // The procedures and then `+arith`'s normalization stay after every rule, the context's
         // facts included.
@@ -519,7 +523,8 @@ impl Context {
         let Some(locations) = self.rewrite_locations(location)? else {
             return Ok(false);
         };
-        let (rules, config) = self.simp_selection(args)?;
+        let store = SimpRuleStore::default();
+        let (rules, config) = self.simp_selection(args, &store)?;
         let explicit_ids = if locations.all {
             Some(self.dsimp_nondependent_hypotheses(initial)?)
         } else {

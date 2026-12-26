@@ -272,7 +272,7 @@ impl Engine {
             Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
         };
-        batch.result_logical_root = batch.engine.logical_root(options);
+        batch.result_logical_root = batch.engine.deferred_root(options);
         Ok(Outcome::Complete(ComputedAdmission {
             batch,
             logical: logical_names,
@@ -415,7 +415,7 @@ impl Engine {
                 Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
                 Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
             };
-        public.result_logical_root = public.engine.logical_root(options);
+        public.result_logical_root = public.engine.deferred_root(options);
         Ok(Outcome::Complete(PublicSourceAdmission {
             public: public_body::prepend_auxiliaries(public, public_prefix),
             private_implementation: Some(public_body::prepend_auxiliaries(

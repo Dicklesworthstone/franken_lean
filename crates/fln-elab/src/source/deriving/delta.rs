@@ -356,21 +356,7 @@ fn generic_search_blocked(
             candidates.push(Expr::fvar(local.id.clone()));
         }
     }
-    let ceiling = if context.txn.budget.max_heartbeats == 0 {
-        u64::MAX
-    } else {
-        context.txn.budget.max_heartbeats
-    };
-    let available = ceiling.saturating_sub(context.txn.budget.heartbeats_consumed);
-    let initial = usize::try_from(available).unwrap_or(usize::MAX);
-    let mut remaining = initial;
-    let index = registry.instance_index(&context.txn.env, &mut remaining);
-    context.txn.budget.heartbeats_consumed = context
-        .txn
-        .budget
-        .heartbeats_consumed
-        .checked_add((initial - remaining) as u64)
-        .ok_or_else(|| failure(SourceInferenceError::ResourceLimit))?;
+    let index = registry.search_index(&context.txn.env);
     for candidate in index.map_err(instances::registry_error)?.narrow(
         &context.txn.env,
         &context.txn.lctx,

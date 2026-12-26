@@ -948,6 +948,47 @@ fn query(s: &str) -> bool {
     )
 }
 
+/// What follows the white space and comments that `source` starts with, doc comments among them.
+/// `None` if a comment does not end.
+pub fn after_trivia(mut source: &str) -> Option<&str> {
+    loop {
+        source = source.trim_ascii_start();
+        if source.starts_with("--") {
+            source = &source[source.find('\n')?..];
+        } else if source.starts_with("/-") {
+            let bytes = source.as_bytes();
+            let (mut depth, mut at) = (1usize, 2usize);
+            while depth > 0 {
+                match bytes.get(at..at + 2)? {
+                    b"/-" => (depth, at) = (depth + 1, at + 2),
+                    b"-/" => (depth, at) = (depth - 1, at + 2),
+                    _ => at += 1,
+                }
+            }
+            source = &source[at..];
+        } else {
+            return Some(source);
+        }
+    }
+}
+
+/// Whether `source`, one command of a file, is seen to be a declaration by its first word. It may
+/// be one where this says no.
+pub fn starts_as_declaration(source: &[u8]) -> bool {
+    std::str::from_utf8(source)
+        .ok()
+        .and_then(after_trivia)
+        .is_some_and(|source| {
+            let end = source
+                .find(|c: char| !c.is_ascii_alphanumeric())
+                .unwrap_or(source.len());
+            matches!(
+                &source[..end],
+                "theorem" | "def" | "example" | "instance" | "abbrev" | "private" | "protected"
+            )
+        })
+}
+
 /// Recognize complete scope commands, including comments and escaped identifiers.
 /// `open A in <command>` is recognized with its body; selective opens (`open A (x)`,
 /// `hiding`, `renaming`) are never ignored.

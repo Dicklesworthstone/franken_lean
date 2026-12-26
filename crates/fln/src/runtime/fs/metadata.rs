@@ -7,11 +7,11 @@ use super::*;
 
 const NATIVE_METADATA: &str = "_fln_runtime_fs_metadata_payload";
 
+/// How a word is made from its number.
 #[derive(Clone)]
-struct WordLayout {
-    word: Name,
-    bits: Name,
-    fin: Name,
+enum WordLayout {
+    Record { word: Name, bits: Name, fin: Name },
+    Native { of_nat: Expr },
 }
 
 #[derive(Clone)]
@@ -30,25 +30,37 @@ fn constructor(shape: &records::ShapeConstructor, fields: impl IntoIterator<Item
 }
 
 fn word(layout: &WordLayout, value: Expr) -> Expr {
-    let finite = apply(
-        Expr::const_(layout.fin.clone(), Vec::new()),
-        [value, proofs::erased_value()],
-    );
-    Expr::app(
-        Expr::const_(layout.word.clone(), Vec::new()),
-        Expr::app(Expr::const_(layout.bits.clone(), Vec::new()), finite),
-    )
+    match layout {
+        WordLayout::Record { word, bits, fin } => {
+            let finite = apply(
+                Expr::const_(fin.clone(), Vec::new()),
+                [value, proofs::erased_value()],
+            );
+            Expr::app(
+                Expr::const_(word.clone(), Vec::new()),
+                Expr::app(Expr::const_(bits.clone(), Vec::new()), finite),
+            )
+        }
+        WordLayout::Native { of_nat } => Expr::app(of_nat.clone(), value),
+    }
 }
 
 impl Preparation<'_> {
-    fn fs_metadata_word(&mut self, type_: Expr) -> Result<WordLayout, IngressError> {
+    fn fs_metadata_word(
+        &mut self,
+        type_: Expr,
+        value: ValueType,
+    ) -> Result<WordLayout, IngressError> {
+        if let Some(of_nat) = self.word_from_number(value)? {
+            return Ok(WordLayout::Native { of_nat });
+        }
         let word = self.io_checked_single_constructor(type_, 1)?;
         let bits = self.io_checked_single_constructor(word.fields[0].clone(), 1)?;
         let finite = self.io_checked_single_constructor(bits.fields[0].clone(), 2)?;
         if finite.fields != [c("Nat"), proofs::erased_type()] {
             return Err(unsupported("metadata checked finite word layout"));
         }
-        Ok(WordLayout {
+        Ok(WordLayout::Record {
             word: word.name,
             bits: bits.name,
             fin: finite.name,
@@ -69,8 +81,8 @@ impl Preparation<'_> {
         {
             return Err(unsupported("metadata checked signed seconds layout"));
         }
-        let word32 = self.fs_metadata_word(c("UInt32"))?;
-        let word64 = self.fs_metadata_word(c("UInt64"))?;
+        let word32 = self.fs_metadata_word(c("UInt32"), ValueType::UInt32)?;
+        let word64 = self.fs_metadata_word(c("UInt64"), ValueType::UInt64)?;
         let file_type = self.io_checked_shape(c("IO.FS.FileType"))?;
         if file_type.constructors.len() != 4
             || file_type

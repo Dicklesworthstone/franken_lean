@@ -580,6 +580,11 @@ impl Normalization {
                             work.push(Work::Visit(next));
                             continue;
                         }
+                        if let Some((next, evidence)) = super::fins::cast(&argument) {
+                            work.push(Work::Rewrite(expression, Some(evidence)));
+                            work.push(Work::Visit(next));
+                            continue;
+                        }
                         if let Some((next, evidence)) = self.pow_nat_cast(context, &argument)? {
                             work.push(Work::Rewrite(expression, Some(evidence)));
                             work.push(Work::Visit(next));
@@ -1125,10 +1130,25 @@ fn strip_mdata(mut expression: &Expr) -> &Expr {
 }
 
 fn named_constant(expression: &Expr, name: &str) -> bool {
-    matches!(strip_mdata(expression).node(), ExprNode::Const { name: found, .. } if found == &Name::from_components(name.split('.')))
+    matches!(strip_mdata(expression).node(), ExprNode::Const { name: found, .. } if is_dotted(found, name))
 }
 
-fn named_application(expression: &Expr) -> Option<(Name, Vec<Expr>)> {
+/// Whether `name` is `Name::from_components(dotted.split('.'))`, without building that name.
+fn is_dotted(name: &Name, dotted: &str) -> bool {
+    let mut rest = name;
+    for component in dotted.rsplit('.') {
+        if rest.leaf_view() != fln_core::name::LeafView::Str(component) {
+            return false;
+        }
+        let Some(parent) = rest.parent_ref() else {
+            return false;
+        };
+        rest = parent;
+    }
+    rest.is_anonymous()
+}
+
+pub(super) fn named_application(expression: &Expr) -> Option<(Name, Vec<Expr>)> {
     let mut current = expression;
     let mut arguments = Vec::new();
     loop {
@@ -1158,7 +1178,7 @@ fn standard_numeral_instance(instance: &Expr, value: &Expr, name: &str) -> bool 
     })
 }
 
-fn nat_literal(
+pub(super) fn nat_literal(
     expression: &Expr,
     limits: OmegaLimits,
 ) -> Result<Option<BigNat>, NatDefinitionElabError> {
@@ -1304,16 +1324,16 @@ pub(super) fn binary_expression(expression: &Expr, domain: &str) -> Option<(Bina
         ),
     ] {
         if !matches!(operation, Binary::Sub)
-            && head == Name::from_components([domain, field])
             && arguments.len() == 2
+            && crate::is_spelled(&head, &[domain, field])
         {
             return Some((operation, arguments[0].clone(), arguments[1].clone()));
         }
-        if head == Name::from_components(class.split('.'))
-            && arguments.len() == 6
+        if arguments.len() == 6
+            && is_dotted(&head, class)
             && arguments[..3].iter().all(domain_is)
             && let Some((constructor, dictionary)) = named_application(&arguments[3])
-            && constructor == Name::from_components([lift])
+            && crate::is_spelled(&constructor, &[lift])
             && dictionary.len() == 2
             && domain_is(&dictionary[0])
             && named_constant(&dictionary[1], instance)

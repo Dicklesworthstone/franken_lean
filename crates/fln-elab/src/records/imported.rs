@@ -8,6 +8,7 @@ use super::inheritance::{RecordParent, RecordParents};
 use super::{RecordBudget, RecordError};
 use crate::instances::{InstanceRegistryError, read_name, write_name};
 use crate::journal_memo::JournalMemo;
+use crate::ordered::OrdMap;
 use fln_core::expr::{BinderInfo, Expr, ExprNode};
 use fln_core::level::Level;
 use fln_core::name::{LeafView, Name};
@@ -59,14 +60,46 @@ pub struct StructureEntry {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ImportedStructures {
-    entries: Arc<BTreeMap<Name, StructureEntry>>,
-    generated_defaults: Arc<BTreeMap<Name, Vec<Name>>>,
+    entries: OrdMap<Name, Arc<StructureEntry>>,
+    generated_defaults: OrdMap<Name, Vec<Name>>,
+}
+
+/// Every row, the parents they were checked against, and what they left of the cell limit.
+#[derive(Clone)]
+struct AllRows {
+    registry: ImportedStructures,
+    native: RecordParents,
+    cells_left: usize,
+}
+
+impl Default for AllRows {
+    fn default() -> Self {
+        Self {
+            registry: ImportedStructures::default(),
+            native: RecordParents::default(),
+            cells_left: MAX_CELLS,
+        }
+    }
 }
 
 thread_local! {
-    /// The rows of visible structures, and every row.
-    static VISIBLE: RefCell<JournalMemo<ImportedStructures>> = const { RefCell::new(JournalMemo::new()) };
-    static ALL: RefCell<JournalMemo<ImportedStructures>> = const { RefCell::new(JournalMemo::new()) };
+    /// The rows of visible structures, with the rows they are a view of.
+    static VISIBLE: RefCell<JournalMemo<(ImportedStructures, ImportedStructures)>> =
+        const { RefCell::new(JournalMemo::new()) };
+    static ALL: RefCell<JournalMemo<AllRows>> = const { RefCell::new(JournalMemo::new()) };
+}
+
+/// What this thread has kept of the structures and their parents, for the threads that call the
+/// result ([`crate::warm`]).
+pub(crate) fn hand_over() -> crate::warm::Installer {
+    let visible = VISIBLE.with_borrow(Clone::clone);
+    let all = ALL.with_borrow(Clone::clone);
+    let parents = super::inheritance::hand_over();
+    Box::new(move || {
+        VISIBLE.set(visible.clone());
+        ALL.set(all.clone());
+        parents();
+    })
 }
 
 fn extension_name() -> Name {
@@ -361,8 +394,8 @@ fn validate(
     Ok(native_parents)
 }
 
-fn acyclic<'a>(
-    entries: &BTreeMap<Name, StructureEntry>,
+fn acyclic<'a, 'e>(
+    entry: impl Fn(&Name) -> Option<&'e StructureEntry>,
     roots: impl IntoIterator<Item = &'a Name>,
     remaining: &mut usize,
 ) -> Result<(), RecordError> {
@@ -384,7 +417,7 @@ fn acyclic<'a>(
                 return Err(RecordError::InvalidTelescope);
             }
             pending.push((name.clone(), true));
-            if let Some(row) = entries.get(&name) {
+            if let Some(row) = entry(&name) {
                 for parent in row
                     .fields
                     .iter()
@@ -503,6 +536,36 @@ fn decode(
     ))
 }
 
+/// Have the environment decode, on several threads, the declarations that the rows from `start` on
+/// are checked against: nearly all the time of the first check goes there. It keeps them, and the
+/// check asks for each again.
+fn decode_ahead(env: &Environment, start: usize) {
+    const LEAST: usize = 16;
+    let journal = extension_name();
+    let rows = env.metadata_validation_entries(&journal).skip(start);
+    let rows: Vec<_> = rows.collect();
+    if rows.len() < 2 * LEAST {
+        return;
+    }
+    fln_parse::shares::read_rows(rows.into_iter(), LEAST, |(entry, validation)| {
+        // The check meters the rows, and refuses one that this cannot read.
+        let mut cells = MAX_CELLS;
+        let Ok((row, _)) = decode(&mut entry.payload.as_ref(), &mut cells) else {
+            return;
+        };
+        if let Some(ConstantInfo::Induct(family)) = validation.find(&row.name)
+            && let Some(constructor) = family.ctors.first()
+        {
+            let _ = validation.find(constructor);
+        }
+        let fields = row.fields.iter().map(|field| &field.projection);
+        let parents = row.parents.iter().map(|parent| &parent.projection);
+        for projection in fields.chain(parents) {
+            let _ = validation.find(projection);
+        }
+    });
+}
+
 fn encode(row: &StructureEntry, defaults: &[Name]) -> Result<Vec<u8>, RecordError> {
     let version = if defaults.is_empty() {
         MAGIC
@@ -566,7 +629,7 @@ impl ImportedStructures {
     }
 
     pub fn get(&self, name: &Name) -> Option<&StructureEntry> {
-        self.entries.get(name)
+        self.entries.get(name).map(Arc::as_ref)
     }
 
     /// Relaxed C3 parent resolution order for `root` (`getStructureResolutionOrder`,
@@ -672,41 +735,71 @@ impl ImportedStructures {
 
     pub fn read(env: &Environment) -> Result<Self, RecordError> {
         let journals = [&extension_name(), &super::inheritance::extension_name()];
-        if let Some(registry) = VISIBLE.with_borrow(|memo| memo.get(env, &journals)) {
-            return Ok(registry);
+        if let Some((view, _)) = VISIBLE.with_borrow_mut(|memo| memo.get(env, &journals)) {
+            return Ok(view);
         }
-        let mut registry = Self::read_all(env)?;
-        let mut hidden = BTreeSet::new();
+        let all = AllRows::read(env)?.registry;
+        let earlier = VISIBLE.with_borrow(|memo| memo.prefix(env, journals));
+        let ((before, old), mut hidden) = earlier
+            .map(|earlier| (earlier.table, earlier.hidden))
+            .unwrap_or_default();
         let mut visible = |name: &Name| {
             let visible = env.contains(name);
             if !visible {
-                hidden.insert(name.clone());
+                Arc::make_mut(&mut hidden).insert(name.clone());
             }
             visible
         };
-        Arc::make_mut(&mut registry.entries).retain(|name, _| visible(name));
-        Arc::make_mut(&mut registry.generated_defaults).retain(|name, helpers| {
-            helpers.retain(|helper| visible(helper));
-            visible(name) && !helpers.is_empty()
-        });
-        VISIBLE.with_borrow_mut(|memo| memo.set(env, hidden, registry.clone()));
-        Ok(registry)
+        let entries = all
+            .entries
+            .projected(&old.entries, &before.entries, |name, row| {
+                visible(name).then(|| Arc::clone(row))
+            });
+        let generated_defaults = all.generated_defaults.projected(
+            &old.generated_defaults,
+            &before.generated_defaults,
+            |name, helpers| {
+                let mut helpers = helpers.clone();
+                helpers.retain(|helper| visible(helper));
+                (visible(name) && !helpers.is_empty()).then_some(helpers)
+            },
+        );
+        let view = Self {
+            entries,
+            generated_defaults,
+        };
+        VISIBLE.with_borrow_mut(|memo| memo.set(env, hidden, (view.clone(), all)));
+        Ok(view)
     }
 
     /// Every row, whether or not its structure is visible. Rows are validated where they were
     /// activated, so no later declaration changes them.
     pub(super) fn read_all(env: &Environment) -> Result<Self, RecordError> {
+        AllRows::read(env).map(|all| all.registry)
+    }
+}
+
+impl AllRows {
+    fn read(env: &Environment) -> Result<Self, RecordError> {
         let journals = [&extension_name(), &super::inheritance::extension_name()];
-        if let Some(registry) = ALL.with_borrow(|memo| memo.get(env, &journals)) {
-            return Ok(registry);
+        if let Some(all) = ALL.with_borrow_mut(|memo| memo.get(env, &journals)) {
+            return Ok(all);
         }
-        let registry = Self::read_all_with_row_budget(env, MAX_NODES)?;
-        ALL.with_borrow_mut(|memo| memo.set(env, BTreeSet::new(), registry.clone()));
-        Ok(registry)
+        let earlier = ALL.with_borrow(|memo| memo.prefix(env, journals));
+        let (rows, earlier) = earlier.map_or_else(
+            || (0, Self::default()),
+            |earlier| (earlier.rows[0], earlier.table),
+        );
+        let all = Self::read_after(env, earlier, rows, MAX_NODES)?;
+        ALL.with_borrow_mut(|memo| memo.set(env, Arc::default(), all.clone()));
+        Ok(all)
     }
 
-    fn read_all_with_row_budget(
+    /// `earlier`, which holds the first `rows` rows of `env`, with the rest of them.
+    fn read_after(
         env: &Environment,
+        earlier: Self,
+        rows: usize,
         row_node_budget: usize,
     ) -> Result<Self, RecordError> {
         let Some(extension) = env.extension(&extension_name()) else {
@@ -715,21 +808,24 @@ impl ImportedStructures {
         if extension.descriptor != descriptor() {
             return Err(RecordError::InvalidTelescope);
         }
-        if extension.len() > MAX_ROWS {
+        if extension.len() > MAX_ROWS || extension.payload_bytes() > MAX_BYTES as u128 {
             return Err(RecordError::ResourceLimit);
         }
-        let mut bytes_left = MAX_BYTES;
-        let mut cells_left = MAX_CELLS;
-        let mut entries = BTreeMap::new();
-        let mut generated_defaults = BTreeMap::new();
+        decode_ahead(env, rows);
         let native = RecordParents::read_all(env)?;
-        for (payload, validation) in env.metadata_validation_entries(&extension_name()) {
+        let ImportedStructures {
+            mut entries,
+            mut generated_defaults,
+        } = earlier.registry.clone();
+        let mut cells_left = earlier.cells_left;
+        let mut added = BTreeSet::new();
+        for (payload, validation) in env
+            .metadata_validation_entries(&extension_name())
+            .skip(rows)
+        {
             if payload.payload.len() > MAX_PAYLOAD {
                 return Err(RecordError::ResourceLimit);
             }
-            bytes_left = bytes_left
-                .checked_sub(payload.payload.len())
-                .ok_or(RecordError::ResourceLimit)?;
             let mut bytes: &[u8] = payload.payload.as_ref();
             let (row, defaults) = decode(&mut bytes, &mut cells_left)?;
             // Mirror `Activation::register`: each structure gets its own node
@@ -743,15 +839,29 @@ impl ImportedStructures {
             if !defaults.is_empty() {
                 generated_defaults.insert(row.name.clone(), defaults);
             }
-            if entries.insert(row.name.clone(), row).is_some() {
+            added.insert(row.name.clone());
+            if entries.insert(row.name.clone(), Arc::new(row)).is_some() {
                 return Err(RecordError::DuplicateField);
             }
         }
+        // The rows of `earlier` were checked against the parents recorded then.
+        if native
+            .changes(&earlier.native)
+            .any(|name| entries.contains_key(name) && !added.contains(name))
+        {
+            return Self::read_after(env, Self::default(), 0, row_node_budget);
+        }
+        // A cycle needs a new row: the rows of `earlier` have none among themselves.
         let mut acyclic_remaining = MAX_NODES;
-        acyclic(&entries, entries.keys(), &mut acyclic_remaining)?;
+        let registry = ImportedStructures {
+            entries,
+            generated_defaults,
+        };
+        acyclic(|name| registry.get(name), &added, &mut acyclic_remaining)?;
         Ok(Self {
-            entries: Arc::new(entries),
-            generated_defaults: Arc::new(generated_defaults),
+            registry,
+            native,
+            cells_left,
         })
     }
 }
@@ -799,23 +909,19 @@ pub(crate) struct Activation {
 
 impl Activation {
     pub(crate) fn read(env: &Environment) -> Result<Self, RecordError> {
-        let registry = ImportedStructures::read_all(env)?;
+        let AllRows {
+            registry,
+            cells_left,
+            ..
+        } = AllRows::read(env)?;
         let native = super::inheritance::Registration::read(env)?;
-        let mut cells_left = MAX_CELLS;
-        let mut bytes_left = MAX_BYTES;
-        if let Some(extension) = env.extension(&extension_name()) {
-            for entry in extension.entries() {
-                bytes_left = bytes_left
-                    .checked_sub(entry.payload.len())
-                    .ok_or(RecordError::ResourceLimit)?;
-            }
-        }
-        for row in registry.entries.values() {
-            cells_left = cells_left
-                .checked_sub(row.fields.len().saturating_add(row.parents.len()))
-                .and_then(|n| n.checked_sub(registry.generated_defaults(&row.name).len()))
-                .ok_or(RecordError::ResourceLimit)?;
-        }
+        let bytes = env
+            .extension(&extension_name())
+            .map_or(0, |extension| extension.payload_bytes());
+        let bytes_left = usize::try_from(bytes)
+            .ok()
+            .and_then(|bytes| MAX_BYTES.checked_sub(bytes))
+            .ok_or(RecordError::ResourceLimit)?;
         Ok(Self {
             registry,
             native,
@@ -854,7 +960,7 @@ impl Activation {
                 return Err(RecordError::DuplicateField);
             }
             if let Some(existing) = self.registry.entries.get(&row.name) {
-                if existing != row
+                if **existing != *row
                     || (!defaults.is_empty()
                         && defaults != self.registry.generated_defaults(&row.name))
                 {
@@ -887,15 +993,18 @@ impl Activation {
                 .ok_or(RecordError::ResourceLimit)?;
             payloads.push(payload);
             if !defaults.is_empty() {
-                Arc::make_mut(&mut self.registry.generated_defaults)
+                self.registry
+                    .generated_defaults
                     .insert(row.name.clone(), defaults.to_vec());
             }
-            Arc::make_mut(&mut self.registry.entries).insert(row.name.clone(), row.clone());
+            self.registry
+                .entries
+                .insert(row.name.clone(), Arc::new(row.clone()));
         }
         // A new edge can reach an earlier record. Only that new edge's reachable
         // graph needs walking; the retained predecessor was already acyclic.
         acyclic(
-            &self.registry.entries,
+            |name| self.registry.get(name),
             rows.iter().map(|row| &row.name),
             &mut remaining,
         )?;
@@ -972,13 +1081,12 @@ mod readback_budget_tests {
         assert!(per_row_ticks > 1);
 
         // Tighter than one row's cost still fails closed with ResourceLimit.
-        assert_eq!(
-            ImportedStructures::read_all_with_row_budget(&env, per_row_ticks - 1),
-            Err(RecordError::ResourceLimit)
-        );
+        let read = |budget| {
+            AllRows::read_after(&env, AllRows::default(), 0, budget).map(|all| all.registry)
+        };
+        assert_eq!(read(per_row_ticks - 1), Err(RecordError::ResourceLimit));
         // Exactly one row's cost succeeds across both rows (2 * per_row_ticks total).
-        let read = ImportedStructures::read_all_with_row_budget(&env, per_row_ticks)
-            .expect("per-row budget should cover two identical rows");
+        let read = read(per_row_ticks).expect("per-row budget should cover two identical rows");
         assert_eq!(read.entries.len(), 2);
     }
 }

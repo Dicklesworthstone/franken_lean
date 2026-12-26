@@ -490,8 +490,8 @@ impl PublicWorld<'_> {
         }
         let batch = DeclarationBatchAdmission {
             engine: staged.private.clone(),
-            base_logical_root: original_private.logical_root(options),
-            result_logical_root: staged.private.logical_root(options),
+            base_logical_root: original_private.deferred_root(options),
+            result_logical_root: staged.private.deferred_root(options),
             admissions: staged.admissions,
             local_instance: None,
             local_symm: Vec::new(),
@@ -668,7 +668,7 @@ impl PublicWorld<'_> {
             Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
         };
-        private.result_logical_root = private.engine.logical_root(options);
+        private.result_logical_root = private.engine.deferred_root(options);
         self.stage_derived_interface(staged, private, options, limits)
     }
 

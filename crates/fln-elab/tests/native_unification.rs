@@ -85,7 +85,7 @@ fn ground_assignment_is_checked_without_publishing_a_declaration() {
         .unify(&Expr::mvar(id.clone()), &numeral(37), budget())
         .unwrap();
     assert_eq!(report.expression_assignments, vec![id.clone()]);
-    assert_eq!(report.kernel_checks, 2);
+    assert_eq!(report.kernel_checks, 1);
     assert_eq!(txn.mvars.get_assigned_expr(&id), Some(&numeral(37)));
     assert_eq!(txn.env, env);
 }
@@ -124,7 +124,7 @@ fn a_distinct_local_pattern_synthesizes_a_lambda() {
     let report = txn
         .unify(&Expr::app(Expr::mvar(f.clone()), x.clone()), &x, budget())
         .unwrap();
-    assert_eq!(report.kernel_checks, 2);
+    assert_eq!(report.kernel_checks, 1);
     let assignment = txn.mvars.get_assigned_expr(&f).unwrap();
     let ExprNode::Lam {
         body, binder_type, ..
@@ -149,7 +149,7 @@ fn dependent_pattern_rebinds_later_domains_capture_avoidantly() {
     let x = local(&mut txn, "x", a.clone());
     let lhs = Expr::app(Expr::app(Expr::mvar(f.clone()), a), x.clone());
     let report = txn.unify(&lhs, &x, budget()).unwrap();
-    assert_eq!(report.kernel_checks, 2);
+    assert_eq!(report.kernel_checks, 1);
     let assignment = txn.mvars.get_assigned_expr(&f).unwrap();
     let ExprNode::Lam { body, .. } = assignment.node() else {
         panic!("expected outer lambda");
@@ -557,7 +557,7 @@ fn later_equations_resolve_earlier_assignment_typing_dependencies() {
             &|| false,
         )
         .unwrap();
-    assert_eq!(report.kernel_checks, 4);
+    assert_eq!(report.kernel_checks, 2);
     assert!(txn.mvars.is_assigned(&type_hole));
     assert!(txn.mvars.is_assigned(&value_hole));
 }
@@ -572,7 +572,7 @@ fn assignment_values_determine_missing_types_without_an_extra_caller_equation() 
         .unwrap();
     assert_eq!(txn.mvars.get_assigned_expr(&type_hole), Some(&nat()));
     assert_eq!(txn.mvars.get_assigned_expr(&value_hole), Some(&numeral(1)));
-    assert_eq!(report.kernel_checks, 4);
+    assert_eq!(report.kernel_checks, 2);
     assert!(report.residual_metavariables.is_empty());
 }
 
@@ -876,7 +876,7 @@ fn function_universes_propagate_into_a_later_type_assignment() {
             &|| false,
         )
         .unwrap();
-    assert_eq!(report.kernel_checks, 2);
+    assert_eq!(report.kernel_checks, 1);
     let instantiated_universe = txn.universes.instantiate(&Level::mvar(u)).unwrap();
     // The pin normalizes both sides before it assigns one to the other
     // (`isLevelDefEqAuxImpl`, `Lean/Meta/LevelDefEq.lean`), so what is stored
@@ -983,7 +983,7 @@ fn enormous_nat_index_infers_one_compact_predecessor() {
     let report = txn
         .unify(&successor(Expr::mvar(id.clone())), &huge, budget())
         .unwrap();
-    assert_eq!(report.kernel_checks, 2);
+    assert_eq!(report.kernel_checks, 1);
     assert!(report.unifier_steps < 1000);
     assert_eq!(
         txn.mvars.get_assigned_expr(&id),
@@ -1454,7 +1454,7 @@ fn symbolic_nat_constraints_cancel_offsets_before_assigning() {
             };
             let report = txn.unify(&left, &right, default_budget()).unwrap();
             assert_eq!(report.expression_assignments, std::slice::from_ref(&id));
-            assert_eq!(report.kernel_checks, 2);
+            assert_eq!(report.kernel_checks, 1);
             let expected = if left_offset == right_offset {
                 base
             } else {

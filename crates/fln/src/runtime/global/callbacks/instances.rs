@@ -292,6 +292,7 @@ impl Preparation<'_> {
                                 || self.array_record_forbidden(struct_name)?
                                 || self.thunk_record_forbidden(struct_name)?
                                 || self.task_record_forbidden(struct_name)?
+                                || self.word_record_forbidden(struct_name)?
                             {
                                 return Ok(None);
                             }
@@ -452,6 +453,7 @@ impl Preparation<'_> {
             || self.array_record_forbidden(&constructor.induct)?
             || self.thunk_record_forbidden(&constructor.induct)?
             || self.task_record_forbidden(&constructor.induct)?
+            || self.word_record_forbidden(&constructor.induct)?
         {
             return Ok(None);
         }

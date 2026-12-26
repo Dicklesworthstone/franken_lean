@@ -781,20 +781,19 @@ impl BuiltinInterpreter {
 
         // Compile every parser-valued definition to `ParserOp`.
         let calls = CallIndex::new(table);
-        let mut raw_ops: Vec<(Name, Arc<ParserOp>)> = Vec::with_capacity(parser_entries.len());
-        for entry in &parser_entries {
-            let mut env = Vec::new();
+        let raw_ops = crate::shares::read_rows(parser_entries.iter().copied(), 16, |entry| {
             let val = eval_ast(
                 &calls,
                 &mut EvalDefinitions::new(&def_index),
                 &entry.name,
                 &entry.ast,
-                &mut env,
+                &mut Vec::new(),
                 0,
             )?;
-            let op = expect_parser(&entry.name, val)?;
-            raw_ops.push((entry.name.clone(), op));
-        }
+            Ok((entry.name.clone(), expect_parser(&entry.name, val)?))
+        });
+        let raw_ops: Vec<(Name, Arc<ParserOp>)> =
+            raw_ops.into_iter().collect::<Result<_, CompileError>>()?;
 
         // Compute `FirstTokens` for every compiled definition with cycle guard.
         let mut first_cache: Vec<Option<FirstTokens>> = vec![None; raw_ops.len()];

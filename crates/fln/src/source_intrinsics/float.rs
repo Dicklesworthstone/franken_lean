@@ -46,7 +46,7 @@ pub(crate) fn scalar_math_signature(
 }
 
 fn name(label: &str) -> Name {
-    Name::from_components(label.split('.'))
+    crate::spelled::name(label)
 }
 
 pub(crate) fn is_primitive(requested: &Name) -> bool {

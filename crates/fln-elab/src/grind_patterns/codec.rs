@@ -79,9 +79,13 @@ fn read_level(bytes: &mut &[u8], depth: usize) -> Result<Level, Error> {
     })
 }
 
+/// Every distinct node once. Nodes are told apart by what they say, not by where they are: which
+/// equal parts share memory depends on what was kept from earlier work, and the environment's
+/// digest covers these bytes.
 fn write_expr(root: &Expr, bytes: &mut Vec<u8>) -> Result<(), Error> {
-    let mut indices = HashMap::new();
-    let mut nodes = Vec::new();
+    let mut indices: HashMap<usize, usize> = HashMap::new();
+    let mut numbers: HashMap<Vec<u8>, usize> = HashMap::new();
+    let mut nodes: Vec<u8> = Vec::new();
     let mut stack = vec![(root, false)];
     let mut remaining = MAX_STEPS;
     while let Some((term, ready)) = stack.pop() {
@@ -100,76 +104,77 @@ fn write_expr(root: &Expr, bytes: &mut Vec<u8>) -> Result<(), Error> {
             }
             continue;
         }
-        if nodes.len() >= MAX_NODES {
-            return Err(Error::Limit);
-        }
-        indices.insert(term.allocation_identity(), nodes.len());
-        nodes.push(term);
-    }
-    put_u32(nodes.len(), bytes)?;
-    for node in nodes {
-        match node.node() {
+        let mut node = Vec::new();
+        match term.node() {
             ExprNode::BVar { idx } => {
-                bytes.push(0);
-                bytes.extend(idx.to_le_bytes());
+                node.push(0);
+                node.extend(idx.to_le_bytes());
             }
             ExprNode::Sort { level } => {
-                bytes.push(1);
-                write_level(level, bytes, 0)?;
+                node.push(1);
+                write_level(level, &mut node, 0)?;
             }
             ExprNode::Const { name, levels } => {
                 if levels.len() > MAX_LEVEL_ARGUMENTS {
                     return Err(Error::Limit);
                 }
-                bytes.push(2);
-                write_name(name, bytes).map_err(codec_error)?;
-                put_u32(levels.len(), bytes)?;
+                node.push(2);
+                write_name(name, &mut node).map_err(codec_error)?;
+                put_u32(levels.len(), &mut node)?;
                 for level in levels {
-                    write_level(level, bytes, 0)?;
+                    write_level(level, &mut node, 0)?;
                 }
             }
             ExprNode::App { f, a } => {
-                bytes.push(3);
+                node.push(3);
                 for child in [f, a] {
                     put_u32(
                         *indices
                             .get(&child.allocation_identity())
                             .ok_or(Error::Malformed)?,
-                        bytes,
+                        &mut node,
                     )?;
                 }
             }
             ExprNode::Lit {
                 literal: Literal::Nat(value),
             } => {
-                bytes.push(4);
-                put_u32(value.limbs_le().len(), bytes)?;
+                node.push(4);
+                put_u32(value.limbs_le().len(), &mut node)?;
                 for limb in value.limbs_le() {
-                    bytes.extend(limb.to_le_bytes());
+                    node.extend(limb.to_le_bytes());
                 }
             }
             ExprNode::Lit {
                 literal: Literal::Str(value),
             } => {
-                bytes.push(5);
-                put_u32(value.len(), bytes)?;
-                bytes.extend(value.as_bytes());
+                node.push(5);
+                put_u32(value.len(), &mut node)?;
+                node.extend(value.as_bytes());
             }
-            ExprNode::MData { expr, .. } if ground_pattern(node).is_some() => {
-                bytes.push(6);
+            ExprNode::MData { expr, .. } if ground_pattern(term).is_some() => {
+                node.push(6);
                 put_u32(
                     *indices
                         .get(&expr.allocation_identity())
                         .ok_or(Error::Malformed)?,
-                    bytes,
+                    &mut node,
                 )?;
             }
             _ => return Err(Error::Malformed),
         }
-        if bytes.len() > MAX_ENTRY_BYTES {
+        let next = numbers.len();
+        let number = *numbers.entry(node).or_insert_with_key(|node| {
+            nodes.extend(node);
+            next
+        });
+        if numbers.len() > MAX_NODES || bytes.len() + nodes.len() > MAX_ENTRY_BYTES {
             return Err(Error::Limit);
         }
+        indices.insert(term.allocation_identity(), number);
     }
+    put_u32(numbers.len(), bytes)?;
+    bytes.extend(nodes);
     Ok(())
 }
 

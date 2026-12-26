@@ -86,6 +86,13 @@ impl WideCall {
         }
     }
 
+    /// Each argument's register, and whether nothing reads it again.
+    pub(super) fn registers(&self) -> impl Iterator<Item = (u16, bool)> + '_ {
+        self.arguments
+            .iter()
+            .map(|argument| (argument.register, argument.moved))
+    }
+
     /// Fill the first registers of the frame that starts at `next`.
     pub(super) fn pass(
         &self,

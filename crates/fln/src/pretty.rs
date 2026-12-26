@@ -678,9 +678,9 @@ fn should_show_motive(pp: PpOptions, mut expr: &Expr) -> bool {
 /// The imported `export` aliases, each declaration's aliases, and the `protected` names: what
 /// the pin's `resolveGlobalName` consults, read once per printer.
 struct Resolution {
-    aliases: fln_elab::aliases::AliasTable,
+    aliases: std::sync::Arc<fln_elab::aliases::AliasTable>,
     reverse: std::collections::BTreeMap<Name, Vec<Name>>,
-    protected: fln_elab::protected_names::ProtectedNames,
+    protected: std::sync::Arc<fln_elab::protected_names::ProtectedNames>,
 }
 
 impl Resolution {
@@ -1749,8 +1749,9 @@ impl<'a> Printer<'a> {
             }
             // Nested, a `let` (`have` when nondependent) is `let x := v;`, the hard line of
             // `optSemicolon`'s `ppLine`, and its body, under `ppDedent`: in parentheses below
-            // `leadPrec`, the `paren` node's dedent returns the body to the enclosing
-            // indentation, and the hard line breaks every group around it.
+            // `leadPrec` and where its body would take in what follows, the `paren` node's dedent
+            // returns the body to the enclosing indentation, and the hard line breaks every group
+            // around it.
             ExprNode::LetE {
                 decl_name: name,
                 type_,
@@ -1763,21 +1764,22 @@ impl<'a> Printer<'a> {
                 }
                 let non_dep = self.nondependent(body, *non_dep)?;
                 let declared = self.let_type(type_)?;
-                let value = self.doc(value, 0)?;
+                let value = self.with_trailing(false, |printer| printer.doc(value, 0))?;
                 let shown = self.bound_name(name, body);
                 let depth = self.names.len();
                 self.bind(shown.clone(), type_);
-                let printed = self.doc(body, 0);
+                let printed = self.with_trailing(false, |printer| printer.doc(body, 0));
                 self.unbind_to(depth);
                 let head = let_binding(non_dep, shown, declared, value);
-                if outer < MAX_PREC {
-                    // Unbracketed, the term is its own node, `fill (nest 2 …)`, with the body
-                    // under `ppDedent` (`nest (-2)`): its hard line is inside a group, so an
-                    // enclosing `fill` breaks before it (`n =⏎  have k := …;⏎  k * k`).
-                    return Ok(node(head.then(Format::text("\n").then(printed?).nest(-2))));
-                }
-                let doc = head.then(Format::text("\n")).then(printed?);
-                Ok(paren_doc(doc, MAX_PREC - 1, outer))
+                // The term is its own node, `fill (nest 2 …)`, with the body under `ppDedent`
+                // (`nest (-2)`): its hard line is inside a group, so an enclosing `fill` breaks
+                // before it (`n =⏎  have k := …;⏎  k * k`).
+                let doc = node(head.then(Format::text("\n").then(printed?).nest(-2)));
+                Ok(if outer < MAX_PREC && !self.trailing {
+                    doc
+                } else {
+                    paren_doc(doc, 0, MAX_PREC)
+                })
             }
             ExprNode::Proj { idx, expr, .. } => Ok(node(
                 self.doc(expr, MAX_PREC)?

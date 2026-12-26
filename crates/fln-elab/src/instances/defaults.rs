@@ -35,8 +35,8 @@ pub fn read(env: &Environment) -> Result<Vec<DefaultInstance>, InstanceRegistryE
     if env.extension(&name()).is_none() {
         return Ok(Vec::new());
     }
-    let (registry, _) = InstanceRegistry::read_unsorted_arc_from(env, None)?;
-    read_with_registry(env, &registry)
+    let fold = InstanceRegistry::read_unsorted_arc_from(env, None)?;
+    read_with_registry(env, &fold.registry)
 }
 
 pub(super) fn read_with_registry(

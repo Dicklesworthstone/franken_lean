@@ -181,7 +181,7 @@ fn ordinary_equality_evidence_is_not_a_reflexivity_certificate() {
                 value: h,
                 type_: equation
             },
-            &std::collections::BTreeSet::new()
+            &crate::ordered::OrdSet::new()
         )
         .unwrap()
     );

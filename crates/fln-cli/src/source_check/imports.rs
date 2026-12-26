@@ -14,11 +14,13 @@ pub(super) mod editor;
 pub(super) mod execution;
 pub(super) mod macros;
 pub(super) mod metadata;
+mod oleans;
 pub(crate) mod reuse;
 use fln::source_check::modules::imported::SourceOleanImport;
 use fln::source_check::modules::reuse::{ImportPosture, ImportPostureReport};
 use fln::source_check::modules::{SourceModuleCheckLimits, parse_source_header};
 use fln::{LeafView, Name, Outcome, SourceFileCheck, SourceModuleInput};
+use oleans::{Keep, OleanImport, load_olean_closure};
 pub(crate) use reuse::ModuleRecords;
 use std::collections::BTreeMap;
 
@@ -27,90 +29,6 @@ pub(super) const MAX_IMPORTS: usize = 4096;
 const MAX_NAME_DEPTH: usize = 128;
 const MAX_OLEAN_MODULES: usize = 4096;
 const MAX_OLEAN_BYTES: usize = 1 << 30;
-
-/// Zero-copy kernel-sealed (`PROT_READ`) or heap-backed bytes for one `.olean`
-/// part, avoiding 150+ MB `malloc`/`memcpy`/`free` churn across 601 `Init` files.
-#[derive(Default)]
-pub(super) enum OleanPartBytes {
-    #[default]
-    Empty,
-    Mapped(fln_olean::region::SealedFileBytes),
-    Owned(Vec<u8>),
-}
-
-impl OleanPartBytes {
-    #[inline]
-    pub(super) fn as_slice(&self) -> &[u8] {
-        match self {
-            Self::Empty => &[],
-            Self::Mapped(mapped) => mapped.as_slice(),
-            Self::Owned(bytes) => bytes.as_slice(),
-        }
-    }
-
-    #[inline]
-    pub(super) fn len(&self) -> usize {
-        self.as_slice().len()
-    }
-
-    #[inline]
-    pub(super) fn is_empty(&self) -> bool {
-        self.as_slice().is_empty()
-    }
-}
-
-impl std::ops::Deref for OleanPartBytes {
-    type Target = [u8];
-
-    #[inline]
-    fn deref(&self) -> &[u8] {
-        self.as_slice()
-    }
-}
-
-fn load_olean_part_bounded(
-    path: &Path,
-    total_bytes: &mut usize,
-    max_bytes: usize,
-) -> Result<OleanPartBytes, BoundedReadFailure> {
-    let remaining = max_bytes.saturating_sub(*total_bytes);
-    match fln_olean::region::SealedFileBytes::open_bounded(path, remaining) {
-        Ok(mapped) => {
-            *total_bytes = total_bytes.saturating_add(mapped.len());
-            if mapped.is_empty() {
-                Ok(OleanPartBytes::Empty)
-            } else {
-                Ok(OleanPartBytes::Mapped(mapped))
-            }
-        }
-        Err(fln_olean::region::SealedFileBytesError::TooLarge { observed, .. }) => {
-            Err(BoundedReadFailure::TooLarge {
-                subject: ".olean import",
-                observed: total_bytes.saturating_add(observed),
-                limit: max_bytes,
-            })
-        }
-        Err(fln_olean::region::SealedFileBytesError::Io(error)) => Err(BoundedReadFailure::Input {
-            subject: ".olean import",
-            detail: format!("cannot open {}: {error}", path.display()),
-        }),
-        Err(
-            fln_olean::region::SealedFileBytesError::NotRegularFile
-            | fln_olean::region::SealedFileBytesError::Map(_),
-        ) => {
-            let bytes = read_bounded_cumulative(path, total_bytes, max_bytes, ".olean import")?;
-            Ok(OleanPartBytes::Owned(bytes))
-        }
-    }
-}
-
-/// One `.olean` module of the import closure: exported, server and private parts.
-pub(super) struct OleanImport {
-    name: Name,
-    parts: [OleanPartBytes; 3],
-    // The selected artifact's companion code must come from this same path.
-    artifact_path: PathBuf,
-}
 
 /// What the council admitted from `.olean` imports, for the report.
 pub(super) struct OleanBase {
@@ -206,6 +124,8 @@ pub(super) struct Loaded {
     oleans: std::sync::OnceLock<Vec<OleanImport>>,
     olean_roots: Vec<Name>,
     consumer: Consumer,
+    /// The import it was started for uses it. Some of its tables may be read for longer.
+    foresight: std::sync::Mutex<Option<reuse::Foresight>>,
 }
 
 /// What will be checked over an admitted `.olean` closure. A sealed `fln.baseimg/1`
@@ -215,20 +135,24 @@ pub(super) struct Loaded {
 pub(super) enum Consumer {
     /// Exactly one local source, and it is not a `module` file.
     OnePlainFile,
+    /// Exactly one local source, and it is a `module` file. It reads its imports module by
+    /// module, but which views that makes is known before, so they can be sealed as well.
+    OneModuleFile,
     /// Lake established the same ordered external prefix for every plain file.
     CompleteLibrary,
-    /// Partial views, a `module` file, imported macros or syntax (their parsers and
-    /// expanders are read from each module's own declarations), or a caller that
-    /// cannot tell.
+    /// Partial views, imported macros or syntax (their parsers and expanders are read
+    /// from each module's own declarations), or a caller that cannot tell.
     Modules,
 }
 
 impl Consumer {
     pub(super) fn of_sources(sources: &[Vec<u8>]) -> Self {
         match sources {
-            [only] if parse_source_header(only).is_ok_and(|header| !header.module_system) => {
-                Self::OnePlainFile
-            }
+            [only] => match parse_source_header(only) {
+                Ok(header) if header.module_system => Self::OneModuleFile,
+                Ok(_) => Self::OnePlainFile,
+                Err(_) => Self::Modules,
+            },
             _ => Self::Modules,
         }
     }
@@ -236,7 +160,7 @@ impl Consumer {
     /// A complete world may come from a sealed image. Never retain it for
     /// a later request that could select a different subset or ordering.
     pub(super) fn needs_module_views(self) -> bool {
-        self == Self::Modules
+        matches!(self, Self::Modules | Self::OneModuleFile)
     }
 }
 
@@ -257,7 +181,7 @@ impl Loaded {
         let loaded = if self.olean_roots.is_empty() {
             Vec::new()
         } else {
-            load_olean_closure(&self.olean_roots, &self.source_root)?
+            load_olean_closure(&self.olean_roots, &self.source_root, Keep::Digests)?
         };
         let _ = self.oleans.set(loaded);
         Ok(self.oleans.get().map_or(&[], Vec::as_slice))
@@ -283,20 +207,9 @@ impl Loaded {
         if oleans.is_empty() {
             return Ok(None);
         }
-        let inputs: Vec<fln::OleanModuleInput<'_>> = oleans
-            .iter()
-            .map(|import| {
-                let [exported, server, private] = &import.parts;
-                fln::OleanModuleInput {
-                    name: &import.name,
-                    artifact: exported,
-                    server_artifact: (!server.is_empty()).then_some(server.as_slice()),
-                    private_artifact: (!private.is_empty()).then_some(private.as_slice()),
-                }
-            })
-            .collect();
-        let digest = fln::source_check::modules::reuse::ImportClosureKey::compute(
-            &inputs,
+        let modules: Vec<_> = oleans.iter().map(OleanImport::digests).collect();
+        let digest = fln::source_check::modules::reuse::ImportClosureKey::of_digests(
+            &modules,
             &self.olean_roots,
             &fln::KVMap::new(),
             fln::source_check::modules::reuse::CheckerIdentity::of_executable(
@@ -307,24 +220,68 @@ impl Loaded {
         Ok(Some(digest))
     }
 
+    /// Begin to open the sealed image that these imports used last time, so that it is there
+    /// when their files have been read and hashed. Call it before reading them.
+    /// `limits` are those that the source will be checked under.
+    pub(super) fn foresee(
+        &self,
+        jobs: std::num::NonZeroUsize,
+        posture: ImportPosture,
+        limits: SourceModuleCheckLimits,
+    ) {
+        if jobs.get() < 2 || !self.has_external_imports() || self.consumer == Consumer::Modules {
+            return;
+        }
+        let (Inputs::Files(sources) | Inputs::Modules { sources, .. }) = &self.inputs;
+        let started = reuse::Foresight::start(
+            posture,
+            reuse::Imports {
+                roots: &self.olean_roots,
+                // How a `module` file imports a module decides what it sees of it.
+                header: match (self.consumer, sources.first()) {
+                    (Consumer::OneModuleFile, Some(source)) => parse_source_header(source)
+                        .map_or(&[], |header| &source[..header.body_start.0]),
+                    _ => &[],
+                },
+            },
+            olean_import_limits(jobs),
+            limits.source.admission,
+            // A comment that mentions one of them costs other threads some work and changes
+            // nothing.
+            |words| {
+                sources.iter().any(|source| {
+                    words
+                        .iter()
+                        .any(|word| source.windows(word.len()).any(|at| at == word.as_bytes()))
+                })
+            },
+        );
+        *self
+            .foresight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = started;
+    }
+
     /// The base engine source is checked against: the council-admitted
     /// `.olean` closure when the source imports one, else `seed()`. `jobs`
     /// closure modules are checked at once, each worker on a stack of the
     /// `.olean` kernel depth budget; the result does not depend on it.
-    /// `macros` says whether imported macros will be prepared from the receipt.
+    /// `macros` says whether imported macros will be prepared from the receipt. `limits` are
+    /// those of a check of just these sources; a receipt that may serve others has none.
     pub(super) fn base_engine(
         &self,
         seed: impl FnOnce() -> Result<fln::Engine, Failure>,
         jobs: std::num::NonZeroUsize,
         posture: ImportPosture,
         macros: Option<&macros::Prepared>,
+        limits: Option<SourceModuleCheckLimits>,
     ) -> Result<(fln::Engine, Option<OleanBase>), Failure> {
         let consumer = if macros.is_some() {
             Consumer::Modules
         } else {
             self.consumer
         };
-        self.base_engine_with_cancel(seed, jobs, posture, consumer, None)
+        self.base_engine_with_cancel(seed, jobs, posture, consumer, limits, None)
     }
 
     fn base_engine_with_cancel(
@@ -333,6 +290,7 @@ impl Loaded {
         jobs: std::num::NonZeroUsize,
         posture: ImportPosture,
         consumer: Consumer,
+        limits: Option<SourceModuleCheckLimits>,
         cancellation: Option<&dyn fln::CancellationProbe>,
     ) -> Result<(fln::Engine, Option<OleanBase>), Failure> {
         if cancellation.is_some_and(fln::CancellationProbe::is_cancelled) {
@@ -356,52 +314,78 @@ impl Loaded {
             }
             return seed().map(|engine| (engine, None));
         }
-        let inputs: Vec<fln::OleanModuleInput<'_>> = oleans
-            .iter()
-            .map(|import| {
-                let [exported, server, private] = &import.parts;
-                fln::OleanModuleInput {
-                    name: &import.name,
-                    artifact: exported,
-                    server_artifact: (!server.is_empty()).then_some(server.as_slice()),
-                    private_artifact: (!private.is_empty()).then_some(private.as_slice()),
-                }
-            })
-            .collect();
-        let limits = fln::OleanCheckLimits::new(
-            MAX_OLEAN_BYTES,
-            fln::Budget::for_stack_bytes(OLEAN_CHECK_KERNEL_STACK_BYTES),
+        let modules: Vec<_> = oleans.iter().map(OleanImport::digests).collect();
+        let entry = match (&self.inputs, limits) {
+            (Inputs::Modules { names, sources }, Some(limits))
+                if consumer == Consumer::OneModuleFile =>
+            {
+                Some(fln::source_check::modules::reuse::SourceEntry {
+                    module: SourceModuleInput {
+                        name: &names[0],
+                        source: &sources[0],
+                    },
+                    limits,
+                })
+            }
+            _ => None,
+        };
+        let resolved = reuse::Resolved::new_with_base_image(
+            posture,
+            entry.is_some() || !consumer.needs_module_views(),
         );
-        let resolved =
-            reuse::Resolved::new_with_base_image(posture, !consumer.needs_module_views());
-        let checked = fln::Engine::from_environment(fln::Environment::new())
-            .import_olean_modules_with_posture(
-                &inputs,
-                &self.olean_roots,
-                &fln::KVMap::new(),
-                fln::source_check::modules::imported::SourceOleanImportLimits {
-                    max_roots: MAX_IMPORTS,
-                    jobs: fln::OleanFrontierJobs {
-                        threads: jobs,
-                        worker_stack_bytes: OLEAN_CHECK_KERNEL_STACK_BYTES,
-                    },
-                    // Work that is no council (re-proving a record, capturing each
-                    // module's extension payloads) is not held to the council's
-                    // worker count: the `lean` door keeps one council worker for a
-                    // cold Init, and a warm one decodes, measures and captures Init's
-                    // 601 modules in parallel.
-                    read_jobs: fln::OleanFrontierJobs {
-                        threads: jobs.max(crate::default_import_jobs()),
-                        worker_stack_bytes: OLEAN_CHECK_KERNEL_STACK_BYTES,
-                    },
-                    ..fln::source_check::modules::imported::SourceOleanImportLimits::new(limits)
+        let mut foresight = self
+            .foresight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        let empty = fln::Engine::from_environment(fln::Environment::new());
+        let (options, limits) = (fln::KVMap::new(), olean_import_limits(jobs));
+        // What the files hold is enough to find their image. Only without one are they opened
+        // again, to be admitted.
+        let sealed = if cancellation.is_none() {
+            let foreseen = foresight
+                .as_mut()
+                .map(|foresight| Box::new(|| foresight.image()) as _);
+            empty.import_sealed_closure(
+                fln::source_check::modules::reuse::DigestedClosure {
+                    modules: &modules,
+                    roots: &self.olean_roots,
+                    options: &options,
+                    limits,
+                    entry,
                 },
-                resolved.request(),
-                cancellation,
+                &resolved.request(),
+                foreseen,
             )
-            .map_err(metadata::failure)?;
+        } else {
+            None
+        };
+        let checked = match sealed {
+            Some(import) => Outcome::Complete(import),
+            None => empty
+                .import_olean_closure(
+                    fln::source_check::modules::reuse::ImportClosure {
+                        modules: &oleans::inputs(oleans)?,
+                        roots: &self.olean_roots,
+                        options: &options,
+                        limits,
+                        entry,
+                    },
+                    resolved.request(),
+                    None,
+                    cancellation,
+                )
+                .map_err(metadata::failure)?,
+        };
         match checked {
             Outcome::Complete((checked, report)) => {
+                if let Some(foresight) = &foresight {
+                    foresight.settle(&report, checked.world_keys());
+                }
+                *self
+                    .foresight
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = foresight;
                 let modules = checked.imported_module_count();
                 let declarations = checked.imported_declaration_count();
                 Ok((
@@ -460,6 +444,7 @@ impl Loaded {
                     .map(|(name, source)| SourceModuleInput { name, source })
                     .collect();
                 fln::source_check::modules::execution::preflight_source_program(&inputs, limits)
+                    .map(|_| ())
                     .map_err(|error| {
                         let (class, authority, exit) = error.disposition();
                         Failure::new(class, &error.to_string(), authority, exit)
@@ -672,6 +657,7 @@ fn load_with_implicit_init(
             oleans: std::sync::OnceLock::from(Vec::new()),
             olean_roots: Vec::new(),
             consumer: Consumer::Modules,
+            foresight: std::sync::Mutex::default(),
         });
     }
     if paths.len() != 1 {
@@ -789,6 +775,7 @@ fn load_with_implicit_init(
         source_root: root,
         oleans: std::sync::OnceLock::new(),
         olean_roots,
+        foresight: std::sync::Mutex::default(),
     })
 }
 
@@ -851,6 +838,7 @@ fn load_package(
         source_root: root.to_path_buf(),
         oleans: std::sync::OnceLock::new(),
         olean_roots,
+        foresight: std::sync::Mutex::default(),
     })
 }
 
@@ -1091,138 +1079,30 @@ pub(super) fn require_olean_roots_present(
     Ok(())
 }
 
-fn load_olean_closure(roots: &[Name], source_root: &Path) -> Result<Vec<OleanImport>, Failure> {
-    read_olean_closure(roots, source_root, |module, _| module)
-}
-
-/// Project each module while its immutable parts and decoded header are
-/// available. Only the ordered merge may advance the graph or charge bytes.
-fn read_olean_closure<T: Send>(
-    roots: &[Name],
-    source_root: &Path,
-    project: impl Fn(OleanImport, &[Name]) -> T + Sync,
-) -> Result<Vec<T>, Failure> {
-    type Read<T> = Result<(T, Vec<Name>, usize), Failure>;
-    let search = olean_search_path();
-    let decode = fln::OleanCheckLimits::new(
+/// What an import of `.olean` modules may cost, with so many council workers.
+fn olean_import_limits(
+    jobs: std::num::NonZeroUsize,
+) -> fln::source_check::modules::imported::SourceOleanImportLimits {
+    let limits = fln::OleanCheckLimits::new(
         MAX_OLEAN_BYTES,
-        fln::Budget::for_stack_bytes(SOURCE_RUN_KERNEL_STACK_BYTES),
-    )
-    .decode;
-    let mut pending: Vec<Name> = roots.to_vec();
-    let mut seen = std::collections::BTreeSet::new();
-    let mut loaded = Vec::new();
-    let mut total = 0usize;
-    let max_threads = crate::default_import_jobs().get();
-    while !pending.is_empty() {
-        let mut wave = Vec::new();
-        while let Some(name) = pending.pop() {
-            if !seen.insert(name.clone()) {
-                continue;
-            }
-            if loaded.len() + wave.len() >= MAX_OLEAN_MODULES {
-                return Err(Failure::resource(format!(
-                    ".olean import closure exceeds {MAX_OLEAN_MODULES} modules"
-                )));
-            }
-            wave.push(name);
-        }
-        if wave.is_empty() {
-            break;
-        }
-        let remaining_budget = MAX_OLEAN_BYTES.saturating_sub(total);
-        let load_one = |name: &Name| -> Read<T> {
-            let Some(base) = find_olean(&search, name)? else {
-                return Err(missing_import(name, source_root, &search)?);
-            };
-            let mut parts: [OleanPartBytes; 3] = Default::default();
-            let mut local_bytes = 0usize;
-            for (slot, path) in parts.iter_mut().zip([
-                base.clone(),
-                base.with_extension("olean.server"),
-                base.with_extension("olean.private"),
-            ]) {
-                if !path.is_file() && path != base {
-                    continue;
-                }
-                *slot = load_olean_part_bounded(&path, &mut local_bytes, remaining_budget)
-                    .map_err(|error| {
-                        Failure::new(error.class(), &error.to_string(), false, error.exit_code())
-                    })?;
-            }
-            let imports = fln::olean_module_imports(&parts[0], decode).map_err(|error| {
-                let reason = match &error {
-                    fln::OleanDecodeError::Region(
-                        fln::OleanRegionError::BadMagic
-                        | fln::OleanRegionError::Truncated { .. }
-                        | fln::OleanRegionError::UnsupportedVersion(_)
-                        | fln::OleanRegionError::MisalignedBase { .. },
-                    ) => "invalid header".to_owned(),
-                    fln::OleanDecodeError::HeaderNotPinned { .. } => {
-                        "incompatible header".to_owned()
-                    }
-                    _ => error.to_string(),
-                };
-                Failure::input(format!(
-                    "{}: cannot read its imports: {error}",
-                    base.display()
-                ))
-                .with_lean_diagnostic(
-                    0,
-                    "error",
-                    format!("failed to read file '{}', {reason}", base.display()),
-                )
-            })?;
-            let module = OleanImport {
-                name: name.clone(),
-                parts,
-                artifact_path: base,
-            };
-            Ok((project(module, &imports), imports, local_bytes))
-        };
-        let results: Vec<Read<T>> = if wave.len() <= 1 || max_threads <= 1 {
-            wave.iter().map(load_one).collect()
-        } else {
-            let workers = max_threads.min(wave.len());
-            let chunk_len = wave.len().div_ceil(workers);
-            let mut chunks: Vec<Vec<Read<T>>> = std::thread::scope(|scope| {
-                let handles: Vec<_> = wave
-                    .chunks(chunk_len)
-                    .map(|slice| {
-                        scope.spawn(move || slice.iter().map(load_one).collect::<Vec<_>>())
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|h| {
-                        h.join().unwrap_or_else(|_| {
-                            vec![Err(Failure::new(
-                                "internal-fault",
-                                "parallel .olean reader worker panicked",
-                                false,
-                                4,
-                            ))]
-                        })
-                    })
-                    .collect()
-            });
-            chunks.drain(..).flatten().collect()
-        };
-        for item in results {
-            let (imported, imports, bytes) = item?;
-            total = total
-                .checked_add(bytes)
-                .ok_or_else(|| Failure::resource(".olean import closure exceeds its byte limit"))?;
-            if total > MAX_OLEAN_BYTES {
-                return Err(Failure::resource(
-                    ".olean import closure exceeds its byte limit",
-                ));
-            }
-            pending.extend(imports);
-            loaded.push(imported);
-        }
+        fln::Budget::for_stack_bytes(OLEAN_CHECK_KERNEL_STACK_BYTES),
+    );
+    fln::source_check::modules::imported::SourceOleanImportLimits {
+        max_roots: MAX_IMPORTS,
+        jobs: fln::OleanFrontierJobs {
+            threads: jobs,
+            worker_stack_bytes: OLEAN_CHECK_KERNEL_STACK_BYTES,
+        },
+        // Work that is no council (re-proving a record, capturing each module's extension
+        // payloads) is not held to the council's worker count: the `lean` door keeps one
+        // council worker for a cold Init, and a warm one decodes, measures and captures
+        // Init's 601 modules in parallel.
+        read_jobs: fln::OleanFrontierJobs {
+            threads: jobs.max(crate::default_import_jobs()),
+            worker_stack_bytes: OLEAN_CHECK_KERNEL_STACK_BYTES,
+        },
+        ..fln::source_check::modules::imported::SourceOleanImportLimits::new(limits)
     }
-    Ok(loaded)
 }
 
 /// Admitted external `.olean` base with its posture report and closure content
@@ -1268,9 +1148,10 @@ pub(super) fn load_build_base_with_cancel(
         inputs: Inputs::Files(Vec::new()),
         total_bytes: 0,
         source_root: source_root.to_path_buf(),
-        oleans: std::sync::OnceLock::from(load_olean_closure(roots, source_root)?),
+        oleans: std::sync::OnceLock::from(load_olean_closure(roots, source_root, Keep::Bytes)?),
         olean_roots: roots.to_vec(),
         consumer,
+        foresight: std::sync::Mutex::default(),
     };
     let closure_digest = loaded
         .closure_cache_key()?
@@ -1281,6 +1162,7 @@ pub(super) fn load_build_base_with_cancel(
             jobs,
             posture,
             loaded.consumer,
+            None,
             cancellation,
         )
         .map(|(_, base)| {
@@ -1346,9 +1228,10 @@ pub(super) fn capture_module_build_base(
         inputs: Inputs::Files(Vec::new()),
         total_bytes: 0,
         source_root: source_root.to_path_buf(),
-        oleans: std::sync::OnceLock::from(load_olean_closure(roots, source_root)?),
+        oleans: std::sync::OnceLock::from(load_olean_closure(roots, source_root, Keep::Bytes)?),
         olean_roots: roots.to_vec(),
         consumer: Consumer::Modules,
+        foresight: std::sync::Mutex::default(),
     };
     // Capture code beside the selected artifacts before admission. No later
     // search-path lookup can substitute a different module's executable bytes.
@@ -1411,6 +1294,7 @@ impl CapturedBuildBase {
             jobs,
             posture,
             self.prepared.as_ref(),
+            None,
         )?;
         let Some(prepared) = self.prepared else {
             return Ok(ModuleBuildBase::Ordinary(
@@ -1465,8 +1349,7 @@ impl EditorWorld {
             .get()
             .into_iter()
             .flatten()
-            .flat_map(|module| &module.parts)
-            .map(OleanPartBytes::len)
+            .map(OleanImport::byte_len)
             .sum()
     }
 
@@ -1476,22 +1359,11 @@ impl EditorWorld {
         sources: &[Vec<u8>],
     ) -> Result<Self, Failure> {
         let started = std::time::SystemTime::now();
-        let oleans = load_olean_closure(roots, root)?;
+        let oleans = load_olean_closure(roots, root, Keep::Bytes)?;
         let stamp = editor::ClosureStamp::take(roots, &oleans, started);
-        let inputs: Vec<fln::OleanModuleInput<'_>> = oleans
-            .iter()
-            .map(|import| {
-                let [exported, server, private] = &import.parts;
-                fln::OleanModuleInput {
-                    name: &import.name,
-                    artifact: exported,
-                    server_artifact: (!server.is_empty()).then_some(server.as_slice()),
-                    private_artifact: (!private.is_empty()).then_some(private.as_slice()),
-                }
-            })
-            .collect();
-        let identity = fln::source_check::modules::reuse::ImportClosureKey::compute(
-            &inputs,
+        let modules: Vec<_> = oleans.iter().map(OleanImport::digests).collect();
+        let identity = fln::source_check::modules::reuse::ImportClosureKey::of_digests(
+            &modules,
             roots,
             &fln::KVMap::new(),
             fln::source_check::modules::reuse::CheckerIdentity::of_executable(
@@ -1499,7 +1371,7 @@ impl EditorWorld {
             ),
         )
         .digest();
-        drop(inputs);
+        drop(modules);
         Ok(Self {
             identity,
             stamp,
@@ -1510,6 +1382,7 @@ impl EditorWorld {
                 oleans: std::sync::OnceLock::from(oleans),
                 olean_roots: roots.to_vec(),
                 consumer: Consumer::of_sources(sources),
+                foresight: std::sync::Mutex::default(),
             },
         })
     }
@@ -1526,6 +1399,7 @@ impl EditorWorld {
             jobs,
             posture,
             macros,
+            None,
         )?;
         let base = base.ok_or_else(|| Failure::input("an .olean world has no modules"))?;
         Ok((base.receipt, base.report))
@@ -1535,8 +1409,8 @@ impl EditorWorld {
 /// One external `.olean` module as a build input (bead `franken_lean-z8j.1.2`).
 pub(crate) struct ExternalInput {
     pub(crate) name: Name,
-    /// `Domain::ArtifactClosureComponent` over every part, each length-prefixed and
-    /// marked present or absent.
+    /// `Domain::ArtifactClosureComponent` over the length and the digest of every
+    /// part, each marked present or absent.
     pub(crate) digest: fln_hash::domain::Digest,
     pub(crate) imports: Vec<Name>,
 }
@@ -1547,24 +1421,27 @@ pub(crate) fn external_inputs(
     roots: &[Name],
     source_root: &Path,
 ) -> Result<Vec<ExternalInput>, String> {
-    read_olean_closure(roots, source_root, |module, imports| {
+    let external = |module: OleanImport| {
+        let digests = module.digests();
         let mut hasher =
             fln_hash::domain::DomainHasher::new(fln_hash::domain::Domain::ArtifactClosureComponent);
-        hasher.update(b"fln.lake-external-olean/1\0");
-        for (index, part) in module.parts.iter().enumerate() {
-            // The base part is always read. Companions are absent when empty.
-            let present = index == 0 || !part.is_empty();
-            hasher.update(&[u8::from(present)]);
-            hasher.update(&u64::try_from(part.len()).unwrap_or(u64::MAX).to_le_bytes());
-            hasher.update(part);
+        hasher.update(b"fln.lake-external-olean/2\0");
+        for part in [Some(digests.exported), digests.server, digests.private] {
+            hasher.update(&[u8::from(part.is_some())]);
+            if let Some(part) = part {
+                hasher.update(&part.byte_len().to_le_bytes());
+                hasher.update(&part.digest().0);
+            }
         }
         ExternalInput {
-            name: module.name,
             digest: hasher.finalize(),
-            imports: imports.to_vec(),
+            name: module.name,
+            imports: module.imports,
         }
-    })
-    .map_err(|failure| failure.detail)
+    };
+    load_olean_closure(roots, source_root, Keep::Digests)
+        .map(|modules| modules.into_iter().map(external).collect())
+        .map_err(|failure| failure.detail)
 }
 
 /// The posture fields of an import report, for the Lake build report.

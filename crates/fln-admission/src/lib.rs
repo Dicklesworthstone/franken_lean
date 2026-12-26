@@ -41,6 +41,7 @@ pub mod olean_imports;
 pub mod provisional;
 pub mod receipt_bridge;
 pub mod reuse;
+pub mod snapshot;
 
 pub use provisional::{
     PerDeclarationModuleCheck, PerDeclarationModuleOutcome, ProvisionalCounts,
@@ -87,12 +88,14 @@ use fln_checker::wire::{
     decode_expr_dag as checker_decode_expr_dag, decode_name as checker_decode_name,
 };
 use fln_core::expr::{Expr, ExprNode, Literal};
+use fln_core::fast_map::{FastMap, FastSet};
 use fln_core::name::{LeafView, Name};
 use fln_core::options::KVMap;
 use fln_core::outcome::{Inconclusive, InternalFault, Outcome};
 use fln_env::constants::{
     ConstantInfo, DefinitionSafety, DefinitionVal, QuotKind, QuotVal, ReducibilityHints,
 };
+use fln_env::environment::DeferredRoot;
 use fln_env::environment::{DeclarationBudget, Environment};
 use fln_env::environment::{DeclarationCommitted, EnvironmentEntry};
 use fln_env::modules::CancellationProbe;
@@ -3130,7 +3133,7 @@ pub fn collect_constant_references(
         .try_reserve(1)
         .map_err(|_| ConstantReferenceCollectionError::AllocationFailure { requested: 1 })?;
     pending.push(expression);
-    let mut seen = std::collections::HashSet::<*const ExprNode>::new();
+    let mut seen = FastSet::<*const ExprNode>::default();
     while let Some(expression) = pending.pop() {
         seen.try_reserve(1)
             .map_err(|_| ConstantReferenceCollectionError::AllocationFailure {
@@ -6896,11 +6899,31 @@ impl Admitted {
         options: &KVMap,
         limits: EngineAdmissionLimits,
     ) -> Result<Outcome<DeclarationAdmission>, EngineAdmissionError> {
-        let admitted = self.admit_source(declaration, options, limits)?;
+        self.admit_declaration_checked_before(declaration, options, limits, None)
+    }
+
+    /// [`Self::admit_declaration`], which first asks whether both seats have accepted the
+    /// declaration in a snapshot of this environment, and publishes that admission if so.
+    pub fn admit_declaration_checked_before(
+        &self,
+        declaration: Declaration,
+        options: &KVMap,
+        limits: EngineAdmissionLimits,
+        before: Option<&snapshot::SnapshotAdmissions>,
+    ) -> Result<Outcome<DeclarationAdmission>, EngineAdmissionError> {
+        let published =
+            before.and_then(|before| before.publish(self, &declaration, options, limits));
+        let admitted = match published {
+            Some((mut engine, checker)) => {
+                engine.options = options.clone();
+                Outcome::Complete((engine, declaration, checker))
+            }
+            None => self.admit_source(declaration, options, limits)?,
+        };
         Ok(
             admitted.map_complete(|(engine, declaration, checker)| DeclarationAdmission {
-                base_logical_root: self.logical_root(options),
-                result_logical_root: engine.environment.logical_root(options),
+                base_logical_root: self.environment.deferred_root(options),
+                result_logical_root: engine.environment.deferred_root(options),
                 engine,
                 declaration,
                 checker,
@@ -6949,10 +6972,18 @@ impl Admitted {
                 ReadingCheck::Unread,
                 &mut (0, 0),
                 limits.kernel.calibration().stack_bytes(),
-                None,
+                source_projections(limits.checker),
             )?
         } else {
-            self.admit_declaration_unrooted(declaration, options, limits, ReadingCheck::Unread)?
+            self.admit_declaration_unrooted_measured(
+                declaration,
+                options,
+                limits,
+                ReadingCheck::Unread,
+                None,
+                &mut (0, 0),
+                source_projections(limits.checker),
+            )?
         };
         let mut admitted = match outcome {
             Outcome::Complete(admitted) => admitted,
@@ -8428,7 +8459,7 @@ fn is_worth_two_threads(declaration: &Declaration) -> bool {
     }
     let mut pending = Vec::new();
     push_declaration_roots(declaration, &mut pending);
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = FastSet::default();
     while let Some(expression) = pending.pop() {
         if !seen.insert(expression.allocation_identity()) {
             continue;
@@ -8889,7 +8920,7 @@ pub fn classify_declaration_risks(declaration: &Declaration) -> CheckerRiskProfi
         }
     }
 
-    let mut seen: std::collections::HashSet<*const ExprNode> = std::collections::HashSet::new();
+    let mut seen: FastSet<*const ExprNode> = FastSet::default();
     let mut stack = roots;
     while let Some(expr) = stack.pop() {
         if !seen.insert(std::ptr::from_ref(expr.node())) {
@@ -9124,43 +9155,6 @@ pub fn decode_checker_name(
 /// allocation, children before parents, so a term shared in memory crosses as
 /// its DAG rather than its tree. `None` once the encoding would pass `limit`
 /// bytes, without ever holding more than that.
-/// Fast multiplicative pointer/integer hasher for internal DAG dedup sets
-/// (avoids SipHash overhead on trusted internal pointer/usize keys).
-#[derive(Default)]
-struct FastPtrHasher(u64);
-
-impl std::hash::Hasher for FastPtrHasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = self.0.wrapping_mul(0x517c_c1b7_2722_0a95) ^ u64::from(b);
-        }
-    }
-
-    #[inline]
-    fn write_usize(&mut self, i: usize) {
-        let x = (i as u64)
-            .rotate_right(4)
-            .wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        self.0 = x ^ (x >> 32);
-    }
-
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        let x = i.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        self.0 = x ^ (x >> 32);
-    }
-}
-
-type FastPtrMap<K, V> =
-    std::collections::HashMap<K, V, std::hash::BuildHasherDefault<FastPtrHasher>>;
-type FastPtrSet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<FastPtrHasher>>;
-
 fn encode_checker_expr_dag(expression: &Expr, limit: usize) -> Option<Vec<u8>> {
     use fln_checker::wire as tag;
     use fln_core::expr::ExprNode;
@@ -9191,7 +9185,7 @@ fn encode_checker_expr_dag(expression: &Expr, limit: usize) -> Option<Vec<u8>> {
     // nodes stay separate records, which costs bytes and never meaning.
     let identity = |term: &Expr| std::ptr::from_ref(term.node()).addr();
 
-    let mut index: FastPtrMap<usize, u32> = FastPtrMap::default();
+    let mut index: FastMap<usize, u32> = FastMap::default();
     let mut order: Vec<&Expr> = Vec::new();
     let mut pending: Vec<(&Expr, bool)> = vec![(expression, false)];
     while let Some((term, children_done)) = pending.pop() {
@@ -9516,11 +9510,7 @@ const QUOTIENT_FAMILY: &[&[&str]] = &[
     &["Quot", "ind"],
 ];
 
-fn collect_constant_names(
-    root: &Expr,
-    seen: &mut FastPtrSet<*const ExprNode>,
-    out: &mut Vec<Name>,
-) {
+fn collect_constant_names(root: &Expr, seen: &mut FastSet<*const ExprNode>, out: &mut Vec<Name>) {
     let mut stack = vec![root];
     while let Some(expr) = stack.pop() {
         if !seen.insert(std::ptr::from_ref(expr.node())) {
@@ -9570,7 +9560,7 @@ fn collect_constant_names(
 /// not walked eagerly here. Opaque values stay folded.
 fn queue_base_dependencies(
     info: &ConstantInfo,
-    seen: &mut FastPtrSet<*const ExprNode>,
+    seen: &mut FastSet<*const ExprNode>,
     pending: &mut Vec<Name>,
 ) {
     collect_constant_names(&info.constant_val().type_, seen, pending);
@@ -9831,7 +9821,7 @@ fn frontier_closure_merge_delta_bytes(job: &FrontierJob) -> u64 {
 
 fn checker_wire_expr_bytes(
     expr: &fln_checker::wire::WireExpr,
-    seen_slices: &mut FastPtrSet<usize>,
+    seen_slices: &mut FastSet<usize>,
 ) -> u64 {
     let mut total = 0_u64;
     if !expr.nodes().is_empty() && seen_slices.insert(expr.nodes().as_ptr().addr()) {
@@ -9844,7 +9834,7 @@ fn checker_wire_expr_bytes(
 }
 
 fn checker_entries_bytes(entries: &[CheckerConstantEntry]) -> u64 {
-    let mut seen_slices = FastPtrSet::default();
+    let mut seen_slices = FastSet::default();
     let mut total = 0_u64;
     for entry in entries {
         let decl = entry.declaration();
@@ -9881,7 +9871,8 @@ struct CachedBaseProjection {
 }
 
 /// Content-addressed (`Digest`-keyed) projection cache shared across workers
-/// within a single `schedule_olean_module_set_planned` run.
+/// within a single `schedule_olean_module_set_planned` run, and by the source
+/// admissions of a process ([`source_projections`]).
 ///
 /// Keying by the cryptographic BLAKE3 `Digest` of each `ConstantInfo` guarantees
 /// schedule independence (`FL-INV-01`) even across subsumed repeat declarations
@@ -9889,17 +9880,44 @@ struct CachedBaseProjection {
 /// constant merged across independent import branches is projected, validated,
 /// and allocated once and shared by `Arc` across all downstream modules.
 struct CheckerProjectionCache {
-    shards: [std::sync::RwLock<
-        std::collections::HashMap<fln_hash::domain::Digest, CachedBaseProjection>,
-    >; 64],
+    shards: [std::sync::RwLock<ProjectionShard>; 64],
+    /// Held by the thread that converts a constant, for the others that need the same one. There
+    /// are enough of them that different constants seldom share one.
+    converting: [std::sync::Mutex<()>; 512],
+    /// What a shard may hold. One that is full starts anew; projections in use stay alive.
+    shard_bytes: u64,
+}
+
+#[derive(Default)]
+struct ProjectionShard {
+    entries: std::collections::HashMap<fln_hash::domain::Digest, CachedBaseProjection>,
+    bytes: u64,
+}
+
+/// The projections source admissions share. A command that declares nothing (`#eval`, `#guard`,
+/// `example`) leaves its engine as it was, and a theorem prepared on a worker does so there, so
+/// what each of them has the checker read would otherwise be converted again for the next one.
+///
+/// Only the default bounds share: a projection is made under the caller's bounds, and a hit must
+/// not answer for tighter ones.
+fn source_projections(limits: CheckerExecutionLimits) -> Option<&'static CheckerProjectionCache> {
+    const SHARD_BYTES: u64 = 4 * 1024 * 1024;
+    static SHARED: std::sync::LazyLock<CheckerProjectionCache> =
+        std::sync::LazyLock::new(|| CheckerProjectionCache::holding(SHARD_BYTES));
+    let default = CheckerExecutionLimits::default();
+    (limits.decode == default.decode && limits.environment == default.environment).then(|| &*SHARED)
 }
 
 impl CheckerProjectionCache {
     fn new() -> Self {
+        Self::holding(u64::MAX)
+    }
+
+    fn holding(shard_bytes: u64) -> Self {
         Self {
-            shards: std::array::from_fn(|_| {
-                std::sync::RwLock::new(std::collections::HashMap::new())
-            }),
+            shards: std::array::from_fn(|_| std::sync::RwLock::default()),
+            converting: std::array::from_fn(|_| std::sync::Mutex::default()),
+            shard_bytes,
         }
     }
 
@@ -9912,7 +9930,7 @@ impl CheckerProjectionCache {
         self.shards[Self::shard_index(digest)]
             .read()
             .ok()
-            .and_then(|map| map.get(&digest).cloned())
+            .and_then(|shard| shard.entries.get(&digest).cloned())
     }
 
     fn get_or_project(
@@ -9924,6 +9942,14 @@ impl CheckerProjectionCache {
         if let Some(hit) = self.get_cached(digest) {
             return Ok(hit);
         }
+        // The proofs of a file need the same constants at about the same time.
+        let lock = usize::from(u16::from_le_bytes([digest.0[1], digest.0[2]]) % 512);
+        let _converting = self.converting[lock]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(hit) = self.get_cached(digest) {
+            return Ok(hit);
+        }
         let info = entry.declaration();
         let raw = checker_base_entry(info, limits.decode)?;
         let bytes = checker_entries_bytes(std::slice::from_ref(&raw));
@@ -9931,18 +9957,27 @@ impl CheckerProjectionCache {
             Ok(validated) => validated,
             Err(other) => return Err(checker_projection_failure(other).unwrap_err()),
         };
-        let mut seen_nodes = FastPtrSet::default();
+        let mut seen_nodes = FastSet::default();
         let mut raw_deps = Vec::new();
         queue_base_dependencies(info, &mut seen_nodes, &mut raw_deps);
-        let mut seen_names = std::collections::HashSet::with_capacity(raw_deps.len());
+        let mut seen_names = FastSet::with_capacity_and_hasher(raw_deps.len(), Default::default());
         raw_deps.retain(|dep| seen_names.insert(dep.clone()));
         let cached = CachedBaseProjection {
             validated,
             base_deps: std::sync::Arc::from(raw_deps),
             bytes,
         };
-        if let Ok(mut map) = self.shards[Self::shard_index(digest)].write() {
-            return Ok(map.entry(digest).or_insert(cached).clone());
+        if let Ok(mut shard) = self.shards[Self::shard_index(digest)].write() {
+            if let Some(present) = shard.entries.get(&digest) {
+                return Ok(present.clone());
+            }
+            if shard.bytes.saturating_add(bytes) > self.shard_bytes {
+                *shard = ProjectionShard::default();
+            }
+            if bytes <= self.shard_bytes {
+                shard.bytes = shard.bytes.saturating_add(bytes);
+                shard.entries.insert(digest, cached.clone());
+            }
         }
         Ok(cached)
     }
@@ -9958,7 +9993,8 @@ impl Drop for CheckerProjectionCache {
             let mut taken = Vec::with_capacity(self.shards.len());
             let mut total = 0usize;
             for shard in &mut self.shards {
-                if let Ok(map) = shard.get_mut() {
+                if let Ok(shard) = shard.get_mut() {
+                    let map = &mut shard.entries;
                     total = total.saturating_add(map.len());
                     if !map.is_empty() {
                         taken.push(std::mem::take(map));
@@ -10007,13 +10043,13 @@ fn checker_environment_covering_cached(
     limits: CheckerExecutionLimits,
     projection_cache: Option<&CheckerProjectionCache>,
 ) -> Result<(CheckerConstantEnvironment, u64), String> {
-    let mut seen = FastPtrSet::default();
+    let mut seen = FastSet::default();
     let mut pending = Vec::new();
     for root in roots {
         collect_constant_names(root, &mut seen, &mut pending);
     }
     pending.extend(checker_builtin_names().iter().cloned());
-    let mut visited = std::collections::HashSet::with_capacity(pending.len());
+    let mut visited = FastSet::with_capacity_and_hasher(pending.len(), Default::default());
     if let Some(cache) = projection_cache {
         let mut validated_entries = Vec::new();
         let mut covered_bytes = 0_u64;
@@ -10021,10 +10057,10 @@ fn checker_environment_covering_cached(
             if !visited.insert(name.clone()) {
                 continue;
             }
-            let Some(entry) = environment.entry(&name) else {
+            let Some(digest) = environment.decl_digest(&name) else {
                 continue;
             };
-            if let Some(cached) = cache.get_cached(entry.digest()) {
+            if let Some(cached) = cache.get_cached(digest) {
                 if retained.is_some_and(|env| env.find(cached.validated.name()).is_some()) {
                     continue;
                 }
@@ -10044,6 +10080,9 @@ fn checker_environment_covering_cached(
             {
                 continue;
             }
+            let Some(entry) = environment.entry(&name) else {
+                continue;
+            };
             let cached = cache.get_or_project(&entry, limits)?;
             covered_bytes = covered_bytes.saturating_add(cached.bytes);
             validated_entries.push(cached.validated);
@@ -10687,7 +10726,7 @@ fn review_with_independent_checker(
     let retained_candidate_bytes = match declaration {
         Declaration::Thm(_) | Declaration::Opaque(_) => {
             // Retained base entries drop theorem/opaque bodies; only header type stays.
-            let mut seen = FastPtrSet::default();
+            let mut seen = FastSet::default();
             (std::mem::size_of::<CheckerConstantEntry>() + 64) as u64
                 + checker_wire_expr_bytes(candidate.declaration().type_(), &mut seen)
         }
@@ -11033,9 +11072,9 @@ pub struct DeclarationAdmission<E = Admitted> {
     /// The exact declaration admitted by K1 and independently reviewed.
     pub declaration: Declaration,
     /// The exact base-environment identity under the caller's options.
-    pub base_logical_root: LogicalRoot,
+    pub base_logical_root: DeferredRoot,
     /// The exact successor-environment identity under the same options.
-    pub result_logical_root: LogicalRoot,
+    pub result_logical_root: DeferredRoot,
     /// The independent checker observation that allowed the council to agree.
     pub checker: CheckerAgreement,
 }
@@ -13012,5 +13051,86 @@ mod tests {
             std::ptr::eq(ptr_first, ptr_second),
             "cache hits (including retained = None) must share the exact Arc<ConstantDeclaration> allocation"
         );
+    }
+
+    /// Three axioms, and what the checker is given for each by a cache that can hold `shard_bytes`.
+    fn projected_through(shard_bytes: u64) -> (super::CheckerProjectionCache, Vec<bool>) {
+        use super::{ConstantInfo, Environment};
+        use fln_env::constants::{AxiomVal, ConstantVal};
+        let n = |text: &str| Name::from_components(text.split('.'));
+        let limits = super::CheckerExecutionLimits::default();
+        let cache = super::CheckerProjectionCache::holding(shard_bytes);
+        let mut environment = Environment::new();
+        for name in ["Shard.a", "Shard.b", "Shard.c"] {
+            environment = environment
+                .add_decl(ConstantInfo::Axiom(AxiomVal {
+                    base: ConstantVal {
+                        name: n(name),
+                        level_params: Vec::new(),
+                        type_: Expr::sort(Level::zero()),
+                    },
+                    is_unsafe: false,
+                }))
+                .expect("a fresh name");
+        }
+        let kept = ["Shard.a", "Shard.b", "Shard.c"]
+            .map(|name| {
+                let entry = environment.entry(&n(name)).expect("declared above");
+                let uncached = super::checker_base_entry(entry.declaration(), limits.decode)
+                    .expect("an axiom has a projection");
+                let projected = cache.get_or_project(&entry, limits).expect("projected");
+                assert_eq!(
+                    projected.validated.name(),
+                    uncached.name(),
+                    "a cache of any size answers for the constant asked about"
+                );
+                cache.get_cached(entry.digest()).is_some()
+            })
+            .to_vec();
+        (cache, kept)
+    }
+
+    #[test]
+    fn a_projection_cache_keeps_within_its_bound() {
+        let (cache, kept) = projected_through(u64::MAX);
+        assert_eq!(kept, [true; 3]);
+        let held: u64 = cache
+            .shards
+            .iter()
+            .map(|shard| shard.read().expect("unpoisoned").bytes)
+            .sum();
+        assert!(held > 0);
+        // Nothing fits, and every projection is still made.
+        let (cache, kept) = projected_through(1);
+        assert_eq!(kept, [false; 3]);
+        assert!(cache.shards.iter().all(|shard| {
+            let shard = shard.read().expect("unpoisoned");
+            shard.entries.is_empty() && shard.bytes == 0
+        }));
+        // Room for one: what a shard holds never exceeds it, and the last one asked for is there.
+        let (cache, kept) = projected_through(held / 3 + 1);
+        assert_eq!(kept, [true; 3]);
+        for shard in &cache.shards {
+            let shard = shard.read().expect("unpoisoned");
+            assert!(shard.bytes <= held / 3 + 1);
+            assert_eq!(
+                shard.bytes,
+                shard.entries.values().map(|entry| entry.bytes).sum::<u64>()
+            );
+        }
+    }
+
+    #[test]
+    fn tighter_bounds_do_not_share_source_projections() {
+        let default = super::CheckerExecutionLimits::default();
+        assert!(super::source_projections(default).is_some());
+        let mut decode = default;
+        decode.decode = super::CheckerDecodeBudget::new(1024, 1024);
+        assert!(super::source_projections(decode).is_none());
+        let mut environment = default;
+        environment.environment.max_constants -= 1;
+        assert!(super::source_projections(environment).is_none());
+        // How long the checker may think does not change what it is given to read.
+        assert!(super::source_projections(default.with_max_steps(1_000)).is_some());
     }
 }

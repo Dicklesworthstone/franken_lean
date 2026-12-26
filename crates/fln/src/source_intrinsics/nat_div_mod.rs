@@ -27,7 +27,7 @@ const SHIFT_LEFT_DEPENDENCIES: &str = include_str!("nat_div_mod/shift_left_depen
 const SHIFT_RIGHT_DEPENDENCIES: &str = include_str!("nat_div_mod/shift_right_dependencies.txt");
 
 fn name(label: &str) -> Name {
-    Name::from_components(label.split('.'))
+    crate::spelled::name(label)
 }
 
 fn inventory(requested: &Name) -> Option<&'static str> {

@@ -159,6 +159,13 @@ pub struct ObservedDeclaration {
     pub traces: Vec<SourceTrace>,
 }
 
+/// An `example`, what has to be admitted before it, and what its tactics showed.
+pub struct ObservedExample {
+    pub declaration: Declaration,
+    pub auxiliary_declarations: Vec<Declaration>,
+    pub traces: Vec<SourceTrace>,
+}
+
 /// The ordinary scoped definition elaborator with an explicit diagnostic owner.
 /// Entry points returning only a declaration retain their refusal when a raw
 /// trace is actually executed, rather than silently dropping its output.
@@ -222,14 +229,15 @@ pub fn elaborate_example(
 }
 
 /// [`elaborate_example`] with ordered auxiliary declarations and native evaluation
-/// enabled, matching [`scope::elaborate_example_with_auxiliaries`].
+/// enabled, matching [`scope::elaborate_example_with_auxiliaries`]. The environment is the one the
+/// traces speak of: it has the matchers of the example, which nothing outside will see.
 pub fn elaborate_example_with_auxiliaries(
     syntax: &Syntax,
     name: Name,
     environment: &Environment,
     kernel: Budget,
     scope: &SourceScope,
-) -> Result<(Declaration, Vec<Declaration>, Vec<SourceTrace>), NatDefinitionElabError> {
+) -> Result<(ObservedExample, Environment), NatDefinitionElabError> {
     let mut context = Context::scoped(environment, kernel, scope)?;
     context.native = scope.native.clone();
     context.allow_auxiliary_declarations = true;
@@ -239,9 +247,12 @@ pub fn elaborate_example_with_auxiliaries(
     let declaration = scope::example_in_context(syntax, name, &mut context)?;
     let traces = context.observations()?;
     Ok((
-        declaration,
-        std::mem::take(&mut context.auxiliary_declarations),
-        traces,
+        ObservedExample {
+            declaration,
+            auxiliary_declarations: std::mem::take(&mut context.auxiliary_declarations),
+            traces,
+        },
+        context.txn.env,
     ))
 }
 
@@ -492,10 +503,11 @@ impl Context {
         if self.infos.len() >= MAX_EVENTS || message.len() > MAX_MESSAGE_BYTES {
             return Err(failure(SourceInferenceError::ResourceLimit));
         }
+        let scope = (*self.source_scope).clone();
         self.infos.push(SourceTrace {
             at,
             content: TraceContent::Info(message),
-            scope: self.source_scope.as_ref().clone(),
+            scope,
         });
         Ok(())
     }
@@ -586,7 +598,7 @@ impl Context {
         self.traces.append(SourceTrace {
             at: args[0].info().pos(true).map_or(0, |p| p.0),
             content: TraceContent::Message(message),
-            scope: self.source_scope.as_ref().clone(),
+            scope: (*self.source_scope).clone(),
         })
     }
 
@@ -776,7 +788,7 @@ impl Context {
         }
         // The goals print under the options in force at the trace, a `set_option … in` around
         // the tactic included: they decide how the pin's `ppGoal` prints them.
-        let mut scope = self.source_scope.as_ref().clone();
+        let mut scope = (*self.source_scope).clone();
         scope.options = self.txn.options.clone();
         self.traces.append(SourceTrace {
             at: args[0].info().pos(true).map_or(0, |p| p.0),
@@ -818,7 +830,7 @@ impl Context {
             }
         }
         block.locals = locals;
-        let mut scope = self.source_scope.as_ref().clone();
+        let mut scope = (*self.source_scope).clone();
         scope.options = self.txn.options.clone();
         self.traces.append(SourceTrace {
             at,
@@ -894,13 +906,13 @@ pub fn contains_trace(syntax: &Syntax) -> bool {
     let mut pending = vec![syntax];
     while let Some(syntax) = pending.pop() {
         if let Syntax::Node { kind, args, .. } = syntax {
-            if kind == &parser_kind(&["Tactic", "traceState"])
-                || kind == &parser_kind(&["Tactic", "traceMessage"])
-                || kind == &parser_kind(&["Tactic", "Conv", "convTrace_state"])
+            if is_parser_kind(kind, &["Tactic", "traceState"])
+                || is_parser_kind(kind, &["Tactic", "traceMessage"])
+                || is_parser_kind(kind, &["Tactic", "Conv", "convTrace_state"])
                 // An information message's producers report through the same channel.
-                || kind == &parser_kind(&["Tactic", "simpTrace"])
-                || kind == &parser_kind(&["Tactic", "simpAllTrace"])
-                || kind == &parser_kind(&["Tactic", "dsimpTrace"])
+                || is_parser_kind(kind, &["Tactic", "simpTrace"])
+                || is_parser_kind(kind, &["Tactic", "simpAllTrace"])
+                || is_parser_kind(kind, &["Tactic", "dsimpTrace"])
             {
                 return true;
             }

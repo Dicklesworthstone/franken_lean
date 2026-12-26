@@ -338,19 +338,23 @@ fn binder_info(tag: u8) -> Result<BinderInfo, NatDefinitionElabError> {
     })
 }
 
-/// A closed expression as a DAG: every distinct node once, children before parents. Metadata
-/// is dropped (no printer or checker reads it); free variables and holes are refused.
 fn is_compiled_match_mdata(data: &KVMap) -> bool {
     data.contains(&crate::source::matching::split_info::key())
         || data.contains(&crate::source::matching::split_info::compiled_match_key())
 }
 
+/// A closed expression as a DAG: every distinct node once, children before parents. Metadata
+/// is dropped (no printer or checker reads it); free variables and holes are refused.
+///
+/// Nodes are told apart by what they say, not by where they are: which equal parts share memory
+/// depends on what was kept from earlier work, and the environment's digest covers these bytes.
 pub(in crate::source) fn write_expr(
     root: &Expr,
     out: &mut Vec<u8>,
 ) -> Result<(), NatDefinitionElabError> {
     let mut index: HashMap<usize, u64> = HashMap::new();
-    let mut nodes: Vec<Vec<u8>> = Vec::new();
+    let mut numbers: HashMap<Vec<u8>, u64> = HashMap::new();
+    let mut nodes: Vec<u8> = Vec::new();
     let mut stack: Vec<(&Expr, bool)> = vec![(root, false)];
     let child = |index: &HashMap<usize, u64>, expr: &Expr| -> Result<u64, NatDefinitionElabError> {
         let mut expr = expr;
@@ -393,9 +397,6 @@ pub(in crate::source) fn write_expr(
             stack.push((expr, true));
             stack.extend(children.into_iter().map(|child| (child, false)));
             continue;
-        }
-        if nodes.len() >= MAX_NODES {
-            return Err(failure(SourceInferenceError::ResourceLimit));
         }
         let mut node = Vec::new();
         match expr.node() {
@@ -487,13 +488,18 @@ pub(in crate::source) fn write_expr(
                 return Err(malformed());
             }
         }
-        index.insert(expr.allocation_identity(), nodes.len() as u64);
-        nodes.push(node);
+        let next = numbers.len() as u64;
+        let number = *numbers.entry(node).or_insert_with_key(|node| {
+            nodes.extend(node);
+            next
+        });
+        if numbers.len() > MAX_NODES {
+            return Err(failure(SourceInferenceError::ResourceLimit));
+        }
+        index.insert(expr.allocation_identity(), number);
     }
-    write_u64(nodes.len() as u64, out);
-    for node in nodes {
-        out.extend(node);
-    }
+    write_u64(numbers.len() as u64, out);
+    out.extend(nodes);
     write_u64(child(&index, root)?, out);
     Ok(())
 }
@@ -642,5 +648,32 @@ mod tests {
             .push_extension_entry(&journal_name(), b"FLNEQNS\x01junk".to_vec())
             .unwrap();
         assert!(super::read(&bad).is_err());
+    }
+
+    #[test]
+    fn equal_terms_are_written_alike_however_they_are_shared() {
+        let n = |text: &str| Name::from_components(text.split('.'));
+        let part = |binder: &str| {
+            let nat_type = Expr::const_(n("Nat"), Vec::new());
+            let body = Expr::app(
+                Expr::const_(n("Nat.succ"), Vec::new()),
+                Expr::bvar(0).unwrap(),
+            );
+            Expr::lam(n(binder), nat_type, body, BinderInfo::Default)
+        };
+        let bytes = |expr: &Expr| {
+            let mut bytes = Vec::new();
+            write_expr(expr, &mut bytes).unwrap();
+            assert_eq!(&read_expr(&mut &*bytes).unwrap(), expr);
+            bytes
+        };
+        let one = part("x");
+        let shared = bytes(&pack([one.clone(), one.clone(), one]));
+        assert_eq!(bytes(&pack([part("x"), part("x"), part("x")])), shared);
+        assert_ne!(
+            bytes(&pack([part("x"), part("y"), part("x")])),
+            shared,
+            "a binder's name is part of what is written"
+        );
     }
 }

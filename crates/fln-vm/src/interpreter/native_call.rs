@@ -9,6 +9,7 @@
 //! An operation that runs a program's closure, asks the host for something of this
 //! run, or charges steps of its own is not decoded and stays with the general loop.
 
+use super::word_lane::{Fixed, Width};
 use super::*;
 
 /// One native instruction, resolved once for all its executions.
@@ -20,11 +21,12 @@ pub(super) struct NativeCall {
     /// Each operand's register, and whether it is moved out.
     operands: Box<[(u16, bool)]>,
     direct: Option<Direct>,
+    fixed: Option<Fixed>,
 }
 
 /// Operations done here while their operands are ordinary.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Direct {
+pub(super) enum Direct {
     Size,
     /// The array, and an index below its size.
     Get,
@@ -107,13 +109,37 @@ impl NativeCall {
             }
             _ => None,
         };
+        // Every contract lends the box of an integer, so none has to be dropped here.
+        let fixed = Fixed::of(plan.row).filter(|fixed| {
+            !fixed.takes().is_some_and(Width::is_boxed) || !consumed.contains(&true)
+        });
         Some(Self {
             plan,
             result,
             scalar: (result == ResultOwnership::Scalar).then(|| ScalarResult::of(plan.row)),
             operands,
             direct,
+            fixed,
         })
+    }
+
+    pub(super) fn direct(&self) -> Option<Direct> {
+        self.direct
+    }
+
+    /// What it does, if that is arithmetic on fixed-width integers.
+    pub(super) fn fixed(&self) -> Option<Fixed> {
+        self.fixed
+    }
+
+    /// Each operand's register, and whether it is moved out.
+    pub(super) fn operands(&self) -> &[(u16, bool)] {
+        &self.operands
+    }
+
+    /// Whether the value, when there is one, is a tagged number.
+    pub(super) fn answers_a_small_number(&self) -> bool {
+        matches!(self.scalar, Some(ScalarResult::Tagged))
     }
 
     /// Perform the operation on the running frame's registers.
@@ -192,13 +218,22 @@ impl NativeCall {
                 }
             })
             .collect();
+        self.perform_on(values, max_nat_magnitude_bytes)
+            .map_err(Unfinished::Failed)
+    }
+
+    /// Perform the operation on its operands, in order.
+    pub(super) fn perform_on(
+        &self,
+        values: Vec<Obj>,
+        max_nat_magnitude_bytes: u64,
+    ) -> Result<Obj, IntrinsicFailure> {
         let result = invoke_intrinsic(
             self.plan.implementation,
             self.plan.row,
             values,
             max_nat_magnitude_bytes,
-        )
-        .map_err(Unfinished::Failed)?;
+        )?;
         if result.ownership() == self.result
             && self
                 .scalar
@@ -206,7 +241,6 @@ impl NativeCall {
         {
             return Ok(result.into_object());
         }
-        finish_intrinsic_result(self.plan.row, self.result, result)
-            .map_err(|refusal| Unfinished::Failed(refusal.into()))
+        finish_intrinsic_result(self.plan.row, self.result, result).map_err(Into::into)
     }
 }

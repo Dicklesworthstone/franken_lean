@@ -38,7 +38,7 @@ pub(crate) fn error_cases() -> [(&'static str, ErrorFields); 19] {
 }
 
 fn name(label: &str) -> Name {
-    Name::from_components(label.split('.'))
+    crate::spelled::name(label)
 }
 
 fn constant(label: &str, levels: Vec<Level>) -> Expr {

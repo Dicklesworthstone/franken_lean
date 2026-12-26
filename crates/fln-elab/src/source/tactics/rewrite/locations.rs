@@ -300,11 +300,8 @@ impl Context {
             None => {
                 let marker = self.equality_local(alpha.clone())?;
                 if kabstract {
-                    let (template, matched) = self.rewrite_kabstract(
-                        &original,
-                        &occurrence,
-                        &Expr::fvar(marker.id.clone()),
-                    )?;
+                    let (template, matched) =
+                        self.rewrite_motive(&original, &occurrence, &marker.id, &alpha)?;
                     (marker, None, template, matched, false)
                 } else {
                     let orig_sort = if self.dsimp_type_is_syntactic_prop(&original) {

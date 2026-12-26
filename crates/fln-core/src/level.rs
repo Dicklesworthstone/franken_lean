@@ -17,10 +17,10 @@
 //! `LMVarId` is a `Name` wrapper whose derived hash is `mixHash 0 name.hash`
 //! (deriving-handler semantics, src/Lean/Elab/Deriving/Hashable.lean).
 
-use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::debug_walk::FlatDebug;
+use crate::fast_map::{FastMap, FastSet};
 use crate::lean_hash::mix_hash;
 use crate::name::Name;
 
@@ -267,7 +267,7 @@ impl PartialEq for Level {
             return true;
         }
 
-        let mut visited = HashSet::new();
+        let mut visited = FastSet::default();
         let mut pending: Vec<(&Level, &Level)> = Vec::from(&small[..small_len]);
         while let Some((left, right)) = pending.pop() {
             if Arc::ptr_eq(left.node_arc(), right.node_arc()) {
@@ -529,7 +529,7 @@ impl Level {
     pub fn is_never_zero(&self) -> bool {
         // Predicate results are independent of the path to an immutable node.
         // Keep this call-local: no address escapes the borrowed root's lifetime.
-        let mut visited = HashSet::new();
+        let mut visited = FastSet::default();
         let mut stack = vec![self];
         while let Some(current) = stack.pop() {
             if !visited.insert(Arc::as_ptr(current.node_arc())) {
@@ -552,7 +552,7 @@ impl Level {
     pub fn is_always_zero(&self) -> bool {
         // Predicate results are independent of the path to an immutable node.
         // Keep this call-local: no address escapes the borrowed root's lifetime.
-        let mut visited = HashSet::new();
+        let mut visited = FastSet::default();
         let mut stack = vec![self];
         while let Some(current) = stack.pop() {
             if !visited.insert(Arc::as_ptr(current.node_arc())) {
@@ -575,7 +575,7 @@ impl Level {
     pub fn occurs_in(&self, inside: &Level) -> bool {
         // Predicate results are independent of the path to an immutable node.
         // Keep this call-local: no address escapes the borrowed root's lifetime.
-        let mut visited = HashSet::new();
+        let mut visited = FastSet::default();
         let mut stack = vec![inside];
         while let Some(current) = stack.pop() {
             if !visited.insert(Arc::as_ptr(current.node_arc())) {
@@ -608,7 +608,7 @@ impl Level {
         // must preserve its sharing instead of building an exponential tree.
         // Only Max/IMax descend. A non-decrementable leaf on this frontier makes
         // the entire result None; a Succ retains its child without descending.
-        let mut done: HashMap<*const LevelInner, Level> = HashMap::new();
+        let mut done: FastMap<*const LevelInner, Level> = FastMap::default();
         let mut stack = vec![(self, false)];
         while let Some((current, exit)) = stack.pop() {
             let key = Arc::as_ptr(current.node_arc());
@@ -741,7 +741,7 @@ impl Level {
     /// first visit preserves the pin's output while avoiding tree expansion.
     fn raw_max_leaves(level: &Level) -> Vec<Level> {
         let mut out = Vec::new();
-        let mut visited = HashSet::new();
+        let mut visited = FastSet::default();
         let mut stack = vec![level];
         while let Some(current) = stack.pop() {
             if !visited.insert(Arc::as_ptr(current.node_arc())) {
@@ -758,7 +758,7 @@ impl Level {
         out
     }
 
-    fn lookup_norm(done: &HashMap<Level, Level>, level: &Level) -> Level {
+    fn lookup_norm(done: &FastMap<Level, Level>, level: &Level) -> Level {
         if level.is_already_normalized_cheap() {
             level.clone()
         } else {
@@ -771,11 +771,11 @@ impl Level {
     /// Pin `getMaxArgsAux`: flatten `max`, substitute each leaf's normalized
     /// form, then flatten any `max` that normalization produced (`already =
     /// true` — no second normalize).
-    fn append_normed_max_args(done: &HashMap<Level, Level>, level: &Level, out: &mut Vec<Level>) {
+    fn append_normed_max_args(done: &FastMap<Level, Level>, level: &Level, out: &mut Vec<Level>) {
         // Normalization can expose another shared Max graph. All nodes here
         // remain owned by `level` or `done`, so pointer identities stay live even
         // after a temporary `normalized` clone is dropped.
-        let mut visited = HashSet::new();
+        let mut visited = FastSet::default();
         for leaf in Level::raw_max_leaves(level) {
             let mut rest = vec![Level::lookup_norm(done, &leaf)];
             while let Some(normalized) = rest.pop() {
@@ -924,7 +924,7 @@ impl Level {
         // Post-order heap walk: IMax used to recurse one frame per nesting,
         // and collect_max_args re-entered normalize on every IMax leaf.
         // A 24-bit-legal spine blows a 2 MiB host stack (FL-INV-07).
-        let mut done: HashMap<Level, Level> = HashMap::new();
+        let mut done: FastMap<Level, Level> = FastMap::default();
         let mut stack = vec![(self.clone(), false)];
         while let Some((current, exit)) = stack.pop() {
             if done.contains_key(&current) {

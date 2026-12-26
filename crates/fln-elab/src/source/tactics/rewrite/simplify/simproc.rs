@@ -816,12 +816,13 @@ impl Context {
                     }
                     _ => None,
                 };
-                let Some(type_) = type_ else {
+                let (Some(type_), Some(rewritten)) =
+                    (type_, self.simp_application_argument_kinds(head, &args))
+                else {
                     let mut all = vec![(head, visit)];
                     all.extend(args.into_iter().map(|arg| (arg, visit)));
                     return all;
                 };
-                let rewritten = self.simp_arith_argument_kinds_with_args(&type_, &args);
                 let mut binders: Vec<(&Expr, BinderInfo)> = Vec::new();
                 let mut rest = &type_;
                 let mut children = Vec::new();

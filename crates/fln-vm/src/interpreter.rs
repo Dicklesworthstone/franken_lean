@@ -2630,6 +2630,47 @@ pub fn execute_function_with_context(
     ))
 }
 
+/// A validated program with the form the interpreter runs it in, for a caller that runs it often.
+pub struct ReadyProgram {
+    program: ValidatedProgram,
+    fast: fast_loop::FastProgram,
+    max_nat_magnitude_bytes: u64,
+}
+
+impl ReadyProgram {
+    pub fn new(program: ValidatedProgram, limits: ExecutionLimits) -> Self {
+        Self {
+            fast: fast_loop::FastProgram::compile(&program, limits.max_nat_magnitude_bytes),
+            max_nat_magnitude_bytes: limits.max_nat_magnitude_bytes,
+            program,
+        }
+    }
+
+    pub fn program(&self) -> &ValidatedProgram {
+        &self.program
+    }
+
+    /// [`execute_function_with_context`] of this program, with the same checks and outcome.
+    pub fn execute_function(
+        &self,
+        function: FunctionId,
+        arguments: Vec<Obj>,
+        limits: ExecutionLimits,
+        context: CommandExecutionContext,
+    ) -> Outcome<VmExit> {
+        let fits = limits.max_nat_magnitude_bytes == self.max_nat_magnitude_bytes;
+        finish_run(run_translated(
+            (&self.program, fits.then_some(&self.fast)),
+            limits,
+            (context, None),
+            None,
+            None,
+            Some((function, arguments)),
+            None,
+        ))
+    }
+}
+
 /// Invoke a macro callable with an explicit, invocation-local lookup capability.
 ///
 /// Lookup authority is borrowed only for this run. It is not available to
@@ -2812,6 +2853,27 @@ pub fn total_fbip_reuses() -> u64 {
 fn run(
     program: &ValidatedProgram,
     limits: ExecutionLimits,
+    context: (CommandExecutionContext, Option<&[u8]>),
+    cancellation: Option<&dyn CancellationProbe>,
+    inline_caches: Option<&mut InlineCaches>,
+    invocation: Option<(FunctionId, Vec<Obj>)>,
+    macro_methods: Option<crate::macro_native::MacroMethods<'_>>,
+) -> Result<VmExit, Stop> {
+    run_translated(
+        (program, None),
+        limits,
+        context,
+        cancellation,
+        inline_caches,
+        invocation,
+        macro_methods,
+    )
+}
+
+/// [`run`], for a caller that may have the fast loop's form of the program already.
+fn run_translated(
+    (program, translated): (&ValidatedProgram, Option<&fast_loop::FastProgram>),
+    limits: ExecutionLimits,
     (command_context, stdin): (CommandExecutionContext, Option<&[u8]>),
     cancellation: Option<&dyn CancellationProbe>,
     mut inline_caches: Option<&mut InlineCaches>,
@@ -2884,12 +2946,19 @@ fn run(
     // Compact 16-byte decoded bytecode + flat register stack + Perceus FBIP
     // reset/reuse fast loop for uncached, non-cancelled executions (all normal
     // `#eval` and direct Golem runs). Delegates cleanly on any slow opcode.
-    let fast_program = (inline_caches.is_none() && cancellation.is_none())
-        .then(|| fast_loop::FastProgram::compile(program, limits.max_nat_magnitude_bytes));
+    let own_translation;
+    let fast_program = if inline_caches.is_some() || cancellation.is_some() {
+        None
+    } else if translated.is_some() {
+        translated
+    } else {
+        own_translation = fast_loop::FastProgram::compile(program, limits.max_nat_magnitude_bytes);
+        Some(&own_translation)
+    };
     let mut fast_state = fast_loop::FastState::new();
 
     loop {
-        if let Some(ref fast) = fast_program
+        if let Some(fast) = fast_program
             && let Some(top) = stack.last()
             && top.pending_tail_return.is_none()
             && fast.is_fast_op(top.function, top.pc)

@@ -936,7 +936,7 @@ pub fn read_with_erased(
                 .filter(|(_, (phase, _, _))| phase.is_none_or(|phase| phase == post))
                 .map(|(order, (_, payload, validation))| (order, *payload, *validation)),
         )?;
-        for mut rule in state.rows {
+        for mut rule in Arc::unwrap_or_clone(state.rules) {
             let (inverse, lemma) = directions
                 .get(&(post, rule.declaration.clone(), rule.proof.clone()))
                 .ok_or(SimpSetError::Malformed)?;

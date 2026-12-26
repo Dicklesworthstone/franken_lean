@@ -39,6 +39,11 @@ fn refuse<T>(reason: &'static str) -> Result<T, NatDefinitionElabError> {
     Err(error(TacticError::SimpSuggestionUnsupported(reason)))
 }
 
+/// Whether `simp` unfolds the registered rule's declaration instead of rewriting with it.
+fn is_registered_definition(env: &Environment, entry: &scope::simp::SimpEntry) -> bool {
+    entry.proof.is_none() && matches!(env.find(&entry.declaration), Some(ConstantInfo::Defn(_)))
+}
+
 fn named(text: &str) -> Name {
     Name::from_components(text.split('.'))
 }
@@ -297,19 +302,208 @@ struct SimpTraceCollector {
     events: Vec<crate::source::trace::SimpTraceEvent>,
 }
 
-/// Where the first `covered` candidates can apply: under the head symbol of a registered rule's
-/// key, or anywhere.
+impl Candidate<'static> {
+    fn registered(entry: scope::simp::SimpEntry) -> Self {
+        Self {
+            origin: Used::Decl {
+                name: entry.declaration.clone(),
+                inv: entry.reverse,
+            },
+            trace_origin: crate::source::trace::SimpTraceOrigin::Decl {
+                name: entry.declaration.clone(),
+                post: entry.post,
+                inv: entry.reverse,
+            },
+            priority: entry.priority,
+            order: entry.order,
+            no_index: false,
+            rule: SimpRule::registered(entry),
+        }
+    }
+}
+
+impl Candidate<'_> {
+    fn is_declared_by(&self, name: &Name) -> bool {
+        matches!(&self.origin, Used::Decl { name: known, .. } if known == name)
+    }
+}
+
+/// Where the candidates of a call can apply: under the head symbol of a registered rule's key, or
+/// anywhere.
 #[derive(Default)]
 struct CandidateHeads {
-    covered: usize,
     keyed: HashMap<Name, Vec<usize>>,
     open: Vec<usize>,
 }
 
-struct Simulation<'a> {
+impl CandidateHeads {
+    fn insert(&mut self, position: usize, key: Option<&SimpKey>) {
+        match key {
+            Some(key) => self
+                .keyed
+                .entry(key.head.clone())
+                .or_default()
+                .push(position),
+            None => self.open.push(position),
+        }
+    }
+
+    /// The positions that can apply at `index`; one can come twice.
+    fn matching(&self, index: &SimpTargetIndex) -> Vec<usize> {
+        let mut found = self.open.clone();
+        for (head, _) in index.head_applications() {
+            found.extend(self.keyed.get(head).into_iter().flatten());
+        }
+        found
+    }
+}
+
+/// A registered rule as a candidate, and the key it rewrites at.
+struct DefaultCandidate {
+    candidate: Candidate<'static>,
+    key: Option<SimpKey>,
+}
+
+/// What a call makes of a registered rule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DefaultRole {
+    Rewrites,
+    /// It is a definition.
+    Unfolds,
+    /// It is a definition that the file cannot see into.
+    Hidden,
+}
+
+/// The registered rules that a call starts from where the source has not changed the default set
+/// locally. They are the same for every such call.
+#[derive(Default)]
+pub(super) struct DefaultCandidates {
+    registered: Arc<scope::simp::SimpSelection>,
+    /// One for each registered rule. A call is charged for looking at each.
+    roles: Vec<DefaultRole>,
+    candidates: Vec<Arc<DefaultCandidate>>,
+    /// Where they can apply: under the head symbols of their keys …
+    heads: SharedRules,
+    /// … or anywhere.
+    open: Vec<usize>,
+    pre_order: Vec<usize>,
+    /// The definitions in the set.
+    unfold: Vec<Name>,
+}
+
+impl DefaultCandidates {
+    /// The positions that can apply at `index`; one can come twice. A rule is left out if no
+    /// application there satisfies its key.
+    fn matching(&self, index: &SimpTargetIndex) -> Vec<usize> {
+        let mut found = self.open.clone();
+        for (head, applications) in index.head_applications() {
+            self.heads
+                .matching(head, applications, |position, _| found.push(position));
+        }
+        found
+    }
+}
+
+#[cfg(test)]
+impl DefaultCandidates {
+    /// All that a call can see of them.
+    pub(super) fn described(&self) -> Vec<String> {
+        let Self {
+            registered,
+            roles,
+            candidates,
+            heads,
+            open,
+            pre_order,
+            unfold,
+        } = self;
+        let mut all: Vec<_> = candidates
+            .iter()
+            .map(|rule| {
+                let entry = simp_rule_entry(&rule.candidate.rule);
+                format!("{entry:?} {:?}", rule.key)
+            })
+            .collect();
+        all.extend(heads.described());
+        all.push(format!("{registered:?} {roles:?}"));
+        all.push(format!("{open:?} {pre_order:?} {unfold:?}"));
+        all
+    }
+}
+
+/// The rules a simulated call can rewrite with. A position counts through the defaults first.
+#[derive(Default)]
+struct Candidates<'a> {
+    defaults: Option<Arc<DefaultCandidates>>,
+    /// The defaults that the call erases, or names and so has among its own.
+    dropped: HashSet<usize>,
     /// Only appended to once the first node is visited.
-    candidates: Vec<Candidate<'a>>,
+    own: Vec<Candidate<'a>>,
+    /// Where the first `covered` of `own` can apply.
     heads: CandidateHeads,
+    covered: usize,
+}
+
+impl<'a> Candidates<'a> {
+    fn defaults(&self) -> &[Arc<DefaultCandidate>] {
+        self.defaults
+            .as_ref()
+            .map_or(&[], |defaults| &defaults.candidates)
+    }
+
+    fn push(&mut self, candidate: Candidate<'a>) {
+        self.own.push(candidate);
+    }
+
+    /// Leave out the rules that `name` declares.
+    fn remove(&mut self, name: &Name) {
+        if let Some(defaults) = &self.defaults
+            && defaults.registered.origins.contains(name)
+        {
+            let declared = defaults.candidates.iter().enumerate();
+            let declared = declared.filter(|(_, rule)| rule.candidate.is_declared_by(name));
+            self.dropped.extend(declared.map(|(position, _)| position));
+        }
+        self.own.retain(|candidate| !candidate.is_declared_by(name));
+    }
+
+    fn positions(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.defaults().len() + self.own.len())
+            .filter(|position| !self.dropped.contains(position))
+    }
+
+    /// The positions of the rules tried before a node's arguments.
+    fn pre_order(&self) -> impl Iterator<Item = usize> + '_ {
+        let defaults = self.defaults.as_ref();
+        let first = self.defaults().len();
+        defaults
+            .into_iter()
+            .flat_map(|defaults| defaults.pre_order.iter().copied())
+            .filter(|position| !self.dropped.contains(position))
+            .chain(
+                self.own
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, candidate)| !candidate.rule.post())
+                    .map(move |(position, _)| first + position),
+            )
+    }
+}
+
+impl<'a> std::ops::Index<usize> for Candidates<'a> {
+    type Output = Candidate<'a>;
+
+    fn index(&self, position: usize) -> &Candidate<'a> {
+        let defaults = self.defaults();
+        match defaults.get(position) {
+            Some(rule) => &rule.candidate,
+            None => &self.own[position - defaults.len()],
+        }
+    }
+}
+
+struct Simulation<'a> {
+    candidates: Candidates<'a>,
     /// The let variables the call names (`zetaDeltaSet`).
     zeta: Vec<FVarId>,
     /// Definitions unfolded by name (`toUnfold`).
@@ -479,11 +673,21 @@ fn head_name(expr: &Expr) -> Option<&Name> {
 }
 
 fn is_const(expr: &Expr, text: &str) -> bool {
-    matches!(expr.node(), ExprNode::Const { name, .. } if *name == named(text))
+    matches!(expr.node(), ExprNode::Const { name, .. } if is_named(name, text))
+}
+
+/// Whether `name` is [`named`]`(text)`, without building that name.
+fn is_named(name: &Name, text: &str) -> bool {
+    text.rsplit('.')
+        .try_fold(name, |name, component| {
+            let is_last = name.leaf_view() == LeafView::Str(component);
+            name.parent_ref().filter(|_| is_last)
+        })
+        .is_some_and(Name::is_anonymous)
 }
 
 fn in_list(name: &Name, list: &[&str]) -> bool {
-    list.iter().any(|text| *name == named(text))
+    list.iter().any(|text| is_named(name, text))
 }
 
 /// `getNatValue?`: a raw literal or `OfNat.ofNat Nat n _`.
@@ -1316,8 +1520,7 @@ impl Context {
             None
         };
         let mut simulation = Simulation {
-            candidates: Vec::new(),
-            heads: CandidateHeads::default(),
+            candidates: Candidates::default(),
             zeta: Vec::new(),
             unfold: Vec::new(),
             matching: Vec::new(),
@@ -1345,7 +1548,7 @@ impl Context {
                         return refuse("`simp only` without `eq_self` and `iff_self`");
                     }
                     simulation.candidates.push(Candidate {
-                        rule: SimpRule::Global(scope::simp::SimpEntry {
+                        rule: SimpRule::registered(scope::simp::SimpEntry {
                             declaration: name.clone(),
                             proof: None,
                             priority: 1000,
@@ -1369,63 +1572,59 @@ impl Context {
                 }
             }
         } else {
-            let mut rules = scope::simp::read(&self.txn.env)
-                .map_err(|e| failure(SourceInferenceError::SimpSet(e)))?;
-            if !self.source_scope.local_simp_erased.is_empty() {
-                rules.retain(|rule| {
-                    !self
-                        .source_scope
-                        .local_simp_erased
-                        .contains(&rule.declaration)
-                });
-            }
-            for local in &self.source_scope.local_simp {
-                if !rules
-                    .iter()
-                    .any(|rule| rule.declaration == local.declaration)
-                {
-                    rules.push(local.clone());
+            let is_unchanged = !dsimp
+                && self.source_scope.local_simp_erased.is_empty()
+                && self.source_scope.local_simp.is_empty();
+            let shared = if is_unchanged {
+                self.default_candidates()?
+            } else {
+                None
+            };
+            if let Some(shared) = shared {
+                for _ in &shared.roles {
+                    self.tick()?;
                 }
-            }
-            let original_kinds = self.cached_original_const_kinds();
-            for entry in rules {
-                self.tick()?;
-                if super::is_unexposed_simp_definition(&self.txn.env, &original_kinds, &entry) {
-                    continue;
+                simulation.unfold.clone_from(&shared.unfold);
+                simulation.candidates.defaults = Some(shared);
+            } else {
+                let mut rules = self.default_simp_set()?.rules.to_vec();
+                if !self.source_scope.local_simp_erased.is_empty() {
+                    rules.retain(|rule| {
+                        !self
+                            .source_scope
+                            .local_simp_erased
+                            .contains(&rule.declaration)
+                    });
                 }
-                let definition = entry.proof.is_none()
-                    && matches!(
-                        self.txn.env.find(&entry.declaration),
-                        Some(ConstantInfo::Defn(_))
-                    );
-                if definition {
-                    if entry.reverse {
-                        return refuse("a reversed definition in the default set");
+                for local in &self.source_scope.local_simp {
+                    if !rules
+                        .iter()
+                        .any(|rule| rule.declaration == local.declaration)
+                    {
+                        rules.push(local.clone());
                     }
-                    simulation.unfold.push(entry.declaration.clone());
-                    continue;
                 }
-                if let Some(tagged) = &dsimp_tagged {
-                    let proof_name = entry.proof.as_ref().unwrap_or(&entry.declaration);
-                    if !tagged.contains(proof_name) {
+                let original_kinds = self.cached_original_const_kinds();
+                for entry in rules {
+                    self.tick()?;
+                    if super::is_unexposed_simp_definition(&self.txn.env, &original_kinds, &entry) {
                         continue;
                     }
+                    if is_registered_definition(&self.txn.env, &entry) {
+                        if entry.reverse {
+                            return refuse("a reversed definition in the default set");
+                        }
+                        simulation.unfold.push(entry.declaration.clone());
+                        continue;
+                    }
+                    if let Some(tagged) = &dsimp_tagged {
+                        let proof_name = entry.proof.as_ref().unwrap_or(&entry.declaration);
+                        if !tagged.contains(proof_name) {
+                            continue;
+                        }
+                    }
+                    simulation.candidates.push(Candidate::registered(entry));
                 }
-                simulation.candidates.push(Candidate {
-                    origin: Used::Decl {
-                        name: entry.declaration.clone(),
-                        inv: entry.reverse,
-                    },
-                    trace_origin: crate::source::trace::SimpTraceOrigin::Decl {
-                        name: entry.declaration.clone(),
-                        post: entry.post,
-                        inv: entry.reverse,
-                    },
-                    priority: entry.priority,
-                    order: entry.order,
-                    no_index: false,
-                    rule: SimpRule::Global(entry),
-                });
             }
         }
         let base = usize::MAX / 2;
@@ -1464,9 +1663,7 @@ impl Context {
                 if simulation.matching.iter().any(|d| d.name == name) {
                     return refuse("erasing a definition that the call also names");
                 }
-                simulation
-                    .candidates
-                    .retain(|c| !matches!(&c.origin, Used::Decl { name: n, .. } if *n == name));
+                simulation.candidates.remove(&name);
                 simulation.unfold.retain(|n| *n != name);
                 keys.push(SimpArgKey::AlwaysUsed);
                 continue;
@@ -1553,9 +1750,7 @@ impl Context {
                         return refuse("a non-defeq theorem in `dsimp`");
                     }
                     statements.push(theorem.base.type_.clone());
-                    simulation
-                        .candidates
-                        .retain(|c| !matches!(&c.origin, Used::Decl { name: n, .. } if *n == name));
+                    simulation.candidates.remove(&name);
                     simulation.candidates.push(Candidate {
                         // Keyed as the pin's discrimination tree keys it, as the simplifier
                         // keys an explicit lemma.
@@ -1586,9 +1781,7 @@ impl Context {
                     if !dsimp && for_linter && self.simulated_proposition(&axiom.base.type_)? =>
                 {
                     statements.push(axiom.base.type_.clone());
-                    simulation
-                        .candidates
-                        .retain(|c| !matches!(&c.origin, Used::Decl { name: n, .. } if *n == name));
+                    simulation.candidates.remove(&name);
                     simulation.candidates.push(Candidate {
                         rule: SimpRule::Explicit(RewriteRule {
                             syntax: term,
@@ -1617,9 +1810,7 @@ impl Context {
                     if !dsimp && for_linter && self.simulated_proposition(&ctor.base.type_)? =>
                 {
                     statements.push(ctor.base.type_.clone());
-                    simulation
-                        .candidates
-                        .retain(|c| !matches!(&c.origin, Used::Decl { name: n, .. } if *n == name));
+                    simulation.candidates.remove(&name);
                     simulation.candidates.push(Candidate {
                         rule: SimpRule::Explicit(RewriteRule {
                             syntax: term,
@@ -1648,9 +1839,7 @@ impl Context {
                     if !dsimp && for_linter && self.simulated_proposition(&defn.base.type_)? =>
                 {
                     statements.push(defn.base.type_.clone());
-                    simulation
-                        .candidates
-                        .retain(|c| !matches!(&c.origin, Used::Decl { name: n, .. } if *n == name));
+                    simulation.candidates.remove(&name);
                     simulation.candidates.push(Candidate {
                         rule: SimpRule::Explicit(RewriteRule {
                             syntax: term,
@@ -1677,9 +1866,7 @@ impl Context {
                 }
                 Some(ConstantInfo::Defn(_)) if !reverse => {
                     let simple = self.simulated_simple_definition(&name)?;
-                    simulation
-                        .candidates
-                        .retain(|c| !matches!(&c.origin, Used::Decl { name: n, .. } if *n == name));
+                    simulation.candidates.remove(&name);
                     if !simple {
                         if !self.simulated_matching_definition(&mut simulation, &name, order)? {
                             return refuse("unfolding a recursive or matching definition by name");
@@ -1706,9 +1893,7 @@ impl Context {
                     // Per `elabDeclToUnfoldOrTheorem` (`Simp.lean:273-284`), a non-Prop
                     // constant without equation theorems enters `.toUnfold name` and is
                     // never unfolded (e.g. `simp [False]` in upstream `12559.lean`).
-                    simulation
-                        .candidates
-                        .retain(|c| !matches!(&c.origin, Used::Decl { name: n, .. } if *n == name));
+                    simulation.candidates.remove(&name);
                     keys.push(SimpArgKey::Decl { name, inv: false });
                 }
                 _ => return refuse("a rule this model does not read"),
@@ -1833,7 +2018,7 @@ impl Context {
             self.tick()?;
             let priority = 100 - index as u32;
             rules.push(Candidate {
-                rule: SimpRule::Global(scope::simp::SimpEntry {
+                rule: SimpRule::registered(scope::simp::SimpEntry {
                     declaration: equation.clone(),
                     proof: None,
                     priority,
@@ -1858,7 +2043,7 @@ impl Context {
         let recursive = scope::structurally_recursive(&self.txn.env, name)
             || self.txn.env.contains(&Name::str(name.clone(), "_sunfold"));
         if recursive {
-            simulation.candidates.extend(rules.iter().cloned());
+            simulation.candidates.own.extend(rules.iter().cloned());
         }
         simulation.matching.push(Arc::new(MatchingDefinition {
             name: name.clone(),
@@ -2138,32 +2323,16 @@ impl Context {
         simulation: &mut Simulation<'_>,
         expr: &Expr,
     ) -> Result<Option<Expr>, NatDefinitionElabError> {
-        if simulation
-            .candidates
-            .iter()
-            .any(|candidate| !candidate.rule.post())
-        {
+        if simulation.candidates.pre_order().next().is_some() {
             if simulation.for_linter || simulation.trace.is_some() {
                 if let Some(next) = self.simulated_rewrite_phase(simulation, expr, false)? {
                     return Ok(Some(next));
                 }
             } else {
                 let index = self.simp_root_index(expr)?;
-                let pre_positions: Vec<usize> = simulation
-                    .candidates
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, candidate)| {
-                        !candidate.rule.post()
-                            && self.simp_rule_admitted(
-                                &candidate.rule,
-                                index.as_ref(),
-                                SimpKeySide::Rewrite,
-                            )
-                    })
-                    .map(|(i, _)| i)
-                    .collect();
-                if !pre_positions.is_empty() {
+                if simulation.candidates.pre_order().any(|position| {
+                    self.simulated_admits(&simulation.candidates, position, index.as_ref())
+                }) {
                     return refuse("a pre-order theorem at this node");
                 }
             }
@@ -2609,7 +2778,7 @@ impl Context {
                 let instance = self
                     .registry_cache
                     .read(&self.txn.env)
-                    .is_ok_and(|registry| registry.is_instance(name));
+                    .is_ok_and(|registry| registry.has_active_instance(name));
                 let projection = match self.simulated_projection(name) {
                     None => false,
                     Some((params, class)) => {
@@ -2638,42 +2807,187 @@ impl Context {
         Ok(())
     }
 
-    /// The candidates to try at a node, in order. One left out is a registered rule whose key is
-    /// headed by a symbol that the node is not, which `simp_rule_admitted` would reject.
+    /// The candidates to try at a node, in order. One left out is a registered rule whose key
+    /// fits no application there, which [`Self::simulated_admits`] would reject.
     fn simulated_positions(
         &mut self,
         simulation: &mut Simulation<'_>,
         index: Option<&SimpTargetIndex>,
     ) -> Vec<usize> {
-        let count = simulation.candidates.len();
         let Some(index) = index else {
-            return (0..count).collect();
+            return simulation.candidates.positions().collect();
         };
-        let heads = &mut simulation.heads;
-        let uncovered = simulation.candidates.iter().enumerate().skip(heads.covered);
-        for (position, candidate) in uncovered {
+        let first = simulation.candidates.defaults().len();
+        let Candidates {
+            defaults,
+            dropped,
+            own,
+            heads,
+            covered,
+        } = &mut simulation.candidates;
+        for (position, candidate) in own.iter().enumerate().skip(*covered) {
             let key = simp_rule_entry(&candidate.rule).and_then(|entry| {
                 self.with_simp_key(
                     &entry,
                     &index.environment,
                     &index.table,
                     SimpKeySide::Rewrite,
-                    |key| key.map(|key| key.head.clone()),
+                    |key| key.cloned(),
                 )
             });
-            match key {
-                Some(head) => heads.keyed.entry(head).or_default().push(position),
-                None => heads.open.push(position),
-            }
+            heads.insert(position, key.as_ref());
         }
-        heads.covered = count;
-        let mut positions = heads.open.clone();
-        for head in index.head_keys() {
-            positions.extend(heads.keyed.get(head).into_iter().flatten());
-        }
+        *covered = own.len();
+        let mut positions: Vec<usize> = defaults
+            .iter()
+            .flat_map(|defaults| defaults.matching(index))
+            .filter(|position| !dropped.contains(position))
+            .chain(
+                heads
+                    .matching(index)
+                    .into_iter()
+                    .map(|position| first + position),
+            )
+            .collect();
         positions.sort_unstable();
         positions.dedup();
         positions
+    }
+
+    /// [`Self::simp_rule_admitted`] for the candidate at `position`: the key of a default is known.
+    fn simulated_admits(
+        &self,
+        candidates: &Candidates<'_>,
+        position: usize,
+        index: Option<&SimpTargetIndex>,
+    ) -> bool {
+        let known = candidates.defaults.as_ref();
+        match known.and_then(|defaults| defaults.candidates.get(position)) {
+            Some(rule) => rule
+                .key
+                .as_ref()
+                .zip(index)
+                .is_none_or(|(key, index)| index.admits(key)),
+            None => {
+                self.simp_rule_admitted(&candidates[position].rule, index, SimpKeySide::Rewrite)
+            }
+        }
+    }
+
+    /// The default set as candidates. `None` if it has a rule that a call could refuse, or one
+    /// whose declaration could still be added.
+    pub(super) fn default_candidates(
+        &mut self,
+    ) -> Result<Option<Arc<DefaultCandidates>>, NatDefinitionElabError> {
+        let environment = simp_key_environment(&self.txn.env);
+        let rules = scope::simp::journal_name();
+        let kinds = crate::original_const_kinds::journal_name();
+        let reducibility = crate::reducibility::extension_name();
+        let journals = [&rules, &kinds, &reducibility];
+        let common = {
+            let memo = self.simp_key_cache.lock();
+            if let Some(known) = Anchored::read(&memo.default_candidates, &environment, &journals) {
+                return Ok(Some(Arc::clone(known)));
+            }
+            Arc::clone(&memo.common)
+        };
+        let build = |before: Option<&Arc<DefaultCandidates>>| {
+            self.build_default_candidates(&common, &environment, before.map(|known| &**known))
+        };
+        let candidates = &common.candidates;
+        match candidates.get_or_change(&environment, &journals, &rules, build) {
+            Ok(read) => {
+                self.adopt_rule_facts(&common, &environment);
+                self.simp_key_cache.lock().default_candidates = Some(read.clone());
+                Ok(Some(read.value))
+            }
+            Err(None) => Ok(None),
+            Err(Some(error)) => Err(error),
+        }
+    }
+
+    /// What is known about rules of the set `before` holds in `environment`.
+    fn build_default_candidates(
+        &self,
+        common: &Common,
+        environment: &SimpKeyEnvironment,
+        before: Option<&DefaultCandidates>,
+    ) -> Result<Arc<DefaultCandidates>, Option<NatDefinitionElabError>> {
+        let registered = self.default_simp_set()?;
+        let rules = &registered.rules;
+        let original_kinds = self.cached_original_const_kinds();
+        let table = crate::reducibility::table(environment).map_err(|_| None)?;
+        let nothing = DefaultCandidates::default();
+        let (before, changes) = before
+            .and_then(|before| {
+                let changes = RuleChanges::between(&before.registered.rules, rules.iter())?;
+                Some((before, changes))
+            })
+            .unwrap_or_else(|| (&nothing, RuleChanges::all_new(rules.len())));
+        if before.roles.is_empty() {
+            self.share_rule_facts(common, environment, &table, rules);
+        } else {
+            self.adopt_rule_facts(common, environment);
+        }
+        let mut roles = Vec::new();
+        let mut candidates = Vec::new();
+        let mut unfold = Vec::new();
+        for entry in changes.added().flat_map(|added| &rules[added]) {
+            if !is_declared(environment, entry) {
+                return Err(None);
+            }
+            roles.push(
+                if super::is_unexposed_simp_definition(environment, &original_kinds, entry) {
+                    DefaultRole::Hidden
+                } else if is_registered_definition(environment, entry) {
+                    if entry.reverse {
+                        return Err(None);
+                    }
+                    unfold.push(entry.declaration.clone());
+                    DefaultRole::Unfolds
+                } else {
+                    let side = SimpKeySide::Rewrite;
+                    let key =
+                        self.with_simp_key(entry, environment, &table, side, |key| key.cloned());
+                    candidates.push(Arc::new(DefaultCandidate {
+                        candidate: Candidate::registered(entry.clone()),
+                        key,
+                    }));
+                    DefaultRole::Rewrites
+                },
+            );
+        }
+        let roles = changes.carry(&before.roles, roles);
+        let among = |marked| changes.among(&before.roles, &roles, |role| *role == marked);
+        let unfold = among(DefaultRole::Unfolds).carry(&before.unfold, unfold);
+        let changes = among(DefaultRole::Rewrites);
+        let candidates = changes.carry(&before.candidates, candidates);
+        let mut lists = RuleLists::default();
+        let mut open = Vec::new();
+        let mut pre_order = Vec::new();
+        for position in changes.added().flatten() {
+            let DefaultCandidate { candidate, key } = &*candidates[position];
+            match key {
+                Some(key) => {
+                    let list = lists.entry(key.head.clone()).or_default();
+                    Arc::make_mut(list).push((position, key.clone()));
+                }
+                None => open.push(position),
+            }
+            if !candidate.rule.post() {
+                pre_order.push(position);
+            }
+        }
+        let run = changes.in_place();
+        Ok(Arc::new(DefaultCandidates {
+            heads: before.heads.changed(&changes, lists),
+            open: run.positions(&before.open, open),
+            pre_order: run.positions(&before.pre_order, pre_order),
+            registered,
+            roles,
+            candidates,
+            unfold,
+        }))
     }
 
     /// `rewritePre`/`rewritePost` (`rewrite?`): the candidates matching `post` that unify at
@@ -2697,8 +3011,8 @@ impl Context {
                     )))
                 })?;
                 Some(SimpTargetIndex {
-                    closed_applications: HashMap::new(),
-                    binder_applications: HashMap::new(),
+                    closed_applications: FastMap::default(),
+                    binder_applications: FastMap::default(),
                     has_binder: false,
                     all_consts: None,
                     environment: simp_key_environment(&self.txn.env),
@@ -2721,11 +3035,7 @@ impl Context {
                 candidate.rule.post() != post
                     || matches!((&candidate.rule, &simulation.excluded),
                     (SimpRule::Local(id), Some(excluded)) if id == excluded)
-                    || !self.simp_rule_admitted(
-                        &candidate.rule,
-                        index.as_ref(),
-                        SimpKeySide::Rewrite,
-                    )
+                    || !self.simulated_admits(&simulation.candidates, position, index.as_ref())
             };
             if skipped {
                 continue;
@@ -2822,7 +3132,7 @@ impl Context {
             if candidate.rule.post() != post
                 || matches!((&candidate.rule, &simulation.excluded),
                 (SimpRule::Local(id), Some(excluded)) if id == excluded)
-                || !self.simp_rule_admitted(&candidate.rule, index, SimpKeySide::Rewrite)
+                || !self.simulated_admits(&simulation.candidates, position, index)
             {
                 continue;
             }

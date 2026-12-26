@@ -60,7 +60,7 @@ use fln_parse::extensions::{
     with_grammar,
 };
 use fln_syntax::tree::Syntax;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 mod categories;
@@ -179,7 +179,8 @@ enum PendingMacroThrowCheck {
 pub(crate) struct SourceGrammar {
     syntax_deprecations: Vec<SyntaxDeprecation>,
     imported_deprecations: usize,
-    deprecated_kinds: BTreeMap<Name, usize>,
+    /// The last entry above for each kind.
+    deprecated_kinds: Arc<HashMap<Name, usize>>,
     file: FileGrammar,
     rule_sources: BTreeMap<Name, Arc<[u8]>>,
     macro_warnings: Vec<crate::unused_variables::UnusedBinder>,
@@ -264,7 +265,7 @@ impl SourceGrammar {
     }
 
     fn deprecate(&mut self, entry: SyntaxDeprecation) {
-        self.deprecated_kinds
+        Arc::make_mut(&mut self.deprecated_kinds)
             .insert(entry.kind.clone(), self.syntax_deprecations.len());
         self.syntax_deprecations.push(entry);
     }
@@ -472,7 +473,7 @@ impl SourceGrammar {
         SourceGrammar {
             syntax_deprecations: Vec::new(),
             imported_deprecations: 0,
-            deprecated_kinds: BTreeMap::new(),
+            deprecated_kinds: Arc::default(),
             file: FileGrammar::new(false, &[], Some(Name::anonymous()))
                 .expect("invariant: the grammar census describes Init")
                 .own_syntax_only(),
@@ -752,7 +753,7 @@ impl SourceGrammar {
             file: file.own_syntax_only(),
             syntax_deprecations: Vec::new(),
             imported_deprecations: 0,
-            deprecated_kinds: BTreeMap::new(),
+            deprecated_kinds: Arc::default(),
             rule_sources: BTreeMap::new(),
             macro_warnings: Vec::new(),
             quotation_deprecations: Vec::new(),
@@ -1325,6 +1326,32 @@ impl SourceGrammar {
         with_grammar(&self.file.grammar(), parse)
     }
 
+    /// The grammar that [`Self::enter`] puts in effect.
+    pub(crate) fn active(&self) -> Arc<fln_parse::extensions::ActiveGrammar> {
+        self.file.grammar()
+    }
+
+    /// The kinds of deprecated syntax. [`Self::deprecated_uses`] finds nothing in syntax that has
+    /// none of them where [`fln_parse::extensions::ActiveGrammar::visit_syntax_uses`] goes.
+    pub(crate) fn deprecated_kinds(&self) -> &Arc<HashMap<Name, usize>> {
+        &self.deprecated_kinds
+    }
+
+    /// [`FileGrammar::last_macro_scope`].
+    pub(crate) fn last_macro_scope(&self) -> u64 {
+        self.file.last_macro_scope()
+    }
+
+    /// Count the scopes of an expansion that was made elsewhere, up to the one numbered `last`.
+    pub(crate) fn take_macro_scopes_through(
+        &mut self,
+        last: u64,
+    ) -> Result<(), EngineExecutionError> {
+        self.file
+            .reserve_macro_scopes_through(last)
+            .map_err(|feature| EngineExecutionError::NotImplemented { feature })
+    }
+
     /// Whether this file declared any local syntax or notation rules beyond
     /// the ambient grammar.
     pub(crate) fn has_declared_syntax(&self) -> bool {
@@ -1383,12 +1410,13 @@ impl SourceGrammar {
         if self.syntax_deprecations.len() != snapshot.syntax_deprecations_len {
             self.syntax_deprecations
                 .truncate(snapshot.syntax_deprecations_len);
-            self.deprecated_kinds = self
-                .syntax_deprecations
-                .iter()
-                .enumerate()
-                .map(|(index, row)| (row.kind.clone(), index))
-                .collect();
+            self.deprecated_kinds = Arc::new(
+                self.syntax_deprecations
+                    .iter()
+                    .enumerate()
+                    .map(|(index, row)| (row.kind.clone(), index))
+                    .collect(),
+            );
         }
         self.file = snapshot.file;
         self.rule_sources = snapshot.rule_sources;
@@ -2411,7 +2439,6 @@ impl SourceGrammar {
     }
 
     pub(crate) fn expand_command(
-        &self,
         parsed: fln_parse::ParsedSourceCommand,
         resolve: impl Fn(&Name) -> Resolution,
     ) -> Result<fln_parse::ParsedSourceCommand, fln_parse::NatDefinitionParseError> {

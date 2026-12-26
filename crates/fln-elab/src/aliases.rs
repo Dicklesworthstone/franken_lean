@@ -114,11 +114,7 @@ pub struct AliasTable {
 impl AliasTable {
     /// The table the journal records. A row naming a declaration the
     /// environment does not hold is refused, never kept as a dangling alias.
-    pub fn read(env: &Environment) -> Result<Self, AliasError> {
-        Self::read_arc(env).map(|table| (*table).clone())
-    }
-
-    pub fn read_arc(env: &Environment) -> Result<std::sync::Arc<Self>, AliasError> {
+    pub fn read(env: &Environment) -> Result<std::sync::Arc<Self>, AliasError> {
         struct CachedAliases {
             base_env: Environment,
             last_env: Environment,
@@ -235,7 +231,7 @@ impl AliasCache {
         {
             return Ok(std::sync::Arc::clone(table));
         }
-        let table = AliasTable::read_arc(env)?;
+        let table = AliasTable::read(env)?;
         *self.last.borrow_mut() = Some((env.clone(), std::sync::Arc::clone(&table)));
         Ok(table)
     }

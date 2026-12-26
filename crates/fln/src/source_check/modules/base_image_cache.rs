@@ -18,10 +18,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use fln_admission::VerificationPolicy;
 use fln_admission::reuse::{CheckerIdentity, ImportClosureKey, ImportReuseRecord};
+use fln_core::fast_map::FastMap;
 use fln_core::name::Name;
 use fln_core::options::KVMap;
 use fln_env::base_layer::EnvBaseLayer;
@@ -42,6 +44,8 @@ use fln_olean::region::{ModuleImport as OleanModuleImport, OpaqueExtensionBlock}
 use super::contexts::{BaseImageModuleMeta, ImageReplay, ImageReplayCost, ImportContexts};
 use super::imported::{SourceMetadataReport, SourceOleanImport, SourceOleanImportLimits};
 use crate::{Admitted, CheckedOleanSet, Engine};
+
+pub(super) mod worlds;
 
 const META_MAGIC: [u8; 8] = *b"FLNMETA1";
 // Version 8 binds journal replay costs, permutations and omitted owner positions.
@@ -134,6 +138,7 @@ fn decode_owner_map(bytes: &[u8]) -> Result<BTreeMap<Name, Vec<Name>>, String> {
 /// caller's limits is tighter than what succeeded at publish time (or the
 /// `.olean` header pin differs), the fast path refuses without consulting the
 /// store so `SourceImportHost::prepare` observes and enforces the exact limit.
+#[derive(PartialEq)]
 struct SealedImportLimits {
     max_roots: u64,
     max_capture_bytes: u64,
@@ -168,6 +173,14 @@ struct SealedImportLimits {
     coll_max_entries: u64,
     coll_max_expanded_weight: u64,
     coll_max_fresh_nodes: u64,
+}
+
+/// Whether both limits admit the same imports. Neither the number of threads nor the size of
+/// their stacks decides that.
+pub(super) fn same_bounds(a: &SourceOleanImportLimits, b: &SourceOleanImportLimits) -> bool {
+    let policy = |limits: &SourceOleanImportLimits| limits.check.admission.policy;
+    policy(a) == policy(b)
+        && SealedImportLimits::from_limits(a) == SealedImportLimits::from_limits(b)
 }
 
 impl SealedImportLimits {
@@ -374,11 +387,17 @@ fn write_name(out: &mut Vec<u8>, name: &Name) {
 struct Reader<'a> {
     bytes: &'a [u8],
     pos: usize,
+    /// The modules named so far.
+    modules: FastMap<&'a [u8], Name>,
 }
 
 impl<'a> Reader<'a> {
     fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, pos: 0 }
+        Self {
+            bytes,
+            pos: 0,
+            modules: FastMap::default(),
+        }
     }
 
     fn read_u8(&mut self) -> Result<u8, String> {
@@ -434,6 +453,20 @@ impl<'a> Reader<'a> {
         let len = self.read_u32()? as usize;
         let s = self.read_slice(len)?;
         Name::from_canonical_bytes(s).map_err(|e| format!("invalid name in meta blob: {e:?}"))
+    }
+
+    /// [`Self::read_name`] for a module. An image names each of them many times over.
+    fn read_module(&mut self) -> Result<Name, String> {
+        let start = self.pos;
+        let len = self.read_u32()? as usize;
+        let bytes = self.read_slice(len)?;
+        if let Some(name) = self.modules.get(bytes) {
+            return Ok(name.clone());
+        }
+        self.pos = start;
+        let name = self.read_name()?;
+        self.modules.insert(bytes, name.clone());
+        Ok(name)
     }
 }
 
@@ -568,6 +601,195 @@ fn private_replay_preserves_multiplicity_and_requires_a_permutation() {
     assert!(read_replay_order(&mut Reader::new(&bytes), &full).is_err());
 }
 
+/// Every journal of an environment, by name.
+fn sorted_extensions(environment: &Environment) -> Vec<(&Name, &ExtensionState)> {
+    let mut extensions: Vec<_> = environment.extensions().collect();
+    extensions.sort_by(|a, b| a.0.cmp(b.0));
+    extensions
+}
+
+fn write_extensions(
+    out: &mut Vec<u8>,
+    extensions: &[(&Name, &ExtensionState)],
+) -> Result<(), String> {
+    write_u32(
+        out,
+        u32::try_from(extensions.len()).map_err(|_| "too many extensions")?,
+    );
+    for &(_, state) in extensions {
+        write_name(out, &state.descriptor.name);
+        out.push(encode_merge(state.descriptor.merge));
+        out.push(encode_checkpoint(state.descriptor.checkpoint));
+        out.push(encode_provenance(state.descriptor.provenance));
+        let entries: Vec<&ExtensionEntry> = state.entries().collect();
+        write_u32(
+            out,
+            u32::try_from(entries.len()).map_err(|_| "too many ext entries")?,
+        );
+        for entry in entries {
+            write_bytes(out, &entry.payload);
+        }
+    }
+    Ok(())
+}
+
+fn write_names<'a>(
+    out: &mut Vec<u8>,
+    names: impl ExactSizeIterator<Item = &'a Name>,
+) -> Result<(), String> {
+    write_u32(
+        out,
+        u32::try_from(names.len()).map_err(|_| "too many names")?,
+    );
+    for name in names {
+        write_name(out, name);
+    }
+    Ok(())
+}
+
+fn read_names(r: &mut Reader<'_>) -> Result<BTreeSet<Name>, String> {
+    (0..r.read_u32()?).map(|_| r.read_name()).collect()
+}
+
+/// A journal as it lies in the image: `len` entries that are known to fill `entries`.
+struct RawJournal<'a> {
+    descriptor: ExtensionDescriptor,
+    len: usize,
+    entries: &'a [u8],
+}
+
+impl<'a> RawJournal<'a> {
+    fn read(r: &mut Reader<'a>) -> Result<Self, String> {
+        let descriptor = ExtensionDescriptor {
+            name: r.read_name()?,
+            merge: decode_merge(r.read_u8()?)?,
+            checkpoint: decode_checkpoint(r.read_u8()?)?,
+            provenance: decode_provenance(r.read_u8()?)?,
+        };
+        let len = r.read_u32()? as usize;
+        let mut rest = Reader::new(&r.bytes[r.pos..]);
+        for _ in 0..len {
+            let bytes = rest.read_u32()? as usize;
+            rest.read_slice(bytes)?;
+        }
+        Ok(Self {
+            descriptor,
+            len,
+            entries: r.read_slice(rest.pos)?,
+        })
+    }
+
+    /// The journal with its hash chain.
+    fn decode(&self) -> Result<ExtensionState, String> {
+        let mut r = Reader::new(self.entries);
+        let entries: Result<Vec<_>, String> = (0..self.len)
+            .map(|_| {
+                let len = r.read_u32()? as usize;
+                let payload = Arc::from(r.read_slice(len)?);
+                Ok(ExtensionEntry { payload })
+            })
+            .collect();
+        Ok(ExtensionState::from_entries(
+            self.descriptor.clone(),
+            entries?,
+        ))
+    }
+}
+
+/// The journals of an image, for several threads to decode.
+struct Journals<'a> {
+    raw: Vec<RawJournal<'a>>,
+    /// How many entries they have together.
+    entries: usize,
+    /// The largest first, so that no thread is alone with one of them in the end.
+    order: Vec<usize>,
+    next: AtomicUsize,
+    decoded: Vec<OnceLock<Result<ExtensionState, String>>>,
+}
+
+impl<'a> Journals<'a> {
+    fn read(r: &mut Reader<'a>) -> Result<Self, String> {
+        let raw: Result<Vec<_>, String> = (0..r.read_u32()?).map(|_| RawJournal::read(r)).collect();
+        let raw = raw?;
+        let mut order: Vec<_> = (0..raw.len()).collect();
+        order.sort_by_key(|&index| std::cmp::Reverse(raw[index].entries.len()));
+        Ok(Self {
+            entries: raw.iter().map(|journal| journal.len).sum(),
+            decoded: raw.iter().map(|_| OnceLock::new()).collect(),
+            raw,
+            order,
+            next: AtomicUsize::new(0),
+        })
+    }
+
+    /// Decode journals until each has its thread.
+    fn take_part(&self) {
+        while let Some(&index) = self.order.get(self.next.fetch_add(1, Ordering::Relaxed)) {
+            // Nobody else has this index.
+            let _ = self.decoded[index].set(self.raw[index].decode());
+        }
+    }
+
+    /// Decode all of them, on this thread and some others.
+    fn decode(&self) {
+        let threads = std::thread::available_parallelism().map_or(1, usize::from);
+        let others = if self.entries < 1024 {
+            0
+        } else {
+            (threads - 1).min(7)
+        };
+        fln_parse::shares::in_shares(&mut vec![(); others + 1], others, 1, |_| self.take_part());
+    }
+
+    /// The journals in the order of the file, once [`Self::decode`] is over.
+    fn finish(self) -> Result<Vec<ExtensionState>, String> {
+        self.decoded
+            .into_iter()
+            .map(|state| state.into_inner().ok_or("a journal was not decoded")?)
+            .collect()
+    }
+}
+
+/// What an engine remembers of its imports beside their declarations.
+struct ImportSets {
+    modules: BTreeSet<Name>,
+    dependencies: BTreeMap<Name, Vec<Name>>,
+    executable_opaques: BTreeSet<Name>,
+    runtime_initializers: BTreeSet<Name>,
+}
+
+fn write_import_sets(out: &mut Vec<u8>, admitted: &Admitted) -> Result<(), String> {
+    write_names(out, admitted.imported_modules.iter())?;
+    let dependencies = &admitted.imported_module_dependencies;
+    write_u32(
+        out,
+        u32::try_from(dependencies.len()).map_err(|_| "too many dep rows")?,
+    );
+    for (module, names) in dependencies.iter() {
+        write_name(out, module);
+        write_names(out, names.iter())?;
+    }
+    write_names(out, admitted.executable_opaques.iter())?;
+    write_names(out, admitted.runtime_initializers.iter())
+}
+
+fn read_import_sets(r: &mut Reader<'_>) -> Result<ImportSets, String> {
+    let modules: Result<_, String> = (0..r.read_u32()?).map(|_| r.read_module()).collect();
+    let modules = modules?;
+    let mut dependencies = BTreeMap::new();
+    for _ in 0..r.read_u32()? {
+        let module = r.read_module()?;
+        let names: Result<_, String> = (0..r.read_u32()?).map(|_| r.read_module()).collect();
+        dependencies.insert(module, names?);
+    }
+    Ok(ImportSets {
+        modules,
+        dependencies,
+        executable_opaques: read_names(r)?,
+        runtime_initializers: read_names(r)?,
+    })
+}
+
 fn encode_metadata_blob(
     import: &SourceOleanImport,
     decls_merkle_root: Digest,
@@ -584,27 +806,8 @@ fn encode_metadata_blob(
     write_u64(&mut out, import.imported_declaration_count() as u64);
 
     // 1. Activated extensions (in canonical sorted order by Name)
-    let mut exts: Vec<(&Name, &ExtensionState)> =
-        import.engine.environment().extensions().collect();
-    exts.sort_by(|a, b| a.0.cmp(b.0));
-    write_u32(
-        &mut out,
-        u32::try_from(exts.len()).map_err(|_| "too many extensions")?,
-    );
-    for &(_, state) in &exts {
-        write_name(&mut out, &state.descriptor.name);
-        out.push(encode_merge(state.descriptor.merge));
-        out.push(encode_checkpoint(state.descriptor.checkpoint));
-        out.push(encode_provenance(state.descriptor.provenance));
-        let entries: Vec<&ExtensionEntry> = state.entries().collect();
-        write_u32(
-            &mut out,
-            u32::try_from(entries.len()).map_err(|_| "too many ext entries")?,
-        );
-        for entry in entries {
-            write_bytes(&mut out, &entry.payload);
-        }
-    }
+    let exts = sorted_extensions(import.engine.environment());
+    write_extensions(&mut out, &exts)?;
 
     // Ordinarily both orders agree and a single tag suffices. A different
     // order must use exactly the same payloads, including their multiplicity.
@@ -627,46 +830,7 @@ fn encode_metadata_blob(
     }
 
     // 2. Engine imported sets & dependencies
-    let admitted = import.engine.admitted();
-    write_u32(
-        &mut out,
-        u32::try_from(admitted.imported_modules.len()).map_err(|_| "too many imported modules")?,
-    );
-    for m in admitted.imported_modules.iter() {
-        write_name(&mut out, m);
-    }
-
-    write_u32(
-        &mut out,
-        u32::try_from(admitted.imported_module_dependencies.len())
-            .map_err(|_| "too many dep rows")?,
-    );
-    for (m, deps) in admitted.imported_module_dependencies.iter() {
-        write_name(&mut out, m);
-        write_u32(
-            &mut out,
-            u32::try_from(deps.len()).map_err(|_| "too many deps")?,
-        );
-        for d in deps {
-            write_name(&mut out, d);
-        }
-    }
-
-    write_u32(
-        &mut out,
-        u32::try_from(admitted.executable_opaques.len()).map_err(|_| "too many opaques")?,
-    );
-    for n in admitted.executable_opaques.iter() {
-        write_name(&mut out, n);
-    }
-
-    write_u32(
-        &mut out,
-        u32::try_from(admitted.runtime_initializers.len()).map_err(|_| "too many inits")?,
-    );
-    for n in admitted.runtime_initializers.iter() {
-        write_name(&mut out, n);
-    }
+    write_import_sets(&mut out, &import.engine.admitted())?;
 
     // 3. ImportContexts complete_order & per-module graph metadata
     let (complete_order, module_metas) = import.contexts.export_base_image_modules();
@@ -824,13 +988,7 @@ fn encode_metadata_blob(
     let sorry_dependents =
         crate::source_execution::compute_sorry_dependent_base_names(import.engine.environment())
             .map_err(|error| format!("cannot index base sorry dependencies: {error:?}"))?;
-    write_u32(
-        &mut out,
-        u32::try_from(sorry_dependents.len()).map_err(|_| "too many sorry dependents")?,
-    );
-    for name in &sorry_dependents {
-        write_name(&mut out, name);
-    }
+    write_names(&mut out, sorry_dependents.iter())?;
 
     // 6. Per-module owned constant names (for imported-macro owner classification)
     write_u32(
@@ -897,8 +1055,214 @@ pub(super) fn try_publish_sealed_base_image(
     write_base_image_atomic(path, &bytes).map_err(|e| e.to_string())
 }
 
-/// An extension journal and its position in the image.
-type IndexedJournal = (usize, ExtensionDescriptor, Vec<ExtensionEntry>);
+/// Pass over what [`write_replay_order`] wrote for a journal of `len` entries, for
+/// [`read_replay_order`] to read.
+fn skip_replay_order<'a>(r: &mut Reader<'a>, len: usize) -> Result<&'a [u8], String> {
+    let start = r.pos;
+    if r.read_u8()? != 0 {
+        r.read_slice(len.checked_mul(4).ok_or("too many journal entries")?)?;
+    }
+    Ok(&r.bytes[start..r.pos])
+}
+
+/// What an image says of the modules it was made of, up to the owners of their declarations.
+struct ModuleSection {
+    sets: ImportSets,
+    complete_order: Vec<Name>,
+    module_metas: Vec<BaseImageModuleMeta>,
+    image_replay: Vec<ImageReplayCost>,
+    /// The declarations that no module's replay counts.
+    declaration_budget: usize,
+    reports: Vec<SourceMetadataReport>,
+    macro_journals: Vec<(Name, Vec<OpaqueExtensionBlock>)>,
+    parser_journals: Vec<(Name, Vec<OpaqueExtensionBlock>)>,
+    sorry_dependents: BTreeSet<Name>,
+}
+
+impl ModuleSection {
+    fn read<'a>(
+        r: &mut Reader<'a>,
+        entries_of_journals: usize,
+        declarations: usize,
+    ) -> Result<Self, String> {
+        // 1. Decode Engine import sets & dependencies
+        let sets = read_import_sets(r)?;
+
+        // 2. Decode ImportContexts complete_order & module graph metadata
+        let ord_count = r.read_u32()? as usize;
+        let mut complete_order = Vec::new();
+        for _ in 0..ord_count {
+            complete_order.push(r.read_module()?);
+        }
+
+        let meta_count = r.read_u32()? as usize;
+        if meta_count != complete_order.len() {
+            return Err("incomplete image replay inventory".into());
+        }
+        let mut module_metas = Vec::with_capacity(meta_count);
+        let mut image_replay = Vec::with_capacity(meta_count);
+        let mut journal_budget = entries_of_journals;
+        let mut declaration_budget = declarations;
+        for expected in &complete_order {
+            let name = r.read_module()?;
+            if &name != expected {
+                return Err("image replay order mismatch".into());
+            }
+            let cost = ImageReplayCost {
+                work: usize::try_from(r.read_u64()?).map_err(|_| "image work overflow")?,
+                bytes: usize::try_from(r.read_u64()?).map_err(|_| "image bytes overflow")?,
+                extension_polls: r.read_u32()? as usize,
+                declaration_polls: r.read_u32()? as usize,
+            };
+            journal_budget = journal_budget
+                .checked_sub(cost.extension_polls)
+                .ok_or("image replay exceeds the journal inventory")?;
+            declaration_budget = declaration_budget
+                .checked_sub(cost.declaration_polls)
+                .ok_or("image replay exceeds the declaration inventory")?;
+            image_replay.push(cost);
+            let is_module = r.read_u8()? != 0;
+            let companion_parts_loaded = r.read_u8()? != 0;
+            let spec_count = r.read_u32()? as usize;
+            let mut import_specs = Vec::with_capacity(spec_count);
+            for _ in 0..spec_count {
+                let module = r.read_module()?;
+                let flags = r.read_u8()?;
+                import_specs.push(OleanModuleImport {
+                    module,
+                    import_all: (flags & 1) != 0,
+                    is_exported: (flags & 2) != 0,
+                    is_meta: (flags & 4) != 0,
+                });
+            }
+            module_metas.push(BaseImageModuleMeta {
+                name,
+                is_module,
+                companion_parts_loaded,
+                import_specs,
+            });
+        }
+
+        let rep_count = r.read_u32()? as usize;
+        if journal_budget != 0 || rep_count != complete_order.len() {
+            return Err("incomplete image journal inventory".into());
+        }
+        let mut reports = Vec::with_capacity(rep_count);
+        for expected in &complete_order {
+            let module = r.read_module()?;
+            if &module != expected {
+                return Err("image report order mismatch".into());
+            }
+            let mut c = [0usize; 55];
+            for slot in &mut c {
+                *slot = r.read_u32()? as usize;
+            }
+            let ulen = r.read_u32()? as usize;
+            let mut uninterpreted = Vec::with_capacity(ulen);
+            for _ in 0..ulen {
+                uninterpreted.push(r.read_name()?);
+            }
+            reports.push(SourceMetadataReport {
+                module,
+                classes: c[0],
+                instances: c[1],
+                defaults: c[2],
+                scoped_instances: c[3],
+                aliases: c[4],
+                namespaces: c[5],
+                protected: c[6],
+                aux_recursors: c[7],
+                original_const_kinds: c[8],
+                elab_as_elim: c[9],
+                sparse_cases_on: c[10],
+                noncomputable: c[11],
+                unbox: c[12],
+                never_extract: c[13],
+                coe_decls: c[14],
+                tagged_returns: c[15],
+                meta: c[16],
+                computed_fields: c[17],
+                match_patterns: c[18],
+                symms: c[19],
+                exts: c[20],
+                congrs: c[21],
+                custom_eliminators: c[22],
+                grind_entries: c[23],
+                grind_patterns: c[24],
+                deferred_grind: c[25],
+                defeq: c[26],
+                backward_defeq: c[27],
+                structures: c[28],
+                reducibility: c[29],
+                reducibility_extra: c[30],
+                externs: c[31],
+                implemented_by: c[32],
+                csimps: c[33],
+                inline: c[34],
+                regular_initializers: c[35],
+                builtin_initializers: c[36],
+                simps: c[37],
+                activated_simps: c[38],
+                pp_anonymous_constructor: c[39],
+                pp_nodot: c[40],
+                app_unexpanders: c[41],
+                coercions: c[42],
+                deprecations: c[43],
+                syntax_deprecations: c[44],
+                equation_options: c[45],
+                matcher_infos: c[46],
+                deferred_simps: c[47],
+                method_specs_simps: c[48],
+                norm_cast_up_simps: c[49],
+                norm_cast_down_simps: c[50],
+                norm_cast_squash_simps: c[51],
+                push_cast_simps: c[52],
+                bitvec_to_nat_simps: c[53],
+                bool_to_prop_simps: c[54],
+                uninterpreted,
+            });
+        }
+
+        let read_journals =
+            |r: &mut Reader<'a>| -> Result<Vec<(Name, Vec<OpaqueExtensionBlock>)>, String> {
+                let count = r.read_u32()? as usize;
+                let mut out = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let mod_name = r.read_module()?;
+                    let bcount = r.read_u32()? as usize;
+                    let mut blocks = Vec::with_capacity(bcount);
+                    for _ in 0..bcount {
+                        let name = r.read_name()?;
+                        let ecount = r.read_u32()? as usize;
+                        let mut entries = Vec::with_capacity(ecount);
+                        for _ in 0..ecount {
+                            let len = r.read_u32()? as usize;
+                            entries.push(r.read_slice(len)?.to_vec());
+                        }
+                        blocks.push(OpaqueExtensionBlock { name, entries });
+                    }
+                    out.push((mod_name, blocks));
+                }
+                Ok(out)
+            };
+        let macro_journals = read_journals(r)?;
+        let parser_journals = read_journals(r)?;
+
+        let sorry_dependents = read_names(r)?;
+
+        Ok(Self {
+            sets,
+            complete_order,
+            module_metas,
+            image_replay,
+            declaration_budget,
+            reports,
+            macro_journals,
+            parser_journals,
+            sorry_dependents,
+        })
+    }
+}
 
 /// Attempt to open, verify, and hydrate a `SourceOleanImport` directly from a
 /// cryptographically sealed `fln.baseimg/1` file.
@@ -945,13 +1309,39 @@ pub(super) fn try_open_sealed_base_image(
         return Ok(None);
     }
 
+    let decls_merkle_root = r.read_digest()?;
+    let base_logical_root = LogicalRoot(r.read_digest()?);
+    let declaration_logical_root = LogicalRoot(r.read_digest()?);
+    let result_logical_root = LogicalRoot(r.read_digest()?);
+    let mut remaining_decls = usize::try_from(r.read_u64()?)
+        .map_err(|_| "FLNMETA1 declaration count overflow".to_owned())?;
+    let journals = Journals::read(&mut r)?;
+    let replay_orders: Result<Vec<_>, String> = (journals.raw.iter())
+        .map(|journal| skip_replay_order(&mut r, journal.len))
+        .collect();
+    let replay_orders = replay_orders?;
+
     // 3. Caller's limits strictly subsume the verified publish limits for this
     //    exact byte-identical closure; now consult the reuse record store and
     //    verify full agreement across key, checker, base_root, and result_root.
-    let Some(record_bytes) = load_record()? else {
+    //    Meanwhile other threads decode the journals and their hash chains
+    //    (exact deterministic order preserved; verified against `result_root`).
+    let (record, section) = std::thread::scope(|scope| {
+        scope.spawn(|| journals.decode());
+        let Some(record) = load_record()? else {
+            return Ok::<_, String>((None, None));
+        };
+        let record = scope.spawn(move || ImportReuseRecord::parse(&record));
+        let section = ModuleSection::read(&mut r, journals.entries, remaining_decls);
+        journals.take_part();
+        let record = record
+            .join()
+            .map_err(|_| "the reader of the record panicked")?;
+        Ok((Some(record.map_err(|e| format!("{e:?}"))?), Some(section)))
+    })?;
+    let (Some(record), Some(section)) = (record, section) else {
         return Ok(None);
     };
-    let record = ImportReuseRecord::parse(&record_bytes).map_err(|e| format!("{e:?}"))?;
     if record.checker != checker.digest()
         || record.key != key.0
         || record.base_root != engine.logical_root(options).0
@@ -959,14 +1349,6 @@ pub(super) fn try_open_sealed_base_image(
     {
         return Err("ImportReuseRecord disagrees with sealed base image".to_owned());
     }
-
-    let decls_merkle_root = r.read_digest()?;
-    let base_logical_root = LogicalRoot(r.read_digest()?);
-    let declaration_logical_root = LogicalRoot(r.read_digest()?);
-    let result_logical_root = LogicalRoot(r.read_digest()?);
-    let mut remaining_decls = usize::try_from(r.read_u64()?)
-        .map_err(|_| "FLNMETA1 declaration count overflow".to_owned())?;
-
     if base_logical_root.0 != record.base_root
         || declaration_logical_root.0 != record.declaration_root
         || result_logical_root.0 != record.result_root
@@ -974,306 +1356,24 @@ pub(super) fn try_open_sealed_base_image(
         return Err("FLNMETA1 roots disagree with ImportReuseRecord".to_owned());
     }
 
-    // 1. Decode pre-validated extension journals and hash chains in parallel
-    //    (exact deterministic order preserved; verified against `result_root`).
-    let ext_count = r.read_u32()? as usize;
-    let mut raw_exts: Vec<(ExtensionDescriptor, Vec<ExtensionEntry>)> =
-        Vec::with_capacity(ext_count);
-    let mut total_ext_entries = 0usize;
-    for _ in 0..ext_count {
-        let name = r.read_name()?;
-        let merge = decode_merge(r.read_u8()?)?;
-        let checkpoint = decode_checkpoint(r.read_u8()?)?;
-        let provenance = decode_provenance(r.read_u8()?)?;
-        let entry_count = r.read_u32()? as usize;
-        total_ext_entries = total_ext_entries.saturating_add(entry_count);
-        let mut entries = Vec::with_capacity(entry_count);
-        for _ in 0..entry_count {
-            let len = r.read_u32()? as usize;
-            let payload = Arc::<[u8]>::from(r.read_slice(len)?);
-            entries.push(ExtensionEntry { payload });
-        }
-        raw_exts.push((
-            ExtensionDescriptor {
-                name,
-                merge,
-                checkpoint,
-                provenance,
-            },
-            entries,
-        ));
-    }
-    let ext_states: Vec<ExtensionState> = if raw_exts.len() > 1 && total_ext_entries >= 1024 {
-        let workers = std::thread::available_parallelism()
-            .map(std::num::NonZeroUsize::get)
-            .unwrap_or(1)
-            .clamp(1, 8)
-            .min(raw_exts.len());
-        if workers <= 1 {
-            raw_exts
-                .into_iter()
-                .map(|(desc, entries)| ExtensionState::from_entries(desc, entries))
-                .collect()
-        } else {
-            let mut indexed: Vec<IndexedJournal> = raw_exts
-                .into_iter()
-                .enumerate()
-                .map(|(idx, (d, e))| (idx, d, e))
-                .collect();
-            // Sort largest journals first (LPT scheduling) so big journals like
-            // `sourceInstances` and `sourceReducibility` start on frame 0.
-            indexed.sort_by_key(|(_, _, entries)| std::cmp::Reverse(entries.len()));
-            let next_idx = std::sync::atomic::AtomicUsize::new(0);
-            let slots: Vec<std::sync::Mutex<Option<ExtensionState>>> = (0..indexed.len())
-                .map(|_| std::sync::Mutex::new(None))
-                .collect();
-            let input_slots: Vec<std::sync::Mutex<Option<IndexedJournal>>> = indexed
-                .into_iter()
-                .map(|item| std::sync::Mutex::new(Some(item)))
-                .collect();
-            std::thread::scope(|scope| {
-                for _ in 0..workers {
-                    scope.spawn(|| {
-                        loop {
-                            let task_idx =
-                                next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            let Some(slot) = input_slots.get(task_idx) else {
-                                break;
-                            };
-                            let Some((orig_idx, desc, entries)) = slot
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .take()
-                            else {
-                                continue;
-                            };
-                            let state = ExtensionState::from_entries(desc, entries);
-                            *slots[orig_idx]
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(state);
-                        }
-                    });
-                }
-            });
-            slots
-                .into_iter()
-                .map(|slot| {
-                    slot.into_inner()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .expect("every extension slot populated")
-                })
-                .collect()
-        }
-    } else {
-        raw_exts
-            .into_iter()
-            .map(|(desc, entries)| ExtensionState::from_entries(desc, entries))
-            .collect()
-    };
-
-    let mut replay_extensions = Vec::with_capacity(ext_states.len());
-    for state in &ext_states {
-        replay_extensions.push(read_replay_order(&mut r, state)?);
-    }
-
-    // 2. Decode Engine import sets & dependencies
-    let imp_count = r.read_u32()? as usize;
-    let mut imported_modules = BTreeSet::new();
-    for _ in 0..imp_count {
-        imported_modules.insert(r.read_name()?);
-    }
-
-    let dep_count = r.read_u32()? as usize;
-    let mut imported_module_dependencies = BTreeMap::new();
-    for _ in 0..dep_count {
-        let m = r.read_name()?;
-        let n = r.read_u32()? as usize;
-        let mut deps = Vec::with_capacity(n);
-        for _ in 0..n {
-            deps.push(r.read_name()?);
-        }
-        imported_module_dependencies.insert(m, deps);
-    }
-
-    let opq_count = r.read_u32()? as usize;
-    let mut executable_opaques = BTreeSet::new();
-    for _ in 0..opq_count {
-        executable_opaques.insert(r.read_name()?);
-    }
-
-    let init_count = r.read_u32()? as usize;
-    let mut runtime_initializers = BTreeSet::new();
-    for _ in 0..init_count {
-        runtime_initializers.insert(r.read_name()?);
-    }
-
-    // 3. Decode ImportContexts complete_order & module graph metadata
-    let ord_count = r.read_u32()? as usize;
-    if ord_count != record.modules.len() {
+    let ext_states = journals.finish()?;
+    let replay_extensions: Result<Vec<_>, String> = (ext_states.iter().zip(replay_orders))
+        .map(|(state, order)| read_replay_order(&mut Reader::new(order), state))
+        .collect();
+    let replay_extensions = replay_extensions?;
+    let ModuleSection {
+        sets,
+        complete_order,
+        module_metas,
+        image_replay,
+        mut declaration_budget,
+        reports,
+        macro_journals,
+        parser_journals,
+        sorry_dependents,
+    } = section?;
+    if complete_order.len() != record.modules.len() {
         return Err("image order disagrees with the recorded module count".into());
-    }
-    let mut complete_order = Vec::with_capacity(ord_count);
-    for _ in 0..ord_count {
-        complete_order.push(r.read_name()?);
-    }
-
-    let meta_count = r.read_u32()? as usize;
-    if meta_count != complete_order.len() {
-        return Err("incomplete image replay inventory".into());
-    }
-    let mut module_metas = Vec::with_capacity(meta_count);
-    let mut image_replay = Vec::with_capacity(meta_count);
-    let mut journal_budget = total_ext_entries;
-    let mut declaration_budget = remaining_decls;
-    for expected in &complete_order {
-        let name = r.read_name()?;
-        if &name != expected {
-            return Err("image replay order mismatch".into());
-        }
-        let cost = ImageReplayCost {
-            work: usize::try_from(r.read_u64()?).map_err(|_| "image work overflow")?,
-            bytes: usize::try_from(r.read_u64()?).map_err(|_| "image bytes overflow")?,
-            extension_polls: r.read_u32()? as usize,
-            declaration_polls: r.read_u32()? as usize,
-        };
-        journal_budget = journal_budget
-            .checked_sub(cost.extension_polls)
-            .ok_or("image replay exceeds the journal inventory")?;
-        declaration_budget = declaration_budget
-            .checked_sub(cost.declaration_polls)
-            .ok_or("image replay exceeds the declaration inventory")?;
-        image_replay.push(cost);
-        let is_module = r.read_u8()? != 0;
-        let companion_parts_loaded = r.read_u8()? != 0;
-        let spec_count = r.read_u32()? as usize;
-        let mut import_specs = Vec::with_capacity(spec_count);
-        for _ in 0..spec_count {
-            let module = r.read_name()?;
-            let flags = r.read_u8()?;
-            import_specs.push(OleanModuleImport {
-                module,
-                import_all: (flags & 1) != 0,
-                is_exported: (flags & 2) != 0,
-                is_meta: (flags & 4) != 0,
-            });
-        }
-        module_metas.push(BaseImageModuleMeta {
-            name,
-            is_module,
-            companion_parts_loaded,
-            import_specs,
-        });
-    }
-
-    let rep_count = r.read_u32()? as usize;
-    if journal_budget != 0 || rep_count != complete_order.len() {
-        return Err("incomplete image journal inventory".into());
-    }
-    let mut reports = Vec::with_capacity(rep_count);
-    for expected in &complete_order {
-        let module = r.read_name()?;
-        if &module != expected {
-            return Err("image report order mismatch".into());
-        }
-        let mut c = [0usize; 55];
-        for slot in &mut c {
-            *slot = r.read_u32()? as usize;
-        }
-        let ulen = r.read_u32()? as usize;
-        let mut uninterpreted = Vec::with_capacity(ulen);
-        for _ in 0..ulen {
-            uninterpreted.push(r.read_name()?);
-        }
-        reports.push(SourceMetadataReport {
-            module,
-            classes: c[0],
-            instances: c[1],
-            defaults: c[2],
-            scoped_instances: c[3],
-            aliases: c[4],
-            namespaces: c[5],
-            protected: c[6],
-            aux_recursors: c[7],
-            original_const_kinds: c[8],
-            elab_as_elim: c[9],
-            sparse_cases_on: c[10],
-            noncomputable: c[11],
-            unbox: c[12],
-            never_extract: c[13],
-            coe_decls: c[14],
-            tagged_returns: c[15],
-            meta: c[16],
-            computed_fields: c[17],
-            match_patterns: c[18],
-            symms: c[19],
-            exts: c[20],
-            congrs: c[21],
-            custom_eliminators: c[22],
-            grind_entries: c[23],
-            grind_patterns: c[24],
-            deferred_grind: c[25],
-            defeq: c[26],
-            backward_defeq: c[27],
-            structures: c[28],
-            reducibility: c[29],
-            reducibility_extra: c[30],
-            externs: c[31],
-            implemented_by: c[32],
-            csimps: c[33],
-            inline: c[34],
-            regular_initializers: c[35],
-            builtin_initializers: c[36],
-            simps: c[37],
-            activated_simps: c[38],
-            pp_anonymous_constructor: c[39],
-            pp_nodot: c[40],
-            app_unexpanders: c[41],
-            coercions: c[42],
-            deprecations: c[43],
-            syntax_deprecations: c[44],
-            equation_options: c[45],
-            matcher_infos: c[46],
-            deferred_simps: c[47],
-            method_specs_simps: c[48],
-            norm_cast_up_simps: c[49],
-            norm_cast_down_simps: c[50],
-            norm_cast_squash_simps: c[51],
-            push_cast_simps: c[52],
-            bitvec_to_nat_simps: c[53],
-            bool_to_prop_simps: c[54],
-            uninterpreted,
-        });
-    }
-
-    let read_journals =
-        |r: &mut Reader<'_>| -> Result<Vec<(Name, Vec<OpaqueExtensionBlock>)>, String> {
-            let count = r.read_u32()? as usize;
-            let mut out = Vec::with_capacity(count);
-            for _ in 0..count {
-                let mod_name = r.read_name()?;
-                let bcount = r.read_u32()? as usize;
-                let mut blocks = Vec::with_capacity(bcount);
-                for _ in 0..bcount {
-                    let name = r.read_name()?;
-                    let ecount = r.read_u32()? as usize;
-                    let mut entries = Vec::with_capacity(ecount);
-                    for _ in 0..ecount {
-                        let len = r.read_u32()? as usize;
-                        entries.push(r.read_slice(len)?.to_vec());
-                    }
-                    blocks.push(OpaqueExtensionBlock { name, entries });
-                }
-                out.push((mod_name, blocks));
-            }
-            Ok(out)
-        };
-    let macro_journals = read_journals(&mut r)?;
-    let parser_journals = read_journals(&mut r)?;
-
-    let sorry_count = r.read_u32()? as usize;
-    let mut sorry_dependents = BTreeSet::new();
-    for _ in 0..sorry_count {
-        sorry_dependents.insert(r.read_name()?);
     }
 
     let owners_start = r.pos;
@@ -1359,12 +1459,14 @@ pub(super) fn try_open_sealed_base_image(
         return Err("sealed base-layer result_root mismatch".to_owned());
     }
 
+    let imported_modules = Arc::new(sets.modules);
+    let imported_module_dependencies = Arc::new(sets.dependencies);
     let admitted_decls = Admitted {
         environment: decls_env.clone(),
         checker_environment: None,
-        imported_modules: Arc::new(imported_modules.clone()),
+        imported_modules: Arc::clone(&imported_modules),
         imported_environment: Some(decls_env),
-        imported_module_dependencies: Arc::new(imported_module_dependencies.clone()),
+        imported_module_dependencies: Arc::clone(&imported_module_dependencies),
         executable_opaques: Arc::default(),
         runtime_initializers: Arc::default(),
         options: options.clone(),
@@ -1372,11 +1474,11 @@ pub(super) fn try_open_sealed_base_image(
     let admitted_full = Admitted {
         environment: full_env.clone(),
         checker_environment: None,
-        imported_modules: Arc::new(imported_modules),
+        imported_modules,
         imported_environment: Some(full_env),
-        imported_module_dependencies: Arc::new(imported_module_dependencies),
-        executable_opaques: Arc::new(executable_opaques),
-        runtime_initializers: Arc::new(runtime_initializers),
+        imported_module_dependencies,
+        executable_opaques: Arc::new(sets.executable_opaques),
+        runtime_initializers: Arc::new(sets.runtime_initializers),
         options: options.clone(),
     };
     let decls_engine = engine.with_admitted(admitted_decls);

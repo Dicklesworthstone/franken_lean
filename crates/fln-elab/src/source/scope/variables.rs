@@ -625,7 +625,7 @@ fn elaborate_command(
         next: context.next,
         captures,
         next_capture,
-        levels: context.level_params,
+        levels: std::mem::take(&mut context.level_params),
         included: scope.variables.included.clone(),
         omitted: scope.variables.omitted.clone(),
         commands,

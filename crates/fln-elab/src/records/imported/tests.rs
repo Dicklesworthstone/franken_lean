@@ -388,10 +388,10 @@ fn added_parent_edges_cannot_complete_a_cycle_through_an_earlier_row() {
         }],
     };
     entries.insert(n("A"), row("A", "B"));
-    assert!(acyclic(&entries, entries.keys(), &mut 100).is_ok());
+    assert!(acyclic(|name| entries.get(name), entries.keys(), &mut 100).is_ok());
     entries.insert(n("B"), row("B", "A"));
     assert_eq!(
-        acyclic(&entries, [&n("B")], &mut 100),
+        acyclic(|name| entries.get(name), [&n("B")], &mut 100),
         Err(RecordError::InvalidTelescope)
     );
 }
@@ -516,4 +516,138 @@ fn admitted_theorem_projections_keep_exact_body_and_declaration_kind() {
     });
     assert!(!same_interface(proof, &as_definition, &mut 10_000).unwrap());
     assert_eq!(env.logical_root(&KVMap::new()), before);
+}
+
+/// Structures registered one by one, on branches too, read as they do on a thread that has read
+/// none of them, whether or not an import hides some of them.
+#[test]
+fn records_that_go_on_read_as_they_do_anew() {
+    use crate::journal_memo::testing::{anew, exposed, random};
+    for with_hidden_names in [false, true] {
+        let mut random = random();
+        let mut extend = |env: &Environment, at: usize, known: &[usize]| {
+            let name = format!("S{at}");
+            let parent = (random(3) > 0 && !known.is_empty())
+                .then(|| format!("S{}", known[random(known.len())]));
+            let mut fields = Vec::new();
+            let mut row = StructureEntry {
+                name: n(&name),
+                fields: Vec::new(),
+                parents: Vec::new(),
+            };
+            if let Some(parent) = &parent {
+                fields.push(local("toParent", c(parent), BinderInfo::InstImplicit));
+                let style = BinderInfo::InstImplicit;
+                row.fields
+                    .push(field(&name, "toParent", Some(parent), style));
+                row.parents.push(StructureParent {
+                    name: n(parent),
+                    subobject: true,
+                    projection: n(&format!("{name}.toParent")),
+                });
+            }
+            let label = format!("value{at}");
+            fields.push(local(&label, c("Nat"), BinderInfo::Default));
+            row.fields
+                .push(field(&name, &label, None, BinderInfo::Default));
+            register(&record(env, &name, vec![], fields), &[row]).unwrap()
+        };
+        let mut start = base();
+        let mut known = Vec::new();
+        if with_hidden_names {
+            for at in 0..12 {
+                start = extend(&start, at, &known);
+                known.push(at);
+            }
+            let hidden = |name: &Name| {
+                let name = name.to_display_string();
+                (3..12)
+                    .step_by(4)
+                    .any(|at| name == format!("S{at}") || name.starts_with(&format!("S{at}.")))
+            };
+            let journals = [
+                extension_name(),
+                crate::records::inheritance::extension_name(),
+            ];
+            start = exposed(&start, &journals, |name| !hidden(name));
+            known.retain(|at| start.contains(&n(&format!("S{at}"))));
+            assert_eq!(known.len(), 9);
+        }
+        let mut history = vec![(start, known)];
+        let mut last = 11;
+        for step in 0..60 {
+            let from = if step % 5 == 4 {
+                step * 7 % history.len()
+            } else {
+                history.len() - 1
+            };
+            let (env, mut known) = history[from].clone();
+            last += 1;
+            let env = extend(&env, last, &known);
+            known.push(last);
+            let read = || {
+                (
+                    ImportedStructures::read(&env).unwrap(),
+                    ImportedStructures::read_all(&env).unwrap(),
+                    RecordParents::read(&env).unwrap(),
+                )
+            };
+            let (visible, all, parents) = read();
+            assert_eq!((visible.clone(), all.clone(), parents), anew(read));
+            assert!(visible.get(&n(&format!("S{last}"))).is_some());
+            assert_eq!(all.get(&n("S3")).is_some(), with_hidden_names);
+            assert!(visible.get(&n("S3")).is_none());
+            let activation = |env: &Environment| {
+                let read = Activation::read(env).unwrap();
+                (read.cells_left, read.bytes_left)
+            };
+            assert_eq!(activation(&env), anew(|| activation(&env)));
+            history.push((env, known));
+        }
+    }
+}
+
+/// Every thread that is handed the rows has those that one thread has read.
+#[test]
+fn the_rows_are_read_once_for_all_threads() {
+    use crate::warm::Tables;
+    let fields = vec![local("val", c("Nat"), BinderInfo::Default)];
+    let row = StructureEntry {
+        name: n("Kept"),
+        fields: vec![StructureField {
+            name: n("val"),
+            projection: n("Kept.val"),
+            subobject: None,
+            binder_info: BinderInfo::Default,
+        }],
+        parents: vec![],
+    };
+    let env = register(&record(&base(), "Kept", vec![], fields), &[row]).unwrap();
+    let on_a_new_thread = |tables: Option<&Tables>| {
+        std::thread::scope(|scope| {
+            let read = || {
+                if let Some(tables) = tables {
+                    tables.install();
+                }
+                let rows = ImportedStructures::read(&env).unwrap().entries;
+                Arc::clone(rows.get(&n("Kept")).unwrap())
+            };
+            scope.spawn(read).join().unwrap()
+        })
+    };
+    let here = Arc::clone(
+        ImportedStructures::read(&env)
+            .unwrap()
+            .entries
+            .get(&n("Kept"))
+            .unwrap(),
+    );
+    let kept = Tables::of_this_thread();
+    let ahead = Tables::read(&env);
+    let [first, second, other] = [Some(&kept), Some(&kept), None].map(on_a_new_thread);
+    assert!(Arc::ptr_eq(&here, &first) && Arc::ptr_eq(&here, &second));
+    assert!(!Arc::ptr_eq(&here, &other));
+    let [first, second] = [Some(&ahead); 2].map(on_a_new_thread);
+    assert!(Arc::ptr_eq(&first, &second) && !Arc::ptr_eq(&first, &here));
+    assert_eq!(first, here);
 }

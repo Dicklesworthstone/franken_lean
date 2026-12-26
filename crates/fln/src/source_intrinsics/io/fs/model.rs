@@ -6,7 +6,7 @@
 use super::*;
 
 fn name(label: &str) -> Name {
-    Name::from_components(label.split('.'))
+    crate::spelled::name(label)
 }
 
 fn c(label: &str) -> Expr {

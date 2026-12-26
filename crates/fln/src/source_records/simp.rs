@@ -58,10 +58,10 @@ impl Engine {
         options: &KVMap,
         limits: EngineAdmissionLimits,
     ) -> Result<Outcome<DeclarationBatchAdmission>, EngineExecutionError> {
-        let root = self.logical_root(options);
+        let root = self.deferred_root(options);
         let mut batch = DeclarationBatchAdmission {
             engine: self.clone(),
-            base_logical_root: root,
+            base_logical_root: root.clone(),
             result_logical_root: root,
             admissions: Vec::new(),
             local_instance: None,
@@ -289,7 +289,7 @@ impl Engine {
             source_simp::update_in_phase(batch.engine.environment(), name, rule)
                 .map_err(metadata_error)?;
         }
-        batch.result_logical_root = batch.engine.logical_root(options);
+        batch.result_logical_root = batch.engine.deferred_root(options);
         Ok(Outcome::Complete(batch))
     }
 
@@ -506,7 +506,7 @@ impl Engine {
         .map_err(metadata_error)?;
         checked.engine.environment = environment;
         checked.local_named_simp = local;
-        checked.result_logical_root = checked.engine.logical_root(options);
+        checked.result_logical_root = checked.engine.deferred_root(options);
         Ok(Outcome::Complete(checked))
     }
 
@@ -587,7 +587,7 @@ impl Engine {
                 }
             }
         }
-        batch.result_logical_root = batch.engine.logical_root(options);
+        batch.result_logical_root = batch.engine.deferred_root(options);
         Ok(Outcome::Complete(batch))
     }
 

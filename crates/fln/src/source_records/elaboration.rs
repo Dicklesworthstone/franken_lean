@@ -140,15 +140,15 @@ pub(crate) fn apply_admission_effects(
     options: &KVMap,
 ) -> Result<(), EngineExecutionError> {
     if register_source_reducibility(&mut admission.engine, &admission.declaration, is_instance)? {
-        admission.result_logical_root = admission.engine.logical_root(options);
+        admission.result_logical_root = admission.engine.deferred_root(options);
     }
     if irreducible {
         register_irreducible(&mut admission.engine, &admission.declaration)?;
-        admission.result_logical_root = admission.engine.logical_root(options);
+        admission.result_logical_root = admission.engine.deferred_root(options);
     }
     if let Some(record) = equations {
         record_equation_info(&mut admission.engine, &admission.declaration, record)?;
-        admission.result_logical_root = admission.engine.logical_root(options);
+        admission.result_logical_root = admission.engine.deferred_root(options);
     }
     Ok(())
 }
@@ -174,7 +174,7 @@ pub(crate) fn apply_batch_effects(
         };
         apply_admission_effects(admission, is_instance, irreducible, equations, options)?;
         batch.engine = admission.engine.clone();
-        batch.result_logical_root = admission.result_logical_root;
+        batch.result_logical_root = admission.result_logical_root.clone();
     }
     Ok(())
 }
@@ -187,15 +187,15 @@ pub(crate) fn apply_execution_effects(
     options: &KVMap,
 ) -> Result<(), EngineExecutionError> {
     if register_source_reducibility(&mut execution.engine, &execution.declaration, is_instance)? {
-        execution.result_logical_root = execution.engine.logical_root(options);
+        execution.result_logical_root = execution.engine.deferred_root(options);
     }
     if irreducible {
         register_irreducible(&mut execution.engine, &execution.declaration)?;
-        execution.result_logical_root = execution.engine.logical_root(options);
+        execution.result_logical_root = execution.engine.deferred_root(options);
     }
     if let Some(record) = equations {
         record_equation_info(&mut execution.engine, &execution.declaration, record)?;
-        execution.result_logical_root = execution.engine.logical_root(options);
+        execution.result_logical_root = execution.engine.deferred_root(options);
     }
     Ok(())
 }
@@ -212,6 +212,17 @@ impl Engine {
         options: &KVMap,
         limits: EngineAdmissionLimits,
     ) -> Result<Outcome<Option<DeclarationBatchAdmission>>, EngineExecutionError> {
+        self.admit_matchers_checked_before(matchers, options, limits, None)
+    }
+
+    /// [`Self::admit_matchers`], which publishes what `before` says both seats accept.
+    pub(crate) fn admit_matchers_checked_before(
+        &self,
+        matchers: &[fln_elab::source::matcher::Matcher],
+        options: &KVMap,
+        limits: EngineAdmissionLimits,
+        before: Option<&fln_admission::snapshot::SnapshotAdmissions>,
+    ) -> Result<Outcome<Option<DeclarationBatchAdmission>>, EngineExecutionError> {
         let mut declarations = Vec::new();
         for matcher in matchers {
             for sparse in &matcher.sparse_cases {
@@ -225,7 +236,7 @@ impl Engine {
             return Ok(Outcome::Complete(None));
         }
         let mut batch = match self
-            .admit_declarations(&declarations, options, limits)
+            .admit_declarations_checked_before(&declarations, options, limits, before)
             .map_err(EngineExecutionError::from)?
         {
             Outcome::Complete(batch) => batch,
@@ -304,10 +315,10 @@ impl Engine {
                 })?;
             }
         }
-        batch.result_logical_root = batch.engine.logical_root(options);
+        batch.result_logical_root = batch.engine.deferred_root(options);
         if let Some(last) = batch.admissions.last_mut() {
             last.engine = batch.engine.clone();
-            last.result_logical_root = batch.result_logical_root;
+            last.result_logical_root = batch.result_logical_root.clone();
         }
         Ok(Outcome::Complete(Some(batch)))
     }
@@ -322,11 +333,22 @@ impl Engine {
         options: &KVMap,
         limits: EngineAdmissionLimits,
     ) -> Result<Outcome<Option<DeclarationBatchAdmission>>, EngineExecutionError> {
+        self.admit_source_auxiliaries_checked_before(declarations, options, limits, None)
+    }
+
+    /// [`Self::admit_source_auxiliaries`], which publishes what `before` says both seats accept.
+    pub(crate) fn admit_source_auxiliaries_checked_before(
+        &self,
+        declarations: &[Declaration],
+        options: &KVMap,
+        limits: EngineAdmissionLimits,
+        before: Option<&fln_admission::snapshot::SnapshotAdmissions>,
+    ) -> Result<Outcome<Option<DeclarationBatchAdmission>>, EngineExecutionError> {
         if declarations.is_empty() {
             return Ok(Outcome::Complete(None));
         }
         let mut batch = match self
-            .admit_declarations(declarations, options, limits)
+            .admit_declarations_checked_before(declarations, options, limits, before)
             .map_err(EngineExecutionError::from)?
         {
             Outcome::Complete(batch) => batch,
@@ -347,10 +369,10 @@ impl Engine {
             }
         }
         if updated {
-            batch.result_logical_root = batch.engine.logical_root(options);
+            batch.result_logical_root = batch.engine.deferred_root(options);
             if let Some(last) = batch.admissions.last_mut() {
                 last.engine = batch.engine.clone();
-                last.result_logical_root = batch.result_logical_root;
+                last.result_logical_root = batch.result_logical_root.clone();
             }
         }
         Ok(Outcome::Complete(Some(batch)))

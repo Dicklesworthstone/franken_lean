@@ -80,7 +80,7 @@ fn a_literal_assignment_infers_its_missing_type_in_both_orientations() {
         let report = txn.unify(&left, &right, budget()).unwrap();
         assert_eq!(txn.mvars.get_assigned_expr(&a), Some(&nat()));
         assert_eq!(txn.mvars.get_assigned_expr(&x), Some(&numeral(7)));
-        assert_eq!(report.kernel_checks, 4);
+        assert_eq!(report.kernel_checks, 2);
         assert!(report.residual_metavariables.is_empty());
         assert_eq!(txn.env, env);
     }
@@ -99,7 +99,7 @@ fn inferred_types_propagate_their_universe_without_defaulting() {
         Level::one()
     );
     assert_eq!(report.universe_assignments, vec![u]);
-    assert_eq!(report.kernel_checks, 4);
+    assert_eq!(report.kernel_checks, 2);
 }
 
 #[test]
@@ -113,7 +113,7 @@ fn a_neutral_value_infers_dependent_type_indices() {
     let x = goal(&mut txn, "value", expected);
     let report = txn.unify(&Expr::mvar(x), &value, budget()).unwrap();
     assert_eq!(txn.mvars.get_assigned_expr(&index), Some(&numeral(5)));
-    assert_eq!(report.kernel_checks, 4);
+    assert_eq!(report.kernel_checks, 2);
 }
 
 #[test]
@@ -144,7 +144,7 @@ fn applied_patterns_infer_a_dependent_result_type_family() {
         BinderInfo::Default,
     );
     txn.unify(&Expr::mvar(f), &identity, budget()).unwrap();
-    assert_eq!(report.kernel_checks, 4);
+    assert_eq!(report.kernel_checks, 2);
     assert!(report.residual_metavariables.is_empty());
 }
 
@@ -170,7 +170,7 @@ fn neutral_application_type_hints_do_not_skip_argument_checking() {
             );
             unchanged(&txn, &before);
         } else {
-            assert_eq!(outcome.unwrap().kernel_checks, 4);
+            assert_eq!(outcome.unwrap().kernel_checks, 2);
             assert_eq!(txn.mvars.get_assigned_expr(&a), Some(&nat()));
         }
     }
@@ -192,7 +192,7 @@ fn sort_assignments_infer_successor_universes_not_cumulativity() {
         txn.mvars.get_assigned_expr(&a),
         Some(&Expr::sort(Level::one()))
     );
-    assert_eq!(report.kernel_checks, 4);
+    assert_eq!(report.kernel_checks, 2);
 }
 
 #[test]
@@ -222,7 +222,7 @@ fn queued_type_inference_does_not_count_awakened_obligations_as_solved() {
         ConstraintKind::HasType { .. }
     ));
     assert_eq!(report.solved, vec![selected]);
-    assert_eq!(report.unification.kernel_checks, 4);
+    assert_eq!(report.unification.kernel_checks, 2);
     assert_eq!(txn.mvars.get_assigned_expr(&a), Some(&nat()));
     assert_eq!(txn.mvars.get_assigned_expr(&x), Some(&numeral(11)));
 }
@@ -539,7 +539,7 @@ fn equal_assignment_result_types_do_not_hide_opaque_argument_conversions() {
         unchanged(&txn, &before);
     }
     // Only the attribute-based opacity restriction disappears in this mode.
-    // A conversion inside the argument still goes through both kernel checks.
+    // The kernel still checks the conversion inside the argument.
     let mut all = budget();
     all.transparency = UnificationTransparency::SafeDefinitions;
     let mut open = base.clone();
@@ -547,7 +547,7 @@ fn equal_assignment_result_types_do_not_hide_opaque_argument_conversions() {
     let report = open
         .unify(&Expr::mvar(result.clone()), &invalid, all)
         .unwrap();
-    assert_eq!(report.kernel_checks, 2);
+    assert_eq!(report.kernel_checks, 1);
     assert_eq!(open.mvars.get_assigned_expr(&result), Some(&invalid));
     let mut wrong = base.clone();
     let result = goal(&mut wrong, "result", nat());
@@ -572,7 +572,7 @@ fn equal_assignment_result_types_do_not_hide_opaque_argument_conversions() {
             false
         })
         .unwrap();
-    assert_eq!(report.kernel_checks, 2);
+    assert_eq!(report.kernel_checks, 1);
     assert_eq!(txn.mvars.get_assigned_expr(&target), Some(&valid));
     for stop in 0..polls.get() {
         let mut cancelled = before.clone();

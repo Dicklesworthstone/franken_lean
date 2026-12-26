@@ -31,10 +31,10 @@ pub struct InstanceParameters {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct Metadata {
-    pub classes: BTreeMap<Name, ClassParameters>,
-    pub instances: BTreeMap<Name, InstanceParameters>,
-    pub scopes: BTreeMap<Name, BTreeSet<Option<Name>>>,
-    pub instance_classes: BTreeMap<Name, Name>,
+    pub classes: OrdMap<Name, ClassParameters>,
+    pub instances: OrdMap<Name, InstanceParameters>,
+    pub scopes: OrdMap<Name, BTreeSet<Option<Name>>>,
+    pub instance_classes: OrdMap<Name, Name>,
 }
 
 pub(super) fn name() -> Name {
@@ -201,9 +201,9 @@ pub(super) fn journal_digest(env: &Environment) -> Option<[u8; 32]> {
 pub(super) fn export_classes(
     env: &Environment,
     work_left: &mut usize,
-) -> Result<(BTreeMap<Name, ClassParameters>, usize), InstanceRegistryError> {
+) -> Result<(OrdMap<Name, ClassParameters>, usize), InstanceRegistryError> {
     let Some(extension) = env.extension(&name()) else {
-        return Ok((BTreeMap::new(), 0));
+        return Ok((OrdMap::new(), 0));
     };
     if extension.descriptor != descriptor() {
         return Err(InstanceRegistryError::Malformed);
@@ -211,7 +211,7 @@ pub(super) fn export_classes(
     if extension.len() > MAX_ROWS {
         return Err(InstanceRegistryError::Limit);
     }
-    let mut result = BTreeMap::new();
+    let mut result = OrdMap::new();
     let mut bytes_read = 0usize;
     let charge = |left: &mut usize, amount: usize| -> Result<(), InstanceRegistryError> {
         *left = left
@@ -355,16 +355,25 @@ pub(super) fn read_from(
     if extension.len() > MAX_ROWS {
         return Err(InstanceRegistryError::Limit);
     }
-    for (entry, validation) in env.metadata_validation_entries(&name()).skip(start) {
-        result.apply(validation, &entry.payload)?;
+    let journal = name();
+    let rows = env.metadata_validation_entries(&journal).skip(start);
+    for row in fln_parse::shares::read_rows(rows, 256, |(entry, validation)| {
+        Row::read(validation, &entry.payload)
+    }) {
+        result.record(row?);
     }
     Ok(result)
 }
 
-impl Metadata {
-    /// Validate one journal row and fold it in, as [`read_from`] does for each row in
-    /// journal order. A later row for a name replaces the earlier one.
-    fn apply(&mut self, env: &Environment, payload: &[u8]) -> Result<(), InstanceRegistryError> {
+/// A valid row of the journal.
+enum Row {
+    Class(Name, ClassParameters),
+    /// An instance, its parameters and the class it is of.
+    Instance(Name, InstanceParameters, Name),
+}
+
+impl Row {
+    fn read(env: &Environment, payload: &[u8]) -> Result<Self, InstanceRegistryError> {
         if payload.len() > MAX_ENTRY_BYTES {
             return Err(InstanceRegistryError::Limit);
         }
@@ -374,14 +383,14 @@ impl Metadata {
         }
         let tag = take(&mut bytes, 1)?[0];
         let declaration = read_name(&mut bytes)?;
-        match tag {
+        let row = match tag {
             0 => {
                 let parameters = ClassParameters {
                     out_params: indices(&mut bytes)?,
                     out_level_params: indices(&mut bytes)?,
                 };
                 validate_parameters(env, &declaration, &parameters)?;
-                self.classes.insert(declaration, parameters);
+                Self::Class(declaration, parameters)
             }
             1 => {
                 let priority = u32::from_le_bytes(
@@ -401,19 +410,39 @@ impl Metadata {
                     keys: super::discr_tree::read_keys(&mut bytes)?,
                 };
                 let class = validate_order(env, &declaration, &parameters)?;
-                self.instance_classes.insert(declaration.clone(), class);
-                self.scopes
-                    .entry(declaration.clone())
-                    .or_default()
-                    .insert(parameters.scope.clone());
-                self.instances.insert(declaration, parameters);
+                Self::Instance(declaration, parameters, class)
             }
             _ => return Err(InstanceRegistryError::Malformed),
-        }
+        };
         if !bytes.is_empty() {
             return Err(InstanceRegistryError::Malformed);
         }
+        Ok(row)
+    }
+}
+
+impl Metadata {
+    /// Validate one journal row and fold it in, as [`read_from`] does for each row in
+    /// journal order.
+    fn apply(&mut self, env: &Environment, payload: &[u8]) -> Result<(), InstanceRegistryError> {
+        self.record(Row::read(env, payload)?);
         Ok(())
+    }
+
+    /// A later row for a name replaces the earlier one.
+    fn record(&mut self, row: Row) {
+        match row {
+            Row::Class(class, parameters) => {
+                self.classes.insert(class, parameters);
+            }
+            Row::Instance(declaration, parameters, class) => {
+                self.instance_classes.insert(declaration.clone(), class);
+                self.scopes
+                    .or_default(declaration.clone())
+                    .insert(parameters.scope.clone());
+                self.instances.insert(declaration, parameters);
+            }
+        }
     }
 }
 

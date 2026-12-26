@@ -549,10 +549,11 @@ fn journal_insert(
 impl PartialEq for ExtensionJournal {
     fn eq(&self, other: &Self) -> bool {
         self.len == other.len
-            && self
-                .records()
-                .map(|record| &record.entry)
-                .eq(other.records().map(|record| &record.entry))
+            && (self.shares_structural_prefix(other)
+                || self
+                    .records()
+                    .map(|record| &record.entry)
+                    .eq(other.records().map(|record| &record.entry)))
     }
 }
 
@@ -9023,8 +9024,8 @@ mod tests {
     //
     // The tallies exist because the bounds alone could not discharge the criteria's
     // "exact operation/allocation facts", and the obvious instrument is closed by doctrine:
-    // no `#[global_allocator]` exists anywhere in the workspace and D3's
-    // `#![forbid(unsafe_code)]` rules one out. Recorded so the next reader does not
+    // D3's `#![forbid(unsafe_code)]` rules out an allocator that counts, and the one our
+    // programs use (`fln_rt::ProcessHeap`) does not. Recorded so the next reader does not
     // rediscover that.
     //
     // What replaced it is parametricity. Stage 1 is generic with `Clone + Eq` in scope, so

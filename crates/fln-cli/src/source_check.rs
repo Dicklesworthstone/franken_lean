@@ -52,18 +52,7 @@ impl HeaderWarmup {
                     worker: std::thread::Builder::new()
                         .name("fln-parser-warmup".to_owned())
                         .stack_size(8 * 1024 * 1024)
-                        .spawn(|| {
-                            let _ = fln_parse::builtin_interpreter::reference_builtin_interpreter();
-                            if let Ok(fg) =
-                                fln_parse::extensions::FileGrammar::new(false, &[], None)
-                            {
-                                let fg = fg.own_syntax_only();
-                                let active = fg.grammar();
-                                fln_parse::extensions::with_grammar(&active, || {
-                                    fln_parse::extensions::with_own_syntax_warmup(|| {});
-                                });
-                            }
-                        })
+                        .spawn(Self::parsers)
                         .ok(),
                 }),
             },
@@ -72,6 +61,30 @@ impl HeaderWarmup {
 
     fn builtin_table() -> PendingWorker {
         PendingWorker::parser(fln_parse::builtin_table::reference_builtin_parser_table)
+    }
+
+    /// The builtin parsers, and beside them the grammar that `Init` gives a file. Only then can
+    /// the parsers of that grammar be made: they extend the builtin ones.
+    fn parsers() {
+        use fln_parse::extensions::{FileGrammar, with_grammar, with_own_syntax_warmup};
+        let grammar = || {
+            let file = FileGrammar::new(false, &[], None).ok()?;
+            Some(file.own_syntax_only().grammar())
+        };
+        let grammar = std::thread::scope(|scope| {
+            let beside = std::thread::Builder::new()
+                .name("fln-grammar-warmup".to_owned())
+                .stack_size(8 * 1024 * 1024)
+                .spawn_scoped(scope, grammar);
+            let _ = fln_parse::builtin_interpreter::reference_builtin_interpreter();
+            match beside {
+                Ok(beside) => beside.join().unwrap_or_default(),
+                Err(_) => grammar(),
+            }
+        });
+        if let Some(grammar) = grammar {
+            with_grammar(&grammar, || with_own_syntax_warmup(|| {}));
+        }
     }
 }
 
@@ -375,7 +388,7 @@ impl ModuleBuildContext {
                 // syntax that the implicit Init grammar already contains,
                 // and later modules can use their predecessors' notation.
                 if commands {
-                    execution::preflight_lean_source_program(modules, limits)
+                    execution::preflight_lean_source_program(modules, limits).map(|_| ())
                 } else {
                     let parse = |available| {
                         let mut preflight = limits;
@@ -1249,6 +1262,9 @@ pub(super) fn run(
                 }
             };
             let limits = budget.check_limits(admission, jobs);
+            if imported_macros.is_none() {
+                loaded.foresee(jobs, posture, limits);
+            }
             // Headers and bytes were checked by the loader. User syntax needs
             // its receipt-bound grammar before parsing bodies. Ordinary imports
             // retain their native preflight and do not open executable inputs.
@@ -1276,7 +1292,7 @@ pub(super) fn run(
                     return failed(error.class, &error.detail, error.authority, json, error.exit);
                 }
             }
-            let (engine, olean_base) = match loaded.base_engine(seed, jobs, posture, macro_inputs.as_ref()) {
+            let (engine, olean_base) = match loaded.base_engine(seed, jobs, posture, macro_inputs.as_ref(), Some(limits)) {
                 Ok(base) => base,
                 Err(error) => return failed(error.class, &error.detail, error.authority, json, error.exit),
             };

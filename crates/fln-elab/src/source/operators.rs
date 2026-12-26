@@ -29,6 +29,8 @@
 //! the raw Nat fixture has no classes, unlike the numeric source seed)
 //! does not reach this module: the pin itself would refuse it as an unknown
 //! constant, and the caller keeps its pre-existing seed bridge for it.
+mod closed;
+
 use super::instances::{nonmatch, registry_error};
 use super::*;
 
@@ -59,9 +61,10 @@ pub(super) enum ExplicitOperator {
 
 /// A leaf the pin's `binop%` postpones while its type is unknown: notation whose constructor or
 /// structure only the expected type names (`⟨…⟩`, `{ x := … }` with neither a source nor a type,
-/// `.c`), whose elaborators `tryPostponeIfMVar`. The operator is built over a hole for it, and it
-/// is elaborated afterwards against the type the other leaves gave the hole.
-pub(super) fn postponed_leaf(syntax: &Syntax) -> bool {
+/// `.c`), and `match`, whose elaborators `tryPostponeIfMVar`. The operator is built over a hole for it, and it
+/// is elaborated afterwards against the type the other leaves gave the hole. A `match` keeps its
+/// place where the recursive calls in it are collected `in_order` of elaboration.
+pub(super) fn postponed_leaf(syntax: &Syntax, in_order: bool) -> bool {
     let empty = |syntax: &Syntax| {
         matches!(syntax, Syntax::Node { kind, args, .. }
             if *kind == Name::from_components(["null"]) && args.is_empty())
@@ -83,6 +86,8 @@ pub(super) fn postponed_leaf(syntax: &Syntax) -> bool {
             }
             *kind == parser_kind(&["Term", "anonymousCtor"])
                 || *kind == parser_kind(&["Term", "dotIdent"])
+                // `waitExpectedTypeAndDiscrs` (vendored Lean/Elab/Match.lean:1253).
+                || (!in_order && *kind == parser_kind(&["Term", "match"]))
                 // `↑e` (`elabCoe`'s `tryPostponeIfNoneOrMVar`).
                 || *kind == Name::from_components(["coeNotation"])
                 || (*kind == parser_kind(&["Term", "structInst"])
@@ -275,7 +280,7 @@ pub(super) fn pin_notation(kind: &Name) -> Option<PinNotation> {
         ),
     ];
     ROWS.iter()
-        .find(|(syntax_kind, _)| kind == &Name::str(Name::anonymous(), *syntax_kind))
+        .find(|(syntax_kind, _)| crate::is_spelled(kind, &[*syntax_kind]))
         .map(|(_, notation)| *notation)
 }
 
@@ -993,6 +998,23 @@ impl Context {
         arguments: [Typed; N],
         expected: Option<&Expr>,
     ) -> Result<Typed, NatDefinitionElabError> {
+        if let [left, right] = arguments.as_slice()
+            && let Some(applied) = self.closed_operator_application(function, left, right)?
+        {
+            return match expected {
+                Some(_) => self.finish_term(applied, expected),
+                None => Ok(applied),
+            };
+        }
+        self.open_operator_application(function, arguments, expected)
+    }
+
+    fn open_operator_application<const N: usize>(
+        &mut self,
+        function: &Typed,
+        arguments: [Typed; N],
+        expected: Option<&Expr>,
+    ) -> Result<Typed, NatDefinitionElabError> {
         let mut function = function.clone();
         for argument in arguments {
             function = self.insert_implicits(function, ImplicitInsertion::ExplicitArgument)?;
@@ -1125,37 +1147,50 @@ impl Context {
         if class.is_anonymous() || !self.txn.env.contains(&class) {
             return Ok(false);
         }
+        if let Some(found) = self.closed_homogeneous_instance(&class, max)? {
+            return Ok(found);
+        }
         let mut trial = self.clone();
         // A probe, like the pin's `mkAppM` + `trySynthInstance`, neither solves
         // nor replays the caller's suspended equations.
         trial.equations.clear();
-        let result = (|| {
+        let result = trial.homogeneous_instance(&class, max);
+        self.txn.budget.heartbeats_consumed = trial.txn.budget.heartbeats_consumed;
+        self.txn.adopt_checked_locals(&trial.txn);
+        self.synth_instance_cache = trial.synth_instance_cache;
+        result
+    }
+
+    /// Whether `class max max max` has an instance, asked in a context of its own.
+    fn homogeneous_instance(
+        &mut self,
+        class: &Name,
+        max: &Expr,
+    ) -> Result<bool, NatDefinitionElabError> {
+        let found = (|| {
             // `mkAppM` infers the universe instance from the arguments.
-            let Some(actual) = trial.known_type(max)? else {
+            let Some(actual) = self.known_type(max)? else {
                 return Ok(None);
             };
-            let mut target = trial.constant(&class)?;
+            let mut target = self.constant(class)?;
             for _ in 0..3 {
-                let signature = trial.whnf(&target.type_)?;
+                let signature = self.whnf(&target.type_)?;
                 let ExprNode::ForallE {
                     binder_type, body, ..
                 } = signature.node()
                 else {
                     return Ok(None);
                 };
-                if !trial.coercion_eq(&actual, binder_type)? {
+                if !self.coercion_eq(&actual, binder_type)? {
                     return Ok(None);
                 }
-                target.type_ = trial.substitute(body, max)?;
+                target.type_ = self.substitute(body, max)?;
                 target.value = Expr::app(target.value, max.clone());
             }
-            let target = trial.instantiate(&target.value)?;
-            trial.coercion_instance(target)
+            let target = self.instantiate(&target.value)?;
+            self.coercion_instance(target)
         })();
-        self.txn.budget.heartbeats_consumed = trial.txn.budget.heartbeats_consumed;
-        self.txn.adopt_checked_locals(&trial.txn);
-        self.synth_instance_cache = trial.synth_instance_cache;
-        match result {
+        match found {
             Ok(found) => Ok(found.is_some()),
             Err(error) if probe_says_no(&error) => Ok(false),
             Err(error) => Err(error),

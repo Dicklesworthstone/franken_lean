@@ -1238,8 +1238,9 @@ impl Context {
             // (Lean.Elab.Term.elabMatchAltView).
             let rhs = self.instantiate(&arm.rhs)?;
             let alternative = if arm.fields.is_empty() {
+                // `mkSimpleThunk`.
                 Expr::lam(
-                    Name::anonymous(),
+                    Name::from_components(["_"]),
                     constant("Unit", Vec::new()),
                     rhs,
                     BinderInfo::Default,

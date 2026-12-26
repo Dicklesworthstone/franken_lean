@@ -2380,211 +2380,94 @@ fn native_scaleb_preserves_subnormal_rounding_and_canonicalizes_nan_payloads() {
     );
 }
 
+/// Every exported math function gives what its deterministic counterpart gives.
+///
+/// The exports are called where the compiler does not see which one it is: it may answer a call to
+/// a function called `sin` itself.
 #[test]
 fn deterministic_bare_float_exports_route_every_pinned_symbol() {
     use crate::libm_symbols as symbols;
+    use fln_libm::f32 as single;
+    use std::hint::black_box;
 
-    assert_eq!(
-        symbols::export_fabs(-2.5).to_bits(),
-        fln_libm::abs(-2.5).to_bits()
-    );
-    assert_eq!(
-        symbols::export_acos(0.25).to_bits(),
-        fln_libm::acos(0.25).to_bits()
-    );
-    assert_eq!(
-        symbols::export_acosh(1.25).to_bits(),
-        fln_libm::acosh(1.25).to_bits()
-    );
-    assert_eq!(
-        symbols::export_asin(0.25).to_bits(),
-        fln_libm::asin(0.25).to_bits()
-    );
-    assert_eq!(
-        symbols::export_asinh(0.25).to_bits(),
-        fln_libm::asinh(0.25).to_bits()
-    );
-    assert_eq!(
-        symbols::export_atan(0.25).to_bits(),
-        fln_libm::atan(0.25).to_bits()
-    );
-    assert_eq!(
-        symbols::export_atan2(1.0, -1.0).to_bits(),
-        fln_libm::atan2(1.0, -1.0).to_bits()
-    );
-    assert_eq!(
-        symbols::export_atanh(0.25).to_bits(),
-        fln_libm::atanh(0.25).to_bits()
-    );
-    assert_eq!(
-        symbols::export_cbrt(8.0).to_bits(),
-        fln_libm::cbrt(8.0).to_bits()
-    );
-    assert_eq!(
-        symbols::export_ceil(-2.5).to_bits(),
-        fln_libm::ceil(-2.5).to_bits()
-    );
-    assert_eq!(
-        symbols::export_cos(0.25).to_bits(),
-        fln_libm::cos(0.25).to_bits()
-    );
-    assert_eq!(
-        symbols::export_cosh(0.25).to_bits(),
-        fln_libm::cosh(0.25).to_bits()
-    );
-    assert_eq!(
-        symbols::export_exp(0.25).to_bits(),
-        fln_libm::exp(0.25).to_bits()
-    );
-    assert_eq!(
-        symbols::export_exp2(0.25).to_bits(),
-        fln_libm::exp2(0.25).to_bits()
-    );
-    assert_eq!(
-        symbols::export_floor(-2.5).to_bits(),
-        fln_libm::floor(-2.5).to_bits()
-    );
-    assert_eq!(
-        symbols::export_log(1.25).to_bits(),
-        fln_libm::log(1.25).to_bits()
-    );
-    assert_eq!(
-        symbols::export_log10(1.25).to_bits(),
-        fln_libm::log10(1.25).to_bits()
-    );
-    assert_eq!(
-        symbols::export_log2(1.25).to_bits(),
-        fln_libm::log2(1.25).to_bits()
-    );
-    assert_eq!(
-        symbols::export_pow(2.0, 3.0).to_bits(),
-        fln_libm::pow(2.0, 3.0).to_bits()
-    );
-    assert_eq!(
-        symbols::export_round(-2.5).to_bits(),
-        fln_libm::round(-2.5).to_bits()
-    );
-    assert_eq!(
-        symbols::export_sin(0.25).to_bits(),
-        fln_libm::sin(0.25).to_bits()
-    );
-    assert_eq!(
-        symbols::export_sinh(0.25).to_bits(),
-        fln_libm::sinh(0.25).to_bits()
-    );
-    assert_eq!(
-        symbols::export_sqrt(4.0).to_bits(),
-        fln_libm::sqrt(4.0).to_bits()
-    );
-    assert_eq!(
-        symbols::export_tan(0.25).to_bits(),
-        fln_libm::tan(0.25).to_bits()
-    );
-    assert_eq!(
-        symbols::export_tanh(0.25).to_bits(),
-        fln_libm::tanh(0.25).to_bits()
-    );
+    type Row<F> = (extern "C" fn(F) -> F, fn(F) -> F, F);
+    type PairRow<F> = (extern "C" fn(F, F) -> F, fn(F, F) -> F, F, F);
 
-    assert_eq!(
-        symbols::export_fabsf(-2.5).to_bits(),
-        fln_libm::f32::abs(-2.5).to_bits()
-    );
-    assert_eq!(
-        symbols::export_acosf(0.25).to_bits(),
-        fln_libm::f32::acos(0.25).to_bits()
-    );
-    assert_eq!(
-        symbols::export_acoshf(1.25).to_bits(),
-        fln_libm::f32::acosh(1.25).to_bits()
-    );
-    assert_eq!(
-        symbols::export_asinf(0.25).to_bits(),
-        fln_libm::f32::asin(0.25).to_bits()
-    );
-    assert_eq!(
-        symbols::export_asinhf(0.25).to_bits(),
-        fln_libm::f32::asinh(0.25).to_bits()
-    );
-    assert_eq!(
-        symbols::export_atanf(0.25).to_bits(),
-        fln_libm::f32::atan(0.25).to_bits()
-    );
-    assert_eq!(
-        symbols::export_atan2f(1.0, -1.0).to_bits(),
-        fln_libm::f32::atan2(1.0, -1.0).to_bits()
-    );
-    assert_eq!(
-        symbols::export_atanhf(0.25).to_bits(),
-        fln_libm::f32::atanh(0.25).to_bits()
-    );
-    assert_eq!(
-        symbols::export_cbrtf(8.0).to_bits(),
-        fln_libm::f32::cbrt(8.0).to_bits()
-    );
-    assert_eq!(
-        symbols::export_ceilf(-2.5).to_bits(),
-        fln_libm::f32::ceil(-2.5).to_bits()
-    );
-    assert_eq!(
-        symbols::export_cosf(0.25).to_bits(),
-        fln_libm::f32::cos(0.25).to_bits()
-    );
-    assert_eq!(
-        symbols::export_coshf(0.25).to_bits(),
-        fln_libm::f32::cosh(0.25).to_bits()
-    );
-    assert_eq!(
-        symbols::export_expf(0.25).to_bits(),
-        fln_libm::f32::exp(0.25).to_bits()
-    );
-    assert_eq!(
-        symbols::export_exp2f(0.25).to_bits(),
-        fln_libm::f32::exp2(0.25).to_bits()
-    );
-    assert_eq!(
-        symbols::export_floorf(-2.5).to_bits(),
-        fln_libm::f32::floor(-2.5).to_bits()
-    );
-    assert_eq!(
-        symbols::export_logf(1.25).to_bits(),
-        fln_libm::f32::log(1.25).to_bits()
-    );
-    assert_eq!(
-        symbols::export_log10f(1.25).to_bits(),
-        fln_libm::f32::log10(1.25).to_bits()
-    );
-    assert_eq!(
-        symbols::export_log2f(1.25).to_bits(),
-        fln_libm::f32::log2(1.25).to_bits()
-    );
-    assert_eq!(
-        symbols::export_powf(2.0, 3.0).to_bits(),
-        fln_libm::f32::pow(2.0, 3.0).to_bits()
-    );
-    assert_eq!(
-        symbols::export_roundf(-2.5).to_bits(),
-        fln_libm::f32::round(-2.5).to_bits()
-    );
-    assert_eq!(
-        symbols::export_sinf(0.25).to_bits(),
-        fln_libm::f32::sin(0.25).to_bits()
-    );
-    assert_eq!(
-        symbols::export_sinhf(0.25).to_bits(),
-        fln_libm::f32::sinh(0.25).to_bits()
-    );
-    assert_eq!(
-        symbols::export_sqrtf(4.0).to_bits(),
-        fln_libm::f32::sqrt(4.0).to_bits()
-    );
-    assert_eq!(
-        symbols::export_tanf(0.25).to_bits(),
-        fln_libm::f32::tan(0.25).to_bits()
-    );
-    assert_eq!(
-        symbols::export_tanhf(0.25).to_bits(),
-        fln_libm::f32::tanh(0.25).to_bits()
-    );
+    let double: [Row<f64>; 23] = [
+        (symbols::export_fabs, fln_libm::abs, -2.5),
+        (symbols::export_acos, fln_libm::acos, 0.25),
+        (symbols::export_acosh, fln_libm::acosh, 1.25),
+        (symbols::export_asin, fln_libm::asin, 0.25),
+        (symbols::export_asinh, fln_libm::asinh, 0.25),
+        (symbols::export_atan, fln_libm::atan, 0.25),
+        (symbols::export_atanh, fln_libm::atanh, 0.25),
+        (symbols::export_cbrt, fln_libm::cbrt, 8.0),
+        (symbols::export_ceil, fln_libm::ceil, -2.5),
+        (symbols::export_cos, fln_libm::cos, 0.25),
+        (symbols::export_cosh, fln_libm::cosh, 0.25),
+        (symbols::export_exp, fln_libm::exp, 0.25),
+        (symbols::export_exp2, fln_libm::exp2, 0.25),
+        (symbols::export_floor, fln_libm::floor, -2.5),
+        (symbols::export_log, fln_libm::log, 1.25),
+        (symbols::export_log10, fln_libm::log10, 1.25),
+        (symbols::export_log2, fln_libm::log2, 1.25),
+        (symbols::export_round, fln_libm::round, -2.5),
+        (symbols::export_sin, fln_libm::sin, 0.25),
+        (symbols::export_sinh, fln_libm::sinh, 0.25),
+        (symbols::export_sqrt, fln_libm::sqrt, 4.0),
+        (symbols::export_tan, fln_libm::tan, 0.25),
+        (symbols::export_tanh, fln_libm::tanh, 0.25),
+    ];
+    for (row, (exported, ours, x)) in double.into_iter().enumerate() {
+        let answer = black_box(exported)(x);
+        assert_eq!(answer.to_bits(), ours(x).to_bits(), "f64 row {row}");
+    }
+    let double_pairs: [PairRow<f64>; 2] = [
+        (symbols::export_atan2, fln_libm::atan2, 1.0, -1.0),
+        (symbols::export_pow, fln_libm::pow, 2.0, 3.0),
+    ];
+    for (row, (exported, ours, x, y)) in double_pairs.into_iter().enumerate() {
+        let answer = black_box(exported)(x, y);
+        assert_eq!(answer.to_bits(), ours(x, y).to_bits(), "f64 pair {row}");
+    }
+
+    let singles: [Row<f32>; 23] = [
+        (symbols::export_fabsf, single::abs, -2.5),
+        (symbols::export_acosf, single::acos, 0.25),
+        (symbols::export_acoshf, single::acosh, 1.25),
+        (symbols::export_asinf, single::asin, 0.25),
+        (symbols::export_asinhf, single::asinh, 0.25),
+        (symbols::export_atanf, single::atan, 0.25),
+        (symbols::export_atanhf, single::atanh, 0.25),
+        (symbols::export_cbrtf, single::cbrt, 8.0),
+        (symbols::export_ceilf, single::ceil, -2.5),
+        (symbols::export_cosf, single::cos, 0.25),
+        (symbols::export_coshf, single::cosh, 0.25),
+        (symbols::export_expf, single::exp, 0.25),
+        (symbols::export_exp2f, single::exp2, 0.25),
+        (symbols::export_floorf, single::floor, -2.5),
+        (symbols::export_logf, single::log, 1.25),
+        (symbols::export_log10f, single::log10, 1.25),
+        (symbols::export_log2f, single::log2, 1.25),
+        (symbols::export_roundf, single::round, -2.5),
+        (symbols::export_sinf, single::sin, 0.25),
+        (symbols::export_sinhf, single::sinh, 0.25),
+        (symbols::export_sqrtf, single::sqrt, 4.0),
+        (symbols::export_tanf, single::tan, 0.25),
+        (symbols::export_tanhf, single::tanh, 0.25),
+    ];
+    for (row, (exported, ours, x)) in singles.into_iter().enumerate() {
+        let answer = black_box(exported)(x);
+        assert_eq!(answer.to_bits(), ours(x).to_bits(), "f32 row {row}");
+    }
+    let single_pairs: [PairRow<f32>; 2] = [
+        (symbols::export_atan2f, single::atan2, 1.0, -1.0),
+        (symbols::export_powf, single::pow, 2.0, 3.0),
+    ];
+    for (row, (exported, ours, x, y)) in single_pairs.into_iter().enumerate() {
+        let answer = black_box(exported)(x, y);
+        assert_eq!(answer.to_bits(), ours(x, y).to_bits(), "f32 pair {row}");
+    }
 }
 
 #[test]
@@ -6952,6 +6835,107 @@ fn mark_mt_external_foreach_traverses_child_and_balances_rc() {
             .all(|e| e.kind != EventKind::DoubleRelease && e.kind != EventKind::ForeignPointer)
     );
     crate::membrane::drain_small_bins_for_test();
+}
+
+#[test]
+fn typed_handles_store_take_and_look_without_disturbing_references() {
+    let _guard = lock();
+    shadow::enable();
+    {
+        let text = Obj::mk_string("kept");
+        let mut array = Obj::mk_array(vec![Obj::mk_nat(7), text.clone_ref()]);
+        assert_eq!(array.array_word(0), Some(7));
+        assert_eq!(array.array_word(1), None, "a string is not a word");
+        assert_eq!(array.array_word(2), None);
+        assert_eq!(text.header().rc, 2, "looking takes no reference");
+        assert_eq!(array.try_array_child(0).unwrap().unbox(), 7);
+        assert_eq!(array.try_array_child(1).unwrap().string_view().3, b"kept\0");
+        assert!(array.try_array_child(2).is_none());
+        assert_eq!(text.header().rc, 2);
+
+        // An exclusive array is written in place, and the old element is released.
+        let identity = array.identity_token();
+        assert!(array.store_array_child(1, Obj::mk_nat(8)).is_ok());
+        assert_eq!(array.identity_token(), identity);
+        assert_eq!(text.header().rc, 1);
+        assert_eq!(array.array_word(1), Some(8));
+
+        // A shared one is copied; the other holder sees nothing.
+        let other = array.clone_ref();
+        assert!(array.store_array_child(0, text.clone_ref()).is_ok());
+        assert_ne!(array.identity_token(), identity);
+        assert_eq!(other.identity_token(), identity);
+        assert_eq!((other.header().rc, array.header().rc), (1, 1));
+        assert_eq!(
+            (other.array_word(0), other.array_word(1)),
+            (Some(7), Some(8))
+        );
+        assert_eq!((array.array_word(0), array.array_word(1)), (None, Some(8)));
+        assert_eq!(text.header().rc, 2);
+
+        // A refusal hands the value back and leaves the carrier alone.
+        for index in [2, usize::MAX] {
+            let back = array
+                .store_array_child(index, text.clone_ref())
+                .unwrap_err();
+            assert_eq!(back.identity_token(), text.identity_token());
+        }
+        for mut carrier in [
+            Obj::mk_nat(3),
+            Obj::mk_string("no"),
+            Obj::mk_ctor(0, vec![], &[]),
+        ] {
+            assert!(carrier.array_word(0).is_none() && carrier.try_array_child(0).is_none());
+            assert!(carrier.store_array_child(0, text.clone_ref()).is_err());
+            assert!(carrier.push_array_child(text.clone_ref()).is_err());
+            assert!(carrier.try_array_view().is_none());
+        }
+        assert_eq!(text.header().rc, 2);
+
+        assert!(array.push_array_child(text.clone_ref()).is_ok());
+        assert_eq!(array.array_view().0, 3);
+        assert_eq!(text.header().rc, 3);
+        let shared = array.clone_ref();
+        assert!(array.push_array_child(Obj::mk_nat(1)).is_ok());
+        assert_eq!((shared.array_view().0, array.array_view().0), (3, 4));
+        assert_eq!(text.header().rc, 5, "the copy holds its own two references");
+
+        let mut cell = Obj::mk_ctor(1, vec![text.clone_ref(), Obj::mk_nat(9)], &[0; 8]);
+        assert!(cell.is_exclusive_ctor(1, 2));
+        assert!(!cell.is_exclusive_ctor(0, 2) && !cell.is_exclusive_ctor(1, 1));
+        assert!(!Obj::mk_nat(1).is_exclusive_ctor(1, 0));
+        assert!(!array.is_exclusive_ctor(crate::contract::TAG_ARRAY, 0));
+        assert_eq!(cell.ctor_word(1, 2, 1), Some(9));
+        assert_eq!(cell.ctor_word(1, 2, 0), None, "a string is not a word");
+        for (tag, fields, field) in [(0, 2, 1), (1, 1, 0), (1, 3, 1), (1, 2, 2)] {
+            assert_eq!(cell.ctor_word(tag, fields, field), None);
+        }
+        assert_eq!(Obj::mk_nat(1).ctor_word(1, 2, 1), None);
+        let alias = cell.clone_ref();
+        assert!(!cell.is_exclusive_ctor(1, 2));
+        assert!(
+            cell.take_ctor_child(0).is_none(),
+            "a shared cell keeps its fields"
+        );
+        assert_eq!(alias.ctor_child(0).identity_token(), text.identity_token());
+        drop(alias);
+        assert_eq!(text.header().rc, 6);
+        let child = cell.take_ctor_child(0).unwrap();
+        assert_eq!(child.identity_token(), text.identity_token());
+        assert_eq!(text.header().rc, 6, "the reference moved");
+        assert_eq!(cell.ctor_child(0).unbox(), 0);
+        assert_eq!(cell.take_ctor_child(1).unwrap().unbox(), 9);
+        assert!(
+            cell.take_ctor_child(2).is_none(),
+            "scalar bytes are not a field"
+        );
+        assert!(Obj::mk_nat(4).take_ctor_child(0).is_none());
+        assert!(Obj::mk_string("no").take_ctor_child(0).is_none());
+        drop((cell, child, array, shared, other));
+        assert_eq!(text.header().rc, 1);
+    }
+    let (events, live) = shadow::disable_and_drain();
+    assert_eq!(live, 0, "{events:?}");
 }
 
 #[test]

@@ -4,7 +4,7 @@
 
 use super::*;
 use fln_comp::flbc::{self, Instruction};
-use fln_vm::interpreter::{InlineCaches, execute_cached};
+use fln_vm::interpreter::{ExecutionCacheContext, InlineCaches, execute_cached};
 use std::collections::BTreeSet;
 
 const STACK: usize = 256 * 1024 * 1024;
@@ -85,7 +85,7 @@ fn assert_native_invocations(
     // The difference therefore counts actual observation dispatches; merely
     // retaining an unused intrinsic row cannot satisfy an invocation check.
     let context = ExecutionCacheContext::new(
-        ContentRoot::new(execution.base_logical_root.0.0),
+        ContentRoot::new(execution.base_logical_root.get().0.0),
         source_run_build_profile().0,
         execution.engine.mode(),
     );

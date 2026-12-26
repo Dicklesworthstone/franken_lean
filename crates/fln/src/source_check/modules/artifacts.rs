@@ -1682,7 +1682,7 @@ impl ArtifactData {
                 metadata.defeq.push(tagged.clone());
             }
         }
-        for tagged in backward.difference(&strict) {
+        for tagged in backward.iter().filter(|tagged| !strict.contains(tagged)) {
             meter.work(1)?;
             if !inherited_backward.contains(tagged) {
                 if base.contains(tagged) {

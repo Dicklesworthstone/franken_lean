@@ -13,7 +13,8 @@
 //! across producers. Keep pin rows separate.
 //! `StringBootstrap` reads `FLN_REFERENCE_LIB` and emits the complete native
 //! String adapter inventory, including the per-operation membership mask.
-//! `NatGcd` uses that same library to emit the complete Nat.gcd inventory.
+//! `NatGcd` uses that same library to emit the complete Nat.gcd inventory, and
+//! `Words` to emit what the native fixed-width words and their operations need.
 //! These modes write to stdout. `AllIntrinsics` and `NatBitwise` regenerate
 //! inventory files in the checkout. No mode changes a logical declaration.
 #![forbid(unsafe_code)]
@@ -1075,6 +1076,109 @@ fn string_bootstrap_inventory() -> Result<(), String> {
     Ok(())
 }
 
+/// The methods of a word that `runtime/words.rs` runs natively.
+const WORD_METHODS: [&str; 21] = [
+    "ofBitVec",
+    "toBitVec",
+    "ofNatLT",
+    "ofNat",
+    "toNat",
+    "add",
+    "sub",
+    "mul",
+    "div",
+    "mod",
+    "land",
+    "lor",
+    "xor",
+    "shiftLeft",
+    "shiftRight",
+    "complement",
+    "neg",
+    "log2",
+    "decEq",
+    "decLt",
+    "decLe",
+];
+
+/// Everything the given words compute with. A theorem is listed without a digest and
+/// is not entered: see `source_intrinsics/words.rs`.
+fn word_inventory(environment: &Environment, families: &[&str]) -> Result<String, String> {
+    let mut pending: Vec<Name> = families
+        .iter()
+        .flat_map(|family| WORD_METHODS.map(|method| n(&format!("{family}.{method}"))))
+        .collect();
+    let mut rows = BTreeMap::new();
+    while let Some(label) = pending.pop() {
+        let key = encoded(&label);
+        if rows.contains_key(&key) {
+            continue;
+        }
+        let info = environment
+            .find(&label)
+            .ok_or_else(|| format!("missing {}", label.to_display_string()))?;
+        if matches!(info, ConstantInfo::Thm(_)) {
+            rows.insert(key, "-".to_owned());
+            continue;
+        }
+        let digest = environment.entry(&label).expect("found above").digest();
+        rows.insert(key, digest.to_hex());
+        // One step of the ordinary closure, which would enter the theorems.
+        let mut expressions = vec![&info.constant_val().type_];
+        match info {
+            ConstantInfo::Defn(value) => {
+                expressions.push(&value.value);
+                pending.extend(value.all.iter().cloned());
+            }
+            ConstantInfo::Opaque(value) => {
+                expressions.push(&value.value);
+                pending.extend(value.all.iter().cloned());
+            }
+            ConstantInfo::Induct(value) => {
+                pending.extend(value.all.iter().cloned());
+                pending.extend(value.ctors.iter().cloned());
+            }
+            ConstantInfo::Ctor(value) => pending.push(value.induct.clone()),
+            ConstantInfo::Rec(value) => {
+                pending.extend(value.all.iter().cloned());
+                expressions.extend(value.rules.iter().map(|rule| &rule.rhs));
+            }
+            ConstantInfo::Thm(_) | ConstantInfo::Axiom(_) | ConstantInfo::Quot(_) => {}
+        }
+        let mut visited = HashSet::new();
+        while let Some(expression) = expressions.pop() {
+            if !visited.insert(expression.allocation_identity()) {
+                continue;
+            }
+            match expression.node() {
+                ExprNode::Const { name, .. } => pending.push(name.clone()),
+                ExprNode::App { f, a } => expressions.extend([f, a]),
+                ExprNode::Lam {
+                    binder_type, body, ..
+                }
+                | ExprNode::ForallE {
+                    binder_type, body, ..
+                } => expressions.extend([binder_type, body]),
+                ExprNode::LetE {
+                    type_, value, body, ..
+                } => expressions.extend([type_, value, body]),
+                ExprNode::Proj {
+                    struct_name, expr, ..
+                } => {
+                    pending.push(struct_name.clone());
+                    expressions.push(expr);
+                }
+                ExprNode::MData { expr, .. } => expressions.push(expr),
+                _ => {}
+            }
+        }
+    }
+    Ok(rows
+        .into_iter()
+        .map(|(name, digest)| format!("{name}\t{digest}\n"))
+        .collect())
+}
+
 fn scalar_closures(environment: &Environment) -> Result<(), String> {
     use fln_hash::domain::{Domain, DomainHasher};
     for root in [
@@ -1112,7 +1216,7 @@ fn scalar_closures(environment: &Environment) -> Result<(), String> {
 }
 
 fn main() -> Result<(), String> {
-    const USAGE: &str = "expected String, Char, Nat, SourcePrelude, StringBootstrap, NatBitwise, NatGcd or AllIntrinsics";
+    const USAGE: &str = "expected String, Char, Nat, SourcePrelude, StringBootstrap, NatBitwise, NatGcd, Words or AllIntrinsics";
     let carrier = std::env::args().nth(1).ok_or_else(|| USAGE.to_owned())?;
     if !matches!(
         carrier.as_str(),
@@ -1123,6 +1227,7 @@ fn main() -> Result<(), String> {
             | "StringBootstrap"
             | "NatBitwise"
             | "NatGcd"
+            | "Words"
             | "AllIntrinsics"
     ) {
         return Err(USAGE.to_owned());
@@ -1136,14 +1241,21 @@ fn main() -> Result<(), String> {
             if carrier == "NatBitwise" {
                 return nat_bitwise_inventories();
             }
-            if carrier == "NatGcd" {
+            if carrier == "NatGcd" || carrier == "Words" {
                 let library = std::env::var_os("FLN_REFERENCE_LIB")
                     .map(PathBuf::from)
                     .ok_or_else(|| {
-                        "NatGcd requires FLN_REFERENCE_LIB at the pinned lib/lean".to_owned()
+                        format!("{carrier} requires FLN_REFERENCE_LIB at the pinned lib/lean")
                     })?;
-                let universe = load_init_universe(&library)?;
-                print!("{}", nat_gcd_inventory(&universe.environment)?);
+                let environment = load_init_universe(&library)?.environment;
+                print!(
+                    "{}",
+                    if carrier == "Words" {
+                        word_inventory(&environment, &["UInt64"])?
+                    } else {
+                        nat_gcd_inventory(&environment)?
+                    }
+                );
                 return Ok(());
             }
             if carrier == "AllIntrinsics" {

@@ -131,14 +131,13 @@ fn validate(
     if name.is_anonymous() {
         return Err(EliminatorTagError::Malformed);
     }
-    let info = env
-        .find(name)
+    // Neither tag says anything about the value, which may be a large term.
+    let statement = env
+        .statement(name)
         .ok_or_else(|| EliminatorTagError::UnknownDeclaration(name.clone()))?;
     match kind {
-        TagKind::ElabAsElim => validation::eliminator_type(env, info, remaining),
-        TagKind::SparseCasesOn if matches!(info, ConstantInfo::Defn(_)) => {
-            Ok(info.constant_val().type_.clone())
-        }
+        TagKind::ElabAsElim => validation::eliminator_type(env, statement, remaining),
+        TagKind::SparseCasesOn if env.is_defn(name) == Some(true) => Ok(statement.type_.clone()),
         TagKind::SparseCasesOn => Err(EliminatorTagError::NotDefinition(name.clone())),
     }
 }
@@ -280,19 +279,33 @@ fn read_types_with_hidden(
     Ok((names, hidden_names))
 }
 
+#[derive(Clone)]
+struct CachedElimTags {
+    env: Environment,
+    hidden_names: BTreeSet<Name>,
+    names: Arc<BTreeSet<Name>>,
+}
+
+thread_local! {
+    static SHARED_ELIM_TAGS: std::cell::RefCell<[Option<CachedElimTags>; 2]> =
+        const { std::cell::RefCell::new([None, None]) };
+}
+
+/// What this thread has kept, for the threads that call the result ([`crate::warm`]).
+pub(crate) fn hand_over() -> crate::warm::Installer {
+    let kept = SHARED_ELIM_TAGS.with_borrow(Clone::clone);
+    Box::new(move || SHARED_ELIM_TAGS.set(kept.clone()))
+}
+
+/// Whether a constant of this name stops the type of an eliminator from unfolding as it did.
+pub fn is_smart_unfolding(name: &Name) -> bool {
+    matches!(name.leaf_view(), fln_core::name::LeafView::Str("_sunfold"))
+}
+
 pub fn read_arc(
     env: &Environment,
     kind: TagKind,
 ) -> Result<Arc<BTreeSet<Name>>, EliminatorTagError> {
-    struct CachedElimTags {
-        env: Environment,
-        hidden_names: BTreeSet<Name>,
-        names: Arc<BTreeSet<Name>>,
-    }
-    thread_local! {
-        static SHARED_ELIM_TAGS: std::cell::RefCell<[Option<CachedElimTags>; 2]> =
-            const { std::cell::RefCell::new([None, None]) };
-    }
     let slot = match kind {
         TagKind::ElabAsElim => 0usize,
         TagKind::SparseCasesOn => 1usize,
@@ -309,9 +322,21 @@ pub fn read_arc(
             TagKind::ElabAsElim => {
                 let red = crate::reducibility::extension_name();
                 let [inst, imp] = crate::instances::InstanceRegistry::journal_names();
-                env.preserves_extensions_from(&entry.env, &[&tag_journal, &red, &inst, &imp])
-                    && env.constants_added_since(&entry.env).all(|(added, _)| {
-                        !matches!(added.leaf_view(), fln_core::name::LeafView::Str("_sunfold"))
+                // Of the new constants only one with this last component matters, and only if it
+                // belongs to a constant that was there: the types of the eliminators mention no
+                // later one. An environment that is asked for all of them records that every
+                // constant matters, which would make any later theorem spoil what is prepared
+                // here. So a copy is asked, and whoever relies on the record watches for this
+                // one name (`fln::look_ahead`).
+                let (asked, _) = env.observed();
+                let (known, _) = entry.env.observed();
+                let is_later = |name: Option<&Name>| name.is_some_and(|name| !known.contains(name));
+                // Nor does the status matter that every definition gives itself.
+                (env.preserves_extensions_from(&entry.env, &[&red])
+                    || crate::reducibility::only_new_declarations_since(env, &known, &red))
+                    && env.preserves_extensions_from(&entry.env, &[&tag_journal, &inst, &imp])
+                    && asked.constants_added_since(&entry.env).all(|(added, _)| {
+                        !is_smart_unfolding(added) || is_later(added.parent_ref())
                     })
             }
         };

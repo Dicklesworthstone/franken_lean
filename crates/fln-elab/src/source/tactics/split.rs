@@ -1577,15 +1577,20 @@ impl Context {
                 if trial.rewrite_same(&next_target, root)? {
                     return Ok(None);
                 }
+                // The goal that is left is the transport's argument, wherever the proof has it.
+                let left = Expr::mvar(next_goal.id.clone());
                 let transport = match value.node() {
-                    ExprNode::App { f, a } if a == &Expr::mvar(next_goal.id.clone()) => f.clone(),
-                    ExprNode::MVar { id } if id == &next_goal.id => Expr::lam(
-                        name(&["h"]),
-                        next_target.clone(),
-                        Expr::bvar(0).map_err(|_| failure(SourceInferenceError::Scope))?,
-                        BinderInfo::Default,
-                    ),
-                    _ => return Ok(None),
+                    ExprNode::App { f, a } if *a == left && !f.has_expr_mvar() => f.clone(),
+                    _ => {
+                        let argument = FVarId(trial.fresh_name()?);
+                        let (body, _) = trial.transform_subterms(&value, |_, term| {
+                            Ok((*term == left).then(|| Expr::fvar(argument.clone())))
+                        })?;
+                        let body = body
+                            .abstract_fvar(&argument, 0)
+                            .map_err(|_| failure(SourceInferenceError::Scope))?;
+                        Expr::lam(name(&["h"]), next_target.clone(), body, BinderInfo::Default)
+                    }
                 };
                 if transport.has_expr_mvar() || next_target.has_expr_mvar() {
                     return Ok(None);

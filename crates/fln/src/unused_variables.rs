@@ -24,6 +24,7 @@
 //! ([`applies_well_founded_fixpoint`]), whose pattern variables are still read; and every
 //! binder form other than those read here.
 use fln_core::expr::{BinderInfo, Expr, ExprNode};
+use fln_core::fast_map::FastSet;
 use fln_core::name::{LeafView, Name};
 use fln_core::options::KVMap;
 use fln_syntax::source::SourceInfo;
@@ -81,8 +82,10 @@ fn linted(options: &KVMap, refinement: Option<&str>) -> bool {
         })
 }
 
-fn is_kind(syntax: &Syntax, kind: &[&str]) -> bool {
-    syntax.kind() == Some(&parser_kind(kind))
+pub(crate) fn is_kind(syntax: &Syntax, kind: &[&str]) -> bool {
+    syntax
+        .kind()
+        .is_some_and(|name| fln_elab::is_parser_kind(name, kind))
 }
 
 fn args(syntax: &Syntax) -> &[Syntax] {
@@ -316,13 +319,27 @@ pub(crate) fn applies_well_founded_fixpoint(value: &Expr) -> bool {
         Name::from_components(["WellFounded", "Nat", "fix"]),
     ];
     let mut pending = vec![value];
-    let mut seen = HashSet::new();
+    let mut seen = FastSet::default();
     while let Some(expr) = pending.pop() {
+        // A leaf is looked at faster than it is looked up.
+        match expr.node() {
+            ExprNode::Const { name, .. } => {
+                if fixpoints.contains(name) {
+                    return true;
+                }
+                continue;
+            }
+            ExprNode::BVar { .. }
+            | ExprNode::FVar { .. }
+            | ExprNode::MVar { .. }
+            | ExprNode::Sort { .. }
+            | ExprNode::Lit { .. } => continue,
+            _ => {}
+        }
         if !seen.insert(std::ptr::from_ref(expr.node())) {
             continue;
         }
         match expr.node() {
-            ExprNode::Const { name, .. } if fixpoints.contains(name) => return true,
             ExprNode::App { f, a } => pending.extend([f, a]),
             ExprNode::Lam {
                 binder_type, body, ..
@@ -640,6 +657,7 @@ fn contains_atom_shallow(node: &Syntax, atom: &str) -> bool {
 
 /// The constructor spellings a pattern identifier may name, for telling a pattern variable from
 /// a constructor, and the environment's indexed families with their constructors.
+#[derive(Clone)]
 pub(crate) struct Constructors {
     /// The atomic identifiers that name a constructor where the linted command is: the pin's
     /// pattern elaborator reads an identifier as a constructor only when `resolveGlobalName`
@@ -658,6 +676,7 @@ pub(crate) struct Constructors {
 
 /// A constructor of a family with indices, read from its type for the pin's match elaborator
 /// (see [`unused_pattern_variables`]).
+#[derive(Clone)]
 pub(crate) struct IndexedConstructor {
     pub(crate) name: Name,
     /// Whether this source declares it.

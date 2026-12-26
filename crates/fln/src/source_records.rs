@@ -372,7 +372,7 @@ impl Engine {
                     };
                     elaboration::register_irreducible(&mut batch.engine, declaration)?;
                 }
-                batch.result_logical_root = batch.engine.logical_root(options);
+                batch.result_logical_root = batch.engine.deferred_root(options);
                 Ok(Outcome::Complete(batch))
             }
             Outcome::Inconclusive(reason) => Ok(Outcome::Inconclusive(reason)),
@@ -610,10 +610,10 @@ impl Engine {
                         .check_parsed_source_command_in_scope(parsed, options, limits, 0, scope)?
                     {
                         Outcome::Complete(_) => {
-                            let root = self.logical_root(options);
+                            let root = self.deferred_root(options);
                             Outcome::Complete(DeclarationBatchAdmission {
                                 engine: self.clone(),
-                                base_logical_root: root,
+                                base_logical_root: root.clone(),
                                 result_logical_root: root,
                                 admissions: Vec::new(),
                                 local_instance: None,
@@ -967,7 +967,7 @@ impl Engine {
                 .map_err(DefinitionFrontendError::Elaborate)
                 .map_err(EngineExecutionError::Frontend)?;
             private_implementation.result_logical_root =
-                private_implementation.engine.logical_root(options);
+                private_implementation.engine.deferred_root(options);
         }
         let private_implementation = match self.finish_local_function_batch(
             private_implementation,
@@ -1185,7 +1185,7 @@ impl Engine {
                 batch.engine.environment = tag_protected(&batch.engine, &constructor)?;
             }
         }
-        batch.result_logical_root = batch.engine.logical_root(options);
+        batch.result_logical_root = batch.engine.deferred_root(options);
         Ok(Outcome::Complete(batch))
     }
 
@@ -1327,7 +1327,7 @@ impl Engine {
                         .map_err(DefinitionFrontendError::Elaborate)
                         .map_err(EngineExecutionError::Frontend)?;
                     }
-                    batch.result_logical_root = batch.engine.logical_root(options);
+                    batch.result_logical_root = batch.engine.deferred_root(options);
                 }
                 if let Some((name, priority)) = registration {
                     // Definitions, proof theorems and exported interfaces all
@@ -1377,7 +1377,7 @@ impl Engine {
                         Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
                     };
                     batch.local_instance = local.then_some((name, priority));
-                    batch.result_logical_root = batch.engine.logical_root(options);
+                    batch.result_logical_root = batch.engine.deferred_root(options);
                 }
                 if !default_priorities.is_empty() {
                     let [admitted] = batch.admissions.as_slice() else {
@@ -1389,7 +1389,7 @@ impl Engine {
                         &admitted.declaration,
                         &default_priorities,
                     )?;
-                    batch.result_logical_root = batch.engine.logical_root(options);
+                    batch.result_logical_root = batch.engine.deferred_root(options);
                 }
                 // The pin applies reducibility after type checking and simp
                 // after compilation, independently of inline attribute order.
@@ -1402,7 +1402,7 @@ impl Engine {
                         ))
                     })?;
                     batch.engine.environment = set_reducibility(&batch.engine, &name, status)?;
-                    batch.result_logical_root = batch.engine.logical_root(options);
+                    batch.result_logical_root = batch.engine.deferred_root(options);
                 }
                 if noncomputable.is_some() || inferred_noncomputable {
                     let name = noncomputable.unwrap_or_else(Name::anonymous);
@@ -1413,11 +1413,11 @@ impl Engine {
                     };
                     batch.engine.environment =
                         tag_noncomputable(&batch.engine, &admitted.declaration, &name, scope)?;
-                    batch.result_logical_root = batch.engine.logical_root(options);
+                    batch.result_logical_root = batch.engine.deferred_root(options);
                 }
                 if let Some(name) = protected {
                     batch.engine.environment = tag_protected(&batch.engine, &name)?;
-                    batch.result_logical_root = batch.engine.logical_root(options);
+                    batch.result_logical_root = batch.engine.deferred_root(options);
                 }
                 if let Some(kind) = inline_kind {
                     let [admitted] = batch.admissions.as_slice() else {
@@ -1450,7 +1450,7 @@ impl Engine {
                         }
                         _ => tag_inline(&batch.engine, &admitted.declaration, kind)?,
                     };
-                    batch.result_logical_root = batch.engine.logical_root(options);
+                    batch.result_logical_root = batch.engine.deferred_root(options);
                 }
                 if !executable.is_empty() {
                     let [admitted] = batch.admissions.as_slice() else {
@@ -1485,7 +1485,7 @@ impl Engine {
                                 &executable,
                             )?,
                         };
-                    batch.result_logical_root = batch.engine.logical_root(options);
+                    batch.result_logical_root = batch.engine.deferred_root(options);
                 }
                 if !symm.is_empty() {
                     let [admitted] = batch.admissions.as_slice() else {
@@ -1506,7 +1506,7 @@ impl Engine {
                     };
                     batch.engine.environment = environment;
                     batch.local_symm = local;
-                    batch.result_logical_root = batch.engine.logical_root(options);
+                    batch.result_logical_root = batch.engine.deferred_root(options);
                 }
                 let mut ext_iff_candidate = None;
                 let mut grind_scope = scope.clone();
@@ -1554,7 +1554,7 @@ impl Engine {
                         };
                     }
                     batch.local_ext = local;
-                    batch.result_logical_root = batch.engine.logical_root(options);
+                    batch.result_logical_root = batch.engine.deferred_root(options);
                 }
                 if !grind.is_empty() {
                     let [admitted] = batch.admissions.as_slice() else {
@@ -1575,7 +1575,7 @@ impl Engine {
                         Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
                     };
                     batch.engine.environment = environment;
-                    batch.result_logical_root = batch.engine.logical_root(options);
+                    batch.result_logical_root = batch.engine.deferred_root(options);
                 }
                 if !congr.is_empty() {
                     let [admitted] = batch.admissions.as_slice() else {
@@ -1675,7 +1675,7 @@ impl Engine {
                         }
                     }
                     if env_changed {
-                        batch.result_logical_root = batch.engine.logical_root(options);
+                        batch.result_logical_root = batch.engine.deferred_root(options);
                     }
                 }
                 if !eliminators.is_empty() {
@@ -1696,7 +1696,7 @@ impl Engine {
                     };
                     batch.engine.environment = environment;
                     batch.local_custom_eliminators = local;
-                    batch.result_logical_root = batch.engine.logical_root(options);
+                    batch.result_logical_root = batch.engine.deferred_root(options);
                 }
                 if let Some(declared) = batch
                     .admissions
@@ -1707,7 +1707,7 @@ impl Engine {
                         tag_deprecated(&batch.engine, syntax, &declared, scope, limits.kernel)?
                 {
                     batch.engine.environment = environment;
-                    batch.result_logical_root = batch.engine.logical_root(options);
+                    batch.result_logical_root = batch.engine.deferred_root(options);
                 }
                 let batch = match self.finish_local_function_batch(
                     batch,
@@ -1749,7 +1749,7 @@ impl Engine {
                                 batch.engine.environment = tag_protected(&batch.engine, &name)?;
                             }
                             batch.admissions.push(admitted);
-                            batch.result_logical_root = batch.engine.logical_root(options);
+                            batch.result_logical_root = batch.engine.deferred_root(options);
                         }
                         Ok(Outcome::Inconclusive(reason)) => {
                             return Ok(Outcome::Inconclusive(reason));
@@ -2302,11 +2302,11 @@ impl Engine {
         options: &KVMap,
         limits: EngineAdmissionLimits,
     ) -> Result<Outcome<DeclarationBatchAdmission>, EngineExecutionError> {
-        let root = self.logical_root(options);
+        let root = self.deferred_root(options);
         self.finish_deriving_handlers(
             DeclarationBatchAdmission {
                 engine: self.clone(),
-                base_logical_root: root,
+                base_logical_root: root.clone(),
                 result_logical_root: root,
                 admissions: Vec::new(),
                 local_instance: None,
@@ -2407,7 +2407,7 @@ impl Engine {
                         Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
                         Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
                     };
-                    batch.result_logical_root = batch.engine.logical_root(options);
+                    batch.result_logical_root = batch.engine.deferred_root(options);
                     continue;
                 }
                 let derived = match elaboration_outcome(
@@ -2482,7 +2482,7 @@ impl Engine {
                 // admission stream. Module export/replay must see the whole command.
                 batch.admissions.extend(successor.admissions);
                 batch.engine = successor.engine;
-                batch.result_logical_root = batch.engine.logical_root(options);
+                batch.result_logical_root = batch.engine.deferred_root(options);
             }
         }
         Ok(Outcome::Complete(batch))

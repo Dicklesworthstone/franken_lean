@@ -265,6 +265,138 @@ impl CheckerIdentity {
     }
 }
 
+/// What one file of a module holds, as [`ImportClosureKey`] sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PartDigest {
+    bytes: u64,
+    digest: Digest,
+}
+
+impl PartDigest {
+    pub fn of(bytes: &[u8]) -> Self {
+        let mut hasher = PartHasher::default();
+        hasher.update(bytes);
+        hasher.finish()
+    }
+
+    /// How many bytes were digested.
+    pub fn byte_len(self) -> u64 {
+        self.bytes
+    }
+
+    pub fn digest(self) -> Digest {
+        self.digest
+    }
+}
+
+/// Makes the [`PartDigest`] of a file that is read in pieces. How it is cut does not matter.
+pub struct PartHasher {
+    hasher: DomainHasher,
+    bytes: u64,
+}
+
+impl Default for PartHasher {
+    fn default() -> Self {
+        let mut hasher = DomainHasher::new(Domain::ArtifactClosureComponent);
+        hasher.update(b"fln.olean-part/1\0");
+        Self { hasher, bytes: 0 }
+    }
+}
+
+impl PartHasher {
+    pub fn update(&mut self, piece: &[u8]) {
+        self.hasher.update(piece);
+        self.bytes += piece.len() as u64;
+    }
+
+    pub fn finish(self) -> PartDigest {
+        PartDigest {
+            bytes: self.bytes,
+            digest: self.hasher.finalize(),
+        }
+    }
+}
+
+/// An [`OleanModuleInput`] by what its parts hold.
+#[derive(Debug, Clone, Copy)]
+pub struct ModuleDigests<'a> {
+    pub name: &'a Name,
+    pub exported: PartDigest,
+    pub server: Option<PartDigest>,
+    pub private: Option<PartDigest>,
+}
+
+impl<'a> ModuleDigests<'a> {
+    /// The digests of modules whose bytes are at hand.
+    pub fn of(modules: &[OleanModuleInput<'a>]) -> Vec<Self> {
+        let parts: Vec<&[u8]> = modules
+            .iter()
+            .flat_map(|module| {
+                [
+                    Some(module.artifact),
+                    module.server_artifact,
+                    module.private_artifact,
+                ]
+            })
+            .flatten()
+            .collect();
+        let mut digests = digest_parts(&parts).into_iter();
+        let mut next = || digests.next().expect("invariant: every part has a digest");
+        modules
+            .iter()
+            .map(|module| Self {
+                name: module.name,
+                exported: next(),
+                server: module.server_artifact.map(|_| next()),
+                private: module.private_artifact.map(|_| next()),
+            })
+            .collect()
+    }
+}
+
+/// The digest of each part, in their order. A closure of a few hundred megabytes is worth
+/// several threads, and the largest parts are begun first so that none of them is left for last.
+fn digest_parts(parts: &[&[u8]]) -> Vec<PartDigest> {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const WORTH_A_THREAD: usize = 1 << 20;
+
+    let bytes: usize = parts.iter().map(|part| part.len()).sum();
+    let threads = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(16)
+        .min(bytes / WORTH_A_THREAD + 1);
+    if threads == 1 {
+        return parts.iter().map(|part| PartDigest::of(part)).collect();
+    }
+    let mut order: Vec<usize> = (0..parts.len()).collect();
+    order.sort_by_key(|part| std::cmp::Reverse(parts[*part].len()));
+    let next = AtomicUsize::new(0);
+    let digests: Vec<OnceLock<PartDigest>> = parts.iter().map(|_| OnceLock::new()).collect();
+    let take_part = || {
+        while let Some(part) = order.get(next.fetch_add(1, Ordering::Relaxed)) {
+            digests[*part].get_or_init(|| PartDigest::of(parts[*part]));
+        }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..threads {
+            let started = std::thread::Builder::new()
+                .name("fln-part-digest".to_owned())
+                .spawn_scoped(scope, take_part);
+            // Those that there are, and this thread, go on until all is done.
+            if started.is_err() {
+                break;
+            }
+        }
+        take_part();
+    });
+    digests
+        .into_iter()
+        .zip(parts)
+        .map(|(digest, part)| digest.into_inner().unwrap_or_else(|| PartDigest::of(part)))
+        .collect()
+}
+
 /// The `Domain::CacheKey` digest a record is stored and found under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ImportClosureKey(pub Digest);
@@ -280,94 +412,51 @@ impl ImportClosureKey {
         options: &KVMap,
         checker: CheckerIdentity,
     ) -> Self {
-        let mut hasher = DomainHasher::new(Domain::CacheKey);
-        let options_bytes = options.to_canonical_bytes();
-        let root_bytes: Vec<Vec<u8>> = roots.iter().map(Name::to_canonical_bytes).collect();
-        let mut sorted: Vec<(Vec<u8>, &OleanModuleInput<'_>)> = modules
+        Self::of_digests(&ModuleDigests::of(modules), roots, options, checker)
+    }
+
+    /// [`Self::compute`] for a reader that has digested the parts and no longer holds them. It
+    /// is the key of the bytes that were digested, whatever the files hold by now.
+    pub fn of_digests(
+        modules: &[ModuleDigests<'_>],
+        roots: &[Name],
+        options: &KVMap,
+        checker: CheckerIdentity,
+    ) -> Self {
+        fn count(encoded: &mut Vec<u8>, count: usize) {
+            encoded.extend_from_slice(&u64::try_from(count).unwrap_or(u64::MAX).to_le_bytes());
+        }
+        fn field(encoded: &mut Vec<u8>, bytes: &[u8]) {
+            count(encoded, bytes.len());
+            encoded.extend_from_slice(bytes);
+        }
+        let mut encoded = b"fln.import-closure-key/2\0".to_vec();
+        encoded.extend_from_slice(&checker.0.0);
+        field(&mut encoded, &options.to_canonical_bytes());
+        count(&mut encoded, roots.len());
+        for root in roots {
+            field(&mut encoded, &root.to_canonical_bytes());
+        }
+        let mut sorted: Vec<(Vec<u8>, &ModuleDigests<'_>)> = modules
             .iter()
             .map(|module| (module.name.to_canonical_bytes(), module))
             .collect();
         sorted.sort_by(|left, right| left.0.cmp(&right.0));
-
-        // Pre-allocate all tiny length headers in one contiguous vec so we can
-        // hand a zero-copy scatter-gather slice list directly to parallel BLAKE3.
-        let mut len_headers: Vec<[u8; 8]> =
-            Vec::with_capacity(3 + root_bytes.len() + sorted.len() * 4);
-        len_headers.push(
-            u64::try_from(options_bytes.len())
-                .unwrap_or(u64::MAX)
-                .to_le_bytes(),
-        );
-        len_headers.push(
-            u64::try_from(root_bytes.len())
-                .unwrap_or(u64::MAX)
-                .to_le_bytes(),
-        );
-        for r in &root_bytes {
-            len_headers.push(u64::try_from(r.len()).unwrap_or(u64::MAX).to_le_bytes());
-        }
-        len_headers.push(
-            u64::try_from(sorted.len())
-                .unwrap_or(u64::MAX)
-                .to_le_bytes(),
-        );
-        for (name, module) in &sorted {
-            len_headers.push(u64::try_from(name.len()).unwrap_or(u64::MAX).to_le_bytes());
-            len_headers.push(
-                u64::try_from(module.artifact.len())
-                    .unwrap_or(u64::MAX)
-                    .to_le_bytes(),
-            );
-            for bytes in [module.server_artifact, module.private_artifact]
-                .into_iter()
-                .flatten()
-            {
-                len_headers.push(u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_le_bytes());
-            }
-        }
-
-        const PRESENT: &[u8] = &[1];
-        const ABSENT: &[u8] = &[0];
-        let mut slices: Vec<&[u8]> = Vec::with_capacity(len_headers.len() * 2 + 4);
-        let mut lh = 0usize;
-        slices.push(b"fln.import-closure-key/1\0");
-        slices.push(&checker.0.0);
-        slices.push(&len_headers[lh]);
-        lh += 1;
-        slices.push(&options_bytes);
-        slices.push(&len_headers[lh]);
-        lh += 1;
-        for r in &root_bytes {
-            slices.push(&len_headers[lh]);
-            lh += 1;
-            slices.push(r);
-        }
-        slices.push(&len_headers[lh]);
-        lh += 1;
-        for (name, module) in &sorted {
-            slices.push(&len_headers[lh]);
-            lh += 1;
-            slices.push(name);
-            slices.push(&len_headers[lh]);
-            lh += 1;
-            slices.push(module.artifact);
-            for part in [module.server_artifact, module.private_artifact] {
+        count(&mut encoded, sorted.len());
+        for (name, module) in sorted {
+            field(&mut encoded, &name);
+            for part in [Some(module.exported), module.server, module.private] {
                 match part {
-                    Some(bytes) => {
-                        slices.push(PRESENT);
-                        slices.push(&len_headers[lh]);
-                        lh += 1;
-                        slices.push(bytes);
+                    Some(part) => {
+                        encoded.push(1);
+                        encoded.extend_from_slice(&part.bytes.to_le_bytes());
+                        encoded.extend_from_slice(&part.digest.0);
                     }
-                    None => {
-                        slices.push(ABSENT);
-                    }
+                    None => encoded.push(0),
                 }
             }
         }
-        debug_assert_eq!(lh, len_headers.len());
-        hasher.update_slices_parallel(&slices);
-        ImportClosureKey(hasher.finalize())
+        ImportClosureKey(fln_hash::domain::hash(Domain::CacheKey, &encoded))
     }
 
     pub fn digest(self) -> Digest {
@@ -2814,6 +2903,73 @@ mod tests {
     use fln_env::environment::PmapMerkleRootBuilder;
     use std::cell::Cell;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn a_closure_has_one_key_whoever_digests_its_parts() {
+        let names = ["A", "B", "C"].map(|name| Name::from_components([name]));
+        let (large, small) = (vec![7_u8; 5 << 20], b"small".to_vec());
+        let module = |name: usize, server, private| OleanModuleInput {
+            name: &names[name],
+            artifact: &small,
+            server_artifact: server,
+            private_artifact: private,
+        };
+        let modules = [
+            module(0, None, Some(&large[..])),
+            module(1, Some(&b"server"[..]), Some(&large[..3 << 20])),
+            module(2, Some(&b""[..]), None),
+        ];
+        let checker = CheckerIdentity::of_executable(b"a checker");
+        let options = KVMap::new();
+        let key = |modules: &[OleanModuleInput<'_>], roots: &[Name]| {
+            ImportClosureKey::compute(modules, roots, &options, checker)
+        };
+        let expected = key(&modules, &names[..2]);
+
+        // Read in pieces, and found in another order.
+        let in_pieces = |bytes: &[u8]| {
+            let mut hasher = PartHasher::default();
+            for piece in bytes.chunks(65_537) {
+                hasher.update(piece);
+            }
+            let digest = hasher.finish();
+            assert_eq!(digest.byte_len(), bytes.len() as u64);
+            digest
+        };
+        let mut digests: Vec<_> = modules
+            .iter()
+            .map(|module| ModuleDigests {
+                name: module.name,
+                exported: in_pieces(module.artifact),
+                server: module.server_artifact.map(in_pieces),
+                private: module.private_artifact.map(in_pieces),
+            })
+            .collect();
+        digests.reverse();
+        let of_digests = ImportClosureKey::of_digests(&digests, &names[..2], &options, checker);
+        assert_eq!(of_digests, expected);
+
+        // Whatever is different gives another key.
+        assert_ne!(key(&modules, &names[1..]), expected);
+        assert_ne!(key(&modules[..2], &names[..2]), expected);
+        for change in 0..6 {
+            let mut modules = modules;
+            match change {
+                0 => modules[0].artifact = b"smalL",
+                1 => {
+                    modules[0].server_artifact = modules[0].private_artifact.take();
+                }
+                2 => modules[2].server_artifact = None,
+                3 => modules[2].private_artifact = Some(b""),
+                4 => modules[1].private_artifact = Some(&large[..(3 << 20) - 1]),
+                _ => {
+                    modules[1].name = &names[2];
+                    modules[2].name = &names[1];
+                }
+            }
+            assert_ne!(key(&modules, &names[..2]), expected, "change {change}");
+        }
+    }
 
     #[test]
     fn executable_stream_matches_one_shot_across_hash_and_read_boundaries() {

@@ -273,7 +273,8 @@ impl Preparation<'_> {
             || name == &super::name("_fln_runtime_string_decEq")
             || ["decEq", "decLe", "decLt"]
                 .into_iter()
-                .any(|suffix| name == &super::name(&format!("_fln_runtime_nat_{suffix}"))))
+                .any(|suffix| name == &super::name(&format!("_fln_runtime_nat_{suffix}")))
+            || name.parent().parent() == super::name(words::DECISION))
             || self.environment.contains(name)
             || self.has_private_callable(name)
         {
@@ -315,6 +316,7 @@ impl Preparation<'_> {
             || self.thunk_function_type(name).is_some()
             || self.task_intrinsic_type(name).is_some()
             || self.task_function_type(name).is_some()
+            || self.word_intrinsic_type(name).is_some()
             || self.io_intrinsic_type(name).is_some()
             || self.fs_intrinsic_type(name).is_some()
             || self.float_intrinsic_type(name).is_some()
@@ -1453,6 +1455,7 @@ impl Preparation<'_> {
                         if self.array_record_forbidden(&ctor.induct)?
                             || self.thunk_record_forbidden(&ctor.induct)?
                             || self.task_record_forbidden(&ctor.induct)?
+                            || self.word_record_forbidden(&ctor.induct)?
                         {
                             return Ok(false);
                         }
@@ -1513,6 +1516,7 @@ impl Preparation<'_> {
             || self.array_record_forbidden(family)?
             || self.thunk_record_forbidden(family)?
             || self.task_record_forbidden(family)?
+            || self.word_record_forbidden(family)?
         {
             return Ok(None);
         }
@@ -2090,6 +2094,7 @@ impl Preparation<'_> {
                 .or_else(|| self.thunk_function_type(name))
                 .or_else(|| self.task_intrinsic_type(name))
                 .or_else(|| self.task_function_type(name))
+                .or_else(|| self.word_intrinsic_type(name))
                 .or_else(|| self.io_intrinsic_type(name))
                 .or_else(|| self.fs_intrinsic_type(name))
                 .or_else(|| self.float_intrinsic_type(name))

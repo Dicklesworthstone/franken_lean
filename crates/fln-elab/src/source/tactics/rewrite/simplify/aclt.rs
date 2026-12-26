@@ -161,7 +161,7 @@ impl SimpPlace {
 
 /// `isPerm` read off a rule's admitted statement, its binders' variables standing for the
 /// pattern variables: whether `rules` can hold a permutation rule.
-fn statement_is_perm(statement: &Expr) -> bool {
+pub(super) fn statement_is_perm(statement: &Expr) -> bool {
     let mut body = statement;
     while let ExprNode::ForallE { body: next, .. } | ExprNode::MData { expr: next, .. } =
         body.node()
@@ -284,18 +284,7 @@ impl Context {
                     continue;
                 };
                 let declaration = entry.proof.as_ref().unwrap_or(&entry.declaration);
-                let perm = *memo.rules.get_or_insert(
-                    &environment,
-                    declaration,
-                    declaration.clone(),
-                    |facts| &mut facts.perms,
-                    || {
-                        environment
-                            .statement(declaration)
-                            .is_some_and(|statement| statement_is_perm(&statement.type_))
-                    },
-                );
-                if perm {
+                if memo.statement(&environment, declaration).permutes {
                     return Ok(true);
                 }
             }

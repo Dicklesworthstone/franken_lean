@@ -48,6 +48,7 @@ pub(in crate::source) use decision::AuxNames;
 pub(in crate::source) use fun_ind::FunIndCache;
 pub(crate) use fun_ind::fun_ind_target;
 pub(in crate::source) use refine::RefinementFrame;
+pub(crate) use rewrite::CommonTables;
 pub(in crate::source) use rewrite::SimpKeyCache;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,6 +139,8 @@ pub enum TacticError {
     MalformedScript,
     ExpectedEquality,
     RewriteNoMatch,
+    /// The goal over the rewritten term has no type (the pin's `check motive`).
+    RewriteMotive,
     /// No equation theorem of the definition `rw [f]` names rewrites the goal (the pin's
     /// "Failed to rewrite using equation theorems for `f`", with its hint when there are
     /// several).
@@ -443,6 +446,7 @@ impl std::fmt::Display for TacticError {
                 "rewrite location must name an available local hypothesis"
             ),
             Self::RewriteNoMatch => write!(f, "rewrite found no matching occurrence in the goal"),
+            Self::RewriteMotive => write!(f, "motive is not type correct"),
             Self::RewriteEquations { declaration, hint } => {
                 write!(
                     f,
@@ -775,7 +779,7 @@ enum Work<'a> {
 struct OptionScope<'a> {
     options: KVMap,
     instance_scopes: crate::instances::scoped::ActiveScopes,
-    source_scope: Option<(Box<SourceScope>, usize)>,
+    source_scope: Option<(OnWrite<SourceScope>, usize)>,
     transparency: Option<UnificationTransparency>,
     instructions: Vec<&'a Syntax>,
     cursor: usize,
@@ -1761,6 +1765,29 @@ impl Context {
             value = self.lower_constrained_recursive_calls(&value, &plan)?;
         }
         value = self.lower_deferred_matrix_calls(&value)?;
+        if value.has_expr_mvar()
+            && !goal.introduced.is_empty()
+            && let Some(declaration) = self.txn.mvars.get_decl(&goal.id)
+        {
+            // An arm of a match can be such a goal, too. What waits in it for the type of a matched
+            // numeral, such as `Decidable (a = 1)`, is solved only after the arm has closed: move
+            // it out of the arm's scope, as [`Context::accept_match_branch`] does.
+            let outer = declaration.lctx.clone();
+            let mut body = Typed {
+                value,
+                type_: self.instantiate(&goal.target)?,
+            };
+            if goal.introduced.iter().any(LocalDecl::is_let) {
+                self.capture_source_bound_metavars(&goal.introduced, &outer, &mut body)?;
+            } else {
+                self.capture_bound_metavars(&goal.introduced, &outer, &mut body)?;
+            }
+            value = if self.capture_bound_coercions(&goal.introduced, &outer, &body)? {
+                self.instantiate(&body.value)?
+            } else {
+                body.value
+            };
+        }
         for local in goal.introduced.into_iter().rev() {
             self.tick()?;
             let domain = self.instantiate(&local.type_)?;

@@ -80,6 +80,9 @@ impl Preparation<'_> {
         if requested == &name("String.decEq") || requested == &name("instDecidableEqChar") {
             return self.native_text_decision_target(requested);
         }
+        if let Some(target) = self.word_decision_target(requested)? {
+            return Ok(Some(target));
+        }
         let (index, suffix) = match requested.leaf_view() {
             LeafView::Str("decEq") => (0, "decEq"),
             LeafView::Str("decLe") => (1, "decLe"),
@@ -148,7 +151,7 @@ impl Preparation<'_> {
 
     /// Install the two-argument constructor wrapper before publishing any
     /// pending primitive. Both representations use the same strict binders.
-    fn remember_decision_adapter(
+    pub(super) fn remember_decision_adapter(
         &mut self,
         target: &Name,
         domain: Expr,
@@ -498,7 +501,7 @@ impl Preparation<'_> {
         }
 
         // Bool itself must match the canonical seed family.
-        for expected in fln_elab::seed::source_seed_declarations_iter() {
+        for expected in fln_elab::seed::source_seed() {
             if let Declaration::Inductive(block) = expected
                 && block
                     .types
@@ -527,7 +530,7 @@ impl Preparation<'_> {
             // representative. A same-named foreign family cannot acquire this
             // erasure, and a failed check never fills the cached guard.
             let v436_decidable = self.canonical_v436_decidable_family();
-            for expected in fln_elab::seed::source_seed_declarations_iter() {
+            for expected in fln_elab::seed::source_seed() {
                 self.tick()?;
                 match expected {
                     Declaration::Inductive(block)
@@ -577,7 +580,7 @@ impl Preparation<'_> {
                         if expected.base.name == name("Not")
                             && !canonical_decision_proof_alias(
                                 self.environment.find(&expected.base.name),
-                                &expected,
+                                expected,
                             ) =>
                     {
                         return Err(unsupported("noncanonical decision proof field"));
@@ -636,7 +639,7 @@ impl Preparation<'_> {
         // Use the same candidates admitted by the source seed. Checking only
         // the instance wrapper would miss a replaced carrier decEq dependency;
         // checking only decEq would miss changed eliminator rules.
-        for expected in fln_elab::seed::source_seed_declarations_iter() {
+        for expected in fln_elab::seed::source_seed() {
             self.tick()?;
             let canonical = match expected {
                 Declaration::Axiom(expected)
@@ -644,7 +647,7 @@ impl Preparation<'_> {
                 {
                     !self.seed_decision_overridden(&expected.base.name)?
                         && matches!(self.environment.find(&expected.base.name),
-                        Some(ConstantInfo::Axiom(actual)) if actual == &expected)
+                        Some(ConstantInfo::Axiom(actual)) if actual == expected)
                 }
                 Declaration::Defn(expected)
                     if required_decision_name(&expected.base.name, carrier, instance) =>
@@ -655,11 +658,11 @@ impl Preparation<'_> {
                     if expected.base.name == name("Not") {
                         canonical_decision_proof_alias(
                             self.environment.find(&expected.base.name),
-                            &expected,
+                            expected,
                         )
                     } else {
                         matches!(self.environment.find(&expected.base.name),
-                            Some(ConstantInfo::Defn(actual)) if actual == &expected)
+                            Some(ConstantInfo::Defn(actual)) if actual == expected)
                     }
                 }
                 Declaration::Inductive(block)

@@ -37,6 +37,7 @@ use crate::extensions::{
 #[cfg(test)]
 use crate::extensions::{MergeSemantics, PayloadProvenance};
 use crate::modules::{CancellationProbe, ModuleEpoch};
+use crate::observation::Observations;
 use crate::pmap::{CollisionBudget, DigestPolicy, PKey, PMap};
 use crate::terms::WeightBudget;
 
@@ -170,10 +171,6 @@ pub struct DeclarationPublication {
 
 /// The result of committing a prepared admission.
 #[derive(Debug, Clone)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "returned by value and consumed at once; boxing would allocate on every admission"
-)]
 pub enum DeclarationCommitted {
     Published(DeclarationPublication),
     /// The name was taken between planning and committing. A completed determination,
@@ -183,13 +180,6 @@ pub enum DeclarationCommitted {
     },
 }
 
-/// An immutable, non-authoritative declaration admission decided against one base.
-///
-/// Holding material is not authority. Nothing here is reachable as an environment, it
-/// is never cacheable, and [`Self::commit`] revalidates before publishing. The type is
-/// the twin of `ModuleGraphAdmissionPlan`/`PreparedAdmission` in
-/// [`crate::modules`] on purpose rather than a second invention: one plan shape in the
-/// crate, so a reader who has understood one has understood both.
 /// A declaration with its environment-independent admission facts, from
 /// [`Environment::measure_declaration`]. Only a plan can publish it.
 #[derive(Debug)]
@@ -206,6 +196,13 @@ impl MeasuredDeclaration {
     }
 }
 
+/// An immutable, non-authoritative declaration admission decided against one base.
+///
+/// Holding material is not authority. Nothing here is reachable as an environment, it
+/// is never cacheable, and [`Self::commit`] revalidates before publishing. The type is
+/// the twin of `ModuleGraphAdmissionPlan`/`PreparedAdmission` in
+/// [`crate::modules`] on purpose rather than a second invention: one plan shape in the
+/// crate, so a reader who has understood one has understood both.
 #[derive(Debug)]
 pub struct PreparedDeclarationAdmission {
     schema: u16,
@@ -322,6 +319,7 @@ impl PreparedDeclarationAdmission {
             .insert(name.clone(), NamedDigest::new(self.provisional_digest));
         let base_merged_digests =
             env.insert_base_merged_digest(name.clone(), NamedDigest::new(self.provisional_digest));
+        let inserted = name.clone();
         env.constants
             .try_insert_with_budget(
                 name,
@@ -331,7 +329,7 @@ impl PreparedDeclarationAdmission {
             )
             .map_complete(|constants| {
                 DeclarationCommitted::Published(DeclarationPublication {
-                    environment: Environment {
+                    environment: Environment::of(EnvironmentState {
                         constants,
                         digests,
                         extensions: env.extensions.clone(),
@@ -339,8 +337,9 @@ impl PreparedDeclarationAdmission {
                         assumptions: env.assumptions.clone(),
                         base_layer: env.base_layer.clone(),
                         base_merged_digests,
-                        lineage: env.lineage.advance(),
-                    },
+                        lineage: env.lineage.advance(inserted),
+                        observer: env.observer.clone(),
+                    }),
                     digest: self.provisional_digest,
                     usage: self.usage,
                 })
@@ -1636,6 +1635,8 @@ impl MetadataValidationPrefix {
     }
 }
 
+/// All threads look constants up in it, so it does not share a cache line with its own counts.
+#[repr(align(64))]
 struct EnvironmentBase {
     overlay: Arc<BaseLayerOverlay>,
     digests_blob: Option<Arc<[u8]>>,
@@ -1681,6 +1682,30 @@ fn same_base_layer(
     match (left, right) {
         (None, None) => true,
         (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        _ => false,
+    }
+}
+
+#[inline]
+fn same_journal(
+    left: Option<&Arc<RegisteredExtension>>,
+    right: Option<&Arc<RegisteredExtension>>,
+) -> bool {
+    match (left, right) {
+        (None, None) => true,
+        (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+        _ => false,
+    }
+}
+
+#[inline]
+fn same_assumptions(
+    left: &Option<Arc<BTreeSet<Name>>>,
+    right: &Option<Arc<BTreeSet<Name>>>,
+) -> bool {
+    match (left, right) {
+        (None, None) => true,
+        (Some(left), Some(right)) => Arc::ptr_eq(left, right),
         _ => false,
     }
 }
@@ -1769,12 +1794,34 @@ fn merkle_root_merged_over_declaration_blob(
     )
 }
 
-/// The environment. `Clone` IS `snapshot`: O(1), fully isolated.
-struct DeclLineageNode {
+/// A line of environments, each made from the one before by one insertion.
+struct DeclLineage {
     id: u64,
     head: std::sync::atomic::AtomicU64,
-    parent: Option<(Arc<DeclLineageNode>, u64)>,
-    fork_depth: u8,
+    /// The line this one left, and where.
+    parent: Option<(Arc<DeclLineage>, u64)>,
+    /// A line further back, and where the way from there to this one leaves it. The distances
+    /// are those of a skew binary number, so that any earlier line is a logarithmic number of
+    /// steps away (Myers, "An applicative random-access stack", 1983). Every definition of a file
+    /// leaves the line it is on, because it is tried before it is published.
+    jump: Option<(Arc<DeclLineage>, u64)>,
+    /// How many lines lie before this one.
+    depth: u64,
+}
+
+impl Drop for DeclLineage {
+    /// Nor do lines drop each other. All lines before one are held by its parent, so to let go of
+    /// a jump drops nothing.
+    fn drop(&mut self) {
+        self.jump = None;
+        let mut next = self.parent.take();
+        while let Some((line, _)) = next {
+            next = Arc::into_inner(line).and_then(|mut line| {
+                line.jump = None;
+                line.parent.take()
+            });
+        }
+    }
 }
 
 /// CAS-linearized monotone declaration lineage token.
@@ -1784,9 +1831,24 @@ struct DeclLineageNode {
 /// fresh-name declaration insertions (plus extension-only edits) over the same
 /// base layer. Sibling forks NEVER compare as extensions of each other.
 #[derive(Clone)]
-struct DeclLineageToken {
-    node: Arc<DeclLineageNode>,
+struct DeclLineageToken(Arc<DeclStep>);
+
+/// An environment's place in its line.
+struct DeclStep {
+    line: Arc<DeclLineage>,
     pos: u64,
+    /// The declaration that this step inserted, and the step before it.
+    inserted: Option<(Name, DeclLineageToken)>,
+}
+
+impl Drop for DeclStep {
+    /// A line can be as long as a library, so its steps do not drop each other.
+    fn drop(&mut self) {
+        let mut next = self.inserted.take();
+        while let Some((_, DeclLineageToken(step))) = next {
+            next = Arc::into_inner(step).and_then(|mut step| step.inserted.take());
+        }
+    }
 }
 
 impl Default for DeclLineageToken {
@@ -1796,86 +1858,127 @@ impl Default for DeclLineageToken {
 }
 
 impl DeclLineageToken {
-    const MAX_FORK_DEPTH: u8 = 64;
-
     fn next_id() -> u64 {
         static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
     fn fresh() -> Self {
-        Self {
-            node: Arc::new(DeclLineageNode {
+        Self(Arc::new(DeclStep {
+            line: Arc::new(DeclLineage {
                 id: Self::next_id(),
                 head: std::sync::atomic::AtomicU64::new(0),
                 parent: None,
-                fork_depth: 0,
+                jump: None,
+                depth: 0,
             }),
             pos: 0,
-        }
+            inserted: None,
+        }))
     }
 
-    /// Advance after a strict fresh-name declaration insertion. Linear chains
-    /// share one `DeclLineageNode` in O(1); sibling forks branch cleanly with a
-    /// bounded ancestor pointer so speculative rollbacks never invalidate
-    /// committed descendants of the shared parent.
-    fn advance(&self) -> Self {
-        let next = self.pos.saturating_add(1);
-        if self
-            .node
-            .head
-            .compare_exchange(
-                self.pos,
-                next,
-                std::sync::atomic::Ordering::AcqRel,
-                std::sync::atomic::Ordering::Relaxed,
-            )
-            .is_ok()
-        {
-            Self {
-                node: Arc::clone(&self.node),
-                pos: next,
-            }
+    /// Advance after the strict insertion of the fresh declaration `name`. Linear
+    /// chains share one `DeclLineage` in O(1); sibling forks branch cleanly and
+    /// remember where, so speculative rollbacks never invalidate committed
+    /// descendants of the shared parent.
+    fn advance(&self, name: Name) -> Self {
+        let DeclStep { line, pos, .. } = &*self.0;
+        let next = pos.saturating_add(1);
+        let free = line.head.compare_exchange(
+            *pos,
+            next,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let (line, pos) = if free.is_ok() {
+            (Arc::clone(line), next)
         } else {
-            let (parent, fork_depth) = if self.node.fork_depth < Self::MAX_FORK_DEPTH {
-                (
-                    Some((Arc::clone(&self.node), self.pos)),
-                    self.node.fork_depth + 1,
-                )
-            } else {
-                (None, 0)
+            let further = line.jump.as_ref().and_then(|(near, _)| {
+                let (far, left_at) = near.jump.as_ref()?;
+                (line.depth - near.depth == near.depth - far.depth)
+                    .then(|| (Arc::clone(far), *left_at))
+            });
+            let fork = DeclLineage {
+                id: Self::next_id(),
+                head: std::sync::atomic::AtomicU64::new(0),
+                jump: Some(further.unwrap_or_else(|| (Arc::clone(line), *pos))),
+                parent: Some((Arc::clone(line), *pos)),
+                depth: line.depth + 1,
             };
-            Self {
-                node: Arc::new(DeclLineageNode {
-                    id: Self::next_id(),
-                    head: std::sync::atomic::AtomicU64::new(0),
-                    parent,
-                    fork_depth,
-                }),
-                pos: 0,
-            }
-        }
+            (Arc::new(fork), 0)
+        };
+        Self(Arc::new(DeclStep {
+            line,
+            pos,
+            inserted: Some((name, self.clone())),
+        }))
     }
 
     fn is_extension_of(&self, earlier: &Self) -> bool {
-        let mut cur_node = &self.node;
-        let mut cur_pos = self.pos;
-        for _ in 0..=(Self::MAX_FORK_DEPTH as usize) {
-            if cur_node.id == earlier.node.id {
-                return cur_pos >= earlier.pos;
-            }
-            let Some((parent, parent_pos)) = &cur_node.parent else {
+        let (mut line, mut pos) = (&self.0.line, self.0.pos);
+        let goal = &earlier.0.line;
+        while line.depth > goal.depth {
+            let jump = line
+                .jump
+                .as_ref()
+                .filter(|(far, _)| far.depth >= goal.depth);
+            let Some((before, left_at)) = jump.or(line.parent.as_ref()) else {
                 return false;
             };
-            cur_node = parent;
-            cur_pos = *parent_pos;
+            (line, pos) = (before, *left_at);
         }
-        false
+        line.id == goal.id && pos >= earlier.0.pos
+    }
+
+    /// The declarations inserted since `earlier`, the last one first, or nothing if this line
+    /// does not come from there.
+    fn inserted_since(&self, earlier: &Self) -> Option<Vec<&Name>> {
+        let mut names = Vec::new();
+        let mut current = self;
+        while !Arc::ptr_eq(&current.0, &earlier.0) {
+            let (name, before) = current.0.inserted.as_ref()?;
+            names.push(name);
+            current = before;
+        }
+        Some(names)
     }
 }
 
+/// The environment. `Clone` IS `snapshot`: O(1), fully isolated.
+///
+/// It is one counted handle. Threads that elaborate declarations of one file each derive an
+/// environment of their own ([`Environment::observed`]) and copy that one very often; if a copy
+/// counted the parts, which all these threads share, they would wait for each other every time.
 #[derive(Clone, Default)]
 pub struct Environment {
+    state: Arc<EnvironmentState>,
+}
+
+impl std::ops::Deref for Environment {
+    type Target = EnvironmentState;
+
+    fn deref(&self) -> &EnvironmentState {
+        &self.state
+    }
+}
+
+impl Environment {
+    fn of(state: EnvironmentState) -> Self {
+        Self {
+            state: Arc::new(state),
+        }
+    }
+
+    /// To change this environment, and no other that has the same state.
+    fn state_mut(&mut self) -> &mut EnvironmentState {
+        Arc::make_mut(&mut self.state)
+    }
+}
+
+/// The parts of an [`Environment`]. Nobody else can read or make them.
+#[doc(hidden)]
+#[derive(Clone, Default)]
+pub struct EnvironmentState {
     constants: PMap<Name, Arc<ConstantInfo>>,
     /// `decl_content_digest` of every constant, computed once when it is inserted.
     /// `logical_root` combines these instead of re-serializing every constant on
@@ -1905,10 +2008,16 @@ pub struct Environment {
     /// Monotone declaration-lineage token for sound O(1) cross-command metadata
     /// cache reuse across strict fresh-name declaration extensions.
     lineage: DeclLineageToken,
+    /// Where this environment and those derived from it record what a later declaration could
+    /// answer otherwise ([`crate::observation`]). `None`, the ordinary case, records nothing.
+    observer: Option<Arc<Observations>>,
 }
 
 impl PartialEq for Environment {
     fn eq(&self, other: &Self) -> bool {
+        if Arc::ptr_eq(&self.state, &other.state) {
+            return true;
+        }
         if self.extensions != other.extensions
             || self.metadata_validation != other.metadata_validation
             || self.assumptions != other.assumptions
@@ -1946,7 +2055,7 @@ impl std::fmt::Debug for Environment {
     }
 }
 
-impl Drop for Environment {
+impl Drop for EnvironmentState {
     fn drop(&mut self) {
         if self.constants.len() >= 32_768 {
             let _ = self.assumptions.take();
@@ -1966,11 +2075,14 @@ impl Environment {
         if max_threads <= 1 || self.constants.len() < 32_768 {
             return;
         }
-        let _ = self.assumptions.take();
-        let _ = self.metadata_validation.take();
-        std::mem::take(&mut self.extensions).drop_parallel_if_unique(max_threads);
-        std::mem::take(&mut self.digests.entries).drop_parallel_if_unique(max_threads);
-        std::mem::take(&mut self.constants).drop_parallel_if_unique(max_threads);
+        let Some(state) = Arc::get_mut(&mut self.state) else {
+            return;
+        };
+        let _ = state.assumptions.take();
+        let _ = state.metadata_validation.take();
+        std::mem::take(&mut state.extensions).drop_parallel_if_unique(max_threads);
+        std::mem::take(&mut state.digests.entries).drop_parallel_if_unique(max_threads);
+        std::mem::take(&mut state.constants).drop_parallel_if_unique(max_threads);
     }
     pub fn new() -> Environment {
         Environment::default()
@@ -1988,7 +2100,7 @@ impl Environment {
         digests_blob: Vec<u8>,
     ) -> Environment {
         let overlay = Arc::new(BaseLayerOverlay::new(layer, decls_merkle_root));
-        Environment {
+        Environment::of(EnvironmentState {
             constants: PMap::new(),
             digests: DeclarationDigests::default(),
             extensions: PMap::new(),
@@ -2001,7 +2113,8 @@ impl Environment {
             })),
             base_merged_digests: None,
             lineage: DeclLineageToken::fresh(),
-        }
+            observer: None,
+        })
     }
 
     /// Construct a read-only base-layered environment reading the sealed
@@ -2012,7 +2125,7 @@ impl Environment {
         decls_merkle_root: Digest,
     ) -> Environment {
         let overlay = Arc::new(BaseLayerOverlay::new(layer, decls_merkle_root));
-        Environment {
+        Environment::of(EnvironmentState {
             constants: PMap::new(),
             digests: DeclarationDigests::default(),
             extensions: PMap::new(),
@@ -2025,7 +2138,8 @@ impl Environment {
             })),
             base_merged_digests: None,
             lineage: DeclLineageToken::fresh(),
-        }
+            observer: None,
+        })
     }
 
     /// Export the canonical pre-hashed `pmap-merkle/2` declaration-digest tree
@@ -2071,12 +2185,14 @@ impl Environment {
 
     /// Whether `name` lives in the mutable delta (as opposed to the sealed base layer).
     pub fn has_delta_constant(&self, name: &Name) -> bool {
+        self.observe(name);
         self.constants.contains_key(name)
     }
 
     /// Whether `name` is present exclusively in the sealed immutable base layer
     /// (absent from the mutable delta).
     pub fn is_pure_base_constant(&self, name: &Name) -> bool {
+        self.observe(name);
         !self.constants.contains_key(name)
             && self
                 .base_layer
@@ -2140,23 +2256,132 @@ impl Environment {
         if let Some(info) = self.constants.get(name) {
             return Some(info.as_ref());
         }
-        self.base_layer
+        let found = self
+            .base_layer
             .as_ref()
-            .and_then(|base| base.overlay.find(name))
+            .and_then(|base| base.overlay.find(name));
+        if found.is_none()
+            && let Some(observer) = &self.observer
+        {
+            observer.absent(name);
+        }
+        found
     }
 
     pub fn contains(&self, name: &Name) -> bool {
-        if self.constants.contains_key(name) {
-            return true;
+        let found = self.holds(name);
+        if !found && let Some(observer) = &self.observer {
+            observer.absent(name);
         }
-        self.base_layer
-            .as_ref()
-            .is_some_and(|base| base.overlay.contains(name))
+        found
+    }
+
+    /// [`Self::contains`] without recording the question.
+    fn holds(&self, name: &Name) -> bool {
+        self.constants.contains_key(name)
+            || self
+                .base_layer
+                .as_ref()
+                .is_some_and(|base| base.overlay.contains(name))
+    }
+
+    /// Record that `name` is absent, if it is, for a reader below that answers without
+    /// [`Self::find`].
+    fn observe(&self, name: &Name) {
+        if let Some(observer) = &self.observer
+            && !self.holds(name)
+        {
+            observer.absent(name);
+        }
+    }
+
+    /// Record that a reader goes through all constants.
+    fn observe_every_constant(&self) {
+        if let Some(observer) = &self.observer {
+            observer.every_constant();
+        }
+    }
+
+    /// This environment, and an empty record of what is asked of it and of those derived from it.
+    #[must_use]
+    pub fn observed(&self) -> (Self, Arc<Observations>) {
+        let observer = Arc::new(Observations::default());
+        let mut observed = self.clone();
+        observed.state_mut().observer = Some(Arc::clone(&observer));
+        (observed, observer)
+    }
+
+    /// Record that a result with these observations was used here instead of computing it again.
+    pub fn relies_on(&self, observations: &Arc<Observations>) {
+        if let Some(observer) = &self.observer {
+            observer.include(observations);
+        }
+    }
+
+    /// Whether everything `observations` recorded of `earlier` is still so here: this environment
+    /// only adds declarations to it, none of which a reader had looked for in vain, no reader went
+    /// through all constants if there are new ones, and the journals read are the same.
+    pub fn answers_as(&self, earlier: &Self, observations: &Observations) -> bool {
+        self.answers_apart_from(earlier, observations, |_| false)
+    }
+
+    /// [`Self::answers_as`], not counting the declarations that are the reader's `own`: it found
+    /// their names free and then declared them itself.
+    pub fn answers_apart_from(
+        &self,
+        earlier: &Self,
+        observations: &Observations,
+        own: impl Fn(&Name) -> bool,
+    ) -> bool {
+        self.still_answers(earlier, observations, own, |_| false)
+    }
+
+    /// [`Self::answers_as`] for a caller that has compared some of the journals itself: `vouched`
+    /// says of a journal that has grown that nothing asked of it has another answer now.
+    pub fn answers_as_vouched(
+        &self,
+        earlier: &Self,
+        observations: &Observations,
+        vouched: impl Fn(&Name) -> bool,
+    ) -> bool {
+        self.still_answers(earlier, observations, |_| false, vouched)
+    }
+
+    fn still_answers(
+        &self,
+        earlier: &Self,
+        observations: &Observations,
+        own: impl Fn(&Name) -> bool,
+        vouched: impl Fn(&Name) -> bool,
+    ) -> bool {
+        if !self.is_declaration_extension_of(earlier)
+            || !self.has_same_metadata_validation(earlier)
+            || !same_assumptions(&self.assumptions, &earlier.assumptions)
+        {
+            return false;
+        }
+        let journals_hold = self.same_extension_maps(earlier)
+            || observations.journals_hold(&|journal| {
+                journal.is_some_and(|journal| {
+                    same_journal(
+                        self.extensions.get(journal),
+                        earlier.extensions.get(journal),
+                    ) || vouched(journal)
+                })
+            });
+        journals_hold
+            && (self.same_declaration_maps(earlier)
+                || (observations.allows_additions() && {
+                    let mut added = self.names_added_since(earlier);
+                    added.retain(|name| !own(name));
+                    !observations.any_was_absent(&added)
+                }))
     }
 
     /// The name, universe parameters and type of `name`. Unlike [`Self::find`], this does not decode
     /// the proof of a theorem that lies in a sealed base layer.
     pub fn statement(&self, name: &Name) -> Option<&ConstantVal> {
+        self.observe(name);
         if let Some(info) = self.constants.get(name) {
             return Some(info.constant_val());
         }
@@ -2178,6 +2403,7 @@ impl Environment {
     /// `ConstantInfo::Defn`, without decoding `Expr` payloads from a sealed
     /// base layer (`None` if absent, `Some(true)` if `Defn`, `Some(false)` otherwise).
     pub fn is_defn(&self, name: &Name) -> Option<bool> {
+        self.observe(name);
         if let Some(info) = self.constants.get(name) {
             return Some(matches!(info.as_ref(), ConstantInfo::Defn(_)));
         }
@@ -2192,6 +2418,7 @@ impl Environment {
     /// `ConstantInfo::Thm`, without decoding `Expr` payloads from a sealed
     /// base layer (`None` if absent, `Some(true)` if `Thm`, `Some(false)` otherwise).
     pub fn is_thm(&self, name: &Name) -> Option<bool> {
+        self.observe(name);
         if let Some(info) = self.constants.get(name) {
             return Some(matches!(info.as_ref(), ConstantInfo::Thm(_)));
         }
@@ -2205,6 +2432,7 @@ impl Environment {
     /// Classify whether `name` is present in `self` and is a `ConstantInfo::Ctor`
     /// without decoding `Expr` payloads from a sealed base layer.
     pub fn is_ctor(&self, name: &Name) -> Option<bool> {
+        self.observe(name);
         if let Some(info) = self.constants.get(name) {
             return Some(matches!(info.as_ref(), ConstantInfo::Ctor(_)));
         }
@@ -2218,6 +2446,7 @@ impl Environment {
     /// Classify whether `name` is present in `self` and is either a `Defn` or
     /// `Opaque` without decoding `Expr` payloads from a sealed base layer.
     pub fn is_defn_or_opaque(&self, name: &Name) -> Option<bool> {
+        self.observe(name);
         if let Some(info) = self.constants.get(name) {
             return Some(matches!(
                 info.as_ref(),
@@ -2234,6 +2463,7 @@ impl Environment {
     /// Classify whether `name` is present in `self` and is a non-mutual `Defn`
     /// (`all.len() == 1`) without decoding `Expr` payloads from a sealed base layer.
     pub fn is_non_mutual_defn(&self, name: &Name) -> Option<bool> {
+        self.observe(name);
         if let Some(info) = self.constants.get(name) {
             return Some(matches!(info.as_ref(), ConstantInfo::Defn(d) if d.all.len() == 1));
         }
@@ -2247,6 +2477,7 @@ impl Environment {
     /// Zero-decode check for whether `name` is a non-unsafe `Induct` or `Axiom`
     /// (valid typeclass target), returning `None` if absent or unsupported by the base layer.
     pub fn is_valid_instance_class(&self, name: &Name) -> Option<bool> {
+        self.observe(name);
         if let Some(info) = self.constants.get(name) {
             return Some(match info.as_ref() {
                 ConstantInfo::Induct(value) => !value.is_unsafe,
@@ -2264,6 +2495,7 @@ impl Environment {
     /// Zero-decode check for whether `name` is a `Safe` `Abbrev` `Defn` (which
     /// `metered_instance_telescope` must unfold).
     pub fn is_safe_abbrev_defn(&self, name: &Name) -> Option<bool> {
+        self.observe(name);
         if let Some(info) = self.constants.get(name) {
             return Some(matches!(
                 info.as_ref(),
@@ -2289,6 +2521,7 @@ impl Environment {
         name: &Name,
         remaining: &mut usize,
     ) -> Option<crate::base_layer::BaseInstanceTypeHead> {
+        self.observe(name);
         if self.constants.contains_key(name) {
             return None;
         }
@@ -2306,6 +2539,7 @@ impl Environment {
         name: &Name,
         remaining: &mut usize,
     ) -> Option<Result<Option<u32>, ()>> {
+        self.observe(name);
         if self.constants.contains_key(name) {
             return None;
         }
@@ -2318,7 +2552,21 @@ impl Environment {
     /// Whether the immutable declaration maps share the same root. This is an
     /// O(1), sufficient cache-reuse test, not content equality. Independently
     /// rebuilt equal maps may return false; extension changes are irrelevant.
+    ///
+    /// Environments that report to different records ([`crate::observation`]) are never the same.
     pub fn has_same_declarations(&self, other: &Self) -> bool {
+        self.same_observer(other) && self.same_declaration_maps(other)
+    }
+
+    fn same_observer(&self, other: &Self) -> bool {
+        match (&self.observer, &other.observer) {
+            (None, None) => true,
+            (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+            _ => false,
+        }
+    }
+
+    fn same_declaration_maps(&self, other: &Self) -> bool {
         self.constants.is_same_structure(&other.constants)
             && same_base_layer(&self.base_layer, &other.base_layer)
     }
@@ -2326,6 +2574,15 @@ impl Environment {
     /// Whether the immutable extension maps share the same root. This is a
     /// conservative O(1) cache-reuse test, analogous to [`Self::has_same_declarations`].
     pub fn has_same_extensions(&self, other: &Self) -> bool {
+        if !self.same_observer(other) {
+            for observer in [&self.observer, &other.observer].into_iter().flatten() {
+                observer.every_journal();
+            }
+        }
+        self.same_extension_maps(other)
+    }
+
+    fn same_extension_maps(&self, other: &Self) -> bool {
         self.extensions.is_same_structure(&other.extensions)
     }
 
@@ -2344,13 +2601,9 @@ impl Environment {
     /// imported metadata validation, and provisional assumptions.
     pub fn has_same_snapshot(&self, other: &Self) -> bool {
         self.has_same_declarations(other)
-            && self.has_same_extensions(other)
+            && self.same_extension_maps(other)
             && self.has_same_metadata_validation(other)
-            && match (&self.assumptions, &other.assumptions) {
-                (None, None) => true,
-                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
-                _ => false,
-            }
+            && same_assumptions(&self.assumptions, &other.assumptions)
     }
 
     /// Conservative O(1) test: `self` was derived from `earlier` solely by zero
@@ -2358,7 +2611,7 @@ impl Environment {
     /// over the same base layer. Every constant present in `earlier` is
     /// guaranteed identical in `self`. Sibling forks always return `false`.
     pub fn is_declaration_extension_of(&self, earlier: &Self) -> bool {
-        if self.has_same_declarations(earlier) {
+        if self.same_declaration_maps(earlier) {
             return true;
         }
         same_base_layer(&self.base_layer, &earlier.base_layer)
@@ -2373,17 +2626,16 @@ impl Environment {
     /// Any journal-derived metadata table read from `earlier` with zero hidden
     /// (filtered-out) entries is mathematically identical on `self`.
     pub fn preserves_journals_from(&self, earlier: &Self) -> bool {
+        if let Some(observer) = &self.observer {
+            observer.every_journal();
+        }
         if self.has_same_snapshot(earlier) {
             return true;
         }
         self.is_declaration_extension_of(earlier)
-            && earlier.has_same_extensions(self)
+            && earlier.same_extension_maps(self)
             && earlier.has_same_metadata_validation(self)
-            && match (&self.assumptions, &earlier.assumptions) {
-                (None, None) => true,
-                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
-                _ => false,
-            }
+            && same_assumptions(&self.assumptions, &earlier.assumptions)
     }
 
     /// Conservative O(1) test: `self` is a monotone fresh-name declaration
@@ -2395,29 +2647,26 @@ impl Environment {
     /// appended by `:= rfl`) never invalidate caches whose journals are in
     /// `ext_names`.
     pub fn preserves_extensions_from(&self, earlier: &Self, ext_names: &[&Name]) -> bool {
+        if let Some(observer) = &self.observer {
+            for name in ext_names {
+                observer.journal(name);
+            }
+        }
         if self.has_same_snapshot(earlier) {
             return true;
         }
         if !self.is_declaration_extension_of(earlier)
             || !earlier.has_same_metadata_validation(self)
-            || !match (&self.assumptions, &earlier.assumptions) {
-                (None, None) => true,
-                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
-                _ => false,
-            }
+            || !same_assumptions(&self.assumptions, &earlier.assumptions)
         {
             return false;
         }
-        if earlier.has_same_extensions(self) {
+        if earlier.same_extension_maps(self) {
             return true;
         }
-        ext_names.iter().all(|name| {
-            match (self.extensions.get(name), earlier.extensions.get(name)) {
-                (None, None) => true,
-                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
-                _ => false,
-            }
-        })
+        ext_names
+            .iter()
+            .all(|name| same_journal(self.extensions.get(name), earlier.extensions.get(name)))
     }
 
     /// Verify in `O(|added_delta|)` that none of the previously hidden names in
@@ -2425,7 +2674,10 @@ impl Environment {
     /// added between `earlier` and `self`. Returns `false` if `self` is not a
     /// monotone declaration extension of `earlier`.
     pub fn hidden_names_still_absent(&self, earlier: &Self, hidden: &BTreeSet<Name>) -> bool {
-        if self.has_same_declarations(earlier) {
+        if let Some(observer) = &self.observer {
+            observer.all_absent(hidden);
+        }
+        if self.same_declaration_maps(earlier) {
             return true;
         }
         if !self.is_declaration_extension_of(earlier) {
@@ -2434,8 +2686,9 @@ impl Environment {
         if hidden.is_empty() {
             return true;
         }
-        self.constants_added_since(earlier)
-            .all(|(name, _)| !hidden.contains(name))
+        self.names_added_since(earlier)
+            .into_iter()
+            .all(|name| !hidden.contains(name))
     }
 
     /// Bind exact imported public metadata to its checked complete implementation.
@@ -2453,7 +2706,7 @@ impl Environment {
     /// the separately retained implementation cannot change logical lookup.
     #[must_use]
     pub fn with_imported_metadata_validation(&self, checked_complete: &Self) -> Self {
-        let validation = Environment {
+        let validation = Environment::of(EnvironmentState {
             constants: checked_complete.constants.clone(),
             digests: checked_complete.digests.clone(),
             extensions: self.extensions.clone(),
@@ -2462,8 +2715,9 @@ impl Environment {
             base_layer: checked_complete.base_layer.clone(),
             base_merged_digests: checked_complete.base_merged_digests.clone(),
             lineage: checked_complete.lineage.clone(),
-        };
-        Environment {
+            observer: None,
+        });
+        Environment::of(EnvironmentState {
             constants: self.constants.clone(),
             digests: self.digests.clone(),
             extensions: self.extensions.clone(),
@@ -2472,7 +2726,8 @@ impl Environment {
             base_layer: self.base_layer.clone(),
             base_merged_digests: self.base_merged_digests.clone(),
             lineage: self.lineage.clone(),
-        }
+            observer: self.observer.clone(),
+        })
     }
 
     /// Whether this environment carries a distinct imported metadata-validation
@@ -2486,6 +2741,9 @@ impl Environment {
     /// keeps a dropped implementation's address from being reused without
     /// keeping its private declarations alive. Exclude provisional worlds.
     pub fn metadata_validation_prefix(&self, name: &Name) -> Option<MetadataValidationPrefix> {
+        if let Some(observer) = &self.observer {
+            observer.journal(name);
+        }
         if self.has_assumptions()
             || self
                 .metadata_validation
@@ -2540,6 +2798,7 @@ impl Environment {
     /// `ConstantInfo` or re-hashing `Expr` trees when backed by a sealed framed
     /// `pmap-merkle/2` base layer.
     pub fn decl_digest(&self, name: &Name) -> Option<Digest> {
+        self.observe(name);
         if let Some(named) = self.digests.entries.get(name) {
             return Some(named.digest);
         }
@@ -2561,6 +2820,7 @@ impl Environment {
     /// The constant named `name` with the digest this environment computed for
     /// it, to carry into another environment without re-hashing.
     pub fn entry(&self, name: &Name) -> Option<EnvironmentEntry> {
+        self.observe(name);
         if let Some(info) = self.constants.get(name) {
             return Some(EnvironmentEntry {
                 info: Arc::clone(info),
@@ -2588,16 +2848,17 @@ impl Environment {
         }
         let named = NamedDigest::new(entry.digest);
         let base_merged_digests = self.insert_base_merged_digest(name.clone(), named.clone());
-        Ok(Environment {
+        Ok(Environment::of(EnvironmentState {
             digests: self.digests.insert(name.clone(), named),
+            lineage: self.lineage.advance(name.clone()),
             constants: self.constants.insert(name, entry.info),
             extensions: self.extensions.clone(),
             metadata_validation: self.metadata_validation.clone(),
             assumptions: self.assumptions.clone(),
             base_layer: self.base_layer.clone(),
             base_merged_digests,
-            lineage: self.lineage.advance(),
-        })
+            observer: self.observer.clone(),
+        }))
     }
 
     /// Borrow every constant in deterministic persistent-map order (plus any
@@ -2608,6 +2869,7 @@ impl Environment {
     /// checkers use it to derive a complete view instead of maintaining a second,
     /// caller-supplied declaration inventory that can drift from the environment.
     pub fn constants(&self) -> impl Iterator<Item = (&Name, &ConstantInfo)> {
+        self.observe_every_constant();
         let delta = self
             .constants
             .iter()
@@ -2626,6 +2888,7 @@ impl Environment {
     /// Borrow every constant's `Name` without decoding `ConstantInfo` / `Expr`
     /// payloads for sealed base-layer entries.
     pub fn constant_names(&self) -> impl Iterator<Item = &Name> {
+        self.observe_every_constant();
         let delta = self.constants.iter().map(|(name, _)| name);
         let base_slots = self
             .base_layer
@@ -2641,6 +2904,7 @@ impl Environment {
     /// Borrow only mutable delta constant names (excluding sealed base-layer
     /// constants).
     pub fn delta_constant_names(&self) -> impl Iterator<Item = &Name> {
+        self.observe_every_constant();
         self.constants.iter().map(|(name, _)| name)
     }
 
@@ -2668,6 +2932,7 @@ impl Environment {
         leaves: &'a std::collections::HashSet<String>,
         include_non_str: bool,
     ) -> impl Iterator<Item = (&'a Name, &'a ConstantInfo)> {
+        self.observe_every_constant();
         let name_matches = move |name: &Name| match name.leaf_view() {
             fln_core::name::LeafView::Str(text) => leaves.contains(text),
             _ => include_non_str,
@@ -2716,6 +2981,7 @@ impl Environment {
     /// delta constants) while skipping 98% of non-inductive base-layer slots
     /// via their 1-byte kind tag without decoding `Expr` payloads.
     pub fn ctors_and_inducts(&self) -> impl Iterator<Item = (&Name, &ConstantInfo)> {
+        self.observe_every_constant();
         let delta = self
             .constants
             .iter()
@@ -2748,6 +3014,24 @@ impl Environment {
         &'a self,
         base: &'a Environment,
     ) -> impl Iterator<Item = (&'a Name, &'a ConstantInfo)> {
+        self.observe_every_constant();
+        self.added_since(base)
+    }
+
+    /// The names in [`Self::added_since`], in no particular order.
+    fn names_added_since<'a>(&'a self, earlier: &'a Environment) -> Vec<&'a Name> {
+        if same_base_layer(&self.base_layer, &earlier.base_layer)
+            && let Some(names) = self.lineage.inserted_since(&earlier.lineage)
+        {
+            return names;
+        }
+        self.added_since(earlier).map(|(name, _)| name).collect()
+    }
+
+    fn added_since<'a>(
+        &'a self,
+        base: &'a Environment,
+    ) -> impl Iterator<Item = (&'a Name, &'a ConstantInfo)> {
         let shared_base = same_base_layer(&self.base_layer, &base.base_layer);
         let delta = self
             .constants
@@ -2775,6 +3059,9 @@ impl Environment {
 
     /// Borrow every registered extension in deterministic persistent-map order.
     pub fn extensions(&self) -> impl Iterator<Item = (&Name, &crate::extensions::ExtensionState)> {
+        if let Some(observer) = &self.observer {
+            observer.every_journal();
+        }
         self.extensions
             .iter()
             .map(|(name, registered)| (name, &registered.state))
@@ -2883,16 +3170,17 @@ impl Environment {
         let digest = Environment::decl_content_digest(&info);
         let named = NamedDigest::new(digest);
         let base_merged_digests = self.insert_base_merged_digest(name.clone(), named.clone());
-        Ok(Environment {
+        Ok(Environment::of(EnvironmentState {
             digests: self.digests.insert(name.clone(), named),
+            lineage: self.lineage.advance(name.clone()),
             constants: self.constants.insert(name, Arc::new(info)),
             extensions: self.extensions.clone(),
             metadata_validation: self.metadata_validation.clone(),
             assumptions: self.assumptions.clone(),
             base_layer: self.base_layer.clone(),
             base_merged_digests,
-            lineage: self.lineage.advance(),
-        })
+            observer: self.observer.clone(),
+        }))
     }
 
     /// Resource-bounded declaration admission (bead `fln-amv.13`).
@@ -2947,10 +3235,11 @@ impl Environment {
         let named = NamedDigest::new(Environment::decl_content_digest(&info));
         let digests = self.digests.insert(name.clone(), named.clone());
         let base_merged_digests = self.insert_base_merged_digest(name.clone(), named);
+        let inserted = name.clone();
         self.constants
             .try_insert_with_budget(name, Arc::new(info), expanded_weight, budget)
             .map_complete(|constants| {
-                DeclAdmission::Admitted(Environment {
+                DeclAdmission::Admitted(Environment::of(EnvironmentState {
                     constants,
                     digests,
                     extensions: self.extensions.clone(),
@@ -2958,8 +3247,9 @@ impl Environment {
                     assumptions: self.assumptions.clone(),
                     base_layer: self.base_layer.clone(),
                     base_merged_digests,
-                    lineage: self.lineage.advance(),
-                })
+                    lineage: self.lineage.advance(inserted),
+                    observer: self.observer.clone(),
+                }))
             })
     }
 
@@ -3094,10 +3384,10 @@ impl Environment {
         descriptor: ExtensionDescriptor,
     ) -> Result<Environment, EnvError> {
         let name = descriptor.name.clone();
-        if self.extensions.contains_key(&name) {
+        if self.extension(&name).is_some() {
             return Err(EnvError::DuplicateExtension { name });
         }
-        Ok(Environment {
+        Ok(Environment::of(EnvironmentState {
             constants: self.constants.clone(),
             digests: self.digests.clone(),
             extensions: self.extensions.insert(
@@ -3109,7 +3399,8 @@ impl Environment {
             base_layer: self.base_layer.clone(),
             base_merged_digests: self.base_merged_digests.clone(),
             lineage: self.lineage.clone(),
-        })
+            observer: self.observer.clone(),
+        }))
     }
 
     /// Install pre-built extension journals in bulk on a sealed base-layered
@@ -3126,7 +3417,7 @@ impl Environment {
             }
             extensions = extensions.insert(name, RegisteredExtension::shared(state));
         }
-        Ok(Environment {
+        Ok(Environment::of(EnvironmentState {
             constants: self.constants.clone(),
             digests: self.digests.clone(),
             extensions,
@@ -3135,7 +3426,8 @@ impl Environment {
             base_layer: self.base_layer.clone(),
             base_merged_digests: self.base_merged_digests.clone(),
             lineage: self.lineage.clone(),
-        })
+            observer: self.observer.clone(),
+        }))
     }
 
     /// Append one replay entry to a registered extension.
@@ -3150,7 +3442,7 @@ impl Environment {
             });
         };
         let next = state.push_entry(payload);
-        Ok(Environment {
+        Ok(Environment::of(EnvironmentState {
             constants: self.constants.clone(),
             digests: self.digests.clone(),
             extensions: self
@@ -3161,10 +3453,14 @@ impl Environment {
             base_layer: self.base_layer.clone(),
             base_merged_digests: self.base_merged_digests.clone(),
             lineage: self.lineage.clone(),
-        })
+            observer: self.observer.clone(),
+        }))
     }
 
     pub fn extension(&self, name: &Name) -> Option<&ExtensionState> {
+        if let Some(observer) = &self.observer {
+            observer.journal(name);
+        }
         self.extensions
             .get(name)
             .map(|registered| &registered.state)
@@ -3193,7 +3489,7 @@ impl Environment {
             }
             None => RegisteredExtension::shared(ExtensionState::new(current.descriptor.clone())),
         };
-        Ok(Environment {
+        Ok(Environment::of(EnvironmentState {
             constants: self.constants.clone(),
             digests: self.digests.clone(),
             extensions: self.extensions.insert(name.clone(), replacement),
@@ -3202,7 +3498,8 @@ impl Environment {
             base_layer: self.base_layer.clone(),
             base_merged_digests: self.base_merged_digests.clone(),
             lineage: self.lineage.clone(),
-        })
+            observer: self.observer.clone(),
+        }))
     }
 
     /// Capture one registered extension under its declared checkpoint contract.
@@ -3284,17 +3581,20 @@ impl Environment {
         ExtensionState::try_restore(base, checkpoint, limits, proof, cancellation).map_complete(
             |restored| {
                 restored
-                    .map(|state| Environment {
-                        constants: self.constants.clone(),
-                        digests: self.digests.clone(),
-                        extensions: self
-                            .extensions
-                            .insert(name.clone(), RegisteredExtension::shared(state)),
-                        metadata_validation: self.metadata_validation.clone(),
-                        assumptions: self.assumptions.clone(),
-                        base_layer: self.base_layer.clone(),
-                        base_merged_digests: self.base_merged_digests.clone(),
-                        lineage: self.lineage.clone(),
+                    .map(|state| {
+                        Environment::of(EnvironmentState {
+                            constants: self.constants.clone(),
+                            digests: self.digests.clone(),
+                            extensions: self
+                                .extensions
+                                .insert(name.clone(), RegisteredExtension::shared(state)),
+                            metadata_validation: self.metadata_validation.clone(),
+                            assumptions: self.assumptions.clone(),
+                            base_layer: self.base_layer.clone(),
+                            base_merged_digests: self.base_merged_digests.clone(),
+                            lineage: self.lineage.clone(),
+                            observer: self.observer.clone(),
+                        })
                     })
                     .map_err(EnvError::Checkpoint)
             },
@@ -3488,6 +3788,7 @@ impl Environment {
     /// deltas + order-sensitive options — and nothing else (wall-clock, paths, and schedule
     /// have no way in).
     pub fn logical_root(&self, options: &KVMap) -> LogicalRoot {
+        self.observe_every_constant();
         let (decl_count, decls_root) = match &self.base_layer {
             None => (self.digests.len(), self.digests.merkle_root()),
             Some(base) if self.constants.is_empty() => {
@@ -3532,10 +3833,19 @@ impl Environment {
         )
     }
 
+    /// [`Self::logical_root`], to be computed when somebody reads it.
+    pub fn deferred_root(&self, options: &KVMap) -> DeferredRoot {
+        DeferredRoot(Arc::new(RootInput {
+            root: OnceLock::new(),
+            of: Some((self.clone(), options.clone())),
+        }))
+    }
+
     /// Legacy v1 logical root (`Domain::LogicalRoot`, full $O(N \log N)$ sorted stream via
     /// [`LogicalRootPrefix`]), retained for explicit legacy receipt verification,
     /// `--logical-root-v1` differential rollback, and paired benchmarks (`U5`).
     pub fn logical_root_v1(&self, options: &KVMap) -> LogicalRoot {
+        self.observe_every_constant();
         let owned_merged;
         let digests_ref = if self.base_layer.is_some() {
             owned_merged = self.merged_digests_owned();
@@ -3555,6 +3865,7 @@ impl Environment {
 
     /// From-scratch canonical recomputation of [`Self::logical_root`] (verification oracle).
     pub fn recompute_logical_root_from_scratch(&self, options: &KVMap) -> LogicalRoot {
+        self.observe_every_constant();
         let owned_merged;
         let digests_ref = if self.base_layer.is_some() {
             owned_merged = self.merged_digests_owned();
@@ -3583,6 +3894,62 @@ impl Environment {
     /// both without ever mixing them.
     pub fn operational_root(metadata: &KVMap) -> Digest {
         hash(Domain::OperationalMeta, &metadata.to_canonical_bytes())
+    }
+}
+
+/// The logical root of a snapshot that has it computed on the first reading. Publishing a
+/// declaration needs no root; the receipt of a module or an artifact does, and most programs
+/// write neither. The snapshot is immutable, so when the root is read does not matter.
+#[derive(Clone)]
+pub struct DeferredRoot(Arc<RootInput>);
+
+struct RootInput {
+    root: OnceLock<LogicalRoot>,
+    /// What to compute it from, unless it is known from the start.
+    of: Option<(Environment, KVMap)>,
+}
+
+impl DeferredRoot {
+    pub fn get(&self) -> LogicalRoot {
+        *self.0.root.get_or_init(|| {
+            let (environment, options) = self.0.of.as_ref().expect("an unknown root has a source");
+            environment.logical_root(options)
+        })
+    }
+}
+
+impl From<LogicalRoot> for DeferredRoot {
+    fn from(root: LogicalRoot) -> Self {
+        Self(Arc::new(RootInput {
+            root: OnceLock::from(root),
+            of: None,
+        }))
+    }
+}
+
+impl std::fmt::Debug for DeferredRoot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.get().fmt(f)
+    }
+}
+
+impl PartialEq for DeferredRoot {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.get() == other.get()
+    }
+}
+
+impl Eq for DeferredRoot {}
+
+impl PartialEq<LogicalRoot> for DeferredRoot {
+    fn eq(&self, other: &LogicalRoot) -> bool {
+        self.get() == *other
+    }
+}
+
+impl PartialEq<DeferredRoot> for LogicalRoot {
+    fn eq(&self, other: &DeferredRoot) -> bool {
+        *self == other.get()
     }
 }
 
@@ -3628,7 +3995,7 @@ impl ProvisionalEnvironment {
                 }
                 None => Arc::clone(existing),
             };
-            checked.assumptions = Some(merged);
+            checked.state_mut().assumptions = Some(merged);
         }
         Ok(Self { inner: checked })
     }
@@ -3649,14 +4016,16 @@ impl ProvisionalEnvironment {
             }
             let digest = Environment::decl_content_digest(info);
             let named = NamedDigest::new(digest);
-            next.base_merged_digests = next.insert_base_merged_digest(name.clone(), named.clone());
-            next.digests = next.digests.insert(name.clone(), named);
-            next.constants = next.constants.insert(name.clone(), Arc::new(info.clone()));
-            next.lineage = next.lineage.advance();
+            let merged = next.insert_base_merged_digest(name.clone(), named.clone());
+            let state = next.state_mut();
+            state.base_merged_digests = merged;
+            state.digests = state.digests.insert(name.clone(), named);
+            state.constants = state.constants.insert(name.clone(), Arc::new(info.clone()));
+            state.lineage = state.lineage.advance(name.clone());
             assumed.insert(name);
         }
         if !assumed.is_empty() {
-            next.assumptions = Some(Arc::new(assumed));
+            next.state_mut().assumptions = Some(Arc::new(assumed));
         }
         Ok(Self { inner: next })
     }
@@ -3671,7 +4040,7 @@ impl ProvisionalEnvironment {
                     let mut next = self.inner.clone();
                     let mut set = next.assumptions.as_deref().cloned().unwrap_or_default();
                     set.insert(name);
-                    next.assumptions = Some(Arc::new(set));
+                    next.state_mut().assumptions = Some(Arc::new(set));
                     return Ok(Self { inner: next });
                 }
                 return Ok(self.clone());
@@ -3682,7 +4051,7 @@ impl ProvisionalEnvironment {
         if assumed {
             let mut set = next.assumptions.as_deref().cloned().unwrap_or_default();
             set.insert(name);
-            next.assumptions = Some(Arc::new(set));
+            next.state_mut().assumptions = Some(Arc::new(set));
         }
         Ok(Self { inner: next })
     }
@@ -3698,7 +4067,7 @@ impl ProvisionalEnvironment {
         let mut set = next.assumptions.as_deref().cloned().unwrap_or_default();
         set.extend(iter);
         if !set.is_empty() {
-            next.assumptions = Some(Arc::new(set));
+            next.state_mut().assumptions = Some(Arc::new(set));
         }
         Self { inner: next }
     }
@@ -3793,6 +4162,369 @@ mod tests {
             carried.with_entry(alpha),
             Err(EnvError::DuplicateDeclaration { name }) if name == n("alpha")
         ));
+    }
+
+    /// `earlier` as a reader sees it, and what later environment answers it the same way.
+    fn world() -> Environment {
+        Environment::new()
+            .register_extension(descriptor("read"))
+            .unwrap()
+            .register_extension(descriptor("other"))
+            .unwrap()
+            .add_decl(axiom("here"))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_present_constant_is_no_reason_to_look_again() {
+        let earlier = world();
+        let (observed, log) = earlier.observed();
+        assert!(observed.find(&n("here")).is_some());
+        assert!(observed.contains(&n("here")));
+        assert!(observed.statement(&n("here")).is_some());
+        assert_eq!(observed.is_thm(&n("here")), Some(false));
+        assert!(!log.was_absent(&n("here")));
+        let later = earlier
+            .add_decl(axiom("new"))
+            .unwrap()
+            .push_extension_entry(&n("other"), vec![1])
+            .unwrap();
+        assert!(earlier.answers_as(&earlier, &log));
+        assert!(later.answers_as(&earlier, &log));
+    }
+
+    #[test]
+    fn every_reader_of_one_constant_records_that_it_is_absent() {
+        type Reader = fn(&Environment, &Name);
+        let readers: [(&str, Reader); 17] = [
+            ("find", |env, name| assert!(env.find(name).is_none())),
+            ("contains", |env, name| assert!(!env.contains(name))),
+            ("statement", |env, name| {
+                assert!(env.statement(name).is_none());
+            }),
+            ("find_defn", |env, name| {
+                assert!(env.find_defn(name).is_none());
+            }),
+            ("is_defn", |env, name| assert!(env.is_defn(name).is_none())),
+            ("is_thm", |env, name| assert!(env.is_thm(name).is_none())),
+            ("is_ctor", |env, name| assert!(env.is_ctor(name).is_none())),
+            ("is_defn_or_opaque", |env, name| {
+                assert!(env.is_defn_or_opaque(name).is_none());
+            }),
+            ("is_non_mutual_defn", |env, name| {
+                assert!(env.is_non_mutual_defn(name).is_none());
+            }),
+            ("is_valid_instance_class", |env, name| {
+                assert_ne!(env.is_valid_instance_class(name), Some(true));
+            }),
+            ("is_safe_abbrev_defn", |env, name| {
+                assert_ne!(env.is_safe_abbrev_defn(name), Some(true));
+            }),
+            ("decl_digest", |env, name| {
+                assert!(env.decl_digest(name).is_none());
+            }),
+            ("entry", |env, name| assert!(env.entry(name).is_none())),
+            ("has_delta_constant", |env, name| {
+                assert!(!env.has_delta_constant(name));
+            }),
+            ("is_pure_base_constant", |env, name| {
+                assert!(!env.is_pure_base_constant(name));
+            }),
+            ("base_instance_type_head", |env, name| {
+                assert!(env.base_instance_type_head(name, &mut 9).is_none());
+            }),
+            ("base_class_forall_sort_arity", |env, name| {
+                assert!(env.base_class_forall_sort_arity(name, &mut 9).is_none());
+            }),
+        ];
+        let earlier = world();
+        let with_new = earlier.add_decl(axiom("new")).unwrap();
+        let with_another = earlier.add_decl(axiom("another")).unwrap();
+        for (reader, read) in readers {
+            let (observed, log) = earlier.observed();
+            read(&observed, &n("new"));
+            assert!(log.was_absent(&n("new")), "{reader}");
+            assert!(!with_new.answers_as(&earlier, &log), "{reader}");
+            assert!(with_another.answers_as(&earlier, &log), "{reader}");
+        }
+    }
+
+    #[test]
+    fn a_reader_of_all_constants_answers_for_no_later_one() {
+        type Reader = fn(&Environment);
+        let readers: [(&str, Reader); 9] = [
+            ("constants", |env| assert_eq!(env.constants().count(), 1)),
+            ("constant_names", |env| {
+                assert_eq!(env.constant_names().count(), 1);
+            }),
+            ("delta_constant_names", |env| {
+                assert_eq!(env.delta_constant_names().count(), 1);
+            }),
+            ("ctors_and_inducts", |env| {
+                assert_eq!(env.ctors_and_inducts().count(), 0);
+            }),
+            ("ctors_matching_leaves", |env| {
+                let leaves = std::collections::HashSet::new();
+                assert_eq!(env.ctors_matching_leaves(&leaves, false).count(), 0);
+            }),
+            ("constants_added_since", |env| {
+                assert_eq!(env.constants_added_since(&Environment::new()).count(), 1);
+            }),
+            ("logical_root", |env| {
+                env.logical_root(&KVMap::new());
+            }),
+            ("logical_root_v1", |env| {
+                env.logical_root_v1(&KVMap::new());
+            }),
+            ("recompute_logical_root_from_scratch", |env| {
+                env.recompute_logical_root_from_scratch(&KVMap::new());
+            }),
+        ];
+        let earlier = world();
+        let later = earlier.add_decl(axiom("new")).unwrap();
+        for (reader, read) in readers {
+            let (observed, log) = earlier.observed();
+            read(&observed);
+            assert!(earlier.answers_as(&earlier, &log), "{reader}");
+            assert!(!later.answers_as(&earlier, &log), "{reader}");
+        }
+    }
+
+    #[test]
+    fn a_reader_of_a_journal_answers_while_that_journal_stands() {
+        type Reader = fn(&Environment, &Environment);
+        let readers: [(&str, bool, Reader); 8] = [
+            ("extension", false, |env, _| {
+                assert!(env.extension(&n("read")).is_some());
+            }),
+            ("metadata_validation_entries", false, |env, _| {
+                assert_eq!(env.metadata_validation_entries(&n("read")).count(), 0);
+            }),
+            ("metadata_validation_prefix", false, |env, _| {
+                assert!(env.metadata_validation_prefix(&n("read")).is_some());
+            }),
+            ("register_extension", false, |env, _| {
+                assert!(env.register_extension(descriptor("read")).is_err());
+            }),
+            ("preserves_extensions_from", false, |env, earlier| {
+                assert!(env.preserves_extensions_from(earlier, &[&n("read")]));
+            }),
+            ("preserves_journals_from", true, |env, earlier| {
+                assert!(env.preserves_journals_from(earlier));
+            }),
+            ("has_same_extensions", true, |env, earlier| {
+                assert!(env.has_same_extensions(earlier));
+            }),
+            ("extensions", true, |env, _| {
+                assert_eq!(env.extensions().count(), 2);
+            }),
+        ];
+        let earlier = world();
+        let push = |journal: &str| earlier.push_extension_entry(&n(journal), vec![1]).unwrap();
+        for (reader, all, read) in readers {
+            let (observed, log) = earlier.observed();
+            read(&observed, &earlier);
+            assert!(earlier.answers_as(&earlier, &log), "{reader}");
+            assert!(!push("read").answers_as(&earlier, &log), "{reader}");
+            assert_eq!(push("other").answers_as(&earlier, &log), !all, "{reader}");
+            let declared = earlier.add_decl(axiom("new")).unwrap();
+            assert!(declared.answers_as(&earlier, &log), "{reader}");
+        }
+        // A journal that was not there when it was asked for.
+        let (observed, log) = earlier.observed();
+        assert!(observed.extension(&n("third")).is_none());
+        let third = earlier.register_extension(descriptor("third")).unwrap();
+        assert!(!third.answers_as(&earlier, &log));
+    }
+
+    #[test]
+    fn a_vouched_journal_may_have_grown_and_nothing_else_is_excused() {
+        let earlier = world();
+        let (observed, log) = earlier.observed();
+        assert!(observed.extension(&n("read")).is_some());
+        assert!(observed.find(&n("missing")).is_none());
+        let read = |journal: &Name| *journal == n("read");
+        let grown = earlier.push_extension_entry(&n("read"), vec![1]).unwrap();
+        assert!(!grown.answers_as_vouched(&earlier, &log, |_| false));
+        assert!(!grown.answers_as_vouched(&earlier, &log, |journal| *journal == n("other")));
+        assert!(grown.answers_as_vouched(&earlier, &log, read));
+        let declared = grown.add_decl(axiom("new")).unwrap();
+        assert!(declared.answers_as_vouched(&earlier, &log, read));
+        // A name looked for in vain is there now, or the environment is of another line.
+        let found = grown.add_decl(axiom("missing")).unwrap();
+        assert!(!found.answers_as_vouched(&earlier, &log, |_| true));
+        assert!(!world().answers_as_vouched(&earlier, &log, |_| true));
+        // Another journal that was read is not covered by the first.
+        assert!(observed.extension(&n("other")).is_some());
+        let both = grown.push_extension_entry(&n("other"), vec![1]).unwrap();
+        assert!(!both.answers_as_vouched(&earlier, &log, read));
+        // Whoever read all journals depends on more than the vouched one.
+        assert_eq!(observed.extensions().count(), 2);
+        assert!(!grown.answers_as_vouched(&earlier, &log, read));
+    }
+
+    #[test]
+    fn what_a_cache_hides_is_reported_to_the_reader_it_serves() {
+        let earlier = world();
+        let hidden = BTreeSet::from([n("new")]);
+        let (observed, log) = earlier.observed();
+        // The cached table was decoded without a reader, or for another one: never "the same
+        // snapshot", so the cache must name what the table depends on.
+        assert!(!observed.has_same_snapshot(&earlier));
+        assert!(!observed.has_same_declarations(&earlier));
+        let (other, _) = earlier.observed();
+        assert!(!observed.has_same_snapshot(&other));
+        assert!(observed.has_same_snapshot(&observed.clone()));
+        assert!(observed.hidden_names_still_absent(&earlier, &hidden));
+        assert!(log.was_absent(&n("new")));
+        let later = earlier.add_decl(axiom("new")).unwrap();
+        assert!(!later.answers_as(&earlier, &log));
+    }
+
+    #[test]
+    fn a_derived_environment_reports_to_the_same_log() {
+        let earlier = world();
+        let (observed, log) = earlier.observed();
+        let derived = observed
+            .add_decl(axiom("own"))
+            .unwrap()
+            .push_extension_entry(&n("other"), vec![1])
+            .unwrap()
+            .register_extension(descriptor("third"))
+            .unwrap();
+        // Declaring a name is asking whether it is free; its own name is then no absence.
+        assert!(log.was_absent(&n("own")));
+        assert!(derived.contains(&n("own")));
+        assert!(!derived.contains(&n("new")));
+        assert!(log.was_absent(&n("new")));
+        let later = earlier.add_decl(axiom("own")).unwrap();
+        assert!(!later.answers_as(&earlier, &log));
+    }
+
+    #[test]
+    fn only_a_later_environment_of_the_same_line_answers() {
+        let earlier = world();
+        let (_, log) = earlier.observed();
+        let left = earlier.add_decl(axiom("left")).unwrap();
+        let right = earlier.add_decl(axiom("right")).unwrap();
+        assert!(left.answers_as(&earlier, &log));
+        assert!(!left.answers_as(&right, &log));
+        assert!(!earlier.answers_as(&left, &log));
+        assert!(!world().answers_as(&earlier, &log));
+        let validated = earlier.with_imported_metadata_validation(&left);
+        assert!(!validated.answers_as(&earlier, &log));
+        let assumed = ProvisionalEnvironment::from_admitted(earlier.clone())
+            .assume_constants(&[axiom("assumed")])
+            .unwrap();
+        assert!(!assumed.as_check_environment().answers_as(&earlier, &log));
+    }
+
+    /// The steps of a line name what the maps of its environments differ by, across forks and
+    /// changes of journals.
+    #[test]
+    fn a_line_names_what_was_inserted_since() {
+        let mut line = vec![world()];
+        for (at, from) in [0, 1, 2, 1, 4, 5, 2, 0, 8, 9].into_iter().enumerate() {
+            let next = line[from].add_decl(axiom(&format!("step{at}"))).unwrap();
+            line.push(
+                next.register_extension(descriptor(&format!("ext{at}")))
+                    .unwrap(),
+            );
+        }
+        let mut compared = 0;
+        for later in &line {
+            for earlier in &line {
+                let by_maps: BTreeSet<_> =
+                    later.added_since(earlier).map(|(name, _)| name).collect();
+                let by_line = later.names_added_since(earlier);
+                assert_eq!(by_line.len(), by_maps.len());
+                assert_eq!(by_line.into_iter().collect::<BTreeSet<_>>(), by_maps);
+                compared += usize::from(later.lineage.inserted_since(&earlier.lineage).is_some());
+            }
+        }
+        assert!(compared > line.len(), "no line was followed");
+
+        // Each second child of a step begins a line of its own.
+        let first = world();
+        let mut current = first.clone();
+        let depth = 200;
+        for at in 0..depth {
+            let aside = current.add_decl(axiom(&format!("aside{at}"))).unwrap();
+            current = current.add_decl(axiom(&format!("deep{at}"))).unwrap();
+            assert!(current.is_declaration_extension_of(&first));
+            assert!(!current.is_declaration_extension_of(&aside));
+        }
+        assert_eq!(current.names_added_since(&first).len(), depth);
+    }
+
+    /// Against the parents of every step, in a tree with short and long branches.
+    #[test]
+    fn every_ancestor_is_found_and_nothing_else() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = |below: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % below as u64) as usize
+        };
+        let mut tokens = vec![DeclLineageToken::fresh()];
+        let mut parents = vec![0];
+        while tokens.len() < 2_000 {
+            // Mostly on from the last one, after one or more attempts that lead nowhere.
+            let last = tokens.len() - 1;
+            let from = match random(200) {
+                0 => random(tokens.len()),
+                1..=20 => last - random(tokens.len().min(30)),
+                _ => last,
+            };
+            for _ in 0..=random(3) {
+                tokens.push(tokens[from].advance(n("step")));
+                parents.push(from);
+            }
+        }
+        let unrelated = DeclLineageToken::fresh();
+        let deepest = tokens.iter().map(|token| token.0.line.depth).max();
+        assert!(deepest > Some(200), "{deepest:?}");
+        for (at, token) in tokens.iter().enumerate() {
+            let mut ancestors = vec![false; tokens.len()];
+            let mut current = at;
+            while !std::mem::replace(&mut ancestors[current], true) {
+                current = parents[current];
+            }
+            for (earlier, is_ancestor) in tokens.iter().zip(&ancestors) {
+                assert_eq!(token.is_extension_of(earlier), *is_ancestor);
+            }
+            assert!(!token.is_extension_of(&unrelated));
+            assert!(!unrelated.is_extension_of(token));
+        }
+    }
+
+    #[test]
+    fn a_long_line_is_dropped_without_recursion() {
+        let work = || {
+            let mut token = DeclLineageToken::fresh();
+            let start = token.clone();
+            for _ in 0..200_000 {
+                token = token.advance(n("step"));
+            }
+            assert_eq!(token.inserted_since(&start).unwrap().len(), 200_000);
+            // The same with a line of its own for every step.
+            let mut token = DeclLineageToken::fresh();
+            let start = token.clone();
+            for _ in 0..200_000 {
+                let aside = token.advance(n("aside"));
+                token = token.advance(n("step"));
+                assert!(!token.is_extension_of(&aside));
+            }
+            assert_eq!(token.0.line.depth, 200_000);
+            assert!(token.is_extension_of(&start));
+            // Also if the steps go first and leave the lines to each other.
+            let line = Arc::clone(&token.0.line);
+            drop((token, start));
+            drop(line);
+        };
+        let thread = std::thread::Builder::new().stack_size(128 * 1024);
+        thread.spawn(work).unwrap().join().unwrap();
     }
 
     #[test]
@@ -3923,7 +4655,7 @@ mod tests {
             .push_entry(vec![11])
             .push_entry(vec![22]);
         let mut same = bound.clone();
-        same.extensions = bound
+        same.state_mut().extensions = bound
             .extensions
             .insert(n("metadata"), RegisteredExtension::shared(rebuilt));
         assert!(
@@ -3940,7 +4672,7 @@ mod tests {
             .push_entry(vec![99])
             .push_entry(vec![22]);
         let mut changed_env = bound.clone();
-        changed_env.extensions = bound
+        changed_env.state_mut().extensions = bound
             .extensions
             .insert(n("metadata"), RegisteredExtension::shared(changed));
         let changed = changed_env;
@@ -3960,7 +4692,7 @@ mod tests {
         let mut changed_contract = bound.extension(&n("metadata")).expect("registered").clone();
         changed_contract.descriptor.provenance = PayloadProvenance::Opaque;
         let mut changed_contract_env = bound;
-        changed_contract_env.extensions = changed_contract_env
+        changed_contract_env.state_mut().extensions = changed_contract_env
             .extensions
             .insert(n("metadata"), RegisteredExtension::shared(changed_contract));
         let changed_contract = changed_contract_env;
@@ -6826,6 +7558,24 @@ mod tests {
                 actual.len()
             );
         }
+    }
+
+    #[test]
+    fn a_deferred_root_is_the_root_of_the_snapshot_it_was_asked_of() {
+        let mut options = KVMap::new();
+        options.insert(n("maxHeartbeats"), DataValue::OfNat(400_000));
+        let env = Environment::new().add_decl(axiom("a")).expect("adds");
+        let deferred = env.deferred_root(&options);
+        let shared = deferred.clone();
+        let later = env.add_decl(axiom("b")).expect("adds");
+        assert_ne!(deferred, later.deferred_root(&options));
+        assert_ne!(deferred, env.deferred_root(&KVMap::new()));
+        assert_eq!(deferred, env.logical_root(&options));
+        assert_eq!(shared, DeferredRoot::from(env.logical_root(&options)));
+        assert_eq!(
+            format!("{deferred:?}"),
+            format!("{:?}", env.logical_root(&options))
+        );
     }
 
     #[test]

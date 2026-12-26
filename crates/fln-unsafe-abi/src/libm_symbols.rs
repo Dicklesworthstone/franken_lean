@@ -6,6 +6,11 @@
 //! generated C link against Marrow without linking a platform libm, while
 //! the arithmetic itself remains in the safe, `forbid(unsafe_code)`
 //! `fln-libm` crate.
+//!
+//! Rust code calls `fln-libm`, never these functions: LLVM knows C's `sin` by its name and may
+//! put a constant or an instruction of its own in the place of a call. `#![no_builtins]` would
+//! keep it from that, and also from inlining anything of this crate into another one: handles,
+//! reference counts and the allocator.
 
 // Binary64 -----------------------------------------------------------------
 

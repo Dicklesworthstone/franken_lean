@@ -199,6 +199,7 @@ pub struct ImplementedByTable {
     resolved: HashMap<Name, Name>,
 }
 
+#[derive(Clone)]
 struct CachedImplementedBy {
     base_env: Environment,
     last_env: Environment,
@@ -210,6 +211,12 @@ struct CachedImplementedBy {
 thread_local! {
     static IMPLEMENTED_BY_CACHE: std::cell::RefCell<Option<CachedImplementedBy>> =
         const { std::cell::RefCell::new(None) };
+}
+
+/// What this thread has kept, for the threads that call the result ([`crate::warm`]).
+pub(crate) fn hand_over() -> crate::warm::Installer {
+    let kept = IMPLEMENTED_BY_CACHE.with_borrow(Clone::clone);
+    Box::new(move || IMPLEMENTED_BY_CACHE.set(kept.clone()))
 }
 
 impl ImplementedByTable {

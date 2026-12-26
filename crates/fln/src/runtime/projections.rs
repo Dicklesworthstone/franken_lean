@@ -78,6 +78,9 @@ impl Preparation<'_> {
         if let Some(getter) = self.task_call(head, arguments)? {
             return Ok(Some(getter));
         }
+        if let Some(value) = self.word_call(head, arguments)? {
+            return Ok(Some(value));
+        }
         let ExprNode::Const { name, levels } = head.node() else {
             return Ok(None);
         };
@@ -203,6 +206,9 @@ impl Preparation<'_> {
             return self
                 .task_projection_factory(&type_, family, index)
                 .map(|factory| factory.map(|factory| Expr::app(factory, receiver.clone())));
+        }
+        if let Some(factory) = self.word_projection_factory(family, index)? {
+            return Ok(Some(Expr::app(factory, receiver.clone())));
         }
         let key = specialize::closed(receiver).then(|| (family.clone(), index, receiver.clone()));
         if let Some(value) = key
@@ -742,6 +748,13 @@ impl Preparation<'_> {
                             expr: receiver,
                         } => {
                             let mut selector = struct_name.clone();
+                            if let Some(factory) =
+                                self.word_projection_factory(struct_name, *idx)?
+                            {
+                                tasks.push(ProjectionFrame::NativeField(factory));
+                                tasks.push(ProjectionFrame::Visit(receiver.clone()));
+                                continue;
+                            }
                             if let Some(type_) = self.projection_receiver_type(receiver, &locals)? {
                                 // Inlining can introduce a projection whose receiver's
                                 // parameters still refer to an existential type field.

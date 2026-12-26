@@ -273,7 +273,8 @@ impl Context {
             && let Some(compiled) =
                 super::super::recursion::structural_smart_unfolding(&self.txn.env, definition)
         {
-            let sunfold = if let Some(state) = self.matcher_state.as_mut()
+            let sunfold = if self.matcher_state.is_some()
+                && let Some(state) = self.seldom.matcher_state.as_mut()
                 && let Some((matcher_value, row)) = state.sunfold_matcher.take()
                 && let Some(matched) =
                     super::super::recursion::structural_smart_unfolding_from_matcher(
@@ -538,10 +539,9 @@ impl Context {
                 .as_ref()
                 .is_none_or(|aux| aux.prefix().to_display_string().starts_with("_fln"));
             let saved_aux_names = need_aux_names.then(|| {
-                self.aux_names.replace(tactics::AuxNames::new(
-                    helper_def.base.name.clone(),
-                    self.auxiliary_declarations_are_private(),
-                ))
+                let private = self.auxiliary_declarations_are_private();
+                let names = tactics::AuxNames::new(helper_def.base.name.clone(), private);
+                self.aux_names.replace(names)
             });
             let mut abstract_result = self
                 .abstract_nested_proofs_in_context(&mut helper_def.value, &helper_def.base.type_);

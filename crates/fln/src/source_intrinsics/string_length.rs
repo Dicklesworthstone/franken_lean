@@ -9,7 +9,7 @@
 use super::*;
 
 fn name(label: &str) -> Name {
-    Name::from_components(label.split('.'))
+    crate::spelled::name(label)
 }
 
 fn constant(label: &str) -> Expr {

@@ -1,7 +1,9 @@
 //! Native omega frontend. Logical cases and arithmetic normalization construct
 //! ordinary proof terms; only the enclosing declaration admission checks them.
+mod fins;
 mod normalize;
 mod replay;
+mod sums;
 
 use super::*;
 use crate::arithmetic::{OmegaLimits, OmegaResource};
@@ -1707,25 +1709,15 @@ impl Context {
         self.canonical_decidable_expr(proposition, None, depth)
     }
 
-    fn omega_decidable_cached(
-        &mut self,
-        proposition: &Expr,
-        cache: &mut HashMap<Expr, (Expr, bool)>,
-        can_cache_fallback: bool,
-    ) -> Result<(Expr, bool), NatDefinitionElabError> {
-        if let Some(cached) = cache.get(proposition) {
-            return Ok(cached.clone());
+    /// The decision `omega` hands to a lemma about a connective in a hypothesis.
+    /// The pin never looks for an instance there (`Frontend.lean`, `pushNot` and
+    /// `addFact`), so `#print axioms` names `Classical.choice` for such proofs.
+    fn omega_classical_decision(&self, proposition: &Expr) -> Result<Expr, NatDefinitionElabError> {
+        let name = Name::from_components(["Classical", "propDecidable"]);
+        if !self.txn.env.contains(&name) {
+            return Err(error(TacticError::ArithmeticUnsupported));
         }
-        if let Some(dictionary) = self.omega_canonical_decidable(proposition, 0)? {
-            let entry = (dictionary, false);
-            cache.insert(proposition.clone(), entry.clone());
-            return Ok(entry);
-        }
-        let entry = self.omega_decidable(proposition)?;
-        if can_cache_fallback || !entry.0.has_fvar() {
-            cache.insert(proposition.clone(), entry.clone());
-        }
-        Ok(entry)
+        Ok(apply(Expr::const_(name, Vec::new()), [proposition.clone()]))
     }
 
     /// Construct a direct kernel-checked `Int` proof for elementary goals
@@ -2378,14 +2370,7 @@ impl Context {
                 let spent = self.txn.budget.heartbeats_consumed;
                 *self = saved;
                 self.txn.budget.heartbeats_consumed = spent;
-                let name = Name::from_components(["Classical", "propDecidable"]);
-                if !self.txn.env.contains(&name) {
-                    return Err(error(TacticError::ArithmeticUnsupported));
-                }
-                Ok((
-                    apply(constant("Classical.propDecidable"), [proposition.clone()]),
-                    true,
-                ))
+                Ok((self.omega_classical_decision(proposition)?, true))
             }
             Err(problem) => Err(problem),
         }
@@ -2416,6 +2401,7 @@ impl Context {
             if let Some(proof) =
                 self.try_direct_nat_omega_proof(&initial_target, &VecDeque::new())?
             {
+                let proof = self.omega_proof_like(&initial_target, &VecDeque::new(), proof)?;
                 return self.close_proof_goal(goal, proof);
             }
         }
@@ -2489,6 +2475,10 @@ impl Context {
                 continue;
             }
             let raw_ty = strip_mdata_and_ascription(&local.type_);
+            if let Some(fact) = self.subtype_fact(raw_ty, &Expr::fvar(local.id.clone()))? {
+                pending.push_back(fact);
+                continue;
+            }
             if matches!(raw_ty.node(), ExprNode::Sort { .. })
                 || is_constant(raw_ty, "Nat")
                 || is_constant(raw_ty, "Int")
@@ -2535,6 +2525,7 @@ impl Context {
                             )
                             && *alpha_name != Name::from_components(["Nat"])
                             && *alpha_name != Name::from_components(["Int"])
+                            && *alpha_name != Name::from_components(["Fin"])
                         {
                             continue;
                         }
@@ -2562,6 +2553,7 @@ impl Context {
             return self.close_proof_goal(goal, proof);
         }
         if let Some(proof) = self.try_direct_nat_omega_proof(&goal.target, &pending)? {
+            let proof = self.omega_proof_like(&goal.target, &pending, proof)?;
             return self.close_proof_goal(goal, proof);
         }
         // For goals mentioning `Int.toNat`, try a lightweight pass first that
@@ -2729,6 +2721,39 @@ impl Context {
         }
         let value = self.omega_proof_from_facts(&goal.target, pending)?;
         self.close_proof_goal(goal, value)
+    }
+
+    /// The proof `omega` gives from the facts that `direct` uses. A direct proof
+    /// says at once which hypotheses matter, but it cites other lemmas than the
+    /// pin's `omega`, which `#print axioms` shows. It stays the proof where the
+    /// certificate of the same facts does not lead to one.
+    fn omega_proof_like(
+        &mut self,
+        target: &Expr,
+        pending: &VecDeque<(Expr, Expr)>,
+        direct: Expr,
+    ) -> Result<Expr, NatDefinitionElabError> {
+        let (mut locals, mut constants) = (HashSet::new(), HashSet::new());
+        collect_fvars_and_consts(&direct, &mut locals, &mut constants);
+        let used = pending
+            .iter()
+            .filter(|(_, proof)| {
+                let mut cited = HashSet::new();
+                collect_fvars_and_consts(proof, &mut cited, &mut HashSet::new());
+                cited.is_subset(&locals)
+            })
+            .cloned()
+            .collect();
+        match self.omega_proof_from_facts_with_fuel(target, used, 8) {
+            Ok(proof) => Ok(proof),
+            Err(NatDefinitionElabError::Inference(
+                SourceInferenceError::Tactic(
+                    TacticError::ArithmeticNoContradiction | TacticError::ArithmeticUnsupported,
+                )
+                | SourceInferenceError::ArithmeticInconclusive(_),
+            )) => Ok(direct),
+            Err(error) => Err(error),
+        }
     }
 
     /// Construct a direct kernel-checked `Nat` order proof for elementary
@@ -4221,14 +4246,15 @@ impl Context {
                 insert_const_lb(&mut facts.nat_const_lb_proofs, k, bound, proof);
             }
         };
-        let mut decidable_cache = HashMap::new();
         let value = if is_constant(target, "False") {
             let mut facts = Facts::new_with_mode(tagged, to_nat_lightweight);
             prefill_nat_order(self, &mut facts);
-            self.omega_refute(facts, &mut fuel, &mut decidable_cache, 0)?
+            self.omega_refute(facts, &mut fuel)?
         } else {
-            let (dictionary, classical) =
-                self.omega_decidable_cached(target, &mut decidable_cache, true)?;
+            let (dictionary, classical) = match self.omega_canonical_decidable(target, 0)? {
+                Some(dictionary) => (dictionary, false),
+                None => self.omega_decidable(target)?,
+            };
             let negative = not(target.clone());
             let saved = self.txn.lctx.clone();
             let id = FVarId(self.fresh_name()?);
@@ -4244,7 +4270,7 @@ impl Context {
             tagged.push_front((negative.clone(), Expr::fvar(id.clone()), FactOrigin::Goal));
             let mut facts = Facts::new_with_mode(tagged, to_nat_lightweight);
             prefill_nat_order(self, &mut facts);
-            let result = self.omega_refute(facts, &mut fuel, &mut decidable_cache, 0);
+            let result = self.omega_refute(facts, &mut fuel);
             self.txn.lctx = saved;
             let body = result?
                 .abstract_fvar(&id, 0)
@@ -4960,6 +4986,11 @@ impl Context {
                         apply(constant("Fin.isLt"), [bound.clone(), index.clone()]),
                     )?;
                 }
+                // Arithmetic on `Fin` is rewritten into arithmetic on the values.
+                if let Some((_, left, right)) = fins::operation(bound, index) {
+                    pending.push((fins::value(bound, &left), true));
+                    pending.push((fins::value(bound, &right), true));
+                }
                 pending.push((bound.clone(), false));
                 continue;
             }
@@ -5376,8 +5407,6 @@ impl Context {
         proof: Expr,
         origin: FactOrigin,
         facts: &mut Facts,
-        decidable_cache: &mut HashMap<Expr, (Expr, bool)>,
-        branch_depth: usize,
     ) -> Result<(), NatDefinitionElabError> {
         match c.relation {
             Relation::Eq => {
@@ -5387,8 +5416,7 @@ impl Context {
             Relation::Ne => {
                 c.relation = Relation::Eq;
                 let equality = relation_expression(&c);
-                let (dictionary, _) =
-                    self.omega_decidable_cached(&equality, decidable_cache, branch_depth == 0)?;
+                let dictionary = self.omega_classical_decision(&equality)?;
                 self.omega_comparison_fact(
                     c,
                     apply(
@@ -5424,8 +5452,6 @@ impl Context {
         proposition: Expr,
         origin: FactOrigin,
         fuel: &mut usize,
-        decidable_cache: &mut HashMap<Expr, (Expr, bool)>,
-        branch_depth: usize,
     ) -> Result<Expr, NatDefinitionElabError> {
         let saved = self.txn.lctx.clone();
         let id = FVarId(self.fresh_name()?);
@@ -5437,7 +5463,7 @@ impl Context {
         );
         let result = (|| {
             facts.push_with_origin(proposition.clone(), Expr::fvar(id.clone()), origin)?;
-            self.omega_refute(facts, fuel, decidable_cache, branch_depth + 1)
+            self.omega_refute(facts, fuel)
         })();
         self.txn.lctx = saved;
         let body = result?
@@ -5578,8 +5604,6 @@ impl Context {
         &mut self,
         mut facts: Facts,
         fuel: &mut usize,
-        decidable_cache: &mut HashMap<Expr, (Expr, bool)>,
-        branch_depth: usize,
     ) -> Result<Expr, NatDefinitionElabError> {
         self.tick()?;
         if *fuel == 0 {
@@ -5620,6 +5644,14 @@ impl Context {
                 self.omega_scan_subtractions(&c.left, &mut facts)?;
                 self.omega_scan_subtractions(&c.right, &mut facts)?;
                 self.omega_comparison_fact(c, proof, origin, &mut facts)?;
+                continue;
+            }
+            if let Some((fact, proof)) = fins::natural_fact(&proposition, &proof) {
+                facts.push_with_origin(fact, proof, origin)?;
+                continue;
+            }
+            if let Some((fact, proof)) = self.witness_fact(&proposition, &proof)? {
+                facts.push_with_origin(fact, proof, origin)?;
                 continue;
             }
             if let Some((natural, k, x)) = dvd_expression(&proposition) {
@@ -5691,14 +5723,11 @@ impl Context {
                     }
                     self.omega_scan_subtractions(&c.left, &mut facts)?;
                     self.omega_scan_subtractions(&c.right, &mut facts)?;
-                    self.omega_negative_comparison(
-                        c,
-                        proof,
-                        origin,
-                        &mut facts,
-                        decidable_cache,
-                        branch_depth,
-                    )?;
+                    self.omega_negative_comparison(c, proof, origin, &mut facts)?;
+                    continue;
+                }
+                if let Some((fact, proof)) = fins::negated_fact(&inner, &proof) {
+                    facts.push_with_origin(fact, proof, origin)?;
                     continue;
                 }
                 if let Some((natural, k, x)) = dvd_expression(&inner) {
@@ -5734,8 +5763,7 @@ impl Context {
                     }
                 }
                 if let Some(positive) = negated(&inner) {
-                    let (dictionary, _) =
-                        self.omega_decidable_cached(&positive, decidable_cache, branch_depth == 0)?;
+                    let dictionary = self.omega_classical_decision(&positive)?;
                     facts.push_with_origin(
                         positive.clone(),
                         apply(
@@ -5758,10 +5786,8 @@ impl Context {
                     continue;
                 }
                 if let Some((left, right)) = binary(&inner, "And") {
-                    let (dl, _) =
-                        self.omega_decidable_cached(&left, decidable_cache, branch_depth == 0)?;
-                    let (dr, _) =
-                        self.omega_decidable_cached(&right, decidable_cache, branch_depth == 0)?;
+                    let dl = self.omega_classical_decision(&left)?;
+                    let dr = self.omega_classical_decision(&right)?;
                     facts.push_with_origin(
                         or(not(left.clone()), not(right.clone())),
                         apply(
@@ -5773,10 +5799,8 @@ impl Context {
                     continue;
                 }
                 if let Some((left, right)) = binary(&inner, "Iff") {
-                    let (dl, _) =
-                        self.omega_decidable_cached(&left, decidable_cache, branch_depth == 0)?;
-                    let (dr, _) =
-                        self.omega_decidable_cached(&right, decidable_cache, branch_depth == 0)?;
+                    let dl = self.omega_classical_decision(&left)?;
+                    let dr = self.omega_classical_decision(&right)?;
                     facts.push_with_origin(
                         or(
                             and(left.clone(), not(right.clone())),
@@ -5794,8 +5818,7 @@ impl Context {
                     && self.omega_is_proposition(&left)?
                     && self.omega_is_proposition(&right)?
                 {
-                    let (dictionary, _) =
-                        self.omega_decidable_cached(&left, decidable_cache, branch_depth == 0)?;
+                    let dictionary = self.omega_classical_decision(&left)?;
                     let not_right = not(right.clone());
                     let pair_proof = apply(
                         constant("Lean.Omega.Decidable.and_not_of_not_imp"),
@@ -5822,8 +5845,7 @@ impl Context {
                 continue;
             }
             if let Some((left, right)) = binary(&proposition, "Iff") {
-                let (dictionary, _) =
-                    self.omega_decidable_cached(&right, decidable_cache, branch_depth == 0)?;
+                let dictionary = self.omega_classical_decision(&right)?;
                 let left_norm = self.omega_proposition(&left)?;
                 let right_norm = self.omega_proposition(&right)?;
                 let left_arith = is_direct_arithmetic_atom(&left_norm);
@@ -5917,8 +5939,7 @@ impl Context {
                 && self.omega_is_proposition(&left)?
                 && self.omega_is_proposition(&right)?
             {
-                let (dictionary, _) =
-                    self.omega_decidable_cached(&left, decidable_cache, branch_depth == 0)?;
+                let dictionary = self.omega_classical_decision(&left)?;
                 let left_norm = self.omega_proposition(&left)?;
                 if is_direct_arithmetic_atom(&left_norm)
                     && let Some(h_left) = facts
@@ -5990,14 +6011,7 @@ impl Context {
                     .disjunctions
                     .remove(index)
                     .expect("sub dichotomy index in bounds");
-                let first = self.omega_branch(
-                    facts,
-                    left.clone(),
-                    origin,
-                    fuel,
-                    decidable_cache,
-                    branch_depth,
-                )?;
+                let first = self.omega_branch(facts, left.clone(), origin, fuel)?;
                 return Ok(apply(
                     constant("Or.elim"),
                     [left, right, constant("False"), proof, first, rr],
@@ -6008,14 +6022,7 @@ impl Context {
                     .disjunctions
                     .remove(index)
                     .expect("sub dichotomy index in bounds");
-                let second = self.omega_branch(
-                    facts,
-                    right.clone(),
-                    origin,
-                    fuel,
-                    decidable_cache,
-                    branch_depth,
-                )?;
+                let second = self.omega_branch(facts, right.clone(), origin, fuel)?;
                 return Ok(apply(
                     constant("Or.elim"),
                     [left, right, constant("False"), proof, rl, second],
@@ -6059,14 +6066,7 @@ impl Context {
                         .disjunctions
                         .remove(index)
                         .expect("unit disjunction index in bounds");
-                    let second = self.omega_branch(
-                        facts,
-                        right.clone(),
-                        origin,
-                        fuel,
-                        decidable_cache,
-                        branch_depth,
-                    )?;
+                    let second = self.omega_branch(facts, right.clone(), origin, fuel)?;
                     return Ok(apply(
                         constant("Or.elim"),
                         [left, right, constant("False"), proof, rl, second],
@@ -6077,14 +6077,7 @@ impl Context {
                         .disjunctions
                         .remove(index)
                         .expect("unit disjunction index in bounds");
-                    let first = self.omega_branch(
-                        facts,
-                        left.clone(),
-                        origin,
-                        fuel,
-                        decidable_cache,
-                        branch_depth,
-                    )?;
+                    let first = self.omega_branch(facts, left.clone(), origin, fuel)?;
                     return Ok(apply(
                         constant("Or.elim"),
                         [left, right, constant("False"), proof, first, rr],
@@ -6118,23 +6111,9 @@ impl Context {
         // dichotomies, so this disjunction cannot regenerate itself.
         let mut left_facts = facts.clone();
         left_facts.defer_pre_goal_check = keep_defer_on_left;
-        let first = self.omega_branch(
-            left_facts,
-            left.clone(),
-            origin,
-            fuel,
-            decidable_cache,
-            branch_depth,
-        )?;
+        let first = self.omega_branch(left_facts, left.clone(), origin, fuel)?;
         facts.defer_pre_goal_check = false;
-        let second = self.omega_branch(
-            facts,
-            right.clone(),
-            origin,
-            fuel,
-            decidable_cache,
-            branch_depth,
-        )?;
+        let second = self.omega_branch(facts, right.clone(), origin, fuel)?;
         Ok(apply(
             constant("Or.elim"),
             [left, right, constant("False"), proof, first, second],

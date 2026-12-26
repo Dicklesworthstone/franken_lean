@@ -428,7 +428,7 @@ pub(crate) fn record_command(
     } else {
         public.engine().clone()
     };
-    admission.result_logical_root = admission.engine.logical_root(options);
+    admission.result_logical_root = admission.engine.deferred_root(options);
     Ok(Outcome::Complete(()))
 }
 

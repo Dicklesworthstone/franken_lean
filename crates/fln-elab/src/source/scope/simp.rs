@@ -4,6 +4,7 @@
 //! Entries select existing safe definitions or proposition lemmas; they carry no
 //! proof authority. The ordinary elaborator and both checkers validate all uses.
 use crate::macro_inline::Kind as InlineKind;
+use crate::ordered::{OrdMap, OrdSet};
 use fln_core::{
     expr::{Expr, ExprNode},
     level::{Level, LevelView},
@@ -15,6 +16,7 @@ use fln_env::{
     extensions::{CheckpointSemantics, ExtensionDescriptor, MergeSemantics, PayloadProvenance},
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, PoisonError};
 pub mod defeq;
 pub mod equations;
 pub mod export;
@@ -1010,9 +1012,27 @@ pub struct SimpEntry {
     pub order: usize,
 }
 
+impl SimpEntry {
+    /// How `self` stands to `other` in the order of application. Rules of two origins that
+    /// share a proof have one order of registration, and then their names decide.
+    pub(in crate::source) fn applies_before(&self, other: &Self) -> std::cmp::Ordering {
+        (other.priority.cmp(&self.priority))
+            .then_with(|| self.order.cmp(&other.order))
+            .then_with(|| self.declaration.cmp(&other.declaration))
+    }
+}
+
 /// Active rules, name-wide erasures, and suppressed `(origin, reverse)` directions.
 /// Directional masks stay separate so erasing one orientation preserves its converse.
-pub(in crate::source) type SimpSelection = (Vec<SimpEntry>, BTreeSet<Name>, BTreeSet<(Name, bool)>);
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(in crate::source) struct SimpSelection {
+    /// In their order of application.
+    pub(in crate::source) rules: Arc<Vec<SimpEntry>>,
+    pub(in crate::source) erased: Arc<BTreeSet<Name>>,
+    pub(in crate::source) suppressed: Arc<BTreeSet<(Name, bool)>>,
+    /// The origins of the rules.
+    pub(in crate::source) origins: OrdSet<Name>,
+}
 
 pub(in crate::source) fn journal_name() -> Name {
     descriptor().name
@@ -1362,7 +1382,7 @@ fn decode_entry(payload: &[u8], order: usize) -> Result<JournalEntry, SimpSetErr
 /// first registrations win ties. Re-registering a proof updates its original slot.
 /// Corrupt entries and dangling references are errors, never an empty simp set.
 pub fn read(env: &Environment) -> Result<Vec<SimpEntry>, SimpSetError> {
-    Ok(read_state(env)?.rows)
+    Ok(Arc::unwrap_or_clone(read_with_erased(env)?.rules))
 }
 
 /// Active rules and the declaration erasures retained by `SimpTheorems.eraseCore`.
@@ -1373,19 +1393,11 @@ pub fn read(env: &Environment) -> Result<Vec<SimpEntry>, SimpSetError> {
 pub(in crate::source) fn read_with_erased(
     env: &Environment,
 ) -> Result<SimpSelection, SimpSetError> {
-    let state = read_state(env)?;
-    Ok((state.rows, state.erased, state.suppressed))
-}
-
-#[derive(Default)]
-struct SimpState {
-    rows: Vec<SimpEntry>,
-    unfold_theorems: BTreeMap<Name, Vec<Name>>,
-    erased: std::collections::BTreeSet<Name>,
-    suppressed: BTreeSet<(Name, bool)>,
+    with_replay(env, |replay| replay.finish(env))
 }
 
 /// A replayed journal prefix and the environment whose journal it is.
+#[derive(Clone)]
 struct Replayed {
     anchor: Environment,
     replay: Replay,
@@ -1393,6 +1405,54 @@ struct Replayed {
 
 thread_local! {
     static REPLAYED: std::cell::RefCell<Option<Replayed>> = const { std::cell::RefCell::new(None) };
+    /// Where this thread looks before it reads a whole journal itself.
+    static AHEAD: std::cell::RefCell<Option<ReplayAhead>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The replay of a file's imports, read by one thread for all. Each that needs it adds the rows
+/// of the file to a copy of its own.
+#[derive(Clone, Default)]
+pub(crate) struct ReplayAhead(Arc<Mutex<Option<Replayed>>>);
+
+impl ReplayAhead {
+    /// Read the journal of `env`. Who asks for the replay meanwhile waits. A journal that cannot
+    /// be read is not kept, and the thread that needs it reports why.
+    pub(crate) fn read(&self, env: &Environment) {
+        let _ = self.read_and(env, |_| ());
+    }
+
+    /// [`Self::read`], and the default set of `env`. That is not kept here: who fills a table with
+    /// it may wait for a thread that is waiting for the replay.
+    pub(in crate::source) fn read_with_erased(
+        &self,
+        env: &Environment,
+    ) -> Result<SimpSelection, SimpSetError> {
+        self.read_and(env, |replay| replay.finish(env))
+    }
+
+    fn read_and<R>(
+        &self,
+        env: &Environment,
+        read: impl FnOnce(&mut Replay) -> R,
+    ) -> Result<R, SimpSetError> {
+        let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let found = with_replay(env, read)?;
+        *slot = REPLAYED.take();
+        Ok(found)
+    }
+
+    pub(crate) fn hand_over(&self) -> crate::warm::Installer {
+        let ahead = self.clone();
+        Box::new(move || AHEAD.set(Some(ahead.clone())))
+    }
+
+    fn prefix_of(&self, env: &Environment, journal: &Name) -> Option<Replayed> {
+        let slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let replayed = slot.as_ref()?;
+        replayed
+            .is_prefix_of(env, journal)
+            .then(|| replayed.clone())
+    }
 }
 
 impl Replayed {
@@ -1409,10 +1469,15 @@ impl Replayed {
     }
 }
 
-fn read_state(env: &Environment) -> Result<SimpState, SimpSetError> {
+/// What `read` finds in the validated journal of `env`. Sorting out the rows of every import
+/// ([`Replay::finish`]) is only for those who want all of them.
+fn with_replay<R>(
+    env: &Environment,
+    read: impl FnOnce(&mut Replay) -> R,
+) -> Result<R, SimpSetError> {
     let expected = descriptor();
     let Some(extension) = env.extension(&expected.name) else {
-        return Ok(SimpState::default());
+        return Ok(read(&mut Replay::default()));
     };
     if extension.descriptor != expected {
         return Err(SimpSetError::Malformed);
@@ -1421,6 +1486,10 @@ fn read_state(env: &Environment) -> Result<SimpState, SimpSetError> {
     let mut replay = REPLAYED
         .take()
         .filter(|cached| cached.is_prefix_of(env, &expected.name))
+        .or_else(|| {
+            let ahead = AHEAD.with_borrow(Clone::clone)?;
+            ahead.prefix_of(env, &expected.name)
+        })
         .map_or_else(Replay::default, |cached| cached.replay);
     let replayed = replay.rows;
     for (row, validation) in env
@@ -1429,12 +1498,12 @@ fn read_state(env: &Environment) -> Result<SimpState, SimpSetError> {
     {
         replay.apply(replay.rows, row.payload.as_ref(), validation)?;
     }
-    let state = replay.finish(env);
+    let found = read(&mut replay);
     REPLAYED.set(Some(Replayed {
         anchor: env.clone(),
         replay,
     }));
-    Ok(state)
+    Ok(found)
 }
 
 /// Share validated replay, stable priority and equation-origin erasure between
@@ -1442,7 +1511,7 @@ fn read_state(env: &Environment) -> Result<SimpState, SimpSetError> {
 fn read_entries<'a>(
     env: &Environment,
     entries: impl IntoIterator<Item = (usize, &'a [u8], &'a Environment)>,
-) -> Result<SimpState, SimpSetError> {
+) -> Result<SimpSelection, SimpSetError> {
     let mut replay = Replay::default();
     for (order, payload, validation) in entries {
         replay.apply(order, payload, validation)?;
@@ -1450,20 +1519,38 @@ fn read_entries<'a>(
     Ok(replay.finish(env))
 }
 
-/// What the rows read so far have registered, erased and suppressed.
-#[derive(Default)]
+/// What the rows read so far have registered, erased and suppressed. A copy shares all of it.
+#[derive(Clone, Default)]
 struct Replay {
     rows: usize,
-    active: BTreeMap<(Name, bool), BTreeMap<Option<Name>, SimpEntry>>,
-    positions: BTreeMap<(Name, bool, bool), usize>,
-    unfold_theorems: BTreeMap<Name, Vec<Name>>,
-    erased: BTreeSet<Name>,
+    active: OrdMap<(Name, bool), Arc<RuleGroup>>,
+    positions: OrdMap<(Name, bool, bool), usize>,
+    unfold_theorems: OrdMap<Name, Arc<[Name]>>,
+    erased: Arc<BTreeSet<Name>>,
     /// An origin's direction is shared by the pre and post trees. Adding its
     /// converse suppresses every prior phase, and adding that origin again
     /// does not clear the converse mask (`addSimpTheorem`/`eraseFwdIfBwd`).
-    directions: BTreeSet<(Name, bool)>,
-    suppressed: BTreeSet<(Name, bool)>,
+    directions: OrdSet<(Name, bool)>,
+    suppressed: Arc<BTreeSet<(Name, bool)>>,
     erase_work: u128,
+    /// The rules as they were last sorted, and the origins whose rules may have changed since.
+    sorted: Option<SortedRules>,
+}
+
+/// The rules of an origin in one phase: its own, or one for each of its auxiliary proofs.
+struct RuleGroup {
+    is_auxiliary: bool,
+    rules: Vec<SimpEntry>,
+}
+
+/// With more changed origins than this all rules are sorted again.
+const MOST_CHANGED_ORIGINS: usize = 256;
+
+#[derive(Clone)]
+struct SortedRules {
+    rules: Arc<Vec<SimpEntry>>,
+    origins: OrdSet<Name>,
+    changed: Vec<Name>,
 }
 
 impl Replay {
@@ -1482,7 +1569,13 @@ impl Replay {
             directions,
             suppressed,
             erase_work,
+            sorted,
         } = self;
+        let mut changes = |origin: &Name| {
+            if let Some(sorted) = sorted {
+                sorted.changed.push(origin.clone());
+            }
+        };
         *rows += 1;
         match decode_entry(payload, order)? {
             JournalEntry::Add {
@@ -1518,15 +1611,17 @@ impl Replay {
                 } else {
                     suppress_converse(&entry, directions, suppressed);
                 }
-                entry.order = *positions
-                    .entry((entry.declaration.clone(), entry.reverse, entry.post))
-                    .or_insert(order);
+                let slot = (entry.declaration.clone(), entry.reverse, entry.post);
+                entry.order = first_position(positions, slot, order);
+                changes(&entry.declaration);
                 // This remains the ordinary source-origin slot. A later
-                // imported auxiliary group must replace it with remove(None).
-                active.insert(
-                    (entry.declaration.clone(), entry.post),
-                    BTreeMap::from([(None, entry)]),
-                );
+                // imported auxiliary group must replace it.
+                let slot = (entry.declaration.clone(), entry.post);
+                let group = RuleGroup {
+                    is_auxiliary: false,
+                    rules: vec![entry],
+                };
+                active.insert(slot, Arc::new(group));
             }
             JournalEntry::Erase(declaration) => {
                 if !validation.contains(&declaration) {
@@ -1543,11 +1638,14 @@ impl Replay {
                     if !seen.insert(name.clone()) {
                         continue;
                     }
-                    erased.insert(name.clone());
-                    directions.remove(&(name.clone(), false));
-                    directions.remove(&(name.clone(), true));
-                    active.remove(&(name.clone(), false));
-                    active.remove(&(name.clone(), true));
+                    if !erased.contains(&name) {
+                        Arc::make_mut(erased).insert(name.clone());
+                    }
+                    for flag in [false, true] {
+                        directions.remove(&(name.clone(), flag));
+                        active.remove(&(name.clone(), flag));
+                    }
+                    changes(&name);
                     if let Some(theorems) = unfold_theorems.get(&name) {
                         pending.extend(theorems.iter().cloned());
                     }
@@ -1560,7 +1658,7 @@ impl Replay {
                 imports::validate_unfold_theorems(validation, &declaration, &theorems)?;
                 // Like the pin, keep the association after erasure. Re-adding
                 // an equation origin must still be erased by the definition.
-                unfold_theorems.insert(declaration, theorems);
+                unfold_theorems.insert(declaration, theorems.into());
             }
             JournalEntry::Add { mut entry, .. } => {
                 let proof = entry.proof.as_ref().ok_or(SimpSetError::Malformed)?;
@@ -1572,63 +1670,155 @@ impl Replay {
                 // The pin compares simp entries by their proof and updates an
                 // existing leaf slot in place. Erasure only hides that slot;
                 // re-adding it at equal priority does not make a newer rule.
-                entry.order = *positions
-                    .entry((proof.clone(), entry.reverse, entry.post))
-                    .or_insert(order);
+                let slot = (proof.clone(), entry.reverse, entry.post);
+                entry.order = first_position(positions, slot, order);
+                changes(&entry.declaration);
                 // A persisted theorem group replaces a prior ordinary source
                 // selection, but its auxiliary lemmas coexist with each other.
-                let group = active
-                    .entry((entry.declaration.clone(), entry.post))
-                    .or_default();
-                group.remove(&None);
-                group.insert(Some(proof.clone()), entry);
+                let slot = (entry.declaration.clone(), entry.post);
+                let before = active.get(&slot).filter(|group| group.is_auxiliary);
+                let mut rules = before.map_or_else(Vec::new, |group| group.rules.clone());
+                rules.retain(|known| known.proof != entry.proof);
+                rules.push(entry);
+                let group = RuleGroup {
+                    is_auxiliary: true,
+                    rules,
+                };
+                active.insert(slot, Arc::new(group));
             }
         }
         Ok(())
     }
 
+    /// Whether `entry` is a rule in `env`. Without imported metadata every row was validated
+    /// against `env` or what it extends, so all its names are there.
+    fn applies(&self, env: &Environment, entry: &SimpEntry) -> bool {
+        (!env.has_imported_metadata_validation()
+            || (env.contains(&entry.declaration)
+                && entry.proof.as_ref().is_none_or(|proof| env.contains(proof))))
+            && (self.suppressed.is_empty()
+                || !self
+                    .suppressed
+                    .contains(&(entry.declaration.clone(), entry.reverse)))
+    }
+
+    /// Whether some rule in `env` is registered for `declaration`.
+    fn has_rule(&self, env: &Environment, declaration: &Name) -> bool {
+        [false, true]
+            .into_iter()
+            .filter_map(|post| self.active.get(&(declaration.clone(), post)))
+            .flat_map(|group| group.rules.iter())
+            .any(|entry| self.applies(env, entry))
+    }
+
     /// The rules visible in `env`, in their order of application.
-    fn finish(&self, env: &Environment) -> SimpState {
-        let mut rows: Vec<SimpEntry> = self
-            .active
-            .values()
-            .flat_map(BTreeMap::values)
-            .filter(|entry| {
-                env.contains(&entry.declaration)
-                    && entry.proof.as_ref().is_none_or(|proof| env.contains(proof))
-                    && !self
-                        .suppressed
-                        .contains(&(entry.declaration.clone(), entry.reverse))
-            })
-            .cloned()
-            .collect();
-        let mut unfold_theorems = self.unfold_theorems.clone();
-        unfold_theorems.retain(|name, theorems| {
-            theorems.retain(|theorem| env.contains(theorem));
-            env.contains(name)
-        });
-        rows.sort_by(|a, b| {
-            b.priority
-                .cmp(&a.priority)
-                .then_with(|| a.order.cmp(&b.order))
-        });
-        SimpState {
-            rows,
-            unfold_theorems,
-            erased: self.erased.clone(),
-            suppressed: self.suppressed.clone(),
+    fn finish(&mut self, env: &Environment) -> SimpSelection {
+        let sorted = match self.sorted.take() {
+            // A rule whose declaration is hidden now may be visible later, so with imported
+            // metadata nothing is kept.
+            Some(known)
+                if !env.has_imported_metadata_validation()
+                    && known.changed.len() <= MOST_CHANGED_ORIGINS =>
+            {
+                self.sorted_again(env, known)
+            }
+            _ => {
+                let applying = |entry: &&SimpEntry| self.applies(env, entry);
+                let mut rules: Vec<SimpEntry> = (self.active.values())
+                    .flat_map(|group| group.rules.iter())
+                    .filter(applying)
+                    .cloned()
+                    .collect();
+                rules.sort_by(SimpEntry::applies_before);
+                let origins = rules.iter().map(|rule| rule.declaration.clone()).collect();
+                SortedRules {
+                    rules: Arc::new(rules),
+                    origins,
+                    changed: Vec::new(),
+                }
+            }
+        };
+        let selection = SimpSelection {
+            rules: Arc::clone(&sorted.rules),
+            erased: Arc::clone(&self.erased),
+            suppressed: Arc::clone(&self.suppressed),
+            origins: sorted.origins.clone(),
+        };
+        if !env.has_imported_metadata_validation() {
+            self.sorted = Some(sorted);
+        }
+        selection
+    }
+
+    /// Take out the rules of the origins that may have changed and put in what they have now.
+    fn sorted_again(&self, env: &Environment, known: SortedRules) -> SortedRules {
+        let SortedRules {
+            rules,
+            mut origins,
+            mut changed,
+        } = known;
+        if changed.is_empty() {
+            return SortedRules {
+                rules,
+                origins,
+                changed,
+            };
+        }
+        changed.sort_unstable_by(Name::quick_cmp);
+        changed.dedup();
+        let mut next = Vec::with_capacity(rules.len() + changed.len());
+        if changed.iter().any(|origin| origins.contains(origin)) {
+            let stays = |rule: &&SimpEntry| !changed.contains(&rule.declaration);
+            next.extend(rules.iter().filter(stays).cloned());
+        } else {
+            next.extend_from_slice(&rules);
+        }
+        for origin in changed {
+            let mut applies = false;
+            for post in [false, true] {
+                let group = self.active.get(&(origin.clone(), post));
+                let rules = group.into_iter().flat_map(|group| group.rules.iter());
+                for rule in rules.filter(|rule| self.applies(env, rule)) {
+                    let at = next.partition_point(|known| known.applies_before(rule).is_lt());
+                    next.insert(at, rule.clone());
+                    applies = true;
+                }
+            }
+            if applies {
+                origins.insert(origin);
+            } else {
+                origins.remove(&origin);
+            }
+        }
+        SortedRules {
+            rules: Arc::new(next),
+            origins,
+            changed: Vec::new(),
         }
     }
 }
 
+/// The place in the journal of the row that registered `slot` first.
+fn first_position(
+    positions: &mut OrdMap<(Name, bool, bool), usize>,
+    slot: (Name, bool, bool),
+    order: usize,
+) -> usize {
+    if let Some(first) = positions.get(&slot) {
+        return *first;
+    }
+    positions.insert(slot, order);
+    order
+}
+
 fn suppress_converse(
     entry: &SimpEntry,
-    present: &mut BTreeSet<(Name, bool)>,
-    suppressed: &mut BTreeSet<(Name, bool)>,
+    present: &mut OrdSet<(Name, bool)>,
+    suppressed: &mut Arc<BTreeSet<(Name, bool)>>,
 ) {
     let converse = (entry.declaration.clone(), !entry.reverse);
     if present.remove(&converse) {
-        suppressed.insert(converse);
+        Arc::make_mut(suppressed).insert(converse);
     }
     present.insert((entry.declaration.clone(), entry.reverse));
 }
@@ -1654,8 +1844,11 @@ pub fn update_in_phase(
     declaration: &Name,
     rule: Option<(u32, bool, bool)>,
 ) -> Result<Environment, SimpSetError> {
-    let state = read_state(env)?;
-    let current = state.rows.iter().find(|r| &r.declaration == declaration);
+    let registered = with_replay(env, |replay| {
+        rule.is_none()
+            && (replay.has_rule(env, declaration)
+                || replay.unfold_theorems.contains_key(declaration))
+    })?;
     if !env.contains(declaration) {
         return Err(SimpSetError::UnknownDeclaration(declaration.clone()));
     }
@@ -1668,7 +1861,7 @@ pub fn update_in_phase(
             export::snapshot_payload(env, declaration, priority, reverse, post)?,
         );
     }
-    if current.is_none() && !state.unfold_theorems.contains_key(declaration) {
+    if !registered {
         return Ok(env.clone());
     }
     append(env, source_payload(declaration, None)?)
@@ -1682,22 +1875,24 @@ pub fn erase_closure(env: &Environment, declaration: &Name) -> Result<Vec<Name>,
     if !env.contains(declaration) {
         return Err(SimpSetError::UnknownDeclaration(declaration.clone()));
     }
-    let state = read_state(env)?;
-    let mut pending = vec![declaration.clone()];
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
-    let mut work = MAX_JOURNAL_BYTES;
-    while let Some(name) = pending.pop() {
-        work = work.checked_sub(1).ok_or(SimpSetError::Limit)?;
-        if !seen.insert(name.clone()) {
-            continue;
+    with_replay(env, |replay| {
+        let mut pending = vec![declaration.clone()];
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        let mut work = MAX_JOURNAL_BYTES;
+        while let Some(name) = pending.pop() {
+            work = work.checked_sub(1).ok_or(SimpSetError::Limit)?;
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            if let Some(theorems) = replay.unfold_theorems.get(&name) {
+                let visible = theorems.iter().filter(|theorem| env.contains(theorem));
+                pending.extend(visible.cloned());
+            }
+            out.push(name);
         }
-        if let Some(theorems) = state.unfold_theorems.get(&name) {
-            pending.extend(theorems.iter().cloned());
-        }
-        out.push(name);
-    }
-    Ok(out)
+        Ok(out)
+    })?
 }
 
 /// Record a checked auxiliary proof (such as `<decl>._simp_1` for an `Iff` rule)
@@ -1886,6 +2081,69 @@ mod tests {
                 .unwrap();
             assert_eq!(read(&env), Err(SimpSetError::Malformed));
         }
+    }
+
+    #[test]
+    fn a_replay_read_ahead_serves_every_thread_that_adds_rows_to_it() {
+        use fln_core::{expr::Expr, level::Level};
+        use fln_env::constants::{ConstantVal, DefinitionVal, ReducibilityHints};
+
+        fn on_a_new_thread<R: Send>(work: impl FnOnce() -> R + Send) -> R {
+            std::thread::scope(|scope| scope.spawn(work).join().unwrap())
+        }
+
+        let names = ["a", "b"].map(|name| Name::from_components([name]));
+        let mut env = Environment::new();
+        for name in &names {
+            env = env
+                .add_decl(ConstantInfo::Defn(DefinitionVal {
+                    base: ConstantVal {
+                        name: name.clone(),
+                        level_params: Vec::new(),
+                        type_: Expr::sort(Level::one()),
+                    },
+                    value: Expr::sort(Level::zero()),
+                    hints: ReducibilityHints::Abbrev,
+                    safety: DefinitionSafety::Safe,
+                    all: vec![name.clone()],
+                }))
+                .unwrap();
+        }
+        let row = |env: &Environment, name: &Name| {
+            append(env, source_payload(name, Some((1000, false))).unwrap()).unwrap()
+        };
+        let imports = row(&env, &names[0]);
+        let file = row(&imports, &names[1]);
+        let expected = on_a_new_thread(|| read_with_erased(&file).unwrap());
+        assert_eq!(expected.rules.len(), 2);
+
+        let ahead = ReplayAhead::default();
+        let of_imports = on_a_new_thread(|| ahead.read_with_erased(&imports).unwrap());
+        assert_eq!(of_imports.rules.len(), 1);
+        let is_there = || ahead.0.lock().unwrap().is_some();
+        // A journal that does not begin with those rows is read for itself.
+        let another = row(&env, &names[1]);
+        let expected_there = on_a_new_thread(|| read_with_erased(&another).unwrap());
+        let found = on_a_new_thread(|| {
+            ahead.hand_over()();
+            read_with_erased(&another).unwrap()
+        });
+        assert_eq!(found, expected_there);
+        for _ in 0..2 {
+            let found = on_a_new_thread(|| {
+                ahead.hand_over()();
+                read_with_erased(&file).unwrap()
+            });
+            assert_eq!(found, expected);
+            assert!(is_there());
+        }
+        // What cannot be read is not handed over.
+        let ahead = ReplayAhead::default();
+        let malformed = imports
+            .push_extension_entry(&descriptor().name, MAGIC.to_vec())
+            .unwrap();
+        on_a_new_thread(|| ahead.read(&malformed));
+        assert!(ahead.0.lock().unwrap().is_none());
     }
 
     #[test]

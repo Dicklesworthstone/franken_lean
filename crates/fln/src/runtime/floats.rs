@@ -28,6 +28,9 @@ impl Preparation<'_> {
         if self.native_intrinsic_binding(callee)?.is_some() {
             return Ok(true);
         }
+        if self.word_function(callee)? {
+            return Ok(true);
+        }
         if source_intrinsics::float::is_primitive(callee) && self.imported_float_model()? {
             return Ok(true);
         }

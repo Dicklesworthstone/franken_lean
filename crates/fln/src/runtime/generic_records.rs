@@ -66,6 +66,7 @@ impl Preparation<'_> {
                 || self.array_record_forbidden(name)?
                 || self.thunk_record_forbidden(name)?
                 || self.task_record_forbidden(name)?
+                || self.word_record_forbidden(name)?
             {
                 continue;
             }

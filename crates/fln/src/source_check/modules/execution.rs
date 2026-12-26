@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 mod artifacts;
 mod preflight;
-pub use preflight::preflight_source_library;
+pub use preflight::{CheckedSyntax, preflight_source_library};
 
 pub use artifacts::{SourceArtifactTargets, SourceProgramArtifactError, SourceProgramArtifacts};
 
@@ -141,10 +141,11 @@ fn command_bytes<'a>(
         commands
             .into_iter()
             .filter(|(_, bytes)| {
-                !matches!(
-                    fln_parse::command_scope::parse(bytes),
-                    Ok(Some(fln_parse::command_scope::ScopeCommand::Trivia))
-                )
+                fln_parse::command_scope::starts_as_declaration(bytes)
+                    || !matches!(
+                        fln_parse::command_scope::parse(bytes),
+                        Ok(Some(fln_parse::command_scope::ScopeCommand::Trivia))
+                    )
             })
             .map(|(at, bytes)| (fln_parse::BytePos(header.body_start.0 + at.0), bytes))
             .collect()
@@ -153,19 +154,19 @@ fn command_bytes<'a>(
 
 /// Parse the same mixed command grammar as execution before admitting a costly
 /// import closure. This performs no elaboration, execution or publication.
-pub fn preflight_source_program(
-    modules: &[SourceModuleInput<'_>],
+pub fn preflight_source_program<'a>(
+    modules: &[SourceModuleInput<'a>],
     limits: SourceModuleCheckLimits,
-) -> Result<(), SourceModuleCheckError> {
+) -> Result<CheckedSyntax<'a>, SourceModuleCheckError> {
     preflight::check(modules, limits, false)
 }
 
 /// Preflight ordinary Lean modules with their implicit `Init` import edges.
 /// Source bytes and diagnostic positions remain the caller's original input.
-pub fn preflight_lean_source_program(
-    modules: &[SourceModuleInput<'_>],
+pub fn preflight_lean_source_program<'a>(
+    modules: &[SourceModuleInput<'a>],
     limits: SourceModuleCheckLimits,
-) -> Result<(), SourceModuleCheckError> {
+) -> Result<CheckedSyntax<'a>, SourceModuleCheckError> {
     preflight::check(modules, limits, true)
 }
 
@@ -372,6 +373,7 @@ impl imported::SourceOleanImport {
     ) -> Result<Outcome<SourceProgramExecution>, SourceModuleCheckError> {
         self.execute_source_modules_with_implicit_init(
             modules,
+            None,
             entry,
             options,
             limits,
@@ -427,6 +429,7 @@ impl imported::SourceOleanImport {
     ) -> Result<Outcome<SourceProgramExecution>, SourceModuleCheckError> {
         self.execute_source_modules_with_implicit_init(
             modules,
+            None,
             entry,
             options,
             limits,
@@ -459,6 +462,7 @@ impl imported::SourceOleanImport {
     ) -> Result<Outcome<SourceProgramExecution>, SourceProgramExecutionError<E>> {
         self.execute_source_modules_with_implicit_init(
             modules,
+            None,
             entry,
             options,
             limits,
@@ -474,11 +478,13 @@ impl imported::SourceOleanImport {
 
     /// Execute and validate ordinary Lean modules while retaining observation-only
     /// messages from a completed command prefix when a later command fails.
-    /// Whole-program syntax preflight and the atomic result are unchanged.
+    /// Whole-program syntax preflight and the atomic result are unchanged. `syntax` is that
+    /// preflight, if the caller has run it on the same modules already.
     #[allow(clippy::too_many_arguments)]
     pub fn execute_lean_source_modules_with_observer_and_validation<E>(
         &self,
         modules: &[SourceModuleInput<'_>],
+        syntax: Option<&CheckedSyntax<'_>>,
         entry: &Name,
         options: &KVMap,
         limits: SourceProgramLimits,
@@ -489,6 +495,7 @@ impl imported::SourceOleanImport {
     ) -> Result<Outcome<SourceProgramExecution>, SourceProgramExecutionError<E>> {
         self.execute_source_modules_with_implicit_init(
             modules,
+            syntax,
             entry,
             options,
             limits,
@@ -506,6 +513,7 @@ impl imported::SourceOleanImport {
     pub(super) fn execute_source_modules_with_implicit_init<E>(
         &self,
         modules: &[SourceModuleInput<'_>],
+        syntax: Option<&CheckedSyntax<'_>>,
         entry: &Name,
         options: &KVMap,
         limits: SourceProgramLimits,
@@ -530,6 +538,8 @@ impl imported::SourceOleanImport {
         // multi-command or trailing-input entry module defer to command-by-command
         // execution (`2pxy` Part 3).
         if macros.is_none()
+            && !syntax
+                .is_some_and(|checked| checked.covers(modules, &limits.modules, implicit_init))
             && let Err(error) = preflight::check(modules, limits.modules, implicit_init)
             && !(continue_entry
                 && lean_preflight_allows_command_continuation(&error, modules, entry))
@@ -615,12 +625,20 @@ impl imported::SourceOleanImport {
                 )));
             }
             let steps = self.contexts.order(index, &plan, modules, &mut imports)?;
+            let before = (imports.work, imports.bytes);
+            let ready = self
+                .contexts
+                .ready_world(&steps, options, &mut imports, cancellation)?;
             let (mut engine, complete_external_replayed, local_declarations) =
-                if self.contexts.session_seed.is_none() {
-                    match self
-                        .contexts
-                        .project_complete(&steps, &mut imports, cancellation)?
-                    {
+                if self.contexts.session_seed.is_none() || ready.is_some() {
+                    let finished = match ready {
+                        Some(ready) => Some(ready),
+                        None => {
+                            self.contexts
+                                .project_complete(&steps, &mut imports, cancellation)?
+                        }
+                    };
+                    match finished {
                         Some(Outcome::Complete(engine)) => (engine, true, None),
                         Some(Outcome::Inconclusive(reason)) => {
                             return Ok(Outcome::Inconclusive(reason));
@@ -692,6 +710,8 @@ impl imported::SourceOleanImport {
                         Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
                     };
                 }
+                self.contexts
+                    .keep_world(&steps, options, &engine, before, &imports);
             }
             engine =
                 match contexts::finish_imports(engine, &mut replay, index, false, &mut imports)? {

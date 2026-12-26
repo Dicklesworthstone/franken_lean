@@ -5,6 +5,7 @@ pub(in crate::source) use locations::RewriteLocations;
 mod matching;
 mod offset;
 mod simplify;
+pub(crate) use simplify::CommonTables;
 pub(in crate::source) use simplify::PreelaboratedSimpRule;
 pub(in crate::source) use simplify::SimpKeyCache;
 use simplify::SimpRule;
@@ -1086,7 +1087,7 @@ impl Context {
                 let marker = FVarId(self.fresh_name()?);
                 if kabstract {
                     let (template, matched) =
-                        self.rewrite_kabstract(target, &pattern, &Expr::fvar(marker.clone()))?;
+                        self.rewrite_motive(target, &pattern, &marker, &alpha)?;
                     (marker, template, matched)
                 } else {
                     let (template, matched) =
@@ -1228,7 +1229,7 @@ impl Context {
                 let marker = FVarId(self.fresh_name()?);
                 if kabstract {
                     let (template, matched) =
-                        self.rewrite_kabstract(&target, pattern, &Expr::fvar(marker.clone()))?;
+                        self.rewrite_motive(&target, pattern, &marker, &alpha)?;
                     (marker, None, template, matched, false)
                 } else {
                     let target_sort = self
@@ -1280,8 +1281,8 @@ impl Context {
         // along `witness : b = marker`, invert `rule_value : a = b` to
         // `symm_value : b = a` and emit the forward `Eq.rec` transport so
         // `template[b, Eq.refl b]` reduces definitionally to `target`.
+        let eq_symm_name = Name::from_components(["Eq", "symm"]);
         let (eq_start, eq_end, eq_proof, use_forward) = if used_witness && reverse {
-            let eq_symm_name = Name::from_components(["Eq", "symm"]);
             let symm_value = if self.txn.env.contains(&eq_symm_name) {
                 app(
                     Expr::const_(eq_symm_name, vec![u.clone()]),
@@ -1329,6 +1330,14 @@ impl Context {
                 )
             };
             (to, from, symm_value, true)
+        } else if !reverse && !used_witness && self.txn.env.contains(&eq_symm_name) {
+            // `T a` from `T b` along `h : a = b` is the backward transport along `h.symm`. Its
+            // motive holds the goal once, and it needs no identity function.
+            let symm_value = app(
+                Expr::const_(eq_symm_name, vec![u.clone()]),
+                [alpha.clone(), from.clone(), to.clone(), rule_value],
+            );
+            (to, from, symm_value, false)
         } else {
             (from, to, rule_value, !reverse)
         };
@@ -1500,6 +1509,123 @@ impl Context {
             .expect("finished rewrite root"))
     }
 
+    /// [`Self::rewrite_kabstract`] over the local `marker` of type `alpha`, with the pin's
+    /// `check motive` (vendored Lean/Meta/Tactic/Rewrite.lean:57-73): where another type depends
+    /// on the occurrence, the abstracted term may have none.
+    fn rewrite_motive(
+        &mut self,
+        target: &Expr,
+        occurrence: &Expr,
+        marker: &FVarId,
+        alpha: &Expr,
+    ) -> Result<(Expr, bool), NatDefinitionElabError> {
+        let (template, matched) =
+            self.rewrite_kabstract(target, occurrence, &Expr::fvar(marker.clone()))?;
+        if matched
+            && self.a_type_depends_on(&template, marker)?
+            && let Some(sort) = self.known_type(target)?
+        {
+            let body = template
+                .abstract_fvar(marker, 0)
+                .map_err(|_| failure(SourceInferenceError::Scope))?;
+            let name = Name::from_components(["_a"]);
+            let motive = Expr::lam(name.clone(), alpha.clone(), body, BinderInfo::Default);
+            let expected = Expr::forall_e(name, alpha.clone(), sort, BinderInfo::Default);
+            let mut trial = self.rewrite_trial();
+            let hole = trial.hole(expected)?;
+            let checked = trial
+                .txn
+                .unify(&hole, &motive, UnificationBudget::new(trial.kernel));
+            self.charge_rewrite_trial(&trial);
+            // Only a verdict counts. What a hole or a budget left undecided goes on to admission.
+            if let Err(UnificationError::AssignmentCheck { outcome, .. }) = checked
+                && matches!(*outcome, Outcome::Complete(Verdict::Rejected { .. }))
+            {
+                return Err(error(TacticError::RewriteMotive));
+            }
+        }
+        Ok((template, matched))
+    }
+
+    /// Whether some type in `term` may depend on the local `marker`: it occurs in an argument that
+    /// a later argument's type or the result's mentions, in the type of a bound variable the body
+    /// uses, or in a `let` or a projection. Elsewhere any other term of its type fits as well.
+    fn a_type_depends_on(
+        &mut self,
+        term: &Expr,
+        marker: &FVarId,
+    ) -> Result<bool, NatDefinitionElabError> {
+        let mut marked = HashMap::<usize, bool>::new();
+        let mut work = vec![(term, false)];
+        while let Some((term, exit)) = work.pop() {
+            let identity = term.allocation_identity();
+            if marked.contains_key(&identity) {
+                continue;
+            }
+            self.tick()?;
+            if !term.has_fvar() || matches!(term.node(), ExprNode::FVar { .. }) {
+                let found = matches!(term.node(), ExprNode::FVar { id } if id == marker);
+                marked.insert(identity, found);
+                continue;
+            }
+            if !exit {
+                work.push((term, true));
+                work.extend(children(term).into_iter().flatten().map(|e| (e, false)));
+                continue;
+            }
+            let found = |e: &Expr| marked[&e.allocation_identity()];
+            let below = children(term).into_iter().flatten().any(found);
+            let depends = below
+                && match term.node() {
+                    ExprNode::App { f, a } => found(a) && self.argument_is_depended_on(f),
+                    ExprNode::Lam {
+                        binder_type, body, ..
+                    }
+                    | ExprNode::ForallE {
+                        binder_type, body, ..
+                    } => found(binder_type) && body.has_loose_bvar(0),
+                    ExprNode::LetE { type_, value, .. } => found(type_) || found(value),
+                    ExprNode::Proj { .. } => true,
+                    _ => false,
+                };
+            if depends {
+                return Ok(true);
+            }
+            marked.insert(identity, below);
+        }
+        Ok(false)
+    }
+
+    /// Whether the type of `function`, applied to one more argument, mentions that argument; also
+    /// where its declared type does not say.
+    fn argument_is_depended_on(&self, function: &Expr) -> bool {
+        let (mut head, mut earlier) = (function, 0);
+        while let ExprNode::App { f, .. } = head.node() {
+            head = f;
+            earlier += 1;
+        }
+        let declared = match head.node() {
+            ExprNode::Const { name, .. } => self
+                .txn
+                .env
+                .find(name)
+                .map(|info| &info.constant_val().type_),
+            ExprNode::FVar { id } => self.txn.lctx.find(id).map(|local| &local.type_),
+            _ => None,
+        };
+        let mut type_ = declared;
+        for _ in 0..earlier {
+            type_ = match type_.map(Expr::node) {
+                Some(ExprNode::ForallE { body, .. }) => Some(body),
+                _ => None,
+            };
+        }
+        match type_.map(Expr::node) {
+            Some(ExprNode::ForallE { body, .. }) => body.has_loose_bvar(0),
+            _ => true,
+        }
+    }
+
     /// Whether `term` is an instance of the ground `occurrence` for `rw`: an exact copy,
     /// or, both free of holes, equal at reducible transparency with the pin's offset
     /// constraints, assigning nothing.
@@ -1572,7 +1698,7 @@ impl Context {
         Ok(false)
     }
 
-    pub(super) fn motive_well_typed(
+    pub(in crate::source) fn motive_well_typed(
         &mut self,
         motive: &Expr,
         expected_type: &Expr,
@@ -3319,5 +3445,52 @@ mod tests {
                 .is_err()
         );
         assert!(ctx.txn.mvars.is_empty());
+    }
+
+    #[test]
+    fn a_motive_is_checked_only_where_a_type_may_depend_on_the_occurrence() {
+        let id = |name| FVarId(Name::from_components([name]));
+        let bvar = |index| Expr::bvar(index).unwrap();
+        let pi = |domain: &Expr, body| {
+            Expr::forall_e(Name::anonymous(), domain.clone(), body, BinderInfo::Default)
+        };
+        let lam =
+            |domain: Expr, body| Expr::lam(Name::anonymous(), domain, body, BinderInfo::Default);
+        let nat = Expr::const_(Name::from_components(["Nat"]), Vec::new());
+        let mut ctx = Context::new(&Environment::new(), Budget::DEFAULT);
+        let mut local = |name, type_: &Expr| {
+            ctx.txn.lctx.add_param(
+                id(name),
+                Name::from_components([name]),
+                type_.clone(),
+                BinderInfo::Default,
+            );
+            Expr::fvar(id(name))
+        };
+        let marker = local("marker", &nat);
+        let plain = local("plain", &pi(&nat, pi(&nat, nat.clone())));
+        let family = local(
+            "family",
+            &pi(&nat, Expr::sort(fln_core::level::Level::one())),
+        );
+        // `(i : Nat) → family i → Nat`
+        let dependent = local(
+            "dependent",
+            &pi(&nat, pi(&Expr::app(family.clone(), bvar(0)), nat.clone())),
+        );
+        let app = |f: &Expr, a: &Expr| Expr::app(f.clone(), a.clone());
+        let marker_id = id("marker");
+        let mut depends = |term: Expr| ctx.a_type_depends_on(&term, &marker_id).unwrap();
+
+        assert!(!depends(app(&app(&plain, &marker), &marker)));
+        assert!(!depends(app(&family, &marker)));
+        assert!(depends(app(&dependent, &marker)));
+        // Below another argument, and in the type of a variable that the body does or does not use.
+        assert!(depends(app(&plain, &app(&dependent, &marker))));
+        assert!(depends(lam(app(&family, &marker), bvar(0))));
+        assert!(!depends(lam(app(&family, &marker), nat.clone())));
+        // Nothing of the occurrence, and a head whose type nobody knows.
+        assert!(!depends(app(&dependent, &nat)));
+        assert!(depends(app(&Expr::fvar(id("unknown")), &marker)));
     }
 }

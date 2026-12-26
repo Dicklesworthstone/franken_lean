@@ -641,7 +641,7 @@ impl<'a> PublicWorld<'a> {
         if !staged.admissions.is_empty() {
             staged.admissions.append(&mut checked.admissions);
             checked.admissions = staged.admissions;
-            checked.base_logical_root = private.logical_root(options);
+            checked.base_logical_root = private.deferred_root(options);
             match self.commit_public(
                 staged.public,
                 checked.engine.environment(),
@@ -830,7 +830,7 @@ impl<'a> PublicWorld<'a> {
             if !equations.admissions.is_empty() {
                 equations.admissions.append(&mut staged.public.admissions);
                 staged.public.admissions = equations.admissions;
-                staged.public.base_logical_root = self.engine.logical_root(options);
+                staged.public.base_logical_root = self.engine.deferred_root(options);
             }
             return Ok(
                 match self.publish(
@@ -893,7 +893,7 @@ impl<'a> PublicWorld<'a> {
             )));
         }
         checked.engine = engine.clone();
-        checked.result_logical_root = engine.logical_root(options);
+        checked.result_logical_root = engine.deferred_root(options);
         checked.local_instance = staged.public.local_instance;
         checked.local_symm = staged.public.local_symm;
         checked.local_ext = staged.public.local_ext;
@@ -912,7 +912,7 @@ impl<'a> PublicWorld<'a> {
             }
             prefix.append(&mut checked.admissions);
             checked.admissions = prefix;
-            checked.base_logical_root = private.logical_root(options);
+            checked.base_logical_root = private.deferred_root(options);
         }
         Ok(self
             .commit_public(
@@ -1692,6 +1692,22 @@ pub(super) fn imports(
         Some(contexts) => contexts.public_order(index, plan, modules, meter)?,
         None => contexts::source_order(index, plan, modules, meter, true)?,
     };
+    let before = (meter.work, meter.bytes);
+    let ready = match contexts {
+        Some(contexts) => contexts.ready_world(&steps, request.options, meter, cancellation)?,
+        None => None,
+    };
+    match ready {
+        Some(Outcome::Complete(engine)) => {
+            return Ok(
+                contexts::finish_imports(engine, request, index, true, meter)?
+                    .map_complete(|engine| (engine, 0)),
+            );
+        }
+        Some(Outcome::Inconclusive(reason)) => return Ok(Outcome::Inconclusive(reason)),
+        Some(Outcome::InternalFault(fault)) => return Ok(Outcome::InternalFault(fault)),
+        None => {}
+    }
     let base = match contexts {
         Some(contexts) => match contexts.project_public(
             &steps,
@@ -1727,6 +1743,9 @@ pub(super) fn imports(
             Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
         };
+    }
+    if let Some(contexts) = contexts {
+        contexts.keep_world(&steps, request.options, &engine, before, meter);
     }
     engine = match contexts::finish_imports(engine, request, index, true, meter)? {
         Outcome::Complete(engine) => engine,

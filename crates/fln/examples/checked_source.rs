@@ -95,8 +95,8 @@ fn run_embedder() -> Result<EmbedderSummary, Box<dyn Error>> {
         answer_is_queryable: completed.engine.environment().find(&answer_name).is_some(),
         checker_schema: final_execution.checker.schema,
         artifact_bytes: final_execution.flbc_artifact.len(),
-        base_root: completed.base_logical_root.to_string(),
-        result_root: completed.result_logical_root.to_string(),
+        base_root: completed.base_logical_root.get().to_string(),
+        result_root: completed.result_logical_root.get().to_string(),
     })
 }
 

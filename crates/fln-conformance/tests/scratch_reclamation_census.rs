@@ -312,7 +312,6 @@ const UNROUTED_CLI_PRODUCERS: &[&str] = &[
     "crates/fln-cli/tests/lsp_project_roots.rs",
     "crates/fln-cli/tests/lsp_proof_modules.rs",
     "crates/fln-cli/tests/nested_inductives.rs",
-    "crates/fln-cli/tests/outparam_results.rs",
     "crates/fln-cli/tests/runtime_conditionals.rs",
     "crates/fln-cli/tests/runtime_macro_inline.rs",
     "crates/fln-cli/tests/simp_hypothesis_placement.rs",

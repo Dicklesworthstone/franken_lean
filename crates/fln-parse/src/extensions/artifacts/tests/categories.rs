@@ -134,7 +134,7 @@ fn custom_category_behavior_replay_preserves_the_first_active_row() {
                 result,
                 Err("artifact leading parser has unsupported first-token behavior"),
             );
-            assert!(Rc::ptr_eq(&before, &file.grammar()));
+            assert!(Arc::ptr_eq(&before, &file.grammar()));
             assert!(!file.grammar().table().contains("artifactCategory!"));
         } else {
             result.unwrap();
@@ -202,7 +202,7 @@ fn custom_category_heads_keep_identifier_overlap_and_include_ident_refusals() {
                 "overlapping artifact parser productions"
             }),
         );
-        assert!(Rc::ptr_eq(&before, &file.grammar()));
+        assert!(Arc::ptr_eq(&before, &file.grammar()));
         assert!(!file.grammar().table().contains("mustNotLeak!"));
         assert!(!file.categories.contains_key(&name("artifactItem")));
     }
@@ -223,7 +223,7 @@ fn custom_category_endpoints_require_prior_registration_and_scoped_parsers() {
         })
         .is_err()
     );
-    assert!(Rc::ptr_eq(&before, &file.grammar()));
+    assert!(Arc::ptr_eq(&before, &file.grammar()));
     file.import_artifact(&ImportedSyntaxModule {
         entries: vec![
             category(IdentBehavior::Both),

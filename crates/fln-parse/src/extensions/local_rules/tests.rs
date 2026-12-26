@@ -59,7 +59,7 @@ fn scope_exit_preserves_old_grammar_snapshots_and_invalidates_new_ones() {
             .count(),
         1
     );
-    assert!(!Rc::ptr_eq(&inside, &outside));
+    assert!(!Arc::ptr_eq(&inside, &outside));
     assert!(g.local_rule_depths.is_empty());
 }
 

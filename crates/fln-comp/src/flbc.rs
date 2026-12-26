@@ -836,6 +836,25 @@ pub struct Function {
     pub code: Vec<Instruction>,
 }
 
+impl Function {
+    /// Whether any instruction does something with a parameter besides releasing it.
+    pub fn reads_parameter(&self, parameter: u16) -> bool {
+        self.code
+            .iter()
+            .filter(|instruction| !matches!(instruction, Instruction::Drop { .. }))
+            .any(|instruction| {
+                ownership_reads(instruction, |register| {
+                    if register == Register::new(parameter) {
+                        Err(())
+                    } else {
+                        Ok(())
+                    }
+                })
+                .is_err()
+            })
+    }
+}
+
 /// An untrusted FLBC program. Constructing this type does not authorize
 /// execution; pass it to [`validate`] to obtain the opaque wrapper.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -3964,47 +3983,52 @@ fn validate_apply_ownership(
 }
 
 fn validate_definite_initialization(function: &Function) -> Result<(), ValidationError> {
-    let mut incoming = vec![None::<Vec<bool>>; function.code.len()];
-    let mut entry = vec![false; usize::from(function.register_count)];
-    entry[..usize::from(function.arity)].fill(true);
-    incoming[0] = Some(entry);
-
+    // For each instruction, the registers that hold a value on every way to it.
+    let words = usize::from(function.register_count).div_ceil(64);
+    let mut incoming = vec![0u64; function.code.len() * words];
+    let mut reached = vec![false; function.code.len()];
+    for raw in 0..usize::from(function.arity) {
+        add_register(&mut incoming[..words], raw);
+    }
+    reached[0] = true;
+    let mut state = Vec::with_capacity(words);
     let mut queue = VecDeque::from([0usize]);
     while let Some(offset) = queue.pop_front() {
         let pc = Pc::new(u32::try_from(offset).expect("instruction count checked"));
-        let mut state = incoming[offset]
-            .clone()
-            .expect("the work queue contains only reached instructions");
+        state.clear();
+        state.extend_from_slice(&incoming[offset * words..][..words]);
         let instruction = &function.code[offset];
-        for register in instruction.read_registers() {
-            if !state[register.index()] {
-                return Err(ValidationError::ReadBeforeWrite {
+        ownership_reads(instruction, |register| {
+            if has_register(&state, register.index()) {
+                Ok(())
+            } else {
+                Err(ValidationError::ReadBeforeWrite {
                     function: function.id,
                     pc,
                     register,
-                });
+                })
             }
-        }
+        })?;
 
         match instruction {
             Instruction::Move { dst, src } if dst != src => {
-                state[src.index()] = false;
-                state[dst.index()] = true;
+                take_register(&mut state, src.index());
+                add_register(&mut state, dst.index());
             }
-            Instruction::Drop { src } => state[src.index()] = false,
+            Instruction::Drop { src } => take_register(&mut state, src.index()),
             Instruction::Intrinsic { dst, .. }
             | Instruction::Call { dst, .. }
             | Instruction::Closure { dst, .. }
             | Instruction::Apply { dst, .. } => {
                 ownership_consumes(instruction, |register| {
-                    state[register.index()] = false;
+                    take_register(&mut state, register.index());
                     Ok::<(), ValidationError>(())
                 })?;
-                state[dst.index()] = true;
+                add_register(&mut state, dst.index());
             }
             _ => {
                 if let Some(dst) = instruction.written_register() {
-                    state[dst.index()] = true;
+                    add_register(&mut state, dst.index());
                 }
             }
         }
@@ -4033,20 +4057,18 @@ fn validate_definite_initialization(function: &Function) -> Result<(), Validatio
         }
 
         for successor in successors.into_iter().flatten() {
-            let changed = match &mut incoming[successor] {
-                None => {
-                    incoming[successor] = Some(state.clone());
-                    true
+            let known = &mut incoming[successor * words..][..words];
+            let changed = if std::mem::replace(&mut reached[successor], true) {
+                let mut changed = false;
+                for (known, arriving) in known.iter_mut().zip(&state) {
+                    let merged = *known & *arriving;
+                    changed |= merged != *known;
+                    *known = merged;
                 }
-                Some(existing) => {
-                    let mut changed = false;
-                    for (known, arriving) in existing.iter_mut().zip(&state) {
-                        let merged = *known && *arriving;
-                        changed |= merged != *known;
-                        *known = merged;
-                    }
-                    changed
-                }
+                changed
+            } else {
+                known.copy_from_slice(&state);
+                true
             };
             if changed {
                 queue.push_back(successor);
@@ -4054,11 +4076,7 @@ fn validate_definite_initialization(function: &Function) -> Result<(), Validatio
         }
     }
 
-    if let Some((offset, _)) = incoming
-        .iter()
-        .enumerate()
-        .find(|(_, state)| state.is_none())
-    {
+    if let Some(offset) = reached.iter().position(|reached| !*reached) {
         return Err(ValidationError::UnreachableInstruction {
             function: function.id,
             pc: Pc::new(u32::try_from(offset).expect("instruction count checked")),
@@ -5439,13 +5457,70 @@ fn ownership_bits(len: usize, resource: OwnershipResource) -> Result<Vec<bool>, 
     Ok(bits)
 }
 
+/// A set of registers for each of a function's instructions, one bit a register.
+#[derive(Debug, PartialEq, Eq)]
+struct RegisterSets {
+    words: usize,
+    bits: Vec<u64>,
+}
+
+impl RegisterSets {
+    fn new(
+        rows: usize,
+        registers: usize,
+        resource: OwnershipResource,
+    ) -> Result<Self, OwnershipError> {
+        let words = registers.div_ceil(64);
+        let cells = rows.saturating_mul(words);
+        let mut bits = ownership_vec(cells, resource)?;
+        bits.resize(cells, 0);
+        Ok(Self { words, bits })
+    }
+
+    fn row(&self, row: usize) -> &[u64] {
+        &self.bits[row * self.words..][..self.words]
+    }
+
+    fn row_mut(&mut self, row: usize) -> &mut [u64] {
+        &mut self.bits[row * self.words..][..self.words]
+    }
+
+    fn contains(&self, row: usize, register: usize) -> bool {
+        has_register(self.row(row), register)
+    }
+}
+
+fn has_register(set: &[u64], register: usize) -> bool {
+    set[register / 64] >> (register % 64) & 1 != 0
+}
+
+fn add_register(set: &mut [u64], register: usize) {
+    set[register / 64] |= 1 << (register % 64);
+}
+
+fn take_register(set: &mut [u64], register: usize) {
+    set[register / 64] &= !(1 << (register % 64));
+}
+
+/// The registers of a set, lowest first.
+fn registers_of(set: impl Iterator<Item = u64>) -> impl Iterator<Item = Register> {
+    set.enumerate().flat_map(|(word, bits)| {
+        std::iter::successors(Some(bits), |bits| Some(bits & bits.wrapping_sub(1)))
+            .take_while(|bits| *bits != 0)
+            .map(move |bits| {
+                let raw = word * 64 + bits.trailing_zeros() as usize;
+                Register::new(u16::try_from(raw).expect("register index is bounded by width"))
+            })
+    })
+}
+
 fn insertion_acyclic_liveness(
     source: &Function,
     topological: &[usize],
     limits: OwnershipLimits,
     liveness_cells: &mut usize,
     liveness_steps: &mut usize,
-) -> Result<Vec<Vec<bool>>, OwnershipError> {
+) -> Result<RegisterSets, OwnershipError> {
     let register_count = usize::from(source.register_count);
     let cells = source.code.len().saturating_mul(register_count);
     ownership_add(
@@ -5471,35 +5546,42 @@ fn insertion_acyclic_liveness(
         limits.max_liveness_steps,
     )?;
 
-    let mut live_in = ownership_vec(source.code.len(), OwnershipResource::LivenessCells)?;
-    for _ in 0..source.code.len() {
-        live_in.push(ownership_bits(
-            register_count,
-            OwnershipResource::LivenessCells,
-        )?);
-    }
+    let resource = OwnershipResource::LivenessCells;
+    let mut live_in = RegisterSets::new(source.code.len(), register_count, resource)?;
+    let mut live = ownership_vec(live_in.words, resource)?;
     for offset in topological.iter().rev().copied() {
-        let mut live = ownership_bits(register_count, OwnershipResource::LivenessCells)?;
-        for successor in ownership_successors(source, offset).into_iter().flatten() {
-            for (slot, successor_live) in live.iter_mut().zip(&live_in[successor]) {
-                *slot |= *successor_live;
-            }
-        }
-        let instruction = &source.code[offset];
-        if let Some(dst) = instruction.written_register() {
-            live[dst.index()] = false;
-        }
-        ownership_consumes(instruction, |register| {
-            live[register.index()] = false;
-            Ok::<(), OwnershipError>(())
-        })?;
-        ownership_reads(instruction, |register| {
-            live[register.index()] = true;
-            Ok::<(), OwnershipError>(())
-        })?;
-        live_in[offset] = live;
+        insertion_live_before(source, &live_in, offset, &mut live)?;
+        live_in.row_mut(offset).copy_from_slice(&live);
     }
     Ok(live_in)
+}
+
+/// What is live before the instruction at `offset`, from what is live before its successors.
+fn insertion_live_before(
+    source: &Function,
+    live_in: &RegisterSets,
+    offset: usize,
+    live: &mut Vec<u64>,
+) -> Result<(), OwnershipError> {
+    live.clear();
+    live.resize(live_in.words, 0);
+    for successor in ownership_successors(source, offset).into_iter().flatten() {
+        for (word, successor_live) in live.iter_mut().zip(live_in.row(successor)) {
+            *word |= *successor_live;
+        }
+    }
+    let instruction = &source.code[offset];
+    if let Some(dst) = instruction.written_register() {
+        take_register(live, dst.index());
+    }
+    ownership_consumes(instruction, |register| {
+        take_register(live, register.index());
+        Ok::<(), OwnershipError>(())
+    })?;
+    ownership_reads(instruction, |register| {
+        add_register(live, register.index());
+        Ok::<(), OwnershipError>(())
+    })
 }
 
 fn insertion_cyclic_liveness(
@@ -5507,7 +5589,7 @@ fn insertion_cyclic_liveness(
     limits: OwnershipLimits,
     liveness_cells: &mut usize,
     liveness_steps: &mut usize,
-) -> Result<Vec<Vec<bool>>, OwnershipError> {
+) -> Result<RegisterSets, OwnershipError> {
     let instruction_count = source.code.len();
     let register_count = usize::from(source.register_count);
     ownership_add(
@@ -5534,13 +5616,9 @@ fn insertion_cyclic_liveness(
         }
     }
 
-    let mut live_in = ownership_vec(instruction_count, OwnershipResource::LivenessCells)?;
-    for _ in 0..instruction_count {
-        live_in.push(ownership_bits(
-            register_count,
-            OwnershipResource::LivenessCells,
-        )?);
-    }
+    let resource = OwnershipResource::LivenessCells;
+    let mut live_in = RegisterSets::new(instruction_count, register_count, resource)?;
+    let mut live = ownership_vec(live_in.words, resource)?;
     let mut queued = ownership_bits(instruction_count, OwnershipResource::LivenessSteps)?;
     let mut queue = VecDeque::new();
     queue
@@ -5571,26 +5649,8 @@ fn insertion_cyclic_liveness(
             limits.max_liveness_steps,
         )?;
 
-        let mut live = ownership_bits(register_count, OwnershipResource::LivenessCells)?;
-        for successor in successors.into_iter().flatten() {
-            for (slot, successor_live) in live.iter_mut().zip(&live_in[successor]) {
-                *slot |= *successor_live;
-            }
-        }
-        let instruction = &source.code[offset];
-        if let Some(dst) = instruction.written_register() {
-            live[dst.index()] = false;
-        }
-        ownership_consumes(instruction, |register| {
-            live[register.index()] = false;
-            Ok::<(), OwnershipError>(())
-        })?;
-        ownership_reads(instruction, |register| {
-            live[register.index()] = true;
-            Ok::<(), OwnershipError>(())
-        })?;
-
-        if live == live_in[offset] {
+        insertion_live_before(source, &live_in, offset, &mut live)?;
+        if live == live_in.row(offset) {
             continue;
         }
         ownership_add(
@@ -5599,7 +5659,7 @@ fn insertion_cyclic_liveness(
             predecessors[offset].len(),
             limits.max_liveness_steps,
         )?;
-        live_in[offset] = live;
+        live_in.row_mut(offset).copy_from_slice(&live);
         for predecessor in &predecessors[offset] {
             if !queued[*predecessor] {
                 queued[*predecessor] = true;
@@ -5610,55 +5670,55 @@ fn insertion_cyclic_liveness(
     Ok(live_in)
 }
 
-fn insertion_cfg_infers_move(source: &Function, live_in: &[Vec<bool>], offset: usize) -> bool {
+fn insertion_cfg_infers_move(source: &Function, live_in: &RegisterSets, offset: usize) -> bool {
     let Instruction::Copy { src, .. } = &source.code[offset] else {
         return false;
     };
     ownership_successors(source, offset)[0]
-        .is_some_and(|successor| !live_in[successor][src.index()])
+        .is_some_and(|successor| !live_in.contains(successor, src.index()))
 }
 
-fn insertion_cfg_state_after_is_live(
+/// What holds a reference after the instruction at `offset`.
+fn insertion_cfg_state_after(
     source: &Function,
-    live_in: &[Vec<bool>],
+    live_in: &RegisterSets,
     offset: usize,
-    raw: usize,
-) -> bool {
+    after: &mut Vec<u64>,
+) {
     let instruction = &source.code[offset];
+    after.clear();
+    after.extend_from_slice(live_in.row(offset));
+    let _ = ownership_consumes(instruction, |register| {
+        take_register(after, register.index());
+        Ok::<(), ()>(())
+    });
+    if let Some(register) = instruction.written_register() {
+        add_register(after, register.index());
+    }
     if insertion_cfg_infers_move(source, live_in, offset)
-        && let Instruction::Copy { dst, src } = instruction
+        && let Instruction::Copy { src, .. } = instruction
     {
-        if src.index() == raw {
-            return false;
-        }
-        if dst.index() == raw {
-            return true;
-        }
+        take_register(after, src.index());
     }
-    if instruction
-        .written_register()
-        .is_some_and(|register| register.index() == raw)
-    {
-        return true;
-    }
-    if ownership_consumes_register(instruction, raw) {
-        return false;
-    }
-    live_in[offset][raw]
 }
 
-fn cfg_edge_drop_count(
-    source: &Function,
-    live_in: &[Vec<bool>],
-    offset: usize,
+/// The registers that hold a reference on the way into `successor`, which reads none of them.
+fn insertion_cfg_drops<'a>(
+    after: &'a [u64],
+    live_in: &'a RegisterSets,
     successor: usize,
-) -> usize {
-    (0..usize::from(source.register_count))
-        .filter(|raw| {
-            insertion_cfg_state_after_is_live(source, live_in, offset, *raw)
-                && !live_in[successor][*raw]
-        })
-        .count()
+) -> impl Iterator<Item = u64> + 'a {
+    let wanted = live_in.row(successor);
+    after
+        .iter()
+        .zip(wanted)
+        .map(|(held, wanted)| held & !wanted)
+}
+
+fn cfg_edge_drop_count(after: &[u64], live_in: &RegisterSets, successor: usize) -> usize {
+    insertion_cfg_drops(after, live_in, successor)
+        .map(|word| word.count_ones() as usize)
+        .sum()
 }
 
 struct CfgLayout {
@@ -5685,16 +5745,17 @@ fn cfg_layout_add(
 
 fn insertion_cfg_layout(
     source: &Function,
-    live_in: &[Vec<bool>],
+    live_in: &RegisterSets,
     limits: OwnershipLimits,
 ) -> Result<CfgLayout, OwnershipError> {
     let mut source_map = ownership_vec(source.code.len(), OwnershipResource::SourceInstructions)?;
     let mut edge_starts = ownership_vec(source.code.len(), OwnershipResource::SourceInstructions)?;
     edge_starts.resize(source.code.len(), [None, None]);
 
+    let mut after = ownership_vec(live_in.words, OwnershipResource::LivenessCells)?;
     let mut cursor = 0usize;
     let entry_drops = (0..usize::from(source.arity))
-        .filter(|raw| !live_in[0][*raw])
+        .filter(|raw| !live_in.contains(0, *raw))
         .count();
     cfg_layout_add(&mut cursor, entry_drops, limits)?;
     let mut inserted_drops = entry_drops;
@@ -5709,7 +5770,8 @@ fn insertion_cfg_layout(
         if !ownership_is_control(&source.code[offset])
             && let Some(successor) = ownership_successors(source, offset)[0]
         {
-            let drops = cfg_edge_drop_count(source, live_in, offset, successor);
+            insertion_cfg_state_after(source, live_in, offset, &mut after);
+            let drops = cfg_edge_drop_count(&after, live_in, successor);
             cfg_layout_add(&mut cursor, drops, limits)?;
             inserted_drops = inserted_drops.saturating_add(drops);
         }
@@ -5720,12 +5782,13 @@ fn insertion_cfg_layout(
         if !ownership_is_control(&source.code[offset]) {
             continue;
         }
+        insertion_cfg_state_after(source, live_in, offset, &mut after);
         for (edge, successor) in ownership_successors(source, offset).into_iter().enumerate() {
             let Some(successor) = successor else {
                 continue;
             };
             starts[edge] = Some(cursor);
-            let drops = cfg_edge_drop_count(source, live_in, offset, successor);
+            let drops = cfg_edge_drop_count(&after, live_in, successor);
             cfg_layout_add(&mut cursor, drops.saturating_add(1), limits)?;
             inserted_drops = inserted_drops.saturating_add(drops);
             edge_blocks = edge_blocks.saturating_add(1);
@@ -5753,7 +5816,7 @@ fn ownership_pc(instruction: usize) -> Result<Pc, OwnershipError> {
 
 fn clone_cfg_source_instruction(
     source: &Function,
-    live_in: &[Vec<bool>],
+    live_in: &RegisterSets,
     offset: usize,
     layout: &CfgLayout,
 ) -> Result<Instruction, OwnershipError> {
@@ -5781,36 +5844,22 @@ fn clone_cfg_source_instruction(
 }
 
 fn emit_cfg_edge_drops(
-    source: &Function,
-    live_in: &[Vec<bool>],
-    offset: usize,
+    after: &[u64],
+    live_in: &RegisterSets,
     successor: usize,
     code: &mut Vec<Instruction>,
     total_emitted: &mut usize,
     limits: OwnershipLimits,
 ) -> Result<(), OwnershipError> {
-    for raw in 0..usize::from(source.register_count) {
-        if insertion_cfg_state_after_is_live(source, live_in, offset, raw)
-            && !live_in[successor][raw]
-        {
-            emit_ownership_instruction(
-                code,
-                Instruction::Drop {
-                    src: Register::new(
-                        u16::try_from(raw).expect("register index is bounded by width"),
-                    ),
-                },
-                total_emitted,
-                limits,
-            )?;
-        }
+    for src in registers_of(insertion_cfg_drops(after, live_in, successor)) {
+        emit_ownership_instruction(code, Instruction::Drop { src }, total_emitted, limits)?;
     }
     Ok(())
 }
 
 fn build_cfg_function(
     source: &Function,
-    live_in: &[Vec<bool>],
+    live_in: &RegisterSets,
     mode: OwnershipMode,
     redefinitions: usize,
     total_emitted: &mut usize,
@@ -5828,12 +5877,9 @@ fn build_cfg_function(
     let mut borrowed_intrinsic_results = 0usize;
     let mut raw_intrinsic_results = 0usize;
 
-    for (raw, is_live) in live_in[0]
-        .iter()
-        .take(usize::from(source.arity))
-        .enumerate()
-    {
-        if !*is_live {
+    let mut after = ownership_vec(live_in.words, OwnershipResource::LivenessCells)?;
+    for raw in 0..usize::from(source.arity) {
+        if !live_in.contains(0, raw) {
             emit_ownership_instruction(
                 &mut code,
                 Instruction::Drop {
@@ -5868,31 +5914,17 @@ fn build_cfg_function(
         if !ownership_is_control(&source.code[offset])
             && let Some(successor) = ownership_successors(source, offset)[0]
         {
-            emit_cfg_edge_drops(
-                source,
-                live_in,
-                offset,
-                successor,
-                &mut code,
-                total_emitted,
-                limits,
-            )?;
+            insertion_cfg_state_after(source, live_in, offset, &mut after);
+            emit_cfg_edge_drops(&after, live_in, successor, &mut code, total_emitted, limits)?;
         }
     }
     for offset in 0..source.code.len() {
         if !ownership_is_control(&source.code[offset]) {
             continue;
         }
+        insertion_cfg_state_after(source, live_in, offset, &mut after);
         for successor in ownership_successors(source, offset).into_iter().flatten() {
-            emit_cfg_edge_drops(
-                source,
-                live_in,
-                offset,
-                successor,
-                &mut code,
-                total_emitted,
-                limits,
-            )?;
+            emit_cfg_edge_drops(&after, live_in, successor, &mut code, total_emitted, limits)?;
             emit_ownership_instruction(
                 &mut code,
                 Instruction::Jump {
@@ -6437,7 +6469,7 @@ fn validation_cfg_demand(
     limits: OwnershipLimits,
     validation_cells: &mut usize,
     validation_steps: &mut usize,
-) -> Result<Vec<Vec<bool>>, OwnershipError> {
+) -> Result<RegisterSets, OwnershipError> {
     let instruction_count = source.code.len();
     let register_count = usize::from(source.register_count);
     let edge_count = source
@@ -6471,12 +6503,28 @@ fn validation_cfg_demand(
         }
     }
 
-    let mut demand = ownership_vec(instruction_count, OwnershipResource::ValidationCells)?;
-    for _ in 0..instruction_count {
-        demand.push(ownership_bits(
-            register_count,
-            OwnershipResource::ValidationCells,
-        )?);
+    let resource = OwnershipResource::ValidationCells;
+    let mut demand = RegisterSets::new(instruction_count, register_count, resource)?;
+    // Which instructions read a register, in order, and which end a demand that reaches them.
+    let mut readers = ownership_vec(register_count, resource)?;
+    readers.resize_with(register_count, Vec::<usize>::new);
+    let mut settles = RegisterSets::new(instruction_count, register_count, resource)?;
+    for (offset, instruction) in source.code.iter().enumerate() {
+        ownership_reads(instruction, |register| {
+            let readers = &mut readers[register.index()];
+            if readers.last() != Some(&offset) {
+                readers.push(offset);
+            }
+            Ok::<(), OwnershipError>(())
+        })?;
+        let settled = settles.row_mut(offset);
+        if let Some(register) = instruction.written_register() {
+            add_register(settled, register.index());
+        }
+        ownership_consumes(instruction, |register| {
+            add_register(settled, register.index());
+            Ok::<(), OwnershipError>(())
+        })?;
     }
     let mut queue = VecDeque::new();
     queue
@@ -6486,8 +6534,7 @@ fn validation_cfg_demand(
             requested: instruction_count,
         })?;
     let scan_steps = instruction_count.saturating_add(ownership_operand_total(source));
-    for register in (0..source.register_count).map(Register::new) {
-        let raw = register.index();
+    for (raw, readers) in readers.iter().enumerate() {
         ownership_add(
             OwnershipResource::ValidationSteps,
             validation_steps,
@@ -6495,11 +6542,9 @@ fn validation_cfg_demand(
             limits.max_validation_steps,
         )?;
         queue.clear();
-        for (offset, instruction) in source.code.iter().enumerate() {
-            if ownership_reads_register(instruction, raw) {
-                demand[offset][raw] = true;
-                queue.push_back(offset);
-            }
+        for offset in readers {
+            add_register(demand.row_mut(*offset), raw);
+            queue.push_back(*offset);
         }
         while let Some(offset) = queue.pop_front() {
             ownership_add(
@@ -6509,15 +6554,11 @@ fn validation_cfg_demand(
                 limits.max_validation_steps,
             )?;
             for predecessor in &predecessors[offset] {
-                if source.code[*predecessor]
-                    .written_register()
-                    .is_some_and(|register| register.index() == raw)
-                    || ownership_consumes_register(&source.code[*predecessor], raw)
-                {
+                if settles.contains(*predecessor, raw) {
                     continue;
                 }
-                if !demand[*predecessor][raw] {
-                    demand[*predecessor][raw] = true;
+                if !demand.contains(*predecessor, raw) {
+                    add_register(demand.row_mut(*predecessor), raw);
                     queue.push_back(*predecessor);
                 }
             }
@@ -6526,61 +6567,56 @@ fn validation_cfg_demand(
     Ok(demand)
 }
 
-fn validation_cfg_infers_move(source: &Function, demand: &[Vec<bool>], offset: usize) -> bool {
+fn validation_cfg_infers_move(source: &Function, demand: &RegisterSets, offset: usize) -> bool {
     let Instruction::Copy { src, .. } = &source.code[offset] else {
         return false;
     };
-    ownership_successors(source, offset)[0].is_some_and(|successor| !demand[successor][src.index()])
+    ownership_successors(source, offset)[0]
+        .is_some_and(|successor| !demand.contains(successor, src.index()))
 }
 
-fn validation_cfg_state_after_demand(
+/// The registers to drop between the instruction at `offset` and `successor`: demanded before the
+/// one or made by it, not used up by it, and not demanded before the other.
+fn validation_cfg_expected_drops(
     source: &Function,
-    demand: &[Vec<bool>],
-    offset: usize,
-    raw: usize,
-) -> bool {
-    let instruction = &source.code[offset];
-    if validation_cfg_infers_move(source, demand, offset)
-        && let Instruction::Copy { dst, src } = instruction
-    {
-        if src.index() == raw {
-            return false;
-        }
-        if dst.index() == raw {
-            return true;
-        }
-    }
-    if instruction
-        .written_register()
-        .is_some_and(|register| register.index() == raw)
-    {
-        return true;
-    }
-    if ownership_consumes_register(instruction, raw) {
-        return false;
-    }
-    demand[offset][raw]
-}
-
-fn cfg_drop_is_expected(
-    source: &Function,
-    demand: &[Vec<bool>],
+    demand: &RegisterSets,
     offset: usize,
     successor: usize,
-    raw: usize,
-) -> bool {
-    validation_cfg_state_after_demand(source, demand, offset, raw) && !demand[successor][raw]
+    expected: &mut Vec<u64>,
+) {
+    let instruction = &source.code[offset];
+    let moved = match instruction {
+        Instruction::Copy { src, .. } if validation_cfg_infers_move(source, demand, offset) => {
+            Some(*src)
+        }
+        _ => None,
+    };
+    expected.clear();
+    expected.extend_from_slice(demand.row(offset));
+    let _ = ownership_consumes(instruction, |register| {
+        take_register(expected, register.index());
+        Ok::<(), ()>(())
+    });
+    if let Some(made) = instruction.written_register() {
+        add_register(expected, made.index());
+    }
+    if let Some(src) = moved {
+        take_register(expected, src.index());
+    }
+    for (word, wanted) in expected.iter_mut().zip(demand.row(successor)) {
+        *word &= !wanted;
+    }
 }
 
 fn validate_cfg_entry_drops(
     source: &Function,
     candidate: &Function,
-    demand: &[Vec<bool>],
+    demand: &RegisterSets,
     candidate_cursor: &mut usize,
 ) -> Result<usize, OwnershipError> {
     let mut drops = 0usize;
-    for (raw, is_live) in demand[0].iter().take(usize::from(source.arity)).enumerate() {
-        if *is_live {
+    for raw in 0..usize::from(source.arity) {
+        if demand.contains(0, raw) {
             continue;
         }
         let register =
@@ -6618,19 +6654,13 @@ fn validate_cfg_entry_drops(
 fn validate_cfg_edge_drops(
     source: &Function,
     candidate: &Function,
-    demand: &[Vec<bool>],
+    expected: &[u64],
     offset: usize,
-    successor: usize,
     edge: Option<u8>,
     candidate_cursor: &mut usize,
 ) -> Result<usize, OwnershipError> {
     let mut drops = 0usize;
-    for raw in 0..usize::from(source.register_count) {
-        if !cfg_drop_is_expected(source, demand, offset, successor, raw) {
-            continue;
-        }
-        let register =
-            Register::new(u16::try_from(raw).expect("register index is bounded by width"));
+    for register in registers_of(expected.iter().copied()) {
         let actual =
             candidate
                 .code
@@ -6707,6 +6737,7 @@ fn validate_cfg_candidate(
     let mut edge_starts = ownership_vec(source.code.len(), OwnershipResource::ValidationCells)?;
     edge_starts.resize(source.code.len(), [None, None]);
 
+    let mut expected_drops = ownership_vec(demand.words, OwnershipResource::ValidationCells)?;
     let mut candidate_cursor = 0usize;
     let mut drops = validate_cfg_entry_drops(source, candidate, &demand, &mut candidate_cursor)?;
     let mut inferred_moves = 0usize;
@@ -6763,12 +6794,12 @@ fn validate_cfg_candidate(
         if !ownership_is_control(source_instruction)
             && let Some(successor) = ownership_successors(source, offset)[0]
         {
+            validation_cfg_expected_drops(source, &demand, offset, successor, &mut expected_drops);
             drops = drops.saturating_add(validate_cfg_edge_drops(
                 source,
                 candidate,
-                &demand,
+                &expected_drops,
                 offset,
-                successor,
                 None,
                 &mut candidate_cursor,
             )?);
@@ -6785,12 +6816,12 @@ fn validate_cfg_candidate(
                 continue;
             };
             starts[edge] = Some(candidate_cursor);
+            validation_cfg_expected_drops(source, &demand, offset, successor, &mut expected_drops);
             drops = drops.saturating_add(validate_cfg_edge_drops(
                 source,
                 candidate,
-                &demand,
+                &expected_drops,
                 offset,
-                successor,
                 Some(u8::try_from(edge).expect("two control edges fit u8")),
                 &mut candidate_cursor,
             )?);
@@ -6914,11 +6945,14 @@ fn validate_ownership_state(
         limits.max_validation_steps,
     )?;
 
-    let mut incoming = ownership_vec(candidate.code.len(), OwnershipResource::ValidationCells)?;
-    incoming.resize_with(candidate.code.len(), || None::<Vec<bool>>);
-    let mut entry = ownership_bits(register_count, OwnershipResource::ValidationCells)?;
-    entry[..usize::from(candidate.arity)].fill(true);
-    incoming[0] = Some(entry);
+    let resource = OwnershipResource::ValidationCells;
+    let mut incoming = RegisterSets::new(candidate.code.len(), register_count, resource)?;
+    let mut reached = ownership_bits(candidate.code.len(), resource)?;
+    for raw in 0..usize::from(candidate.arity) {
+        add_register(incoming.row_mut(0), raw);
+    }
+    reached[0] = true;
+    let mut state = ownership_vec(incoming.words, resource)?;
     let mut queue = VecDeque::new();
     queue
         .try_reserve(candidate.code.len())
@@ -6941,15 +6975,11 @@ fn validate_ownership_state(
     };
 
     while let Some(offset) = queue.pop_front() {
-        let mut state = ownership_clone_copy(
-            incoming[offset]
-                .as_ref()
-                .expect("queue contains reached ownership instructions"),
-            OwnershipResource::ValidationCells,
-        )?;
+        state.clear();
+        state.extend_from_slice(incoming.row(offset));
         let instruction = &candidate.code[offset];
         ownership_reads(instruction, |register| {
-            if !state[register.index()] {
+            if !has_register(&state, register.index()) {
                 return Err(OwnershipError::OwnershipState {
                     function: candidate.id,
                     source_position: offset,
@@ -6992,41 +7022,41 @@ fn validate_ownership_state(
             .scalar_callable_results
             .saturating_add(scalar_callable_result_count(instruction));
         ownership_consumes(instruction, |register| {
-            state[register.index()] = false;
+            take_register(&mut state, register.index());
             Ok::<(), OwnershipError>(())
         })?;
         match instruction {
             Instruction::Move { dst, src } if dst == src => {}
-            Instruction::Move { dst, src } if dst != src => {
-                if state[dst.index()] {
+            Instruction::Move { dst, src } => {
+                if has_register(&state, dst.index()) {
                     return Err(OwnershipError::OwnershipOverwrite {
                         function: candidate.id,
                         source_position: offset,
                         register: *dst,
                     });
                 }
-                state[src.index()] = false;
-                state[dst.index()] = true;
+                take_register(&mut state, src.index());
+                add_register(&mut state, dst.index());
             }
-            Instruction::Drop { src } => state[src.index()] = false,
-            Instruction::Return { src } => state[src.index()] = false,
-            Instruction::Panic { message } => state[message.index()] = false,
+            Instruction::Drop { src } => take_register(&mut state, src.index()),
+            Instruction::Return { src } => take_register(&mut state, src.index()),
+            Instruction::Panic { message } => take_register(&mut state, message.index()),
             Instruction::TailCall { .. } | Instruction::TailApply { .. } => {
                 // The VM transfers checked arguments and destroys the old
                 // register frame. This is the terminal instruction's contract,
                 // not permission for an ordinary call/return to leak handles.
-                state.fill(false);
+                state.fill(0);
             }
             _ => {
                 if let Some(dst) = instruction.written_register() {
-                    if state[dst.index()] {
+                    if has_register(&state, dst.index()) {
                         return Err(OwnershipError::OwnershipOverwrite {
                             function: candidate.id,
                             source_position: offset,
                             register: dst,
                         });
                     }
-                    state[dst.index()] = true;
+                    add_register(&mut state, dst.index());
                 }
             }
         }
@@ -7034,48 +7064,37 @@ fn validate_ownership_state(
         if matches!(
             instruction,
             Instruction::Return { .. } | Instruction::Panic { .. }
-        ) && let Some(raw) = state.iter().position(|live| *live)
+        ) && let Some(register) = registers_of(state.iter().copied()).next()
         {
             return Err(OwnershipError::OwnershipLeak {
                 function: candidate.id,
                 source_position: offset,
-                register: Register::new(
-                    u16::try_from(raw).expect("live register index is bounded by width"),
-                ),
+                register,
             });
         }
         for successor in ownership_successors(candidate, offset)
             .into_iter()
             .flatten()
         {
-            match &mut incoming[successor] {
-                None => {
-                    incoming[successor] = Some(ownership_clone_copy(
-                        &state,
-                        OwnershipResource::ValidationCells,
-                    )?);
-                    queue.push_back(successor);
-                }
-                Some(expected) => {
-                    if let Some((raw, (expected_live, actual_live))) = expected
-                        .iter()
-                        .zip(&state)
-                        .enumerate()
-                        .find(|(_, (expected_live, actual_live))| expected_live != actual_live)
-                    {
-                        return Err(OwnershipError::OwnershipJoin {
-                            function: candidate.id,
-                            candidate_instruction: offset,
-                            successor,
-                            register: Register::new(
-                                u16::try_from(raw)
-                                    .expect("join register index is bounded by width"),
-                            ),
-                            expected_live: *expected_live,
-                            actual_live: *actual_live,
-                        });
-                    }
-                }
+            if !std::mem::replace(&mut reached[successor], true) {
+                incoming.row_mut(successor).copy_from_slice(&state);
+                queue.push_back(successor);
+                continue;
+            }
+            let expected = incoming.row(successor);
+            let differing = expected
+                .iter()
+                .zip(&state)
+                .map(|(left, right)| left ^ right);
+            if let Some(register) = registers_of(differing).next() {
+                return Err(OwnershipError::OwnershipJoin {
+                    function: candidate.id,
+                    candidate_instruction: offset,
+                    successor,
+                    register,
+                    expected_live: has_register(expected, register.index()),
+                    actual_live: has_register(&state, register.index()),
+                });
             }
         }
     }
@@ -8250,8 +8269,15 @@ mod codec_tests {
             &mut liveness_steps,
         )
         .expect("cyclic liveness reaches its monotone fixed point");
+        let rows: Vec<Vec<bool>> = (0..loop_function.code.len())
+            .map(|row| {
+                (0..4)
+                    .map(|register| fixed.contains(row, register))
+                    .collect()
+            })
+            .collect();
         assert_eq!(
-            fixed,
+            rows,
             vec![
                 vec![false, false, false, false],
                 vec![true, false, false, false],
@@ -8274,8 +8300,8 @@ mod codec_tests {
             &mut one_pass_steps,
         )
         .expect("the explicit one-pass mutant remains bounded");
-        assert!(!one_pass[5][r(1).index()]);
-        assert!(fixed[5][r(1).index()]);
+        assert!(!one_pass.contains(5, r(1).index()));
+        assert!(fixed.contains(5, r(1).index()));
 
         let inserted = insert_ownership(&source, OwnershipLimits::default())
             .expect("cyclic CFG ownership insertion");

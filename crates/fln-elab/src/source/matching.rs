@@ -159,9 +159,26 @@ pub(super) struct MatchParts<'a> {
     pub(in crate::source) generalizing: bool,
 }
 
+/// What a `match` of `do` notation has in place of a `generalizing` parameter. The pin's is not
+/// dependent (vendored Lean/Elab/BuiltinDo/Match.lean): its arms see the locals as they were.
+pub(super) fn do_match_mark() -> Syntax {
+    let mark = Syntax::node(parser_kind(&["Term", "doMatch"]), Vec::new());
+    Syntax::node(Name::from_components(["null"]), vec![mark])
+}
+
+/// Whether the `generalizing` slot of a `match` holds [`do_match_mark`].
+pub(super) fn is_do_match(slot: &Syntax) -> bool {
+    matches!(slot, Syntax::Node { args, .. }
+        if matches!(args.as_slice(), [mark] if mark.kind() == Some(&parser_kind(&["Term", "doMatch"]))))
+}
+
 /// Read the canonical optional `Term.generalizingParam`. Omitting it has the
-/// same dependent-local behavior as `true` at the pin.
+/// same dependent-local behavior as `true` at the pin. A `match` of `do` that no declared matcher
+/// takes generalizes too: recursive calls are compiled through the locals it refines.
 pub(super) fn generalizing_annotation(syntax: &Syntax) -> Result<bool, NatDefinitionElabError> {
+    if is_do_match(syntax) {
+        return Ok(true);
+    }
     let values = expect_null_args(syntax, "optional generalizing parameter")?;
     let [value] = values else {
         return if values.is_empty() {
@@ -2820,6 +2837,25 @@ impl Context {
                 value,
                 false,
             );
+        }
+        if value.has_expr_mvar() {
+            // The type of a matched numeral may be settled only after the match, and a goal that
+            // waits for it, such as the `Decidable (i = 1)` of an arm for `i :: _`, is then solved
+            // out here. Move it out of the arm's scope first, as `fun` and `if` do.
+            let mut body = Typed {
+                value,
+                type_: self.instantiate(&branch.type_)?,
+            };
+            if binders.locals.iter().any(LocalDecl::is_let) {
+                self.capture_source_bound_metavars(&binders.locals, &state.saved, &mut body)?;
+            } else {
+                self.capture_bound_metavars(&binders.locals, &state.saved, &mut body)?;
+            }
+            value = if self.capture_bound_coercions(&binders.locals, &state.saved, &body)? {
+                self.instantiate(&body.value)?
+            } else {
+                body.value
+            };
         }
         for local in binders.locals.into_iter().rev() {
             self.tick()?;

@@ -213,7 +213,7 @@ fn incomplete_or_empty_artifact_command_starts_refuse_transactionally() {
         });
         assert!(result.is_err(), "unsupported start was admitted: {body:?}");
         assert_eq!(file.generation, generation);
-        assert!(Rc::ptr_eq(&before, &file.grammar()));
+        assert!(Arc::ptr_eq(&before, &file.grammar()));
         assert!(!file.grammar().table().contains("artifact_done"));
         assert!(file.artifact.imported.is_empty());
         assert_eq!(file.artifact.work, 0);

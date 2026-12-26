@@ -39,7 +39,7 @@ fn term(kind: &str, args: Vec<Syntax>) -> Syntax {
 }
 
 fn is(syntax: &Syntax, kind: &str) -> bool {
-    syntax.kind() == Some(&parser_kind(&["Term", kind]))
+    (syntax.kind()).is_some_and(|found| crate::is_parser_kind(found, &["Term", kind]))
 }
 
 /// Whether `syntax` is a `for` that the pin's macro still rewrites: one over several collections, or

@@ -12,15 +12,15 @@ use fln_elab::aliases::AliasTable;
 use fln_elab::protected_names::ProtectedNames;
 use fln_vm::macro_native::{MacroLookup, MacroLookupError, ResolvedGlobals};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 const MAX_NAMESPACE_WORK: usize = 1 << 20;
 const MAX_GLOBAL_WORK: usize = 1 << 20;
 
 #[derive(Debug, Clone)]
 struct GlobalTables {
-    aliases: AliasTable,
-    protected: ProtectedNames,
+    aliases: Arc<AliasTable>,
+    protected: Arc<ProtectedNames>,
 }
 
 /// An invocation's immutable namespace and admitted declaration snapshot.

@@ -47,7 +47,8 @@ pub(crate) enum Operation {
 
 impl Operation {
     pub(crate) fn from_name(requested: &Name) -> Option<Self> {
-        [
+        static NAMED: crate::spelled::Named<Operation> = crate::spelled::Named::new();
+        let all = [
             Self::Open,
             Self::PutStr,
             Self::GetLine,
@@ -70,9 +71,8 @@ impl Operation {
             Self::Lock,
             Self::TryLock,
             Self::Unlock,
-        ]
-        .into_iter()
-        .find(|operation| requested == &operation.source_name())
+        ];
+        NAMED.find(requested, &all, Self::source_name)
     }
 
     pub(crate) fn source_name(self) -> Name {
@@ -100,7 +100,7 @@ impl Operation {
             Self::TryLock => "IO.FS.Handle.tryLock",
             Self::Unlock => "IO.FS.Handle.unlock",
         };
-        Name::from_components(label.split('.'))
+        crate::spelled::name(label)
     }
 
     pub(crate) fn source_arity(self) -> usize {

@@ -41,10 +41,8 @@ impl Context {
         self.txn.lctx = locals;
         self.local_function_lifting.parent = Some(name.clone());
         // This run's effects belong to the local function, not to its owner.
-        let first = std::mem::replace(
-            &mut self.local_function_lifting.first_deferred,
-            self.deferred_local_functions.len(),
-        );
+        let deferred = self.deferred_local_functions.len();
+        let first = std::mem::replace(&mut self.local_function_lifting.first_deferred, deferred);
         let owner_definition = self.well_founded_definition;
         let owner_executable = self.well_founded_executable.take();
         let result = self.local_well_founded_body(

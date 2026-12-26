@@ -33,7 +33,7 @@ pub(crate) const HELPERS: [&str; 7] = [
 ];
 
 fn name(label: &str) -> Name {
-    Name::from_components(label.split('.'))
+    crate::spelled::name(label)
 }
 fn c(label: &str) -> Expr {
     Expr::const_(name(label), Vec::new())

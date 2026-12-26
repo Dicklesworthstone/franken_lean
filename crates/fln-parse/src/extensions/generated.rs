@@ -400,7 +400,7 @@ mod tests {
             (parsed.unwrap(), MAX_ALIAS_STEPS - remaining_steps())
         });
         assert!(spent > 0);
-        let last = || grammar.recent_commands.borrow().last().unwrap().clone();
+        let last = || grammar.recent_commands.last().unwrap();
         let first = last();
         let definition = with_step_budget(MAX_ALIAS_STEPS, || {
             let parsed = with_grammar(&file.grammar(), || {
@@ -453,13 +453,13 @@ mod tests {
         let active = file.grammar();
         with_grammar(&active, || {
             let parsed = crate::parse_source_command(source).unwrap();
-            assert!(!active.recent_commands.borrow().is_empty());
+            assert!(!active.recent_commands.list().is_empty());
             assert!(with_grammar(&original, || crate::parse_source_command(source)).is_err());
-            assert!(original.recent_commands.borrow().is_empty());
+            assert!(original.recent_commands.list().is_empty());
             assert_eq!(crate::parse_source_command(source).unwrap(), parsed);
         });
         let snapshot = file.clone();
-        assert!(snapshot.grammar().recent_commands.borrow().is_empty());
+        assert!(snapshot.grammar().recent_commands.list().is_empty());
         let abbreviation =
             crate::parse_source_command(br#"syntax pieces := "[" withoutPosition(term,*,?) "]""#)
                 .unwrap();
@@ -478,7 +478,7 @@ mod tests {
     #[test]
     fn command_history_replays_only_inside_the_build_and_charges_full_work() {
         let source = "-- λ\r\ndef α : Nat := 42 -- tail\r\n";
-        let parse = |grammar: &Rc<ActiveGrammar>| {
+        let parse = |grammar: &Arc<ActiveGrammar>| {
             with_step_budget(MAX_ALIAS_STEPS, || {
                 let parsed =
                     with_grammar(grammar, || crate::parse_source_command(source.as_bytes()));
@@ -489,26 +489,23 @@ mod tests {
             let grammar = fresh_file().grammar();
             let expected = parse(&grammar);
             assert!(expected.1 > 0);
-            let first = grammar.recent_commands.borrow().last().unwrap().clone();
+            let first = grammar.recent_commands.last().unwrap();
             with_grammar(&grammar, || crate::parse_source_command(b"def next := 1")).unwrap();
-            let weak = Rc::downgrade(&grammar);
+            let weak = Arc::downgrade(&grammar);
             drop(grammar);
             assert!(weak.upgrade().is_none());
 
             let nested = with_command_history(|| {
                 let grammar = fresh_file().grammar();
                 assert_eq!(parse(&grammar), expected);
-                assert!(grammar.generated.borrow().is_some());
+                assert!(grammar.generated.get().is_some());
                 Err::<(), _>("stop nested build")
             });
             assert_eq!(nested, Err("stop nested build"));
             let grammar = fresh_file().grammar();
             assert_eq!(parse(&grammar), expected);
-            assert!(grammar.generated.borrow().is_none());
-            assert!(Rc::ptr_eq(
-                &first,
-                grammar.recent_commands.borrow().last().unwrap()
-            ));
+            assert!(grammar.generated.get().is_none());
+            assert!(Rc::ptr_eq(&first, &grammar.recent_commands.last().unwrap()));
             let exhausted = with_step_budget(expected.1 - 1, || {
                 with_grammar(&fresh_file().grammar(), || {
                     crate::parse_source_command(source.as_bytes())
@@ -525,30 +522,30 @@ mod tests {
             let grammar = fresh_file().grammar();
             let parsed = with_grammar(&grammar, || crate::parse_definition(lf.as_bytes())).unwrap();
             assert_eq!(parsed.reconstruct_original(), lf.as_bytes());
-            assert!(grammar.generated.borrow().is_some());
+            assert!(grammar.generated.get().is_some());
             // A live file supplies lexical resolution even on the same bytes.
             let file = fresh_file();
             file.parse_source_command(source.as_bytes()).unwrap();
-            assert!(file.grammar().generated.borrow().is_some());
-            assert!(file.grammar().recent_commands.borrow().is_empty());
+            assert!(file.grammar().generated.get().is_some());
+            assert!(file.grammar().recent_commands.list().is_empty());
             (first, expected)
         });
         assert_eq!(Rc::strong_count(&first), 1);
         let grammar = fresh_file().grammar();
         assert_eq!(parse(&grammar), expected);
-        assert!(grammar.generated.borrow().is_some());
+        assert!(grammar.generated.get().is_some());
     }
 
     #[test]
     fn command_history_checks_tokens_categories_declaration_order_and_docs() {
-        let parse = |grammar: &Rc<ActiveGrammar>| {
+        let parse = |grammar: &Arc<ActiveGrammar>| {
             with_grammar(grammar, || crate::parse_source_command(b"def x := 1")).unwrap()
         };
         with_command_history(|| {
             let original = fresh_file().grammar();
             let expected = parse(&original);
             let mut changed = fresh_file().grammar();
-            let grammar = Rc::get_mut(&mut changed).unwrap();
+            let grammar = Arc::get_mut(&mut changed).unwrap();
             let matches = |grammar: &ActiveGrammar| {
                 COMMAND_HISTORY.with_borrow(|slot| {
                     slot.as_ref()
@@ -575,20 +572,17 @@ mod tests {
             assert!(matches(grammar));
             grammar.table.insert("freshKeyword");
             assert_eq!(parse(&changed), expected);
-            assert!(
-                changed.generated.borrow().is_some(),
-                "different token table"
-            );
+            assert!(changed.generated.get().is_some(), "different token table");
             assert!(!Rc::ptr_eq(
-                original.recent_commands.borrow().last().unwrap(),
-                changed.recent_commands.borrow().last().unwrap(),
+                &original.recent_commands.last().unwrap(),
+                &changed.recent_commands.last().unwrap(),
             ));
         });
     }
 
     #[test]
     fn command_history_limits_retention_without_rejecting_later_commands() {
-        let parse = |grammar: &Rc<ActiveGrammar>, index| {
+        let parse = |grammar: &Arc<ActiveGrammar>, index| {
             let source = format!("def x{index} := 1");
             let padded = format!("{source:<16384}");
             with_grammar(grammar, || crate::parse_definition(padded.as_bytes())).unwrap()
@@ -602,10 +596,38 @@ mod tests {
             let fifth = parse(&grammar, 4);
             let next = fresh_file().grammar();
             assert_eq!(parse(&next, 0), first);
-            assert!(next.generated.borrow().is_none());
+            assert!(next.generated.get().is_none());
             assert_eq!(parse(&next, 4), fifth);
-            assert!(next.generated.borrow().is_some());
+            assert!(next.generated.get().is_some());
         });
+    }
+
+    #[test]
+    fn the_history_of_one_file_covers_more_commands_than_that_of_a_build() {
+        const COMMANDS: usize = 600;
+        let parse = |grammar: &Arc<ActiveGrammar>, index| {
+            let source = format!("theorem x{index} (a : Nat) : a + {index} = a + {index} := rfl");
+            with_grammar(grammar, || crate::parse_source_command(source.as_bytes())).unwrap()
+        };
+        let kept = || {
+            super::super::COMMAND_HISTORY
+                .with_borrow(|slot| slot.as_ref().map_or(0, |history| history.commands.len()))
+        };
+        let alone = fresh_file().grammar();
+        let fresh: Vec<_> = (0..COMMANDS).map(|index| parse(&alone, index)).collect();
+        let twice = || {
+            let first = fresh_file().grammar();
+            assert!((0..COMMANDS).all(|index| parse(&first, index) == fresh[index]));
+            let kept = kept();
+            let second = fresh_file().grammar();
+            assert!((0..COMMANDS).all(|index| parse(&second, index) == fresh[index]));
+            // Whether the second reading needed an interpreter at all.
+            (kept, second.generated.get().is_some())
+        };
+        assert_eq!(super::super::with_file_history(twice), (COMMANDS, false));
+        let (few, read_again) = with_command_history(twice);
+        assert!(few < COMMANDS && read_again, "{few}");
+        assert_eq!(kept(), 0);
     }
 
     #[test]

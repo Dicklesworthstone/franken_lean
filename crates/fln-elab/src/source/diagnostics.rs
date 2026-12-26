@@ -7,7 +7,9 @@ use fln_syntax::source::{ByteSpan, SourceInfo};
 pub(super) fn is_diagnostic(syntax: &Syntax) -> bool {
     ["panic", "assert", "doAssert", "unreachable"]
         .iter()
-        .any(|kind| syntax.kind() == Some(&parser_kind(&["Term", kind])))
+        .any(|form| {
+            (syntax.kind()).is_some_and(|kind| crate::is_parser_kind(kind, &["Term", form]))
+        })
 }
 
 fn atom(text: &str) -> Syntax {

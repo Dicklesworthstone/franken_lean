@@ -109,6 +109,18 @@ example (p n m : Nat) (h : n = n) : n + (p + m) = n + (p + m) := by
         "p n m : Nat\nh : 0 = 0\n⊢ 0 + (p + m) = 0 + (p + m)\np n m k : Nat\nh : k + 1 = k + 1\n⊢ k + 1 + (p + m) = k + 1 + (p + m)\n",
     ),
     (
+        "OffsetPairHypothesis.lean",
+        r#"prelude
+import Init.Core
+example (n m : Nat) (h : n = n) : n + m = n + m := by
+  match n with
+  | 0 => trace_state; rfl
+  | 1 => trace_state; rfl
+  | k + 2 => trace_state; rfl
+"#,
+        "n m : Nat\nh : 0 = 0\n⊢ 0 + m = 0 + m\nn m : Nat\nh : 1 = 1\n⊢ 1 + m = 1 + m\nn m k : Nat\nh : k + 2 = k + 2\n⊢ k + 2 + m = k + 2 + m\n",
+    ),
+    (
         "LetRecTrace.lean",
         r#"prelude
 import Init.Core
@@ -717,52 +729,5 @@ fn tactic_match_let_rec_and_refine_prime_fail_where_the_pin_fails() {
         );
         assert!(stdout.starts_with(&format!("{name}:")), "{stdout}");
         assert!(stderr.is_empty(), "{name}: {stderr}");
-    }
-}
-
-/// `(file, program, this engine's exit code, its refusal)`: programs the pin accepts
-/// and this engine refuses, typed.
-const TYPED: &[(&str, &str, i32, &str)] = &[(
-    r#"OffsetPairHypothesis.lean"#,
-    r#"prelude
-import Init.Core
-example (n m : Nat) (h : n = n) : n + m = n + m := by
-  match n with
-  | 0 => trace_state; rfl
-  | 1 => trace_state; rfl
-  | k + 2 => trace_state; rfl
-"#,
-    5,
-    r#"not implemented: the original inaccessible goal name is unavailable"#,
-)];
-
-/// The pin displays a hypothesis its match generalized and split twice.
-#[test]
-fn unsupported_match_goal_display_is_refused_typed() {
-    let Some(lib) = pinned_lib() else {
-        return;
-    };
-    let root = workspace("typed");
-    for (name, program, expected, reason) in TYPED {
-        std::fs::write(root.join(name), program).unwrap();
-        if let Some((code, stdout)) = pinned(&lib, &root, name) {
-            assert_eq!(code, 0, "{name}: the pin moved: {stdout}");
-        }
-        let (code, stdout, stderr) = ours(&lib, &root, name);
-        assert_eq!(code, *expected, "{name}: {stdout}{stderr}");
-        if *expected == 5 {
-            assert!(stdout.is_empty(), "{name}: {stdout}");
-            assert!(stderr.trim_end().ends_with(reason), "{name}: {stderr}");
-        } else {
-            let reason = reason
-                .strip_prefix("refused source: elaboration refused source: ")
-                .unwrap();
-            assert!(stdout.starts_with(&format!("{name}:")), "{stdout}");
-            assert!(
-                stdout.trim_end().ends_with(&format!(": error: {reason}")),
-                "{name}: {stdout}"
-            );
-            assert!(stderr.is_empty(), "{name}: {stderr}");
-        }
     }
 }

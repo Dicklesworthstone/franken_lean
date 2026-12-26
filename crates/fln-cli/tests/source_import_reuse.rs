@@ -106,7 +106,7 @@ fn appended_copy(scratch: &Scratch, binary: &Path, relative: &str) -> PathBuf {
 }
 
 /// The store after one admission of `Init.Prelude`: the closure record, the sealed base image
-/// built from it (same key), and the module record.
+/// built from it (same key), the module record, and the key these imports stood for last.
 fn prelude_records(scratch: &Scratch, closure_key: &str) -> Vec<String> {
     let store = scratch.0.join("records");
     let records = scratch.files("records");
@@ -115,11 +115,24 @@ fn prelude_records(scratch: &Scratch, closure_key: &str) -> Vec<String> {
     let modules: Vec<&String> = records
         .iter()
         .filter(|name| **name != closure && **name != image)
+        .filter(|name| !name.ends_with(".last"))
         .collect();
-    let [module] = modules[..] else {
-        panic!("one module record beside {closure} and {image}: {records:?}");
+    let last: Vec<&String> = records.iter().filter(|n| n.ends_with(".last")).collect();
+    let ([module], [last]) = (&modules[..], &last[..]) else {
+        panic!("one module record and one last key beside {closure} and {image}: {records:?}");
     };
-    let mut expected = vec![closure.clone(), image.clone(), module.clone()];
+    let key: String = std::fs::read(store.join(last))
+        .unwrap()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(key, closure_key);
+    let mut expected = vec![
+        closure.clone(),
+        image.clone(),
+        (*module).clone(),
+        (*last).clone(),
+    ];
     expected.sort();
     assert_eq!(records, expected);
     assert!(module.ends_with(".record"), "{records:?}");
@@ -247,6 +260,91 @@ fn check_source_reuses_its_recorded_prelude_closure_and_says_so() {
         "{recheck_out}"
     );
     assert_eq!(without_imports(&first_out), without_imports(&recheck_out));
+    assert_eq!(scratch.files("records"), records);
+
+    // The key of the last run only says where to look first. Whatever stands there, the answer
+    // is the same, and the right key stands there afterwards.
+    let last = records.iter().find(|name| name.ends_with(".last")).unwrap();
+    let last = store.join(last);
+    let right = std::fs::read(&last).unwrap();
+    let another: Vec<u8> = right.iter().map(|byte| !byte).collect();
+    for wrong in [&another[..], &right[..31], b""] {
+        std::fs::write(&last, wrong).unwrap();
+        assert_eq!(check_source(&entry, &store, &[]).stdout(), second_out);
+        assert_eq!(prelude_records(&scratch, &key), records);
+    }
+}
+
+/// A `module` file sees what its imports export. The first run makes that world and seals it
+/// beside the image of the closure. Later runs answer the same, from both images or without.
+#[test]
+fn a_module_file_seals_the_world_it_was_checked_in() {
+    let Some(_) = pinned_lib() else {
+        eprintln!("SKIP: pinned Reference lib/lean absent or LEAN_PATH overrides it");
+        return;
+    };
+    let scratch = Scratch::new("module-world");
+    let entry = scratch.write("src/Main.lean", format!("module\n{PRELUDE_SOURCE}"));
+    let store = scratch.0.join("records");
+    let first = check_source(&entry, &store, &[]);
+    let first_out = first.stdout();
+    assert_eq!(member(&first_out, "admission"), Some("council"));
+    assert!(first_out.contains("\"theorems\":2"), "{first_out}");
+    let key = member(&first_out, "closureKey").unwrap().to_owned();
+
+    let records = scratch.files("records");
+    let closure = format!("{key}.baseimg");
+    let worlds: Vec<&String> = records
+        .iter()
+        .filter(|name| name.ends_with(".baseimg") && **name != closure)
+        .collect();
+    let [world] = worlds[..] else {
+        panic!("one world beside {closure}: {records:?}");
+    };
+    assert!(records.contains(&closure), "{records:?}");
+    // It opens under its own key only, and for the authority that admitted the closure.
+    let bytes = std::fs::read(store.join(format!("{key}.record"))).unwrap();
+    let record = ImportReuseRecord::parse(&bytes).expect("the stored closure record");
+    let sealed = MappedBaseImage::open(&store.join(world), None).expect("a sealed world");
+    let hex = |bytes: &[u8]| -> String { bytes.iter().map(|byte| format!("{byte:02x}")).collect() };
+    assert_eq!(
+        format!("{}.baseimg", hex(&sealed.seal().inputs_digest)),
+        *world
+    );
+    assert_eq!(sealed.seal().authority_digest, record.checker.0);
+    // The next run is told of both.
+    let last = records.iter().find(|name| name.ends_with(".last")).unwrap();
+    let last = std::fs::read(store.join(last)).unwrap();
+    assert_eq!(
+        hex(&last),
+        format!("{key}{}", world.replace(".baseimg", ""))
+    );
+
+    let second = check_source(&entry, &store, &[]);
+    let second_out = second.stdout();
+    assert_eq!(member(&second_out, "admission"), Some("reused"));
+    assert_eq!(without_imports(&first_out), without_imports(&second_out));
+    assert_eq!(scratch.files("records"), records);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_fln"));
+    command.env("FLN_NO_BASE_IMAGE", "1");
+    let plain = check_source_with(command, &entry, &store, &[], None);
+    let plain_out = plain.stdout();
+    assert_eq!(without_imports(&first_out), without_imports(&plain_out));
+    eprintln!(
+        "check-source of a module over Init.Prelude: council {:.2} s, sealed {:.2} s, \
+         records only {:.2} s",
+        first.seconds, second.seconds, plain.seconds
+    );
+
+    // A world that is missing its end, or is the image of the closure, is made again.
+    let right = std::fs::read(store.join(world)).unwrap();
+    let other = std::fs::read(store.join(&closure)).unwrap();
+    for wrong in [&right[..right.len() - 1], &other[..]] {
+        std::fs::write(store.join(world), wrong).unwrap();
+        let again = check_source(&entry, &store, &[]).stdout();
+        assert_eq!(without_imports(&first_out), without_imports(&again));
+        assert!(std::fs::read(store.join(world)).unwrap() == right);
+    }
     assert_eq!(scratch.files("records"), records);
 }
 

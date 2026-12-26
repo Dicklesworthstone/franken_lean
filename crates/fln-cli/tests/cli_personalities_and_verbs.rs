@@ -608,6 +608,32 @@ fn temp_file(text: &str) -> (TempDir, std::path::PathBuf) {
     (dir, path)
 }
 
+/// The pin sets no limit to a file. Ours had one of 4,096 commands and 1 MiB.
+#[test]
+fn lean_reads_a_file_of_many_commands_to_its_end() {
+    let mut text = String::from("prelude\n");
+    for at in 0..4_200 {
+        text.push_str(&format!("axiom a{at} : Prop -- {:x<250}\n", ""));
+    }
+    text.push_str("#check a4199\n#check missing\n");
+    assert!(text.len() > 1024 * 1024);
+    let (_directory, path) = temp_file(&text);
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_lean"))
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        format!(
+            "a4199 : Prop\n{}:4203:7: error(lean.unknownIdentifier): Unknown identifier `missing`\n",
+            path.display()
+        ),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.status.code(), Some(1));
+}
+
 #[test]
 fn multiplexer_goals_verb_inspects_proof_goals() {
     let text = include_str!("../../../examples/native_goal_control.lean");

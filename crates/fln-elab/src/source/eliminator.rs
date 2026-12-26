@@ -484,7 +484,7 @@ impl Context {
                     }
                 };
                 let hole = self.hole(expected.clone())?;
-                self.postponed_eliminators.push(PostponedEliminator {
+                let postponed = PostponedEliminator {
                     hole: hole.clone(),
                     expected: expected.clone(),
                     function,
@@ -492,7 +492,8 @@ impl Context {
                     info,
                     lctx: self.txn.lctx.clone(),
                     options: self.txn.options.clone(),
-                });
+                };
+                self.postponed_eliminators.push(postponed);
                 Ok(Typed {
                     value: hole,
                     type_: expected,

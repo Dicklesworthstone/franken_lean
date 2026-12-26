@@ -13,7 +13,8 @@ const OF_NAT: &str = "_fln_runtime_hash_word_of_nat";
 pub(super) struct Store {
     checked: bool,
     pub(super) bindings: [Option<(IntrinsicBinding, Expr)>; 2],
-    projections: Option<[Name; 3]>,
+    /// The way from a `UInt64` to its number, or none when the word is native.
+    projections: Option<Option<[Name; 3]>>,
 }
 
 impl Preparation<'_> {
@@ -49,21 +50,22 @@ impl Preparation<'_> {
         if self.environment.contains(&name(MIX)) || self.environment.contains(&name(OF_NAT)) {
             return Err(unsupported("hash mixer private primitive name collision"));
         }
+        let native = self.word_is_native(ValueType::UInt64)?;
         let mut projections = Vec::new();
         let mut source = c("UInt64");
-        for fields in [1, 1, 2] {
+        for fields in if native { &[][..] } else { &[1, 1, 2] } {
             self.tick()?;
             let shape = self.io_checked_shape(source)?;
             let [constructor] = shape.constructors.as_slice() else {
                 return Err(unsupported("hash mixer checked word structure"));
             };
-            if constructor.tag != 0 || constructor.fields.len() != fields {
+            if constructor.tag != 0 || constructor.fields.len() != *fields {
                 return Err(unsupported("hash mixer checked word fields"));
             }
             projections.push(shape.projection(constructor));
             source = constructor.fields[0].clone();
         }
-        if source != c("Nat") {
+        if !native && source != c("Nat") {
             return Err(unsupported("hash mixer checked word payload"));
         }
         let mut mixer = generated_runtime_intrinsic_binding(
@@ -99,21 +101,28 @@ impl Preparation<'_> {
             )),
             Some((of_nat, function(&[c("Nat")], c(NATIVE_WORD64)))),
         ];
-        self.string_bootstrap.hash.projections = Some(
-            projections
-                .try_into()
-                .map_err(|_| unsupported("hash mixer word projection count"))?,
-        );
+        self.string_bootstrap.hash.projections = Some(if native {
+            None
+        } else {
+            Some(
+                projections
+                    .try_into()
+                    .map_err(|_| unsupported("hash mixer word projection count"))?,
+            )
+        });
         Ok(())
     }
 
     fn hash_mixer_pack(&mut self, mut value: Expr) -> Result<Expr, IngressError> {
-        let projections = self
+        let Some(projections) = self
             .string_bootstrap
             .hash
             .projections
             .clone()
-            .expect("validated hash mixer layout");
+            .expect("validated hash mixer layout")
+        else {
+            return Ok(value);
+        };
         for projection in projections {
             self.tick()?;
             value = Expr::proj(projection, 0, value);

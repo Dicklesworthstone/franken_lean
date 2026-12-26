@@ -67,7 +67,7 @@ use fln_syntax::source::{BytePos, ByteSpan, SourceInfo, SourceText};
 use fln_syntax::token::{LexedToken, TokenKind, TokenTable};
 use fln_syntax::tree::{Preresolved, Syntax};
 use fln_syntax::view::SourceView;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::rc::Rc;
@@ -85,6 +85,8 @@ pub(crate) use generated::{quoted_builtin_operand, with_parse_errors};
 mod local_rules;
 mod macro_body;
 mod scoped_expansions;
+mod threads;
+use threads::{MacroScopes, RecentCommands};
 /// Scalar coercions erased while normalizing a macro command. Callers
 /// exporting that program must bind these pairs to the actual source scope's
 /// selected coercion behavior, just as they bind its monadic operations.
@@ -742,6 +744,12 @@ impl ExtensionCensus {
         let mut categories = BTreeMap::new();
         let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
         let mut builtin_kinds = BTreeSet::new();
+        // Most of the work, and each row's is its own.
+        let described = text.lines().filter_map(|row| {
+            let mut fields = row.strip_prefix("syntax-descr\t")?.split('\t').skip(2);
+            fields.next().filter(|_| fields.next().is_none())
+        });
+        let mut described = crate::shares::read_rows(described, 32, Descr::parse).into_iter();
         for (index, row) in text.lines().enumerate() {
             let line = index + 1;
             let fail = |reason: &str| ExtensionCensusError {
@@ -811,7 +819,10 @@ impl ExtensionCensus {
                 }
                 ["syntax-descr", _, decl, descr] => {
                     let decl = rendered_name(decl).ok_or_else(|| fail("declaration name"))?;
-                    let descr = Descr::parse(descr).map_err(|DescrError(reason)| fail(reason))?;
+                    let descr = described
+                        .next()
+                        .unwrap_or_else(|| Descr::parse(descr))
+                        .map_err(|DescrError(reason)| fail(reason))?;
                     if descrs.insert(decl, (line, descr)).is_some() {
                         return Err(fail("a syntax description appears twice"));
                     }
@@ -1025,9 +1036,35 @@ impl CommandGrammar {
     }
 }
 
-#[derive(Default)]
+/// How much a history keeps. What does not fit is parsed again.
+#[derive(Clone, Copy)]
+struct HistoryLimits {
+    commands: usize,
+    bytes: usize,
+    nodes: usize,
+    /// Of the texts whose division into commands is kept, and of the ranges.
+    partitions: usize,
+}
+
+impl HistoryLimits {
+    /// Many builds can run at once, each with a history of its own.
+    const BUILD: Self = Self {
+        commands: 512,
+        bytes: 64 * 1024,
+        nodes: 16 * 1024,
+        partitions: 128 * 1024,
+    };
+    const FILE: Self = Self {
+        commands: 16 * 1024,
+        bytes: 4 * 1024 * 1024,
+        nodes: 256 * 1024,
+        partitions: 8 * 1024 * 1024,
+    };
+}
+
 struct CommandHistory {
-    current: std::rc::Weak<ActiveGrammar>,
+    most: HistoryLimits,
+    current: std::sync::Weak<ActiveGrammar>,
     grammar: Option<CommandGrammar>,
     commands: BTreeMap<String, Rc<LastCommand>>,
     bytes: usize,
@@ -1039,15 +1076,28 @@ struct CommandHistory {
 }
 
 impl CommandHistory {
+    fn new(most: HistoryLimits) -> Self {
+        Self {
+            most,
+            current: std::sync::Weak::new(),
+            grammar: None,
+            commands: BTreeMap::new(),
+            bytes: 0,
+            nodes: 0,
+            partitions: BTreeMap::new(),
+            partition_bytes: 0,
+        }
+    }
+
     fn lookup(
         &mut self,
-        grammar: &Rc<ActiveGrammar>,
+        grammar: &Arc<ActiveGrammar>,
         view: &SourceView,
         max_steps: usize,
     ) -> Option<Rc<LastCommand>> {
         // Compare tables once per activation. A weak link keeps the allocation
         // identity unique without retaining its interpreter or macro expander.
-        let current = Rc::downgrade(grammar);
+        let current = Arc::downgrade(grammar);
         if !self.current.ptr_eq(&current) {
             if !self
                 .grammar
@@ -1073,13 +1123,13 @@ impl CommandHistory {
         (command.max_steps == max_steps && command.view == *view).then(|| Rc::clone(command))
     }
 
-    fn remember(&mut self, grammar: &Rc<ActiveGrammar>, command: &Rc<LastCommand>) {
+    fn remember(&mut self, grammar: &Arc<ActiveGrammar>, command: &Rc<LastCommand>) {
         let bytes = command.view.original_len_bytes();
         let nodes = command.parsed.tree_nodes();
-        if self.commands.len() >= 512
-            || self.bytes + bytes > 64 * 1024
-            || self.nodes + nodes > 16 * 1024
-            || !self.current.ptr_eq(&Rc::downgrade(grammar))
+        if self.commands.len() >= self.most.commands
+            || self.bytes + bytes > self.most.bytes
+            || self.nodes + nodes > self.most.nodes
+            || !self.current.ptr_eq(&Arc::downgrade(grammar))
         {
             return;
         }
@@ -1102,13 +1152,24 @@ thread_local! {
 /// repeated reads under the same census grammar. Nested builds have independent
 /// histories. Nothing is installed on other workers or kept after this call.
 pub fn with_command_history<R>(build: impl FnOnce() -> R) -> R {
+    with_history(HistoryLimits::BUILD, build)
+}
+
+/// [`with_command_history`] for a process that checks one file: its syntax is checked as a whole
+/// before its imports are admitted, and then each command is read once more to be elaborated.
+pub fn with_file_history<R>(check: impl FnOnce() -> R) -> R {
+    with_history(HistoryLimits::FILE, check)
+}
+
+fn with_history<R>(most: HistoryLimits, build: impl FnOnce() -> R) -> R {
     struct Restore(Option<Box<CommandHistory>>);
     impl Drop for Restore {
         fn drop(&mut self) {
             COMMAND_HISTORY.with(|slot| slot.replace(self.0.take()));
         }
     }
-    let _restore = Restore(COMMAND_HISTORY.with(|slot| slot.replace(Some(Box::default()))));
+    let history = Box::new(CommandHistory::new(most));
+    let _restore = Restore(COMMAND_HISTORY.with(|slot| slot.replace(Some(history))));
     build()
 }
 
@@ -1122,11 +1183,14 @@ pub(crate) fn partition_with_history<'a>(
     source: &'a [u8],
     split: impl FnOnce() -> PartitionResult<'a>,
 ) -> PartitionResult<'a> {
-    const MAX_BYTES: usize = 128 * 1024;
+    let Some(most) =
+        COMMAND_HISTORY.with_borrow(|slot| slot.as_ref().map(|history| history.most.partitions))
+    else {
+        return split();
+    };
     // For small bodies the full token trie comparison can cost more than
     // splitting. The floor also bounds the number of retained files.
-    if !(4096..=MAX_BYTES).contains(&source.len())
-        || !COMMAND_HISTORY.with_borrow(Option::is_some)
+    if !(4096..=most).contains(&source.len())
         || active().is_some_and(|grammar| {
             grammar.partition_table.is_some()
                 || !grammar.partition_commands.is_empty()
@@ -1154,7 +1218,7 @@ pub(crate) fn partition_with_history<'a>(
     COMMAND_HISTORY.with_borrow_mut(|slot| {
         let bytes = source.len() + commands.len() * size_of::<Range<usize>>();
         if let Some(history) = slot
-            && history.partition_bytes + bytes <= MAX_BYTES
+            && history.partition_bytes + bytes <= most
         {
             let ranges = commands
                 .iter()
@@ -1167,18 +1231,17 @@ pub(crate) fn partition_with_history<'a>(
     Ok(commands)
 }
 
-/// The grammar one command is parsed under: its token table and the active declarations.
+/// The grammar one command is parsed under: its token table and the active declarations. Threads
+/// can share it.
 #[derive(Debug)]
 pub struct ActiveGrammar {
-    recent_commands: RefCell<Vec<Rc<LastCommand>>>,
+    recent_commands: RecentCommands,
     census_only: bool,
     /// Lazily compiled exact builtin combinators plus this scope's descriptors.
-    generated: RefCell<
-        Option<
-            Result<
-                Rc<crate::builtin_interpreter::BuiltinInterpreter>,
-                crate::builtin_interpreter::CompileError,
-            >,
+    generated: OnceLock<
+        Result<
+            Arc<crate::builtin_interpreter::BuiltinInterpreter>,
+            crate::builtin_interpreter::CompileError,
         >,
     >,
     /// Full command declarations for the unified registry engine when
@@ -1253,6 +1316,30 @@ impl ActiveGrammar {
         self.docs
     }
 
+    /// [`FileGrammar::visit_syntax_uses`] in the scope this grammar is for, on any thread.
+    pub fn visit_syntax_uses(
+        &self,
+        syntax: &Syntax,
+        visit: impl FnMut(&Syntax, Option<&Syntax>, Option<&Syntax>) -> bool,
+    ) -> Result<(), &'static str> {
+        self.expander
+            .as_ref()
+            .ok_or("syntax uses in a grammar of no file")?
+            .visit_uses(syntax, visit)
+    }
+
+    /// Run `work` as a rehearsal with this grammar in effect, on any thread, as if `last` were the
+    /// last macro scope taken: what it expands takes no scope from the file, whose next expansion
+    /// is numbered as if `work` had not run. Also the last scope as `work` left it. If that is not
+    /// `last`, the result has numbers in it that a later run repeats only from the same start.
+    pub fn rehearse<R>(self: &Arc<Self>, last: u64, work: impl FnOnce() -> R) -> (R, u64) {
+        let work = || with_grammar(self, work);
+        match &self.expander {
+            Some(expander) => expander.expansions.rehearse(last, work),
+            None => (work(), last),
+        }
+    }
+
     fn command_declarations(&self) -> &[Arc<SyntaxDecl>] {
         self.command_decls.as_deref().unwrap_or(&self.decls)
     }
@@ -1277,13 +1364,14 @@ impl ActiveGrammar {
             c.view.original_len_bytes() <= u128::BITS as usize
                 && c.parsed.tree_nodes() <= 4096 / WINDOW
         };
-        let mut recent = self.recent_commands.borrow_mut();
-        if !small(&command) || recent.last().is_some_and(|last| !small(last)) {
-            recent.clear();
-        } else if recent.len() == WINDOW {
-            recent.remove(0);
-        }
-        recent.push(command);
+        self.recent_commands.update(|recent| {
+            if !small(&command) || recent.last().is_some_and(|last| !small(last)) {
+                recent.clear();
+            } else if recent.len() == WINDOW {
+                recent.remove(0);
+            }
+            recent.push(command);
+        });
     }
 
     fn replay_command(
@@ -1293,7 +1381,7 @@ impl ActiveGrammar {
         max_steps: usize,
     ) -> Option<crate::builtin_interpreter::CompletedCommand> {
         self.recent_commands
-            .borrow()
+            .list()
             .iter()
             .rev()
             .filter(|c| c.max_steps == max_steps)
@@ -1301,7 +1389,7 @@ impl ActiveGrammar {
     }
 
     fn parse_command(
-        self: &Rc<Self>,
+        self: &Arc<Self>,
         view: &SourceView,
         max_steps: usize,
         file: Option<&FileGrammar>,
@@ -1309,7 +1397,7 @@ impl ActiveGrammar {
         // A live FileGrammar additionally resolves names in dynamic quotations
         // and nested opens. Neither read nor populate this slot on that path.
         if file.is_none()
-            && let Some(last) = self.recent_commands.borrow().last()
+            && let Some(last) = self.recent_commands.last()
             && last.max_steps == max_steps
             && last.view == *view
         {
@@ -1364,7 +1452,7 @@ impl ActiveGrammar {
         &self,
         base: &crate::builtin_interpreter::BuiltinInterpreter,
     ) -> Result<
-        Rc<crate::builtin_interpreter::BuiltinInterpreter>,
+        Arc<crate::builtin_interpreter::BuiltinInterpreter>,
         crate::builtin_interpreter::CompileError,
     > {
         let census = extension_census();
@@ -1375,9 +1463,9 @@ impl ActiveGrammar {
             base,
             crate::builtin_interpreter::reference_builtin_interpreter(),
         ) {
-            let mut cache = self.generated.borrow_mut();
-            return cache
-                .get_or_insert_with(|| {
+            return self
+                .generated
+                .get_or_init(|| {
                     // Only initialize the full ~600-decl Init base interpreter
                     // when `decls` actually starts with that exact `Arc` pointer
                     // prefix; `prelude` files with a smaller subset skip the
@@ -1406,7 +1494,7 @@ impl ActiveGrammar {
                             &census.alias_declarations,
                             quot_cats,
                         )
-                        .map(Rc::new)
+                        .map(Arc::new)
                 })
                 .clone();
         }
@@ -1417,7 +1505,7 @@ impl ActiveGrammar {
             &census.alias_declarations,
             quot_cats,
         )
-        .map(Rc::new)
+        .map(Arc::new)
     }
 }
 
@@ -1837,9 +1925,9 @@ impl ActiveGrammar {
             .map(|(name, (behavior, _))| (name.clone(), *behavior))
             .collect();
         ActiveGrammar {
-            recent_commands: RefCell::default(),
+            recent_commands: RecentCommands::default(),
             census_only: false,
-            generated: RefCell::new(None),
+            generated: OnceLock::new(),
             command_decls: None,
             command_category_behaviors: behaviors.clone(),
             command_quot_categories: None,
@@ -2248,7 +2336,7 @@ pub struct FileGrammar {
     scoped_expansion_kinds: Arc<BTreeSet<Name>>,
     /// Expansions made so far, shared with every grammar built from this file: each takes the
     /// next macro scope.
-    expansions: Rc<Cell<u64>>,
+    expansions: MacroScopes,
     /// Whether the imports' syntax is entered, or only the file's own ([`Self::own_syntax_only`]).
     imports_entered: bool,
     /// The node kinds the import closure declares, whether or not they are entered.
@@ -2258,7 +2346,7 @@ pub struct FileGrammar {
 }
 
 /// Grammars already built, by the trail and the declaration generation they were built for.
-type GrammarCache = BTreeMap<(Vec<Trail>, DocOptions, usize), Rc<ActiveGrammar>>;
+type GrammarCache = BTreeMap<(Vec<Trail>, DocOptions, usize), Arc<ActiveGrammar>>;
 
 impl Clone for FileGrammar {
     /// Snapshot declarations, lexical scopes and hygiene independently. Cached
@@ -2297,7 +2385,7 @@ impl Clone for FileGrammar {
             initial_macro_scopes: self.initial_macro_scopes.clone(),
             interpolation_kinds: Arc::clone(&self.interpolation_kinds),
             scoped_expansion_kinds: Arc::clone(&self.scoped_expansion_kinds),
-            expansions: Rc::new(Cell::new(self.expansions.get())),
+            expansions: MacroScopes::taken(self.expansions.get()),
             imports_entered: self.imports_entered,
             closure_kinds: Arc::clone(&self.closure_kinds),
             scopes: self.scopes.clone(),
@@ -2457,7 +2545,7 @@ impl FileGrammar {
             initial_macro_scopes: BTreeSet::new(),
             interpolation_kinds: census.interpolation_kinds,
             scoped_expansion_kinds: census.scoped_expansion_kinds,
-            expansions: Rc::new(Cell::new(0)),
+            expansions: MacroScopes::taken(0),
             imports_entered: true,
             closure_kinds: census.closure_kinds,
             scopes: vec![FileScope {
@@ -2759,12 +2847,12 @@ impl FileGrammar {
     }
 
     /// The grammar the next command is parsed under.
-    pub fn grammar(&self) -> Rc<ActiveGrammar> {
+    pub fn grammar(&self) -> Arc<ActiveGrammar> {
         self.grammar_for(self.top().trail.clone(), self.top().docs)
     }
 
     /// The grammar of the command after `open names in`.
-    pub fn grammar_opening(&self, names: &[Name]) -> Rc<ActiveGrammar> {
+    pub fn grammar_opening(&self, names: &[Name]) -> Arc<ActiveGrammar> {
         let mut scope = self.top().clone();
         self.activate_names_in(&mut scope, names, true);
         self.grammar_for(scope.trail, scope.docs)
@@ -2785,7 +2873,7 @@ impl FileGrammar {
         next
     }
 
-    pub(crate) fn grammar_for_snapshot(&self, snapshot: &FileScope) -> Rc<ActiveGrammar> {
+    pub(crate) fn grammar_for_snapshot(&self, snapshot: &FileScope) -> Arc<ActiveGrammar> {
         self.grammar_for(snapshot.trail.clone(), snapshot.docs)
     }
 
@@ -2923,10 +3011,10 @@ impl FileGrammar {
         }
     }
 
-    fn grammar_for(&self, trail: Vec<Trail>, docs: DocOptions) -> Rc<ActiveGrammar> {
+    fn grammar_for(&self, trail: Vec<Trail>, docs: DocOptions) -> Arc<ActiveGrammar> {
         let key = (trail, docs, self.generation);
         if let Some(grammar) = self.cache.borrow().get(&key) {
-            return Rc::clone(grammar);
+            return Arc::clone(grammar);
         }
         let mut tokens = self.base_tokens.clone();
         tokens.extend(self.declared_tokens.iter().cloned());
@@ -3099,8 +3187,8 @@ impl FileGrammar {
         // Only the unextended initial grammar can enter the build history.
         // Generation and trail are eligibility checks, never cache identities.
         grammar.census_only = self.generation == 0 && key.0.is_empty();
-        let grammar = Rc::new(grammar);
-        self.cache.borrow_mut().insert(key, Rc::clone(&grammar));
+        let grammar = Arc::new(grammar);
+        self.cache.borrow_mut().insert(key, Arc::clone(&grammar));
         grammar
     }
 
@@ -3511,7 +3599,7 @@ impl FileGrammar {
             rules: self.active_rules(trail),
             interpolation_kinds: Arc::clone(&self.interpolation_kinds),
             scoped_expansion_kinds: Arc::clone(&self.scoped_expansion_kinds),
-            expansions: Rc::clone(&self.expansions),
+            expansions: self.expansions.clone(),
             context: self.module.clone().unwrap_or_else(Name::anonymous),
         }
     }
@@ -3530,91 +3618,14 @@ impl FileGrammar {
     pub fn visit_syntax_uses(
         &self,
         syntax: &Syntax,
-        mut visit: impl FnMut(&Syntax, Option<&Syntax>, Option<&Syntax>) -> bool,
+        visit: impl FnMut(&Syntax, Option<&Syntax>, Option<&Syntax>) -> bool,
     ) -> Result<(), &'static str> {
-        fn walk(
-            expander: &Expander,
-            syntax: &Syntax,
-            stack: (Option<&Syntax>, Option<&Syntax>),
-            depth: usize,
-            remaining: &mut usize,
-            visit: &mut impl FnMut(&Syntax, Option<&Syntax>, Option<&Syntax>) -> bool,
-        ) -> Result<(), &'static str> {
-            if depth > MAX_EXPANSION_DEPTH {
-                return Err("syntax use expansion depth past the budget");
-            }
-            let mut pending = vec![(syntax, stack)];
-            while let Some((node, stack)) = pending.pop() {
-                *remaining = remaining
-                    .checked_sub(1)
-                    .ok_or("syntax use traversal past the budget")?;
-                let Syntax::Node { kind, args, .. } = node else {
-                    continue;
-                };
-                if !visit(node, stack.0, stack.1) || is_quotation_node(kind) {
-                    continue;
-                }
-                if let Some(rule) = expander.rules.get(kind) {
-                    let reference = quotation::templates::quotation_span(
-                        std::slice::from_ref(node),
-                        false,
-                        &mut 0,
-                    )
-                    .map_err(|_| "syntax use reference past the budget")?
-                    .unwrap_or(SourceInfo::None);
-                    let scope = expander
-                        .expansions
-                        .get()
-                        .checked_add(1)
-                        .ok_or("syntax use macro scopes past the budget")?;
-                    expander.expansions.set(scope);
-                    // The ordinary expansion path retains definition spans for
-                    // diagnostics on templates. Only expand_root marks quoted
-                    // leaves synthetic while preserving captured input spans.
-                    if let Some(expanded) = rule
-                        .expand_root(node, &expander.context, scope, reference)
-                        .map_err(|error| match error {
-                            TemplateExpansionError::Invalid(reason) => reason,
-                            TemplateExpansionError::Limit(_) => {
-                                "syntax use template past the budget"
-                            }
-                        })?
-                    {
-                        walk(
-                            expander,
-                            &expanded,
-                            (Some(node), stack.0),
-                            depth + 1,
-                            remaining,
-                            visit,
-                        )?;
-                        continue;
-                    }
-                }
-                // The pin expands parentheses as a macro. Keep its caller
-                // context for the enclosed term even when no template runs.
-                let next = if kind.leaf_view() == LeafView::Str("paren")
-                    && *kind == crate::parser_kind(&["Term", "paren"])
-                {
-                    (Some(node), stack.0)
-                } else {
-                    stack
-                };
-                pending.extend(args.iter().rev().map(|arg| (arg, next)));
-            }
-            Ok(())
-        }
-        let mut expander = self.expander();
-        expander.expansions = Rc::new(Cell::new(self.expansions.get()));
-        let mut remaining = 1 << 20;
-        walk(
-            &expander,
-            syntax,
-            (None, None),
-            0,
-            &mut remaining,
-            &mut visit,
-        )
+        self.expander().visit_uses(syntax, visit)
+    }
+
+    /// The number of the last macro scope this file has taken.
+    pub fn last_macro_scope(&self) -> u64 {
+        self.expansions.get()
     }
 
     /// Whether a macro scope has been allocated or reserved in this file.
@@ -4183,11 +4194,104 @@ pub struct Expander {
     rules: Arc<BTreeMap<Name, Arc<NotationRule>>>,
     interpolation_kinds: Arc<BTreeSet<Name>>,
     scoped_expansion_kinds: Arc<BTreeSet<Name>>,
-    expansions: Rc<Cell<u64>>,
+    expansions: MacroScopes,
     context: Name,
 }
 
 impl Expander {
+    /// [`FileGrammar::visit_syntax_uses`].
+    fn visit_uses(
+        &self,
+        syntax: &Syntax,
+        mut visit: impl FnMut(&Syntax, Option<&Syntax>, Option<&Syntax>) -> bool,
+    ) -> Result<(), &'static str> {
+        fn walk(
+            expander: &Expander,
+            syntax: &Syntax,
+            stack: (Option<&Syntax>, Option<&Syntax>),
+            depth: usize,
+            remaining: &mut usize,
+            visit: &mut impl FnMut(&Syntax, Option<&Syntax>, Option<&Syntax>) -> bool,
+        ) -> Result<(), &'static str> {
+            if depth > MAX_EXPANSION_DEPTH {
+                return Err("syntax use expansion depth past the budget");
+            }
+            let mut pending = vec![(syntax, stack)];
+            while let Some((node, stack)) = pending.pop() {
+                *remaining = remaining
+                    .checked_sub(1)
+                    .ok_or("syntax use traversal past the budget")?;
+                let Syntax::Node { kind, args, .. } = node else {
+                    continue;
+                };
+                if !visit(node, stack.0, stack.1) || is_quotation_node(kind) {
+                    continue;
+                }
+                if let Some(rule) = expander.rules.get(kind) {
+                    let reference = quotation::templates::quotation_span(
+                        std::slice::from_ref(node),
+                        false,
+                        &mut 0,
+                    )
+                    .map_err(|_| "syntax use reference past the budget")?
+                    .unwrap_or(SourceInfo::None);
+                    let scope = expander
+                        .expansions
+                        .get()
+                        .checked_add(1)
+                        .ok_or("syntax use macro scopes past the budget")?;
+                    expander.expansions.set(scope);
+                    // The ordinary expansion path retains definition spans for
+                    // diagnostics on templates. Only expand_root marks quoted
+                    // leaves synthetic while preserving captured input spans.
+                    if let Some(expanded) = rule
+                        .expand_root(node, &expander.context, scope, reference)
+                        .map_err(|error| match error {
+                            TemplateExpansionError::Invalid(reason) => reason,
+                            TemplateExpansionError::Limit(_) => {
+                                "syntax use template past the budget"
+                            }
+                        })?
+                    {
+                        walk(
+                            expander,
+                            &expanded,
+                            (Some(node), stack.0),
+                            depth + 1,
+                            remaining,
+                            visit,
+                        )?;
+                        continue;
+                    }
+                }
+                // The pin expands parentheses as a macro. Keep its caller
+                // context for the enclosed term even when no template runs.
+                let next = if kind.leaf_view() == LeafView::Str("paren")
+                    && *kind == crate::parser_kind(&["Term", "paren"])
+                {
+                    (Some(node), stack.0)
+                } else {
+                    stack
+                };
+                pending.extend(args.iter().rev().map(|arg| (arg, next)));
+            }
+            Ok(())
+        }
+        let expander = Self {
+            expansions: MacroScopes::taken(self.expansions.get()),
+            ..self.clone()
+        };
+        let mut remaining = 1 << 20;
+        walk(
+            &expander,
+            syntax,
+            (None, None),
+            0,
+            &mut remaining,
+            &mut visit,
+        )
+    }
+
     /// Expand every node of a notation this file declared, as its `macro_rules` would: the
     /// template with the node's children in place of its variables, and every other identifier
     /// of the template given a fresh macro scope (`Name.addMacroScope`), so it refers to what the
@@ -5457,7 +5561,7 @@ fn notation_item(syntax: &Syntax) -> Result<StxItem, &'static str> {
 }
 
 thread_local! {
-    static ACTIVE: RefCell<Vec<Rc<ActiveGrammar>>> = const { RefCell::new(Vec::new()) };
+    static ACTIVE: RefCell<Vec<Arc<ActiveGrammar>>> = const { RefCell::new(Vec::new()) };
 }
 
 struct Entered;
@@ -5470,8 +5574,8 @@ impl Drop for Entered {
 
 /// Run `parse` with `grammar` in effect: the lexer uses its table and the parser consults its
 /// declarations.
-pub fn with_grammar<R>(grammar: &Rc<ActiveGrammar>, parse: impl FnOnce() -> R) -> R {
-    ACTIVE.with(|active| active.borrow_mut().push(Rc::clone(grammar)));
+pub fn with_grammar<R>(grammar: &Arc<ActiveGrammar>, parse: impl FnOnce() -> R) -> R {
+    ACTIVE.with(|active| active.borrow_mut().push(Arc::clone(grammar)));
     let _entered = Entered;
     parse()
 }
@@ -5479,7 +5583,7 @@ pub fn with_grammar<R>(grammar: &Rc<ActiveGrammar>, parse: impl FnOnce() -> R) -
 /// Run `parse` with no file grammar in effect, whatever the caller entered: the text of a
 /// built-in expansion reads the same in every file, and may be kept for the next one.
 pub fn without_grammar<R>(parse: impl FnOnce() -> R) -> R {
-    struct Suspended(Vec<Rc<ActiveGrammar>>);
+    struct Suspended(Vec<Arc<ActiveGrammar>>);
     impl Drop for Suspended {
         fn drop(&mut self) {
             ACTIVE.with(|active| *active.borrow_mut() = std::mem::take(&mut self.0));
@@ -5489,7 +5593,7 @@ pub fn without_grammar<R>(parse: impl FnOnce() -> R) -> R {
     parse()
 }
 
-fn active() -> Option<Rc<ActiveGrammar>> {
+fn active() -> Option<Arc<ActiveGrammar>> {
     ACTIVE.with(|active| active.borrow().last().cloned())
 }
 
@@ -5561,11 +5665,8 @@ fn interpolate_at(
         return Ok(run);
     }
     let mut events = Vec::with_capacity(run.events.len());
-    let mut pending = run.events;
-    let mut index = 0;
-    while index < pending.len() {
-        let event = pending[index].clone();
-        index += 1;
+    let mut pending = run.events.into_iter();
+    while let Some(event) = pending.next() {
         let head = matches!(&event, Event::Token(LexedToken { kind: TokenKind::Symbol(symbol), .. })
             if symbol == "dbg_trace"
                 || grammar.as_ref().is_some_and(|grammar| grammar.interpolated.contains(symbol.as_str())));
@@ -5573,11 +5674,10 @@ fn interpolate_at(
         if !head {
             continue;
         }
-        let mut next = index;
-        while matches!(pending.get(next), Some(Event::Trivia(_))) {
-            next += 1;
-        }
-        let start = match pending.get(next) {
+        let rest = pending.as_slice();
+        let is_trivia = |event: &&Event| matches!(event, Event::Trivia(_));
+        let trivia = rest.iter().take_while(is_trivia).count();
+        let start = match rest.get(trivia) {
             Some(Event::Token(string)) => string.extent.start(),
             Some(Event::Refused { skipped, .. }) => skipped.start(),
             _ => continue,
@@ -5594,10 +5694,9 @@ fn interpolate_at(
         let Some((chunks, end)) = interpolated_string(text, table, start, depth + 1)? else {
             continue;
         };
-        events.extend(pending[index..next].iter().cloned());
+        events.extend(pending.by_ref().take(trivia));
         events.extend(chunks);
-        pending = lex_run_from(text, table, end).events;
-        index = 0;
+        pending = lex_run_from(text, table, end).events.into_iter();
     }
     Ok(LexRun { events })
 }
@@ -5747,7 +5846,7 @@ pub fn expand_active(syntax: &Syntax) -> Result<Option<Syntax>, &'static str> {
         rules: Arc::new(BTreeMap::new()),
         interpolation_kinds: Arc::new(BTreeSet::new()),
         scoped_expansion_kinds: Arc::new(BTreeSet::new()),
-        expansions: Rc::new(Cell::new(0)),
+        expansions: MacroScopes::taken(0),
         context: Name::anonymous(),
     }
     .expand(syntax)
@@ -6824,7 +6923,7 @@ mod census_grammar_tests {
         })
         .unwrap_err();
         assert_eq!(error.primary_offset(), Some(BytePos(12)));
-        assert!(grammar.generated.borrow().is_none());
+        assert!(grammar.generated.get().is_none());
         let (ptrs, _) = OWN_SYNTAX_BASE.get().and_then(Option::as_ref).unwrap();
         assert_eq!(ptrs, default_own_syntax_init_ptrs());
     }
@@ -6916,20 +7015,20 @@ mod census_grammar_tests {
         parse(&view("theorem proofA (h : True) : True := h"), None).unwrap();
         assert!(parse(&view("def bad :="), None).is_err());
         parse(&next, Some(&file)).unwrap();
-        assert_eq!(grammar.recent_commands.borrow().len(), 2);
+        assert_eq!(grammar.recent_commands.list().len(), 2);
         assert!(grammar.replay_command(&interp, &next, cap - 1).is_none());
         let replay = grammar.replay_command(&interp, &next, cap).unwrap();
         assert_eq!(replay.materialize(), parse(&next, None).unwrap());
         for i in 0..8 {
             parse(&view(&format!("def other{i} := 0")), None).unwrap();
         }
-        assert_eq!(grammar.recent_commands.borrow().len(), 8);
+        assert_eq!(grammar.recent_commands.list().len(), 8);
         assert!(grammar.replay_command(&interp, &next, cap).is_none());
         let large = view(&format!("def large := 1 -- {}", "x".repeat(128)));
         parse(&large, None).unwrap();
-        assert_eq!(grammar.recent_commands.borrow().len(), 1);
+        assert_eq!(grammar.recent_commands.list().len(), 1);
         parse(&next, None).unwrap();
-        assert_eq!(grammar.recent_commands.borrow().len(), 1);
+        assert_eq!(grammar.recent_commands.list().len(), 1);
     }
 
     #[test]
@@ -6978,7 +7077,7 @@ mod census_grammar_tests {
         let mut file = FileGrammar::new(false, &[], None)
             .unwrap()
             .own_syntax_only();
-        let check = |body: &str, grammar: Rc<ActiveGrammar>| {
+        let check = |body: &str, grammar: Arc<ActiveGrammar>| {
             let source = format!("-- {}\n{body}", "x".repeat(4096));
             let source = source.as_bytes();
             let plain = partition(source).unwrap();

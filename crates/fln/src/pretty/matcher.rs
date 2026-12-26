@@ -65,7 +65,8 @@ impl Printer<'_> {
             if index > 0 {
                 discriminants = discriminants.then(Format::text(", "));
             }
-            discriminants = discriminants.then(self.doc(discriminant, 0)?);
+            let shown = self.with_trailing(false, |printer| printer.doc(discriminant, 0))?;
+            discriminants = discriminants.then(shown);
         }
         let mut alternatives = Format::Nil;
         for (index, alternative) in match_args[prefix..].iter().enumerate() {
@@ -82,12 +83,15 @@ impl Printer<'_> {
                 .subst_loose(0, std::slice::from_ref(alternative))
                 .map_err(|_| SHAPE)?;
             let depth = self.names.len();
-            let printed = self.matcher_alternative(
-                &alternative_type,
-                alternative,
-                row.alt_fields[index],
-                row.num_discrs,
-            );
+            // Bracketed below where a token follows, so none follows an alternative.
+            let printed = self.with_trailing(false, |printer| {
+                printer.matcher_alternative(
+                    &alternative_type,
+                    alternative,
+                    row.alt_fields[index],
+                    row.num_discrs,
+                )
+            });
             self.unbind_to(depth);
             alternatives = alternatives.then(Format::text("\n")).then(printed?);
         }
@@ -98,7 +102,7 @@ impl Printer<'_> {
             .then(alternatives)
             .group();
         if !extra_args.is_empty() {
-            let mut head_doc = node(Format::text("(").then(doc).then(Format::text(")")));
+            let mut head_doc = paren_doc(doc, 0, MAX_PREC);
             for extra in extra_args {
                 head_doc = head_doc.then(Format::Line).then(self.doc(extra, MAX_PREC)?);
             }
@@ -107,7 +111,7 @@ impl Printer<'_> {
         // `match` is a leading term at `leadPrec`: bracketed as an argument and where a token
         // follows it, as `fun` is.
         Ok(if outer >= MAX_PREC || self.trailing {
-            node(Format::text("(").then(doc).then(Format::text(")")))
+            paren_doc(doc, 0, MAX_PREC)
         } else {
             doc
         })

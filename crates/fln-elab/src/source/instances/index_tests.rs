@@ -251,28 +251,50 @@ fn every_native_index_budget_stop_can_retry_without_publishing_partial_order() {
     let env = fixture();
     let original = env.clone();
     let fresh = InstanceRegistry::read(&env).unwrap();
-    let mut control = context(&env);
-    let before = control.txn.budget.heartbeats_consumed;
-    control.instance_search_index(&fresh).unwrap();
-    let used = control.txn.budget.heartbeats_consumed - before;
+    let mut left = usize::MAX;
+    fresh.instance_index(&env, &mut left).unwrap();
+    let used = usize::MAX - left;
     assert!(used > 1);
     for allowance in 1..used {
         let registry = InstanceRegistry::read(&env).unwrap();
-        let mut stopped = context(&env);
-        stopped.txn.budget.max_heartbeats = allowance;
+        let mut left = allowance;
         assert!(
-            stopped.instance_search_index(&registry).is_err(),
+            registry.instance_index(&env, &mut left).is_err(),
             "allowance {allowance}"
         );
-        assert_eq!(stopped.txn.budget.heartbeats_consumed, allowance);
-        // A partial publication would make this second one-heartbeat attempt
+        assert_eq!(left, 0);
+        // A partial publication would make this second attempt without any work
         // succeed. Unsupported is not a substitute for a budget failure.
-        let mut again = context(&env);
-        again.txn.budget.max_heartbeats = 1;
-        assert!(again.instance_search_index(&registry).is_err());
+        assert!(registry.instance_index(&env, &mut 0).is_err());
         assert_eq!(selected(&env, &registry), constant("specific"));
     }
     assert_eq!(env, original);
+}
+
+/// Threads that share a view share its index. Which of them builds it is chance, so a command
+/// must not be able to tell.
+#[test]
+fn a_search_is_charged_the_same_whoever_builds_the_index() {
+    let env = fixture();
+    let charge = |registry: &InstanceRegistry| {
+        let mut asker = context(&env);
+        let before = asker.txn.budget.heartbeats_consumed;
+        let index: *const _ = asker.instance_search_index(registry).unwrap();
+        (
+            asker.txn.budget.heartbeats_consumed - before,
+            index as usize,
+        )
+    };
+    let registry = InstanceRegistry::read(&env).unwrap();
+    let asked: Vec<_> = std::thread::scope(|scope| {
+        let askers: Vec<_> = (0..4).map(|_| scope.spawn(|| charge(&registry))).collect();
+        askers
+            .into_iter()
+            .map(|asker| asker.join().unwrap())
+            .collect()
+    });
+    assert_eq!(asked, [charge(&registry); 4]);
+    assert_eq!(asked[0].0, 1);
 }
 
 fn provider_with_inner_type_let() -> Expr {

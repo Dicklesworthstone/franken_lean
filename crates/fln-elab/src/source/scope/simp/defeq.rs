@@ -7,6 +7,7 @@
 //! explicit defeq-attribute path (MutualDef.elabMutualDef), not its stricter
 //! generated-theorem inference path. Module replay keeps this bounded journal.
 use super::super::super::*;
+use crate::ordered::OrdSet;
 use fln_env::constants::{ConstantInfo, DefinitionSafety};
 use fln_env::extensions::{
     CheckpointSemantics, ExtensionDescriptor, MergeSemantics, PayloadProvenance,
@@ -126,8 +127,10 @@ struct CachedDefEqTags {
     env: Environment,
     ext_len: usize,
     prefix_ticks: usize,
-    strict: BTreeSet<Name>,
-    backward: BTreeSet<Name>,
+    strict: OrdSet<Name>,
+    backward: OrdSet<Name>,
+    /// The names in either set.
+    either: OrdSet<Name>,
     hidden_strict: BTreeSet<Name>,
     hidden_backward: BTreeSet<Name>,
 }
@@ -154,12 +157,20 @@ fn extension_shares_prefix(
 fn with_read_tags<R>(
     environment: &Environment,
     mut tick: impl FnMut() -> Result<(), NatDefinitionElabError>,
-    consume: impl FnOnce(&BTreeSet<Name>, &BTreeSet<Name>) -> R,
+    consume: impl FnOnce(&CachedDefEqTags) -> R,
 ) -> Result<R, NatDefinitionElabError> {
     let descriptor = descriptor();
     let Some(state) = environment.extension(&descriptor.name) else {
-        let empty = BTreeSet::new();
-        return Ok(consume(&empty, &empty));
+        return Ok(consume(&CachedDefEqTags {
+            env: environment.clone(),
+            ext_len: 0,
+            prefix_ticks: 0,
+            strict: OrdSet::new(),
+            backward: OrdSet::new(),
+            either: OrdSet::new(),
+            hidden_strict: BTreeSet::new(),
+            hidden_backward: BTreeSet::new(),
+        }));
     };
     if state.descriptor != descriptor {
         return Err(malformed());
@@ -193,7 +204,7 @@ fn with_read_tags<R>(
         return DEFEQ_TAG_CACHE.with(|cell| {
             let borrow = cell.borrow();
             let cached = borrow.as_ref().expect("cache populated on same thread");
-            Ok(consume(&cached.strict, &cached.backward))
+            Ok(consume(cached))
         });
     }
 
@@ -276,14 +287,20 @@ fn with_read_tags<R>(
         return DEFEQ_TAG_CACHE.with(|cell| {
             let mut borrow = cell.borrow_mut();
             let cached = borrow.as_mut().expect("cache populated on same thread");
-            cached.strict.extend(suffix_strict);
-            cached.backward.extend(suffix_backward);
+            for name in suffix_strict {
+                cached.either.insert(name.clone());
+                cached.strict.insert(name);
+            }
+            for name in suffix_backward {
+                cached.either.insert(name.clone());
+                cached.backward.insert(name);
+            }
             cached.hidden_strict.extend(suffix_hidden_strict);
             cached.hidden_backward.extend(suffix_hidden_backward);
             cached.env = environment.clone();
             cached.ext_len = state.len();
             cached.prefix_ticks = total_ticks;
-            Ok(consume(&cached.strict, &cached.backward))
+            Ok(consume(cached))
         });
     }
 
@@ -329,18 +346,18 @@ fn with_read_tags<R>(
         }
         ok
     });
-    let out = consume(&strict, &backward);
-    DEFEQ_TAG_CACHE.with(|cell| {
-        *cell.borrow_mut() = Some(CachedDefEqTags {
-            env: environment.clone(),
-            ext_len: state.len(),
-            prefix_ticks: total_ticks,
-            strict,
-            backward,
-            hidden_strict,
-            hidden_backward,
-        });
-    });
+    let read = CachedDefEqTags {
+        env: environment.clone(),
+        ext_len: state.len(),
+        prefix_ticks: total_ticks,
+        either: strict.union(&backward).cloned().collect(),
+        strict: strict.into_iter().collect(),
+        backward: backward.into_iter().collect(),
+        hidden_strict,
+        hidden_backward,
+    };
+    let out = consume(&read);
+    DEFEQ_TAG_CACHE.with(|cell| *cell.borrow_mut() = Some(read));
     Ok(out)
 }
 
@@ -349,8 +366,8 @@ fn with_read_tags<R>(
 pub fn read(
     environment: &Environment,
     tick: impl FnMut() -> Result<(), NatDefinitionElabError>,
-) -> Result<BTreeSet<Name>, NatDefinitionElabError> {
-    with_read_tags(environment, tick, |strict, _| strict.clone())
+) -> Result<OrdSet<Name>, NatDefinitionElabError> {
+    with_read_tags(environment, tick, |tags| tags.strict.clone())
 }
 
 /// Read all backward-definitional tags. Strict `defeq` implies backward-defeq,
@@ -358,12 +375,8 @@ pub fn read(
 pub fn read_backward(
     environment: &Environment,
     tick: impl FnMut() -> Result<(), NatDefinitionElabError>,
-) -> Result<BTreeSet<Name>, NatDefinitionElabError> {
-    with_read_tags(environment, tick, |strict, backward| {
-        let mut out = backward.clone();
-        out.extend(strict.iter().cloned());
-        out
-    })
+) -> Result<OrdSet<Name>, NatDefinitionElabError> {
+    with_read_tags(environment, tick, |tags| tags.either.clone())
 }
 
 /// Validated explicit `defeq` and `backward_defeq` tags, respectively.
@@ -372,9 +385,9 @@ pub fn read_backward(
 pub fn read_tags(
     environment: &Environment,
     tick: impl FnMut() -> Result<(), NatDefinitionElabError>,
-) -> Result<(BTreeSet<Name>, BTreeSet<Name>), NatDefinitionElabError> {
-    with_read_tags(environment, tick, |strict, backward| {
-        (strict.clone(), backward.clone())
+) -> Result<(OrdSet<Name>, OrdSet<Name>), NatDefinitionElabError> {
+    with_read_tags(environment, tick, |tags| {
+        (tags.strict.clone(), tags.backward.clone())
     })
 }
 
@@ -447,7 +460,7 @@ pub fn infer(
     let already_tagged = with_read_tags(
         environment,
         || context.tick(),
-        |strict, _| strict.contains(name),
+        |tags| tags.strict.contains(name),
     )?;
     if already_tagged {
         return Ok(environment.clone());
@@ -638,13 +651,13 @@ mod tests {
             let inferred = infer(&checked, &name(label), budget()).unwrap();
             assert_eq!(
                 read(&inferred, || Ok(())).unwrap(),
-                BTreeSet::from([name(label)])
+                OrdSet::from_iter([name(label)])
             );
             assert!(read(&checked, || Ok(())).unwrap().is_empty());
             let imported = register_imported(&checked, &name(label)).unwrap();
             assert_eq!(
                 read(&imported, || Ok(())).unwrap(),
-                BTreeSet::from([name(label)])
+                OrdSet::from_iter([name(label)])
             );
         }
     }
@@ -657,7 +670,7 @@ mod tests {
         assert!(read(&backward, || Ok(())).unwrap().is_empty());
         assert_eq!(
             read_backward(&backward, || Ok(())).unwrap(),
-            BTreeSet::from([name("rule")])
+            OrdSet::from_iter([name("rule")])
         );
         let strict = register_imported(&checked, &name("rule")).unwrap();
         assert_eq!(
@@ -677,11 +690,11 @@ mod tests {
         let both = register_imported(&backward, &name("rule")).unwrap();
         assert_eq!(
             read(&both, || Ok(())).unwrap(),
-            BTreeSet::from([name("rule")])
+            OrdSet::from_iter([name("rule")])
         );
         assert_eq!(
             read_backward(&both, || Ok(())).unwrap(),
-            BTreeSet::from([name("rule")])
+            OrdSet::from_iter([name("rule")])
         );
         // Repeated rows of one kind are still malformed. Two different tag
         // kinds for one admitted theorem do not authorize duplicated imports.
@@ -733,7 +746,7 @@ mod tests {
         assert!(read(&generated, || Ok(())).unwrap().is_empty());
         assert_eq!(
             read_backward(&generated, || Ok(())).unwrap(),
-            BTreeSet::from([name("f.eq_1")])
+            OrdSet::from_iter([name("f.eq_1")])
         );
         assert!(read_backward(&checked, || Ok(())).unwrap().is_empty());
 
@@ -748,7 +761,7 @@ mod tests {
         let strict = infer_generated(&implicit, &name("f.eq_1"), budget()).unwrap();
         assert_eq!(
             read(&strict, || Ok(())).unwrap(),
-            BTreeSet::from([name("f.eq_1")])
+            OrdSet::from_iter([name("f.eq_1")])
         );
 
         // The generated proof classifier recognizes applications of backward
@@ -777,7 +790,7 @@ mod tests {
         let second = infer_generated(&second, &name("f.eq_2"), budget()).unwrap();
         assert_eq!(
             read(&second, || Ok(())).unwrap(),
-            BTreeSet::from([name("f.eq_2")])
+            OrdSet::from_iter([name("f.eq_2")])
         );
 
         // A checked proof convertible to rfl is not necessarily a structural
@@ -989,7 +1002,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert_eq!(s1, BTreeSet::from([name("rflA")]));
+        assert_eq!(s1, OrdSet::from_iter([name("rflA")]));
         assert!(ticks1 >= 2);
 
         // Exact cache hit must charge the exact same tick count and fail when exhausted.
@@ -1023,7 +1036,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert_eq!(s2, BTreeSet::from([name("rflA"), name("rflB")]));
+        assert_eq!(s2, OrdSet::from_iter([name("rflA"), name("rflB")]));
         assert!(ticks2 > ticks1);
 
         // Duplicate suffix entry must still be rejected as malformed.
@@ -1033,6 +1046,6 @@ mod tests {
         // Sibling fork `e1 -> rflC` must never see `rflB`.
         let fork = register_imported(&e1, &name("rflC")).unwrap();
         let sf = read(&fork, || Ok(())).unwrap();
-        assert_eq!(sf, BTreeSet::from([name("rflA"), name("rflC")]));
+        assert_eq!(sf, OrdSet::from_iter([name("rflA"), name("rflC")]));
     }
 }

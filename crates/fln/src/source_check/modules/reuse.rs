@@ -8,15 +8,19 @@
 //! council ([`super::imported`]), whose effect reaches a record only through the
 //! result root every reuse compares, and the record store, which is untrusted by
 //! design.
+pub use super::base_image_cache::worlds::WorldKey;
+use super::base_image_cache::worlds::{Opened, Validated, World, WorldStore, Worlds};
+pub use super::contexts::SourceEntry;
 use super::imported::{
     SourceImportHost, SourceOleanImport, SourceOleanImportError, SourceOleanImportLimits,
 };
 use crate::*;
 pub use fln_admission::reuse::{
     CheckerIdentity, ImportAdmission, ImportClosureKey, ImportPosture, ImportPostureReport,
-    ImportPostureRequest, ImportReuseRecord, ImportReuseRefusal, ImportReuseStore, RecordLookup,
-    RecordWrite, ReuseVerified,
+    ImportPostureRequest, ImportReuseRecord, ImportReuseRefusal, ImportReuseStore, ModuleDigests,
+    PartDigest, PartHasher, RecordLookup, RecordWrite, ReuseVerified,
 };
+pub use fln_elab::warm::Ahead;
 
 /// A reused closure, or why its record was refused
 /// ([`fln_admission::reuse::ImportReuse`] over [`SourceOleanImport`]).
@@ -36,12 +40,238 @@ fn image_report(key: ImportClosureKey, modules: usize) -> ImportPostureReport {
     }
 }
 
+fn image_file(directory: &std::path::Path, key: ImportClosureKey) -> std::path::PathBuf {
+    directory.join(format!("{}.baseimg", key.to_hex()))
+}
+
+/// A sealed image opened before anyone knows that it is the one an import needs.
+///
+/// Hashing the files of a closure takes as long as opening its image and reading the tables that
+/// elaboration wants from it. A caller that expects the closure it met last time does both at
+/// once. The expectation is worth nothing by itself: the import computes the key of the files it
+/// was given as always, and looks at this image only if that is `key`. That is exactly when it
+/// would have opened the same file itself, with the same checks.
+pub struct ForeseenImage {
+    key: ImportClosureKey,
+    checker: CheckerIdentity,
+    limits: SourceOleanImportLimits,
+    import: SourceOleanImport,
+    opened: Opened,
+    tables: fln_elab::warm::Tables,
+}
+
+/// The `.olean` modules of an import, its roots in order, and the bounds it is held to.
+#[derive(Clone, Copy)]
+pub struct ImportClosure<'a> {
+    pub modules: &'a [OleanModuleInput<'a>],
+    pub roots: &'a [Name],
+    pub options: &'a KVMap,
+    pub limits: SourceOleanImportLimits,
+    /// The one file that this import is for, if there is just one. A sealed image can then serve
+    /// a `module` file too: it has the worlds that this file asks for, and no others.
+    pub entry: Option<SourceEntry<'a>>,
+}
+
+/// An [`ImportClosure`] by what its parts hold, for a caller that digested the files and did not
+/// keep their bytes.
+#[derive(Clone, Copy)]
+pub struct DigestedClosure<'a> {
+    pub modules: &'a [ModuleDigests<'a>],
+    pub roots: &'a [Name],
+    pub options: &'a KVMap,
+    pub limits: SourceOleanImportLimits,
+    pub entry: Option<SourceEntry<'a>>,
+}
+
+/// What a caller expects to import, before it knows.
+#[derive(Clone, Copy)]
+pub struct Expected<'a> {
+    pub closure: ImportClosureKey,
+    /// The worlds of a `module` file, and the bounds that its declarations are held to.
+    pub worlds: &'a [WorldKey],
+    pub admission: EngineAdmissionLimits,
+}
+
+/// Waits for the image, if one was foreseen. Asked once the key of the closure is known.
+pub type Foreseen<'a> = Box<dyn FnOnce() -> Option<ForeseenImage> + 'a>;
+
+impl ForeseenImage {
+    /// Open the image of the closure that `expected` names, if the store has a sound one, and
+    /// those of its worlds. `ahead` is what reads the tables that take longest.
+    pub fn open(
+        expected: Expected<'_>,
+        options: &KVMap,
+        limits: SourceOleanImportLimits,
+        reuse: &ReuseVerified<'_>,
+        ahead: Option<&Ahead>,
+    ) -> Option<Self> {
+        if limits.check.admission.policy != VerificationPolicy::Release {
+            return None;
+        }
+        let key = expected.closure;
+        let directory = reuse.store.base_image_directory()?;
+        let origin = Engine::from_environment(Environment::new());
+        let worlds = world_store(directory, key, reuse.checker, limits);
+        let (import, worlds) = std::thread::scope(|scope| {
+            let readers: Vec<_> = expected
+                .worlds
+                .iter()
+                .map(|world| scope.spawn(|| worlds.open(*world, expected.admission, &origin).ok()))
+                .collect();
+            let import = super::base_image_cache::try_open_sealed_base_image(
+                &origin,
+                &image_file(directory, key),
+                key,
+                reuse.checker,
+                &limits,
+                options,
+                || reuse.store.load(key),
+            );
+            let worlds: Vec<World> = readers
+                .into_iter()
+                .filter_map(|reader| reader.join().ok()?)
+                .collect();
+            (import, worlds)
+        });
+        let import = import.ok()??;
+        let validated = Validated::of(&worlds, import.engine.environment());
+        let (environment, implementation) = match &validated {
+            Some(of) => (&of.result, Some(&of.implementation)),
+            None => (import.engine.environment(), None),
+        };
+        let tables = fln_elab::warm::Tables::read_with(environment, implementation, ahead);
+        Some(Self {
+            key,
+            checker: reuse.checker,
+            limits,
+            import,
+            opened: Opened { worlds, validated },
+            tables,
+        })
+    }
+
+    /// The import, for a caller whose own closure has this key. The options are part of the key.
+    fn confirm(
+        self,
+        key: ImportClosureKey,
+        checker: CheckerIdentity,
+        limits: &SourceOleanImportLimits,
+    ) -> Option<(SourceOleanImport, Opened)> {
+        let same = self.key == key
+            && self.checker == checker
+            && super::base_image_cache::same_bounds(&self.limits, limits);
+        same.then(|| {
+            self.tables.install();
+            (self.import, self.opened)
+        })
+    }
+}
+
+fn world_store(
+    directory: &std::path::Path,
+    closure: ImportClosureKey,
+    checker: CheckerIdentity,
+    limits: SourceOleanImportLimits,
+) -> WorldStore {
+    WorldStore {
+        directory: directory.to_path_buf(),
+        closure,
+        checker,
+        limits,
+    }
+}
+
+impl SourceOleanImport {
+    /// An import from an image can be used only with every world that `entry` asks for: it does
+    /// not hold what another would be made of. `opened` are worlds that are there already.
+    fn with_worlds(
+        mut self,
+        entry: Option<&SourceEntry<'_>>,
+        store: WorldStore,
+        opened: &Opened,
+    ) -> Option<Self> {
+        let Some(entry) = entry else {
+            return Some(self);
+        };
+        let needed = self.contexts.worlds_for(entry)?;
+        let admission = entry.limits.source.admission;
+        self.contexts.worlds = Some(Worlds::open(store, &needed, admission, opened)?);
+        Some(self)
+    }
+
+    /// The worlds that the file of this import asks for, for [`Expected`]. The next run finds
+    /// them sealed even if this one still has to make them.
+    pub fn world_keys(&self) -> &[WorldKey] {
+        self.contexts.worlds.as_ref().map_or(&[], Worlds::keys)
+    }
+}
+
+/// The image of the closure with this key, if there is one, and what is asked of it.
+struct SealedImage<'a> {
+    path: &'a std::path::Path,
+    key: ImportClosureKey,
+    checker: CheckerIdentity,
+    store: &'a dyn ImportReuseStore,
+    options: &'a KVMap,
+    limits: SourceOleanImportLimits,
+    entry: Option<&'a SourceEntry<'a>>,
+}
+
+/// What a [`SealedImage`] turned out to be.
+enum Opening {
+    Import(Box<SourceOleanImport>),
+    /// It is sound, but the entry asks for a world that nobody has made yet.
+    LacksWorlds,
+    Unusable,
+}
+
+impl SealedImage<'_> {
+    /// Open it for `origin`, or take it from `foreseen` if that is the same image.
+    fn open(&self, origin: &Engine, foreseen: Option<Foreseen<'_>>) -> Opening {
+        // Only a store with a directory has worlds.
+        let directory = self.store.base_image_directory();
+        let with_worlds = |import: SourceOleanImport, opened: &Opened| match directory {
+            Some(directory) => {
+                let store = world_store(directory, self.key, self.checker, self.limits);
+                import.with_worlds(self.entry, store, opened)
+            }
+            None => self.entry.is_none().then_some(import),
+        };
+        if directory.is_some()
+            && let Some(image) = foreseen.and_then(|image| image())
+            && let Some((import, opened)) = image.confirm(self.key, self.checker, &self.limits)
+            && let Some(import) = with_worlds(import, &opened)
+        {
+            return Opening::Import(Box::new(import));
+        }
+        if !self.path.is_file() {
+            return Opening::Unusable;
+        }
+        let import = super::base_image_cache::try_open_sealed_base_image(
+            origin,
+            self.path,
+            self.key,
+            self.checker,
+            &self.limits,
+            self.options,
+            || self.store.load(self.key),
+        );
+        match import {
+            Ok(Some(import)) => match with_worlds(import, &Opened::default()) {
+                Some(import) => Opening::Import(Box::new(import)),
+                None => Opening::LacksWorlds,
+            },
+            _ => Opening::Unusable,
+        }
+    }
+}
+
 /// Probe a directory-backed image before ordinary discovery. Only complete
 /// private consumers on an empty origin can keep this receipt. A miss makes
 /// no admission decision. The caller must still verify every registration
 /// against the installed partition and recapture user code if selected.
 pub fn try_discover_complete_image(
-    modules: &[OleanModuleInput<'_>],
+    modules: &[ModuleDigests<'_>],
     roots: &[Name],
     options: &KVMap,
     limits: SourceOleanImportLimits,
@@ -62,8 +292,8 @@ pub fn try_discover_complete_image(
         return None;
     }
     let directory = reuse.store.base_image_directory()?;
-    let key = ImportClosureKey::compute(modules, roots, options, reuse.checker);
-    let path = directory.join(format!("{}.baseimg", key.to_hex()));
+    let key = ImportClosureKey::of_digests(modules, roots, options, reuse.checker);
+    let path = image_file(directory, key);
     let import = super::base_image_cache::try_open_sealed_base_image(
         &Engine::from_environment(Environment::new()),
         &path,
@@ -99,17 +329,87 @@ impl Engine {
         posture: ImportPostureRequest<'_>,
         cancellation: Option<&dyn CancellationProbe>,
     ) -> ImportResult<Outcome<(SourceOleanImport, ImportPostureReport)>> {
+        let closure = ImportClosure {
+            modules,
+            roots,
+            options,
+            limits,
+            entry: None,
+        };
+        self.import_olean_closure(closure, posture, None, cancellation)
+    }
+
+    /// The import of a closure whose image is sealed, by the digests of its parts alone.
+    ///
+    /// `None` says only that it cannot be had this way. [`Engine::import_olean_closure`] on the
+    /// parts then decides, and digests for itself the bytes that it admits.
+    pub fn import_sealed_closure(
+        &self,
+        closure: DigestedClosure<'_>,
+        posture: &ImportPostureRequest<'_>,
+        foreseen: Option<Foreseen<'_>>,
+    ) -> Option<(SourceOleanImport, ImportPostureReport)> {
+        let ImportPostureRequest::ReuseVerified(reuse) = posture else {
+            return None;
+        };
+        let DigestedClosure {
+            modules,
+            roots,
+            options,
+            limits,
+            entry,
+        } = closure;
+        let directory = reuse.store.base_image_directory()?;
+        if !self.may_use_a_sealed_image(roots, &limits) {
+            return None;
+        }
+        let key = ImportClosureKey::of_digests(modules, roots, options, reuse.checker);
+        let image = SealedImage {
+            path: &image_file(directory, key),
+            key,
+            checker: reuse.checker,
+            store: reuse.store,
+            options,
+            limits,
+            entry: entry.as_ref(),
+        };
+        match image.open(self, foreseen) {
+            Opening::Import(import) => Some((*import, image_report(key, modules.len()))),
+            Opening::LacksWorlds | Opening::Unusable => None,
+        }
+    }
+
+    /// A sealed image replaces the whole environment. Only use or publish one on the empty base
+    /// required by `rebuild_reused_olean_set`.
+    fn may_use_a_sealed_image(&self, roots: &[Name], limits: &SourceOleanImportLimits) -> bool {
+        limits.check.admission.policy == VerificationPolicy::Release
+            && self.environment().is_empty()
+            && self.imported_modules().is_empty()
+            && !roots.is_empty()
+            && roots.len() <= limits.max_roots
+    }
+
+    /// [`Engine::import_olean_modules_with_posture`] for a caller that may have foreseen the
+    /// image this import uses ([`ForeseenImage`]). The result does not depend on that.
+    pub fn import_olean_closure(
+        &self,
+        closure: ImportClosure<'_>,
+        posture: ImportPostureRequest<'_>,
+        foreseen: Option<Foreseen<'_>>,
+        cancellation: Option<&dyn CancellationProbe>,
+    ) -> ImportResult<Outcome<(SourceOleanImport, ImportPostureReport)>> {
+        let ImportClosure {
+            modules,
+            roots,
+            options,
+            limits,
+            entry,
+        } = closure;
         let prepare = || SourceImportHost::prepare(self, modules, roots, limits, cancellation);
         let mut prepared = None;
-        // A sealed image replaces the whole environment. Only use or publish
-        // one on the empty base required by rebuild_reused_olean_set.
         let base_image = match &posture {
             ImportPostureRequest::ReuseVerified(reuse)
-                if limits.check.admission.policy == VerificationPolicy::Release
-                    && self.environment().is_empty()
-                    && self.imported_modules().is_empty()
-                    && !roots.is_empty()
-                    && roots.len() <= limits.max_roots =>
+                if self.may_use_a_sealed_image(roots, &limits) =>
             {
                 // A custom path lookup can observe the key or access the
                 // store. Validate the input before giving it that opportunity.
@@ -122,7 +422,7 @@ impl Engine {
                 }
                 let key = ImportClosureKey::compute(modules, roots, options, reuse.checker);
                 let path = match directory {
-                    Some(dir) => Some(dir.join(format!("{}.baseimg", key.to_hex()))),
+                    Some(dir) => Some(image_file(dir, key)),
                     None => reuse.store.base_image_path(key),
                 };
                 path.map(|path| (path, key, reuse.checker, reuse.store))
@@ -136,23 +436,29 @@ impl Engine {
         // tighter than what succeeded at publish time, `try_open_sealed_base_image`
         // returns `Ok(None)` with zero store calls so `SourceImportHost::prepare`
         // below observes and enforces the exact limit.
+        let mut sealed = false;
         if cancellation.is_none()
             && let Some((path, key, checker, store)) = &base_image
-            && path.is_file()
-            && let Ok(Some(import)) = super::base_image_cache::try_open_sealed_base_image(
-                self,
-                path,
-                *key,
-                *checker,
-                &limits,
-                options,
-                || store.load(*key),
-            )
         {
-            return Ok(Outcome::Complete((
-                import,
-                image_report(*key, modules.len()),
-            )));
+            let image = SealedImage {
+                path,
+                key: *key,
+                checker: *checker,
+                store: *store,
+                options,
+                limits,
+                entry: entry.as_ref(),
+            };
+            match image.open(self, foreseen) {
+                Opening::Import(import) => {
+                    let report = image_report(*key, modules.len());
+                    return Ok(Outcome::Complete((*import, report)));
+                }
+                // The parts of its imports are needed to make the world, so everything else is
+                // done again too.
+                Opening::LacksWorlds => sealed = true,
+                Opening::Unusable => {}
+            }
         }
         // A custom store already paid for preflight. All other misses still
         // have to finish it before the first record lookup.
@@ -169,7 +475,7 @@ impl Engine {
         ) {
             host.release_prepared();
         }
-        let outcome = self.admitted().import_olean_modules_with_posture(
+        let mut outcome = self.admitted().import_olean_modules_with_posture(
             &host,
             modules,
             roots,
@@ -178,13 +484,22 @@ impl Engine {
             posture,
             cancellation,
         )?;
-        if let (Outcome::Complete((import, report)), Some((path, key, checker, _))) =
-            (&outcome, base_image)
+        if let (Outcome::Complete((import, report)), Some((path, key, checker, store))) =
+            (&mut outcome, base_image)
             && (report.record == RecordLookup::Hit || report.record_write == RecordWrite::Stored)
         {
-            let _ = super::base_image_cache::try_publish_sealed_base_image(
-                &path, key, checker, &limits, import,
-            );
+            if !sealed {
+                let _ = super::base_image_cache::try_publish_sealed_base_image(
+                    &path, key, checker, &limits, import,
+                );
+            }
+            // The worlds of this file are made when it is run, and kept then.
+            if let Some(directory) = store.base_image_directory()
+                && let Some(needed) = entry.and_then(|entry| import.contexts.worlds_for(&entry))
+            {
+                let store = world_store(directory, key, checker, limits);
+                import.contexts.worlds = Some(Worlds::to_be_made(store, &needed));
+            }
         }
         Ok(outcome)
     }
@@ -783,8 +1098,9 @@ mod tests {
             assert_eq!(hit.admission, ImportAdmission::Reused);
             assert!(warm.engine.environment().has_base_layer());
 
+            let digests = ModuleDigests::of(&modules);
             let discover = |bounds, posture| {
-                try_discover_complete_image(&modules, &roots, &KVMap::new(), bounds, posture)
+                try_discover_complete_image(&digests, &roots, &KVMap::new(), bounds, posture)
             };
             let image = discover(limits(1), reuse(checker, &store));
             assert_eq!(image.is_some(), fixed_directory);
@@ -829,6 +1145,403 @@ mod tests {
         on_import_stack(|| {
             check_limits(false);
             check_limits(true);
+        });
+    }
+
+    /// An image opened ahead of time serves the closure it was opened for and no other, and an
+    /// import that may not use an image does not even ask for it.
+    #[test]
+    fn a_foreseen_image_serves_only_its_own_closure() {
+        use std::cell::Cell;
+        /// The images lie in one known directory, and every record asked for is counted.
+        struct Counting(Images, Cell<usize>);
+        impl ImportReuseStore for Counting {
+            fn base_image_directory(&self) -> Option<&std::path::Path> {
+                Some(self.0.dir.path())
+            }
+            fn load(&self, key: ImportClosureKey) -> Result<Option<Vec<u8>>, String> {
+                self.1.set(self.1.get() + 1);
+                self.0.load(key)
+            }
+            fn save(&self, key: ImportClosureKey, bytes: &[u8]) -> Result<(), String> {
+                self.0.save(key, bytes)
+            }
+        }
+        on_import_stack(|| {
+            let store = Counting(Images::new(), Cell::new(0));
+            let checker = identity("foreseen");
+            let (roots, options) = ([n("Lib")], KVMap::new());
+            let ours = built_lib("prelude\nnoncomputable def Lib.v (P : Prop) := P\n");
+            let other = built_lib("prelude\nnoncomputable def Lib.w (P : Prop) := P\n");
+            let input = |artifact| {
+                [OleanModuleInput {
+                    name: &roots[0],
+                    artifact,
+                    server_artifact: None,
+                    private_artifact: None,
+                }]
+            };
+            for artifact in [&ours, &other] {
+                let (_, cold) = import_with(&input(artifact), &roots, reuse(checker, &store));
+                assert_eq!(cold.record_write, RecordWrite::Stored);
+            }
+            let (_, hit) = import_with(&input(&ours), &roots, reuse(checker, &store));
+            assert_eq!(hit.admission, ImportAdmission::Reused);
+
+            let key =
+                |artifact| ImportClosureKey::compute(&input(artifact), &roots, &options, checker);
+            let open = |key, bounds: SourceOleanImportLimits| {
+                let reuse = ReuseVerified {
+                    checker,
+                    store: &store,
+                };
+                let expected = Expected {
+                    closure: key,
+                    worlds: &[],
+                    admission: bounds.check.admission,
+                };
+                ForeseenImage::open(expected, &options, bounds, &reuse, None)
+            };
+            let mut tight = limits(1);
+            tight.metadata.max_entries = 0;
+            assert!(open(key(&ours), tight).is_none(), "beyond its bounds");
+            let mut unknown = key(&ours);
+            unknown.0.0[0] ^= 1;
+            assert!(open(unknown, limits(1)).is_none(), "no such image");
+
+            // Import `ours` into `engine`. How many records were read, and was the image asked for?
+            let import = |engine: Engine, bounds, posture, image: Option<ForeseenImage>| {
+                let (asked, before) = (Cell::new(false), store.1.get());
+                let foreseen: Foreseen<'_> = Box::new(|| {
+                    asked.set(true);
+                    image
+                });
+                let closure = ImportClosure {
+                    modules: &input(&ours),
+                    roots: &roots,
+                    options: &options,
+                    limits: bounds,
+                    entry: None,
+                };
+                let result = engine
+                    .import_olean_closure(closure, posture, Some(foreseen), None)
+                    .map(|outcome| outcome.into_complete().expect("a whole import"));
+                (result, store.1.get() - before, asked.get())
+            };
+            let empty = || Engine::from_environment(Environment::new());
+            let is_ours = |import: &SourceOleanImport| {
+                let env = import.engine.environment();
+                assert!(env.contains(&n("Lib.v")) && !env.contains(&n("Lib.w")));
+            };
+
+            // The right image needs no further look at the store. The image of another closure,
+            // or none at all, and the import opens its own.
+            for (image, records) in [(Some(&ours), 0), (Some(&other), 1), (None, 1)] {
+                let image = image.map(|artifact| open(key(artifact), limits(1)).expect("opens"));
+                let (result, read, asked) =
+                    import(empty(), limits(1), reuse(checker, &store), image);
+                let (imported, report) = result.expect("imports");
+                is_ours(&imported);
+                assert_eq!((report, read, asked), (hit.clone(), records, true));
+            }
+
+            // Bounds of this import that are tighter than those of the open image still refuse.
+            let image = open(key(&ours), limits(1));
+            assert!(image.is_some());
+            let (result, _, _) = import(empty(), tight, reuse(checker, &store), image);
+            assert!(result.is_err_and(|error| error.metadata_resource_exhausted()));
+
+            // `Recheck`, and a base that already holds something, have no use for an image.
+            let previous = built_lib("prelude\nnoncomputable def Other.u (P : Prop) := P\n");
+            let recheck = || ImportPostureRequest::Recheck;
+            let (prior, _) = import_with(&input(&previous), &roots, recheck());
+            let filled = Engine::from_environment(prior.engine.environment().clone());
+            for (engine, posture) in [(empty(), recheck()), (filled, reuse(checker, &store))] {
+                let image = open(key(&ours), limits(1));
+                let (result, _, asked) = import(engine, limits(1), posture, image);
+                let (imported, report) = result.expect("imports");
+                is_ours(&imported);
+                assert!(!asked);
+                assert_eq!(report.admission, ImportAdmission::Council);
+            }
+        });
+    }
+
+    /// A closure whose image is sealed is imported by its digests alone, to the same result as by
+    /// its bytes. Without that image there is no answer, and nobody is asked for a record.
+    #[test]
+    fn a_sealed_closure_is_found_by_its_digests() {
+        use std::cell::Cell;
+        struct Counting(Images, Cell<usize>);
+        impl ImportReuseStore for Counting {
+            fn base_image_directory(&self) -> Option<&std::path::Path> {
+                Some(self.0.dir.path())
+            }
+            fn load(&self, key: ImportClosureKey) -> Result<Option<Vec<u8>>, String> {
+                self.1.set(self.1.get() + 1);
+                self.0.load(key)
+            }
+            fn save(&self, key: ImportClosureKey, bytes: &[u8]) -> Result<(), String> {
+                self.0.save(key, bytes)
+            }
+        }
+        on_import_stack(|| {
+            let store = Counting(Images::new(), Cell::new(0));
+            let checker = identity("digests");
+            let (roots, options) = ([n("Lib")], KVMap::new());
+            let ours = built_lib("prelude\nnoncomputable def Lib.v (P : Prop) := P\n");
+            let other = built_lib("prelude\nnoncomputable def Lib.w (P : Prop) := P\n");
+            let input = |artifact| {
+                [OleanModuleInput {
+                    name: &roots[0],
+                    artifact,
+                    server_artifact: None,
+                    private_artifact: None,
+                }]
+            };
+            let (council, _) = import_with(&input(&ours), &roots, reuse(checker, &store));
+            let (_, hit) = import_with(&input(&ours), &roots, reuse(checker, &store));
+            let find = |engine: &Engine, artifact, bounds, posture| {
+                let modules = ModuleDigests::of(&input(artifact));
+                let before = store.1.get();
+                let closure = DigestedClosure {
+                    modules: &modules,
+                    roots: &roots,
+                    options: &options,
+                    limits: bounds,
+                    entry: None,
+                };
+                let found = engine.import_sealed_closure(closure, &posture, None);
+                (found, store.1.get() - before)
+            };
+            let empty = Engine::from_environment(Environment::new());
+            let (found, records) = find(&empty, &ours, limits(1), reuse(checker, &store));
+            let (import, report) = found.expect("its image is there");
+            assert_eq!((report, records), (hit, 1));
+            assert_eq!(import.result_logical_root, council.result_logical_root);
+            assert!(import.engine.environment().contains(&n("Lib.v")));
+
+            let mut tight = limits(1);
+            tight.metadata.max_entries = 0;
+            let filled = Engine::from_environment(council.engine.environment().clone());
+            let none = [
+                find(&empty, &other, limits(1), reuse(checker, &store)),
+                find(&empty, &ours, tight, reuse(checker, &store)),
+                find(&empty, &ours, limits(1), ImportPostureRequest::Recheck),
+                find(&filled, &ours, limits(1), reuse(checker, &store)),
+                find(&empty, &ours, limits(1), reuse(identity("x"), &store)),
+            ];
+            for (case, (found, records)) in none.into_iter().enumerate() {
+                assert!(found.is_none() && records == 0, "case {case}");
+            }
+        });
+    }
+
+    /// A `module` file gets what its imports export from a sealed world, once one was made of
+    /// them, and sees there exactly what it sees without. No other file passes for that world.
+    #[test]
+    fn a_module_file_finds_its_worlds_sealed() {
+        /// The images lie in one known directory.
+        struct Directory(Images);
+        impl ImportReuseStore for Directory {
+            fn base_image_directory(&self) -> Option<&std::path::Path> {
+                Some(self.0.dir.path())
+            }
+            fn load(&self, key: ImportClosureKey) -> Result<Option<Vec<u8>>, String> {
+                self.0.load(key)
+            }
+            fn save(&self, key: ImportClosureKey, bytes: &[u8]) -> Result<(), String> {
+                self.0.save(key, bytes)
+            }
+        }
+        const LIB: &[u8] = b"module\nprelude\n\
+            @[expose] public noncomputable def Lib.shown (P : Prop) : Prop := P\n\
+            public noncomputable def Lib.hidden (P : Prop) : Prop := P\n\
+            public theorem Lib.fact (P : Prop) (h : P) : P := h\n";
+        const SHOWN: &[u8] = b"module\nprelude\nimport Lib\n\
+            theorem t (P : Prop) (h : P) : Lib.shown P := h\n";
+        const HIDDEN: &[u8] = b"module\nprelude\nimport Lib\n\
+            theorem t (P : Prop) (h : P) : Lib.hidden P := h\n";
+        const ALL: &[u8] = b"module\nprelude\nimport all Lib\n\
+            theorem t (P : Prop) (h : P) : Lib.hidden P := h\n";
+        on_import_stack(|| {
+            let store = Directory(Images::new());
+            let checker = identity("worlds");
+            let (lib, main, options) = ([n("Lib")], n("Main"), KVMap::new());
+            let bounds = super::super::SourceModuleCheckLimits::new(SourceCheckLimits::new(
+                EngineAdmissionLimits::new(Budget::for_stack_bytes(2 * 1024 * 1024)),
+            ));
+            let input = |name, source| SourceModuleInput { name, source };
+            let built = Engine::builder()
+                .build_empty()
+                .compile_source_modules(
+                    &[input(&lib[0], LIB)],
+                    &lib[0],
+                    &options,
+                    bounds,
+                    OleanWriteBudget::default(),
+                )
+                .expect("Lib builds")
+                .into_complete()
+                .expect("Lib builds completely");
+            let artifact = &built.artifacts[0];
+            let companions = artifact.companions.as_ref().expect("three parts");
+            let modules = [OleanModuleInput {
+                name: &lib[0],
+                artifact: &artifact.bytes,
+                server_artifact: Some(&companions.server),
+                private_artifact: Some(&companions.private),
+            }];
+            let import = |source, posture| {
+                let closure = ImportClosure {
+                    modules: &modules,
+                    roots: &lib,
+                    options: &options,
+                    limits: limits(1),
+                    entry: Some(SourceEntry {
+                        module: input(&main, source),
+                        limits: bounds,
+                    }),
+                };
+                let imported = Engine::from_environment(Environment::new())
+                    .import_olean_closure(closure, posture, None, None)
+                    .expect("imports");
+                imported.into_complete().expect("a whole import").0
+            };
+            let sealed = |import: &SourceOleanImport| {
+                (
+                    import.engine.environment().has_base_layer(),
+                    import.contexts.worlds.as_ref().map_or(0, Worlds::ready),
+                )
+            };
+            // The root and the constants of the checked module, or why it is refused.
+            let check = |import: &SourceOleanImport, source| {
+                import
+                    .check_source_modules(&[input(&main, source)], &main, &options, bounds, None)
+                    .map(|outcome| {
+                        let checked = outcome.into_complete().expect("a whole check").checked;
+                        let constants: BTreeMap<Name, ConstantInfo> = checked
+                            .engine
+                            .environment()
+                            .constants()
+                            .map(|(name, info)| (name.clone(), info.clone()))
+                            .collect();
+                        (checked.engine.logical_root(&options), constants)
+                    })
+                    .map_err(|error| error.to_string())
+            };
+            let plain = |source| check(&import(source, ImportPostureRequest::Recheck), source);
+            let images = || {
+                let files = std::fs::read_dir(store.0.dir.path()).unwrap();
+                let mut files: Vec<_> = files.map(|file| file.unwrap().path()).collect();
+                files.sort();
+                files
+            };
+
+            // Nothing is sealed at first. The run makes its world, and the next one finds it.
+            let expected = plain(SHOWN);
+            let (_, constants) = expected.as_ref().expect("an exposed body can be used");
+            let is_definition = |name| matches!(constants[&n(name)], ConstantInfo::Defn(_));
+            assert!(is_definition("Lib.shown") && !is_definition("Lib.hidden"));
+            assert!(!matches!(constants[&n("Lib.fact")], ConstantInfo::Thm(_)));
+            let first = import(SHOWN, reuse(checker, &store));
+            assert_eq!(sealed(&first), (false, 0));
+            assert_eq!(first.world_keys().len(), 1);
+            assert_eq!(check(&first, SHOWN), expected);
+            assert_eq!(sealed(&first), (false, 1));
+            let files = images();
+            assert_eq!(files.len(), 2, "the closure and one world");
+            let second = import(SHOWN, reuse(checker, &store));
+            assert_eq!(sealed(&second), (true, 1));
+            assert_eq!(second.world_keys(), first.world_keys());
+            assert_eq!(check(&second, SHOWN), expected);
+
+            // What the import does not export is as absent from the sealed world.
+            let refused = plain(HIDDEN);
+            assert!(refused.is_err());
+            let same_world = import(HIDDEN, reuse(checker, &store));
+            assert_eq!(sealed(&same_world), (true, 1));
+            assert_eq!(check(&same_world, HIDDEN), refused);
+
+            // `import all` sees everything, which is the closure itself.
+            let whole = import(ALL, reuse(checker, &store));
+            assert_eq!(sealed(&whole), (true, 0));
+            assert_eq!(whole.world_keys(), []);
+            let everything = check(&whole, ALL);
+            assert!(everything.is_ok());
+            assert_eq!(everything, plain(ALL));
+            assert_eq!(images(), files);
+
+            // Neither image passes for the other, and a changed one passes for nothing. The run
+            // makes that image again and gives the same answer.
+            let world = format!("{}.baseimg", first.world_keys()[0].0);
+            let world = store.0.dir.join(world);
+            let closure = files.iter().find(|path| **path != world).unwrap();
+            let of_world = std::fs::read(&world).unwrap();
+            let of_closure = std::fs::read(closure).unwrap();
+            let mut changed = of_world.clone();
+            let middle = changed.len() / 2;
+            changed[middle] ^= 1;
+            for (file, right, wrong) in [
+                (&world, &of_world, &of_closure[..]),
+                (&world, &of_world, &changed[..]),
+                (&world, &of_world, &of_world[..middle]),
+                (closure, &of_closure, &of_world[..]),
+            ] {
+                std::fs::write(file, wrong).unwrap();
+                let again = import(SHOWN, reuse(checker, &store));
+                assert!(!sealed(&again).0);
+                assert_eq!(check(&again, SHOWN), expected);
+                assert!(std::fs::read(file).unwrap() == *right, "sealed again");
+            }
+        });
+    }
+
+    /// Tables read on other threads say what the elaborating thread would have read itself.
+    #[test]
+    fn tables_handed_over_are_the_tables_of_the_import() {
+        use fln_elab::{
+            csimp, eliminator_tags, externs, implemented_by, instances, protected_names,
+            reducibility,
+        };
+        let Some(lib) = pinned_lib() else {
+            eprintln!("SKIP: pinned Reference lib/lean absent");
+            return;
+        };
+        let roots = ["Init.Data.Cast", "Init.Data.Option.Coe", "Init.Data.Zero"];
+        let closure = closure(&lib, &roots);
+        let modules = inputs(&closure);
+        let roots: Vec<Name> = roots.iter().map(|root| n(root)).collect();
+        on_import_stack(|| {
+            let (import, _) = import_with(&modules, &roots, ImportPostureRequest::Recheck);
+            let env = import.engine.environment();
+            // Each on a thread of its own, which has kept nothing from before.
+            let all = |hand_over: bool| {
+                on_import_stack(|| {
+                    if hand_over {
+                        fln_elab::warm::Tables::read(env).install();
+                    }
+                    (
+                        instances::InstanceRegistry::read_arc(env).unwrap(),
+                        reducibility::table(env).unwrap(),
+                        eliminator_tags::read_arc(env, eliminator_tags::TagKind::ElabAsElim)
+                            .unwrap(),
+                        implemented_by::ImplementedByTable::read(env).unwrap(),
+                        externs::ExternTable::read(env).unwrap(),
+                        protected_names::ProtectedNames::read(env).unwrap(),
+                        // These have no equality of their own.
+                        format!(
+                            "{:?} {:?}",
+                            csimp::read_arc(env).unwrap(),
+                            csimp::read_imported_arc(env).unwrap()
+                        ),
+                    )
+                })
+            };
+            let (own, handed_over) = (all(false), all(true));
+            assert!(own == handed_over);
+            let empty = instances::InstanceRegistry::default();
+            assert!(*own.0 != empty, "this library declares instances");
         });
     }
 

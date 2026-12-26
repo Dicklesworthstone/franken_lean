@@ -6,7 +6,7 @@ use super::*;
 use fln_env::constants::{RecursorRule, RecursorVal};
 
 pub(super) fn name(label: &str) -> Name {
-    Name::from_components(label.split('.'))
+    crate::spelled::name(label)
 }
 
 fn c(label: &str, levels: Vec<Level>) -> Expr {

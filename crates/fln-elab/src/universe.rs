@@ -10,9 +10,12 @@ pub mod parameters;
 mod simplification_tests;
 
 use fln_core::expr::{Expr, ExprNode};
+use fln_core::fast_map::{FastMap, FastSet};
 use fln_core::level::{LMVarId, Level, LevelTooDeep, LevelView};
 use fln_core::name::Name;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+
+use crate::shared_table::{SharedSet, SharedTable};
 
 /// Default work bound for one universe-instantiation request. Callers with a
 /// different elaboration budget can use the explicit-limit entry points.
@@ -93,7 +96,7 @@ fn equal_levels(
         visit(remaining, limit)?;
         return Ok(true);
     }
-    let mut visited = HashSet::new();
+    let mut visited = FastSet::default();
     let mut pending = vec![(left, right)];
     while let Some((left, right)) = pending.pop() {
         let pair = (std::ptr::from_ref(left), std::ptr::from_ref(right));
@@ -147,7 +150,7 @@ fn is_never_zero(
     remaining: &mut usize,
     limit: usize,
 ) -> Result<bool, UniverseInstantiationError> {
-    let mut visited = HashSet::new();
+    let mut visited = FastSet::default();
     let mut pending = vec![level];
     while let Some(current) = pending.pop() {
         let key = std::ptr::from_ref(current);
@@ -288,10 +291,10 @@ impl Eq for UniverseUndoTrail {}
 /// Tracks universe metavariable assignments and instantiation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UniverseStore {
-    assignments: HashMap<LMVarId, Level>,
+    assignments: SharedTable<LMVarId, Level>,
     /// Temporary scopes may assign only universe holes allocated inside them.
     /// Unlike the assignment map, this includes fresh, still-unassigned holes.
-    assignment_scope: Option<HashSet<LMVarId>>,
+    assignment_scope: Option<SharedSet<LMVarId>>,
     /// The parameters that generalization gave to holes left unsolved. The pin rebuilds a level
     /// containing one with `Level.updateMax!`, not with the kernel's `update_max`.
     generalized: HashSet<Name>,
@@ -319,7 +322,7 @@ impl UniverseStore {
         if self.generalized.is_empty() {
             return Ok(false);
         }
-        let mut visited = HashSet::new();
+        let mut visited = FastSet::default();
         let mut pending = vec![level];
         while let Some(level) = pending.pop() {
             if !level.has_param() || !visited.insert(std::ptr::from_ref(level)) {
@@ -377,19 +380,26 @@ impl UniverseStore {
 
     pub(crate) fn restrict_assignments_to_new(&mut self) {
         debug_assert_eq!(self.undo.active, 0);
-        self.assignment_scope = Some(HashSet::new());
+        self.assignment_scope = Some(SharedSet::default());
     }
 
-    pub(crate) fn save_assignment_scope(&self) -> Option<HashSet<LMVarId>> {
+    /// Whether only universe holes made since some point may be assigned.
+    pub(crate) fn restricts_assignments(&self) -> bool {
+        self.assignment_scope.is_some()
+    }
+
+    pub(crate) fn save_assignment_scope(&self) -> Option<SharedSet<LMVarId>> {
         self.assignment_scope.clone()
     }
 
-    pub(crate) fn restore_assignment_scope(&mut self, saved: Option<HashSet<LMVarId>>) {
+    pub(crate) fn restore_assignment_scope(&mut self, saved: Option<SharedSet<LMVarId>>) {
         debug_assert_eq!(self.undo.active, 0);
         self.assignment_scope = match (saved, self.assignment_scope.take()) {
             (None, _) => None,
             (Some(mut outer), Some(inner)) => {
-                outer.extend(inner);
+                for id in inner.keys() {
+                    outer.insert(id.clone(), ());
+                }
                 Some(outer)
             }
             (Some(outer), None) => Some(outer),
@@ -399,7 +409,7 @@ impl UniverseStore {
     pub(crate) fn register_fresh(&mut self, id: LMVarId) {
         debug_assert_eq!(self.undo.active, 0);
         if let Some(fresh) = &mut self.assignment_scope {
-            fresh.insert(id);
+            fresh.insert(id, ());
         }
     }
 
@@ -408,14 +418,14 @@ impl UniverseStore {
     /// enclosing trial rolls back, the unreferenced fresh hole is unreachable.
     pub(crate) fn register_fresh_unify(&mut self, id: LMVarId) {
         if let Some(fresh) = &mut self.assignment_scope {
-            fresh.insert(id);
+            fresh.insert(id, ());
         }
     }
 
     pub(crate) fn assignment_permitted(&self, id: &LMVarId) -> bool {
         self.assignment_scope
             .as_ref()
-            .is_none_or(|fresh| fresh.contains(id))
+            .is_none_or(|fresh| fresh.contains_key(id))
     }
 
     /// Executing elaboration respects its temporary scope. The raw assignment
@@ -472,7 +482,7 @@ impl UniverseStore {
         prev
     }
 
-    pub fn assignments(&self) -> &HashMap<LMVarId, Level> {
+    pub fn assignments(&self) -> &SharedTable<LMVarId, Level> {
         &self.assignments
     }
 
@@ -494,13 +504,13 @@ impl UniverseStore {
         max_nodes: usize,
     ) -> Result<Level, UniverseInstantiationError> {
         let mut remaining = max_nodes;
-        self.instantiate_level(level, &mut HashMap::new(), &mut remaining, max_nodes)
+        self.instantiate_level(level, &mut FastMap::default(), &mut remaining, max_nodes)
     }
 
     fn instantiate_level(
         &self,
         level: &Level,
-        done: &mut HashMap<*const Level, Level>,
+        done: &mut FastMap<*const Level, Level>,
         remaining: &mut usize,
         limit: usize,
     ) -> Result<Level, UniverseInstantiationError> {
@@ -610,8 +620,8 @@ impl UniverseStore {
         if self.assignments.is_empty() || !expr.has_level_mvar() {
             return Ok(expr.clone());
         }
-        let mut done: HashMap<*const ExprNode, Expr> = HashMap::new();
-        let mut level_done = HashMap::new();
+        let mut done: FastMap<*const ExprNode, Expr> = FastMap::default();
+        let mut level_done = FastMap::default();
         let mut remaining = max_nodes;
         let mut pending = vec![(expr, false)];
         while let Some((current, exit)) = pending.pop() {

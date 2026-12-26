@@ -37,6 +37,7 @@ pub mod arena;
 pub mod diag;
 pub mod divergence_barrier;
 pub mod expr;
+pub mod fast_map;
 pub mod galaxy_brain;
 pub mod hindsight;
 pub mod ids;

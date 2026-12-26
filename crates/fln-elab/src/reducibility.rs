@@ -9,6 +9,8 @@
 //! environment already holds, and only changes what elaboration may unfold, never
 //! what the kernel accepts.
 use crate::instances::{InstanceRegistryError, read_name, write_name};
+use crate::ordered::OrdSet;
+use crate::shared_table::SharedTable;
 use fln_core::name::Name;
 use fln_env::environment::{Environment, MetadataValidationPrefix};
 use fln_env::extensions::{
@@ -112,6 +114,26 @@ fn descriptor() -> ExtensionDescriptor {
 pub fn journal_digest(env: &Environment) -> Option<[u8; 32]> {
     env.extension(&extension_name())
         .map(|extension| extension.content_digest().0)
+}
+
+/// Whether `journal` is the one that records statuses, and every status recorded since `earlier`
+/// is of a declaration `earlier` does not have. A [`ReducibilityTable`] is only ever asked for the
+/// status of a name, so whoever asked it about the constants of `earlier` gets the same answers.
+pub fn only_new_declarations_since(
+    env: &Environment,
+    earlier: &Environment,
+    journal: &Name,
+) -> bool {
+    if *journal != extension_name() {
+        return false;
+    }
+    let (Some(now), Some(then)) = (env.extension(journal), earlier.extension(journal)) else {
+        return false;
+    };
+    now.shares_structural_prefix(then)
+        && now
+            .entries_from(then.len())
+            .all(|entry| read_entry(&entry.payload).is_ok_and(|(name, _)| !earlier.contains(&name)))
 }
 
 /// Record `declaration`'s status. The declaration must be admitted. A later
@@ -281,13 +303,55 @@ impl LocalReducibility {
 }
 
 /// Every known status. The last explicit entry wins; defaults fill only absence.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+///
+/// A copy shares what it was copied from. A command adds a row or two to a journal that holds
+/// every row of every import, and the table after it is a copy with those rows added.
+#[derive(Debug, Clone, Default)]
 pub struct ReducibilityTable {
-    statuses: HashMap<Name, Reducibility>,
-    opaque_definitions: BTreeSet<Name>,
+    /// What the journal records: the rows first read together, and the later ones, which win.
+    first: Arc<HashMap<Name, Reducibility>>,
+    later: SharedTable<Name, Reducibility>,
+    /// How many names only `later` has.
+    fresh: usize,
+    /// The instances declared here. One without a recorded status is `InstanceReducible`.
+    native: OrdSet<Name>,
+    opaque_definitions: Arc<BTreeSet<Name>>,
 }
 
+impl PartialEq for ReducibilityTable {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len()
+            && self.opaque_definitions == other.opaque_definitions
+            && self.names().all(|name| self.get(name) == other.get(name))
+    }
+}
+impl Eq for ReducibilityTable {}
+
 impl ReducibilityTable {
+    /// Every name with a known status, once.
+    fn names(&self) -> impl Iterator<Item = &Name> {
+        let first = self.first.keys();
+        let later = self
+            .later
+            .keys()
+            .filter(|name| !self.first.contains_key(*name));
+        let native = self
+            .native
+            .iter()
+            .filter(|name| self.recorded(name).is_none());
+        first.chain(later).chain(native)
+    }
+
+    /// The status the journal records.
+    fn recorded(&self, declaration: &Name) -> Option<Reducibility> {
+        if !self.later.is_empty()
+            && let Some(status) = self.later.get(declaration)
+        {
+            return Some(*status);
+        }
+        self.first.get(declaration).copied()
+    }
+
     /// The table the journal records. A row naming a declaration the environment
     /// does not hold is refused, never kept.
     pub fn read(env: &Environment) -> Result<Self, ReducibilityError> {
@@ -326,7 +390,14 @@ impl ReducibilityTable {
         if hit.is_some() {
             return Ok(());
         }
-        Self::validate_journal(env)?;
+        // A row stays valid in every world that only adds declarations, so only the rows after
+        // those of such a world are read.
+        match validated_rows(env) {
+            0 => {
+                Self::validate_journal(env)?;
+            }
+            rows => Self::fold_journal(env, |_| ((), rows), &mut BTreeSet::new(), |(), _, _| {})?,
+        }
         record_validated_env(env);
         Ok(())
     }
@@ -365,28 +436,21 @@ impl ReducibilityTable {
 
     fn read_from_prefix(
         env: &Environment,
-        prefix: Option<(ReducibilityTable, usize, BTreeSet<Name>)>,
-    ) -> Result<(Self, BTreeSet<Name>), ReducibilityError> {
-        let mut hidden = BTreeSet::new();
-        let table = Self::fold_journal(
-            env,
-            |hidden| match prefix {
-                Some((table, start, prev_hidden)) => {
-                    *hidden = prev_hidden;
-                    (table, start)
-                }
-                None => (ReducibilityTable::default(), 0),
-            },
-            &mut hidden,
-            Self::record,
-        )?;
+        prefix: Option<(ReducibilityTable, usize, Arc<BTreeSet<Name>>)>,
+    ) -> Result<(Self, Arc<BTreeSet<Name>>), ReducibilityError> {
+        let (table, start, mut hidden) = prefix.unwrap_or_default();
+        let mut newly_hidden = BTreeSet::new();
+        let table = Self::fold_journal(env, |_| (table, start), &mut newly_hidden, Self::record)?;
+        if !newly_hidden.is_empty() {
+            Arc::make_mut(&mut hidden).append(&mut newly_hidden);
+        }
         Ok((table, hidden))
     }
 
     fn read_from(
         env: &Environment,
         previous: Option<Cached>,
-    ) -> Result<(Self, BTreeSet<Name>), ReducibilityError> {
+    ) -> Result<(Self, Arc<BTreeSet<Name>>), ReducibilityError> {
         let prefix = previous.and_then(|cached| cached.clone_prefix_for(env));
         Self::read_from_prefix(env, prefix)
     }
@@ -409,38 +473,58 @@ impl ReducibilityTable {
             return Err(ReducibilityError::Limit);
         }
         let (mut state, start) = prefix(hidden);
-        for (entry, validation) in env
-            .metadata_validation_entries(&extension_name())
-            .skip(start)
-        {
+        let journal = extension_name();
+        let rows = env.metadata_validation_entries(&journal).skip(start);
+        for row in fln_parse::shares::read_rows(rows, 512, |(entry, validation)| {
             let (declaration, status) = read_entry(&entry.payload)?;
             if !validation.contains(&declaration) {
                 return Err(ReducibilityError::UnknownDeclaration(declaration));
             }
             // A checked implementation can validate a row hidden by the public
             // projection. No status for that name may be visible in this table.
-            if !std::ptr::eq(validation, env) && !env.contains(&declaration) {
+            let is_hidden = !std::ptr::eq(validation, env) && !env.contains(&declaration);
+            Ok((declaration, status, is_hidden))
+        }) {
+            let (declaration, status, is_hidden) = row?;
+            if is_hidden {
                 hidden.insert(declaration);
-                continue;
+            } else {
+                record(&mut state, declaration, status);
             }
-            record(&mut state, declaration, status);
         }
         Ok(state)
     }
 
     fn record(&mut self, declaration: Name, status: Option<Reducibility>) {
-        if let Some(status) = status {
-            if status == Reducibility::Irreducible {
-                self.opaque_definitions.insert(declaration.clone());
-            } else {
-                self.opaque_definitions.remove(&declaration);
+        let before = self.recorded(&declaration);
+        let status = match (status, before) {
+            (Some(status), _) => status,
+            (None, Some(_)) => return,
+            (None, None) => Reducibility::Semireducible,
+        };
+        if status == Reducibility::Irreducible {
+            if before != Some(Reducibility::Irreducible) {
+                Arc::make_mut(&mut self.opaque_definitions).insert(declaration.clone());
             }
-            self.statuses.insert(declaration, status);
-        } else {
-            self.statuses
-                .entry(declaration)
-                .or_insert(Reducibility::Semireducible);
+        } else if before == Some(Reducibility::Irreducible) {
+            Arc::make_mut(&mut self.opaque_definitions).remove(&declaration);
         }
+        // Nobody else holds the first rows while they are being read.
+        if self.later.is_empty()
+            && let Some(first) = Arc::get_mut(&mut self.first)
+        {
+            first.insert(declaration, status);
+        } else {
+            self.fresh += usize::from(before.is_none());
+            self.later.insert(declaration, status);
+        }
+    }
+
+    /// What the journal alone records in `env`, like [`Self::read`], from the kept table.
+    pub fn read_shared(env: &Environment) -> Result<Self, ReducibilityError> {
+        let mut table = (*table(env)?).clone();
+        table.native = OrdSet::new();
+        Ok(table)
     }
 
     /// The journal's statuses, plus `InstanceReducible` for each instance declared
@@ -450,36 +534,23 @@ impl ReducibilityTable {
         let mut table = Self::read(env)?;
         let registry = crate::instances::InstanceRegistry::read_arc(env)
             .map_err(ReducibilityError::Instances)?;
-        table.add_instances(registry.native_instances());
+        table.native = registry.native_instances().cloned().collect();
         Ok(table)
-    }
-
-    fn add_instances<'a>(&mut self, names: impl Iterator<Item = &'a Name>) -> Vec<Name> {
-        let mut inferred = Vec::new();
-        for name in names {
-            if let std::collections::hash_map::Entry::Vacant(slot) =
-                self.statuses.entry(name.clone())
-            {
-                inferred.push(name.clone());
-                slot.insert(Reducibility::InstanceReducible);
-            }
-        }
-        inferred
     }
 
     /// `declaration`'s status: `Semireducible`, the pin's default, when none is
     /// recorded.
     pub fn status(&self, declaration: &Name) -> Reducibility {
-        self.statuses
-            .get(declaration)
-            .copied()
-            .unwrap_or(Reducibility::Semireducible)
+        self.get(declaration).unwrap_or(Reducibility::Semireducible)
     }
 
     /// `declaration`'s status if one is known: an explicit journal status, a
     /// known default, or a native instance's status. `None` is "unknown".
     pub fn get(&self, declaration: &Name) -> Option<Reducibility> {
-        self.statuses.get(declaration).copied()
+        self.recorded(declaration).or_else(|| {
+            (!self.native.is_empty() && self.native.contains(declaration))
+                .then_some(Reducibility::InstanceReducible)
+        })
     }
 
     /// The immutable Default-transparency restriction for kernel equality
@@ -490,27 +561,29 @@ impl ReducibilityTable {
     }
 
     pub fn len(&self) -> usize {
-        self.statuses.len()
+        let unrecorded = |name: &&Name| self.recorded(name).is_none();
+        self.first.len() + self.fresh + self.native.iter().filter(unrecorded).count()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.statuses.is_empty()
+        self.len() == 0
     }
 }
 
 const MAX_CACHED_TABLES: usize = 4;
 
+#[derive(Clone)]
 struct ValidatedEnv {
     base_env: Environment,
     last_env: Environment,
 }
 
+#[derive(Clone)]
 struct Cached {
     base_env: Environment,
     last_env: Environment,
     table: Arc<ReducibilityTable>,
-    inferred: Vec<Name>,
-    hidden_names: BTreeSet<Name>,
+    hidden_names: Arc<BTreeSet<Name>>,
 }
 
 impl Cached {
@@ -554,21 +627,48 @@ impl Cached {
     fn clone_prefix_for(
         &self,
         env: &Environment,
-    ) -> Option<(ReducibilityTable, usize, BTreeSet<Name>)> {
+    ) -> Option<(ReducibilityTable, usize, Arc<BTreeSet<Name>>)> {
         let start = self.prefix_len_for(env)?;
-        let mut table = (*self.table).clone();
-        // Instance defaults were filled *after* reading the journal. Remove
-        // just those additions before replaying a suffix or changing registries.
-        for name in &self.inferred {
-            table.statuses.remove(name);
-        }
-        Some((table, start, self.hidden_names.clone()))
+        Some(((*self.table).clone(), start, Arc::clone(&self.hidden_names)))
     }
 }
 
+/// The journals that an effective table is a function of, its own first.
+static JOURNALS: std::sync::LazyLock<[Name; 3]> = std::sync::LazyLock::new(|| {
+    let [instances, imported] = crate::instances::InstanceRegistry::journal_names();
+    [extension_name(), instances, imported]
+});
+
+/// How many rows of `env`'s journal were validated in a world that `env` only adds to.
+fn validated_rows(env: &Environment) -> usize {
+    let name = extension_name();
+    let Some(new) = env.extension(&name).filter(|_| !env.has_assumptions()) else {
+        return 0;
+    };
+    let rows = |anchor: &Environment| {
+        let old = anchor.extension(&name)?;
+        (old.descriptor == new.descriptor
+            && old.len() <= new.len()
+            && new.shares_structural_prefix(old)
+            && env.is_declaration_extension_of(anchor)
+            && env.has_same_metadata_validation(anchor))
+        .then_some(old.len())
+    };
+    LAST_VALIDATED_ENV
+        .try_with(|cell| {
+            let kept = cell.borrow();
+            let anchors = kept
+                .iter()
+                .flat_map(|kept| [&kept.last_env, &kept.base_env]);
+            anchors.filter_map(rows).max()
+        })
+        .ok()
+        .flatten()
+        .unwrap_or(0)
+}
+
 fn record_validated_env(env: &Environment) {
-    let ext_name = extension_name();
-    let exts = [&ext_name];
+    let exts = [&JOURNALS[0]];
     let _ = LAST_VALIDATED_ENV.try_with(|cell| {
         let mut borrow = cell.borrow_mut();
         if let Some(pos) = borrow.iter_mut().rposition(|cached| {
@@ -609,9 +709,7 @@ thread_local! {
 
 /// The environment's effective table, read once per change of what it reads.
 pub fn table(env: &Environment) -> Result<Arc<ReducibilityTable>, ReducibilityError> {
-    let red_ext = extension_name();
-    let [inst_ext, imp_ext] = crate::instances::InstanceRegistry::journal_names();
-    let exts = [&red_ext, &inst_ext, &imp_ext];
+    let exts = JOURNALS.each_ref();
     if let Some(table) = LAST
         .try_with(|last| {
             let mut borrow = last.borrow_mut();
@@ -646,11 +744,43 @@ pub fn table(env: &Environment) -> Result<Arc<ReducibilityTable>, ReducibilityEr
         })
         .ok()
         .flatten();
-    let (mut table, mut hidden_names) = ReducibilityTable::read_from_prefix(env, prefix)?;
-    let instances =
-        crate::instances::InstanceReplay::read(env, None).map_err(ReducibilityError::Instances)?;
-    hidden_names.extend(instances.hidden_native_instance_names());
-    let inferred = table.add_instances(instances.native_instances());
+    let read = ReducibilityTable::read_from_prefix(env, prefix)?;
+    keep_effective(env, read, None)
+}
+
+/// [`table`] for a thread that has kept nothing yet and [`hand_over`]s the result: `instances` is
+/// asked, after the journal has been read, for a fold of the instance journals read elsewhere.
+pub(crate) fn read_beside(
+    env: &Environment,
+    instances: impl FnOnce() -> Option<Box<crate::instances::InstanceReplay>>,
+) -> Result<Arc<ReducibilityTable>, ReducibilityError> {
+    let read = ReducibilityTable::read_from_prefix(env, None)?;
+    keep_effective(env, read, instances())
+}
+
+/// What this thread has kept, for the threads that call the result ([`crate::warm`]).
+pub(crate) fn hand_over() -> crate::warm::Installer {
+    let tables = LAST.with_borrow(Clone::clone);
+    let validated = LAST_VALIDATED_ENV.with_borrow(Clone::clone);
+    Box::new(move || {
+        LAST.set(tables.clone());
+        LAST_VALIDATED_ENV.set(validated.clone());
+    })
+}
+
+/// Complete a table read from the journal with the instances declared here, and keep it.
+fn keep_effective(
+    env: &Environment,
+    (mut table, mut hidden_names): (ReducibilityTable, Arc<BTreeSet<Name>>),
+    instances: Option<Box<crate::instances::InstanceReplay>>,
+) -> Result<Arc<ReducibilityTable>, ReducibilityError> {
+    let instances = crate::instances::InstanceReplay::read(env, instances)
+        .map_err(ReducibilityError::Instances)?;
+    let mut hidden_instances = instances.hidden_native_instance_names();
+    if !hidden_instances.is_empty() {
+        Arc::make_mut(&mut hidden_names).append(&mut hidden_instances);
+    }
+    table.native = instances.visible_native_instances();
     let table = Arc::new(table);
     let _ = LAST.try_with(|last| {
         let mut borrow = last.borrow_mut();
@@ -661,7 +791,6 @@ pub fn table(env: &Environment) -> Result<Arc<ReducibilityTable>, ReducibilityEr
             base_env: env.clone(),
             last_env: env.clone(),
             table: Arc::clone(&table),
-            inferred,
             hidden_names,
         });
     });
@@ -725,6 +854,48 @@ mod tests {
         // The cache answers the new journal, not the empty one it held.
         assert!(!Arc::ptr_eq(&empty, &read));
         assert!(Arc::ptr_eq(&read, &table(&env).unwrap()));
+    }
+
+    #[test]
+    fn statuses_of_new_declarations_leave_the_old_answers() {
+        let journal = extension_name();
+        let since = |env: &Environment, earlier: &Environment| {
+            only_new_declarations_since(env, earlier, &journal)
+        };
+        let earlier = with_axiom(&with_axiom(&Environment::new(), "a"), "b");
+        let earlier = register(&earlier, &n("a"), Reducibility::Reducible).unwrap();
+        assert!(since(&earlier, &earlier));
+        let later = with_axiom(&with_axiom(&earlier, "c"), "d");
+        assert!(since(&later, &earlier));
+        let later = register_default(&later, &n("c")).unwrap();
+        let later = register(&later, &n("d"), Reducibility::Irreducible).unwrap();
+        assert!(since(&later, &earlier));
+        for name in ["a", "b"] {
+            let (then, now) = (table(&earlier).unwrap(), table(&later).unwrap());
+            assert_eq!(then.get(&n(name)), now.get(&n(name)));
+        }
+        // An old declaration, with or without a status of its own, and after a new one.
+        for name in ["a", "b"] {
+            let changed = register(&later, &n(name), Reducibility::Irreducible).unwrap();
+            assert!(!since(&changed, &earlier), "{name}");
+            assert!(!since(
+                &register_default(&later, &n(name)).unwrap(),
+                &earlier
+            ));
+        }
+        // Not a continuation, and not this journal.
+        assert!(!since(&earlier, &later));
+        let other = register(
+            &with_axiom(&Environment::new(), "a"),
+            &n("a"),
+            Reducibility::Reducible,
+        );
+        assert!(!since(&later, &other.unwrap()));
+        assert!(!only_new_declarations_since(&later, &earlier, &n("other")));
+        assert!(!since(&later, &Environment::new()));
+        // A row that cannot be read vouches for nothing.
+        let torn = later.push_extension_entry(&journal, vec![0]).unwrap();
+        assert!(!since(&torn, &earlier));
     }
 
     #[test]

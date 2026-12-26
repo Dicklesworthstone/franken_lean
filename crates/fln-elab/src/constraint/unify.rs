@@ -18,6 +18,7 @@ mod assignment_types;
 mod assignment_universes;
 mod checked_locals;
 mod delayed;
+mod direct_types;
 mod flex_flex;
 mod local_facts;
 mod normalize;
@@ -35,6 +36,7 @@ use crate::mvar::{AssignmentJustification, MetavarDecl, MetavarError, MetavarKin
 use crate::txn::ElabTxn;
 use crate::universe::{UniverseInstantiationError, UniverseStore};
 use fln_core::expr::{Expr, ExprNode, FVarId, Literal, MVarId};
+use fln_core::fast_map::{FastMap, FastSet};
 use fln_core::level::{LMVarId, Level, LevelView};
 use fln_core::name::Name;
 use fln_core::outcome::Outcome;
@@ -96,6 +98,11 @@ pub struct UnificationBudget {
     /// `UnificationBudget::new` so bare-alias validation tests exercise universal
     /// generalization; enabled by source elaboration.
     pub infer_alias_levels: bool,
+    /// Accept an assignment without asking the kernel where its type is apparent from the declared
+    /// types of what it mentions (`direct_types.rs`). Disabled by default in
+    /// `UnificationBudget::new`, whose callers count a kernel query for each assignment; enabled
+    /// by source elaboration, whose finished declarations go to the kernel whole.
+    pub direct_types: bool,
     /// Defer structure eta against a delta-unfoldable neutral during the
     /// speculative `Abbreviations` pre-pass when a `Default` retry will follow,
     /// matching Lean 4's `isDefEqDelta` before `isDefEqEtaStruct` order
@@ -126,6 +133,7 @@ impl UnificationBudget {
             solve_self_max: false,
             univ_approx: false,
             infer_alias_levels: false,
+            direct_types: false,
             defer_delta_record_eta: false,
             kernel,
         }
@@ -302,7 +310,7 @@ fn children(expr: &Expr) -> [Option<&Expr>; 3] {
 
 #[derive(Clone, Default)]
 struct Facts {
-    fvars: HashSet<FVarId>,
+    fvars: FastSet<FVarId>,
     params: Vec<Name>,
     uvars: Vec<LMVarId>,
 }
@@ -320,10 +328,10 @@ fn facts_with_cache(
     meter: &mut Meter<'_>,
 ) -> Result<Facts, UnificationError> {
     let mut result = Facts::default();
-    let mut seen = HashSet::new();
-    let mut seen_levels = HashSet::new();
-    let mut params = HashSet::new();
-    let mut uvars = HashSet::new();
+    let mut seen = FastSet::default();
+    let mut seen_levels = FastSet::default();
+    let mut params = FastSet::default();
+    let mut uvars = FastSet::default();
     let mut pending = vec![expr];
     let mut levels = Vec::new();
     while let Some(current) = pending.pop() {
@@ -407,7 +415,7 @@ fn level_contains_mvar(
     meter: &mut Meter<'_>,
 ) -> Result<bool, UnificationError> {
     let mut stack = vec![level];
-    let mut visited = HashSet::new();
+    let mut visited = FastSet::default();
     while let Some(cur) = stack.pop() {
         if !visited.insert(std::ptr::from_ref(cur)) {
             continue;
@@ -536,7 +544,7 @@ fn same_levels_with<'a>(
     let orig_left = left;
     let orig_right = right;
     let mut pending = vec![(left, right)];
-    let mut seen = HashSet::new();
+    let mut seen = FastSet::default();
     let mut matched = true;
     while let Some((left, right)) = pending.pop() {
         if !seen.insert((std::ptr::from_ref(left), std::ptr::from_ref(right))) {
@@ -619,7 +627,7 @@ fn same_terms_with<'a>(
         return Ok(true);
     }
     let mut pending = vec![(left, right)];
-    let mut seen = HashSet::new();
+    let mut seen = FastSet::default();
     while let Some((left, right)) = pending.pop() {
         if std::ptr::eq(left.node(), right.node()) {
             continue;
@@ -862,12 +870,12 @@ struct Engine<'a> {
     // Assignments a batch end has already K1-checked, here or in a committed trial. An
     // assignment is never revised, and its check abstracts every residual it still reads, so a
     // later instantiation cannot invalidate it: one check per assignment suffices.
-    checked_assignments: HashSet<MVarId>,
+    checked_assignments: FastSet<MVarId>,
     checked_trail: Vec<MVarId>,
     // Facts describe immutable syntax, not its interpretation under assignments
     // or a local context. Pin every key's allocation until this batch ends so a
     // freed temporary cannot donate its address to an unrelated expression.
-    fact_cache: HashMap<usize, (Expr, Facts)>,
+    fact_cache: FastMap<usize, (Expr, Facts)>,
     local_facts: local_facts::SharedCache,
     checked_values: checked_locals::SharedCheckedValues,
     // Per-generation/policy cache for `eta_neutral_type`, pinning keys and
@@ -875,15 +883,15 @@ struct Engine<'a> {
     // are not re-walked across `proof_irrelevance`, `record_eta`, `unit_like_eta`,
     // and application peeling. Cleared on generation/policy change or rollback.
     eta_type_cache_policy: Option<EtaTypePolicy>,
-    eta_type_cache: HashMap<usize, EtaTypeCacheBucket>,
+    eta_type_cache: FastMap<usize, EtaTypeCacheBucket>,
     // Bounded per-batch semantic refusal memo for ground (mvar-free, base-lctx)
     // equations, mirroring Lean 4's `defEqPerm` cache (`Lean/Meta/ExprDefEq.lean:2440-2480`)
     // so unfolding multi-layer definitions (e.g. `Int.lt` -> `Int.le` -> `Int.sub` -> `Int.neg`)
     // does not re-solve the same refuted ground sub-equations exponentially many times.
     // Never stores resource/cancellation/depth-capped stops.
-    ground_refused: HashSet<GroundDefEqKey>,
-    ground_whnf_top: HashMap<GroundWhnfKey, Expr>,
-    ground_whnf_demand: HashMap<GroundWhnfKey, (Expr, Vec<Expr>)>,
+    ground_refused: FastSet<GroundDefEqKey>,
+    ground_whnf_top: FastMap<GroundWhnfKey, Expr>,
+    ground_whnf_demand: FastMap<GroundWhnfKey, (Expr, Vec<Expr>)>,
     hit_congruence_depth_limit: bool,
     nat_literals_valid: Option<bool>,
     nat_sub_model_valid: Option<bool>,
@@ -2088,7 +2096,7 @@ impl Engine<'_> {
             return Ok(false);
         }
         let mut stack = vec![level];
-        let mut seen = HashSet::new();
+        let mut seen = FastSet::default();
         while let Some(current) = stack.pop() {
             if !seen.insert(std::ptr::from_ref(current)) {
                 continue;
@@ -3806,7 +3814,7 @@ impl Engine<'_> {
                 &typing.locals,
                 typing.depth,
             )?;
-            self.check_prepared_value(&target, prepared_check.value)?;
+            self.check_prepared_value(&target, prepared_check.value, prepared_check.hides_value)?;
         }
         Ok(())
     }
@@ -3908,10 +3916,19 @@ impl Engine<'_> {
         Ok(())
     }
 
+    fn keep_residuals(&mut self, residuals: Vec<MVarId>) {
+        for residual in residuals {
+            if !self.residuals.contains(&residual) {
+                self.residuals.push(residual);
+            }
+        }
+    }
+
     fn check_prepared_value(
         &mut self,
         target: &ValidationTarget,
         (value, type_, residuals): (Expr, Expr, Vec<MVarId>),
+        hides_value: bool,
     ) -> Result<(), UnificationError> {
         let (value, type_, generalized_universes) =
             self.generalize_assignment_universes(value, type_)?;
@@ -3933,6 +3950,14 @@ impl Engine<'_> {
                 params.push(name);
             }
         }
+        // Under fewer unfoldings than a declaration may use, this asks all that the kernel asks of
+        // a definition with a new name. So what it accepts, the kernel accepts.
+        let conversion = self.check_assignment_type_conversion(target, &value, &type_, &params);
+        if conversion.is_ok() && !value.has_loose_bvars() && !type_.has_loose_bvars() {
+            self.keep_residuals(residuals);
+            return Ok(());
+        }
+        // Why it was refused depends on what the kernel says without the restriction.
         let mut ordinal = 0_u64;
         let name = loop {
             self.meter.tick()?;
@@ -3965,24 +3990,12 @@ impl Engine<'_> {
         let outcome = check(&self.work.env, &candidate, self.budget.kernel);
         match &outcome {
             Outcome::Complete(Verdict::Accepted { .. }) => {
-                let Declaration::Defn(candidate) = &candidate else {
-                    unreachable!("assignment validation builds a definition");
-                };
-                self.check_assignment_type_conversion(
-                    target,
-                    &candidate.value,
-                    &candidate.base.type_,
-                    &candidate.base.level_params,
-                )?;
-                for residual in residuals {
-                    if !self.residuals.contains(&residual) {
-                        self.residuals.push(residual);
-                    }
-                }
+                conversion?;
+                self.keep_residuals(residuals);
                 Ok(())
             }
             Outcome::Complete(Verdict::Rejected { .. })
-                if !residuals.is_empty() || generalized_universes =>
+                if !residuals.is_empty() || generalized_universes || hides_value =>
             {
                 // Failure of the universally quantified obligation need not be
                 // failure after the remaining expression or universe holes specialize.
@@ -4042,16 +4055,16 @@ impl ElabTxn {
             residuals: Vec::new(),
             awakened: Vec::new(),
             kernel_checks: 0,
-            checked_assignments: HashSet::new(),
+            checked_assignments: FastSet::default(),
             checked_trail: Vec::new(),
-            fact_cache: HashMap::new(),
+            fact_cache: FastMap::default(),
             local_facts: self.local_facts_cache.clone(),
             checked_values: self.checked_values_cache.clone(),
             eta_type_cache_policy: None,
-            eta_type_cache: HashMap::new(),
-            ground_refused: HashSet::new(),
-            ground_whnf_top: HashMap::new(),
-            ground_whnf_demand: HashMap::new(),
+            eta_type_cache: FastMap::default(),
+            ground_refused: FastSet::default(),
+            ground_whnf_top: FastMap::default(),
+            ground_whnf_demand: FastMap::default(),
             hit_congruence_depth_limit: false,
             nat_literals_valid: None,
             nat_sub_model_valid: None,

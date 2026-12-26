@@ -28,6 +28,9 @@ pub mod region;
 mod region_contract;
 pub mod syntax_abi_generated;
 
+/// What a program of ours allocates its own memory from, for its `#[global_allocator]`.
+pub use fln_unsafe_abi::heap::ProcessHeap;
+
 /// The safe CompatHeap object surface (see the crate docs).
 pub mod obj {
     pub use fln_unsafe_abi::handle::fs::{FileIoError, FileReadError};

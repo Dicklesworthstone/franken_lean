@@ -599,7 +599,7 @@ fn unsupported_optional_term_endpoints_refuse_without_partial_import() {
             .is_err()
         );
         assert_eq!(file.generation, generation);
-        assert!(Rc::ptr_eq(&before, &file.grammar()));
+        assert!(Arc::ptr_eq(&before, &file.grammar()));
         assert!(!file.grammar().table().contains("optionalBody!"));
         assert!(file.artifact.imported.is_empty());
         assert_eq!(file.artifact.work, 0);

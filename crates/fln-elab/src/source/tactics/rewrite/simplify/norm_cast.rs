@@ -123,18 +123,18 @@ impl Context {
 
         let mut up_rules: Vec<SimpRule<'static>> = up_entries
             .iter()
-            .map(|entry| SimpRule::Global(entry.rule.clone()))
+            .map(|entry| SimpRule::registered(entry.rule.clone()))
             .collect();
         up_rules.push(SimpRule::LocalAssumption);
 
         let down_rules: Vec<SimpRule<'static>> = down_entries
             .iter()
-            .map(|entry| SimpRule::Global(entry.rule.clone()))
+            .map(|entry| SimpRule::registered(entry.rule.clone()))
             .collect();
 
         let mut squash_rules: Vec<SimpRule<'static>> = squash_entries
             .iter()
-            .map(|entry| SimpRule::Global(entry.rule.clone()))
+            .map(|entry| SimpRule::registered(entry.rule.clone()))
             .collect();
         let mut ctor_simproc = NatSimprocs::default();
         ctor_simproc.insert(NatSimproc::CtorEq);

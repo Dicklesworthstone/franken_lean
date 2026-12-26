@@ -30,16 +30,14 @@ impl Templates {
         Self::with_parser(commands).0
     }
 
-    fn with_parser(
-        commands: &[&str],
-    ) -> (Arc<Self>, std::rc::Rc<fln_parse::extensions::ActiveGrammar>) {
+    fn with_parser(commands: &[&str]) -> (Arc<Self>, Arc<fln_parse::extensions::ActiveGrammar>) {
         Self::with_runtime_parser(commands, &[])
     }
 
     fn with_runtime_parser(
         commands: &[&str],
         kinds: &[Name],
-    ) -> (Arc<Self>, std::rc::Rc<fln_parse::extensions::ActiveGrammar>) {
+    ) -> (Arc<Self>, Arc<fln_parse::extensions::ActiveGrammar>) {
         let mut grammar =
             FileGrammar::new(false, &[], Some(Name::from_components(["Main"]))).unwrap();
         grammar.bind_runtime_macros(kinds.iter().cloned(), [], []);

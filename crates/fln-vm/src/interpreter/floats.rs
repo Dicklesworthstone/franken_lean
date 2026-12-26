@@ -476,22 +476,21 @@ fn scalar_box(value: &Obj) -> bool {
     }
 }
 
+/// What is in this box of 64 bits, if it is one.
+pub(super) fn boxed_bits(value: &Obj) -> Option<u64> {
+    if scalar_box(value) {
+        value.try_ctor_scalar_u64(0)
+    } else {
+        None
+    }
+}
+
 pub(super) fn wide_argument(
     value: &Obj,
     operation: &'static str,
     index: usize,
 ) -> Result<u64, VmRefusal> {
-    if scalar_box(value)
-        && let Some(bits) = value.try_ctor_scalar_u64(0)
-    {
-        return Ok(bits);
-    }
-    Err(type_mismatch(
-        operation,
-        index,
-        "boxed 64-bit scalar",
-        value,
-    ))
+    boxed_bits(value).ok_or_else(|| type_mismatch(operation, index, "boxed 64-bit scalar", value))
 }
 
 fn binary64_argument(value: &Obj, index: usize) -> Result<f64, VmRefusal> {

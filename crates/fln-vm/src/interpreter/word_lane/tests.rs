@@ -1,16 +1,18 @@
 //! Running on words is invisible: same answer, same steps, same depth, same stop.
 
 use super::super::fast_loop::FastProgram;
-use super::{Allowance, Exit, Machine};
+use super::{Allowance, Exit, Machine, Surroundings, boxed, unboxed};
 use crate::interpreter::{
-    CancellationProbe, CompletedExecution, ExecutionLimits, VmExit, execute, execute_function,
+    CancellationProbe, CompletedExecution, ExecutionLimits, MAX_SMALL_NAT_USIZE, VmExit, execute,
+    execute_function,
 };
 use fln_comp::fir::{
     self, Binding, Block, BlockId, EffectClass, Function, FunctionId, IntrinsicDecl, IntrinsicId,
     Operation, Program, Terminator, ValidationLimits, ValueId, ValueType,
 };
 use fln_comp::flbc::{
-    self, ArgumentOwnership as A, CallableResultOwnership as R, ResultOwnership, ValidatedProgram,
+    self, ArgumentOwnership as A, CallableResultOwnership as R, Instruction as I, Pc, Register,
+    ResultOwnership, ValidatedProgram,
 };
 use fln_core::outcome::Outcome;
 use fln_rt::obj::Obj;
@@ -402,8 +404,7 @@ fn generated_programs_end_alike_under_every_allowance() {
             agree(&program, limits, &name);
         }
     }
-    // The others hold a literal of more than 32 bits, which the fast loop does not decode.
-    assert!(on_words > 900, "{on_words} programs ran on words");
+    assert_eq!(on_words, 1500, "every program runs on words");
     assert!(outgrown > 20, "{outgrown} answers outgrew a word");
 }
 
@@ -479,9 +480,28 @@ fn a_whole_run_stays_on_words_and_an_outgrown_number_hands_back_every_frame() {
     let program = fibonacci();
     let limits = ExecutionLimits::default();
     let fast = FastProgram::compile(&program, limits.max_nat_magnitude_bytes);
+    // What the two calls pass and where their results go. The parameter itself is
+    // dropped before them, so a frame need not keep it.
+    let calls: Vec<_> = program.functions()[1]
+        .code
+        .iter()
+        .filter_map(|op| match op {
+            flbc::Instruction::Call { dst, args, .. } => Some((dst.get(), args[0].get())),
+            _ => None,
+        })
+        .collect();
+    let [(left, _), (right, n_2)] = calls[..] else {
+        panic!("two calls");
+    };
     let run = |argument: usize, max_steps: u64| {
         let mut machine = Machine::default();
-        machine.begin()[0] = argument;
+        let mut arguments = [Some(Obj::mk_nat(argument))];
+        assert!(fast.words().begin(&mut machine, 1, &mut arguments));
+        let surroundings = Surroundings {
+            natives: &[],
+            constants: &[],
+            max_nat_magnitude_bytes: limits.max_nat_magnitude_bytes,
+        };
         let mut allowance = Allowance {
             steps: 0,
             max_steps,
@@ -491,13 +511,23 @@ fn a_whole_run_stays_on_words_and_an_outgrown_number_hands_back_every_frame() {
             delivers: true,
         };
         let mut frames = Vec::new();
-        let exit = fast.words().run(&mut machine, 1, &mut allowance, |frame| {
-            frames.push((frame.function, frame.awaits.is_some(), frame.words[0]));
-        });
+        let words = fast.words();
+        let exit = words.run(
+            &mut machine,
+            1,
+            surroundings,
+            &mut allowance,
+            |mut frame| {
+                let mut number = |register: u16| frame.take(usize::from(register)).unbox();
+                let numbers = [number(n_2), number(left), number(right)];
+                frames.push((frame.function, frame.awaits, numbers));
+            },
+        );
         (exit, allowance, frames)
     };
     let (exit, allowance, frames) = run(15, u64::MAX);
-    assert!(matches!(exit, Exit::Returned(610)) && frames.is_empty());
+    assert!(matches!(exit, Exit::Returned(value) if value.unbox() == 610));
+    assert!(frames.is_empty());
     let canonical = shown(execute_function(
         &program,
         flbc::FunctionId::new(1),
@@ -511,11 +541,607 @@ fn a_whole_run_stays_on_words_and_an_outgrown_number_hands_back_every_frame() {
     let (exit, short, frames) = run(15, allowance.steps - 1);
     assert!(matches!(exit, Exit::Early));
     assert!(short.steps < allowance.steps);
-    assert_eq!(frames, [(1, false, 15)]);
+    let [(1, None, [_, 377, 233])] = frames[..] else {
+        panic!("both results wait to be added: {frames:?}");
+    };
     // Stopped on the way down, every open call is handed back, oldest first.
     let (exit, _, frames) = run(15, 40);
     assert!(matches!(exit, Exit::Early));
-    let open: Vec<_> = frames.iter().map(|frame| (frame.1, frame.2)).collect();
-    assert_eq!(open[..3], [(true, 15), (true, 14), (true, 13)]);
-    assert_eq!(open.iter().filter(|frame| !frame.0).count(), 1);
+    let open: Vec<_> = frames.iter().map(|frame| (frame.1, frame.2[0])).collect();
+    assert_eq!(
+        open[..3],
+        [(Some(left), 13), (Some(left), 12), (Some(left), 11)]
+    );
+    assert_eq!(open.iter().filter(|frame| frame.0.is_none()).count(), 1);
+}
+
+/// Run a function of so many parameters on its own, from the first of its instructions.
+/// Returns how the run ended, what the registers held if it left, and the reuses.
+fn alone(code: Vec<I>, registers: u16, arguments: Vec<Obj>) -> (Exit, Vec<Obj>, u64) {
+    promising(R::Erased, code, registers, arguments).expect("the arguments are of the wanted kinds")
+}
+
+/// [`alone`] for a function that promises such a result; nothing if the run cannot begin.
+fn promising(
+    result_ownership: R,
+    code: Vec<I>,
+    registers: u16,
+    arguments: Vec<Obj>,
+) -> Option<(Exit, Vec<Obj>, u64)> {
+    let arity = arguments.len() as u16;
+    let function = |id, arity, result_ownership, register_count, code| flbc::Function {
+        id: flbc::FunctionId::new(id),
+        arity,
+        parameter_ownership: vec![A::Owned; usize::from(arity)],
+        result_ownership,
+        register_count,
+        code,
+    };
+    let dst = Register::new(0);
+    let entry = vec![I::Nat { dst, value: 0 }, I::Return { src: dst }];
+    let functions = vec![
+        function(0, 0, R::Erased, 1, entry),
+        function(1, arity, result_ownership, registers, code),
+    ];
+    let program = flbc::validate(flbc::Program::new(flbc::FunctionId::new(0), functions)).unwrap();
+    let limits = ExecutionLimits::default();
+    let fast = FastProgram::compile(&program, limits.max_nat_magnitude_bytes);
+    let mut machine = Machine::default();
+    let mut arguments: Vec<_> = arguments.into_iter().map(Some).collect();
+    if !fast.words().begin(&mut machine, 1, &mut arguments) {
+        assert!(arguments.iter().all(Option::is_some), "nothing has moved");
+        return None;
+    }
+    let surroundings = Surroundings {
+        natives: &[],
+        constants: &[],
+        max_nat_magnitude_bytes: limits.max_nat_magnitude_bytes,
+    };
+    let mut allowance = Allowance {
+        steps: 0,
+        max_steps: limits.max_steps,
+        depth: 1,
+        max_depth: 100,
+        peak: 1,
+        delivers: true,
+    };
+    let mut held = Vec::new();
+    let exit = fast.words().run(
+        &mut machine,
+        1,
+        surroundings,
+        &mut allowance,
+        |mut frame| {
+            held = (0..usize::from(registers))
+                .map(|register| frame.take(register))
+                .collect();
+        },
+    );
+    assert!(machine.is_clear());
+    Some((exit, held, machine.reuses))
+}
+
+fn row(dst: u16, name: &str, args: &[u16], argument_ownership: &[A]) -> I {
+    native(
+        dst,
+        name,
+        args,
+        argument_ownership,
+        ResultOwnership::RawObject,
+    )
+}
+
+fn native(
+    dst: u16,
+    name: &str,
+    args: &[u16],
+    argument_ownership: &[A],
+    result_ownership: ResultOwnership,
+) -> I {
+    I::Intrinsic {
+        dst: Register::new(dst),
+        row: name.to_owned(),
+        args: args.iter().copied().map(Register::new).collect(),
+        argument_ownership: argument_ownership.to_vec(),
+        result_ownership,
+    }
+}
+
+/// An operation on fixed-width integers.
+fn integers(dst: u16, name: &str, args: &[u16]) -> I {
+    let ownership = vec![A::Scalar; args.len()];
+    native(dst, name, args, &ownership, ResultOwnership::Scalar)
+}
+
+/// The integer of that width which this number stands for.
+fn of_number(dst: u16, family: &str, number: u16) -> I {
+    let row = format!("extern:{family}.ofNat");
+    native(
+        dst,
+        &row,
+        &[number],
+        &[A::Borrowed],
+        ResultOwnership::Scalar,
+    )
+}
+
+fn pair() -> Obj {
+    Obj::mk_ctor(0, vec![Obj::mk_nat(3), Obj::mk_nat(4)], &[])
+}
+
+/// An instruction the lane leaves to the general loop has not happened at all.
+#[test]
+fn a_value_that_cannot_be_stored_is_handed_back() {
+    let answer = |src| I::Return {
+        src: Register::new(src),
+    };
+    let store = row(
+        3,
+        "extern:Array.set!",
+        &[0, 1, 2],
+        &[A::Owned, A::Borrowed, A::Owned],
+    );
+    let array = || Obj::mk_array(vec![pair()]);
+    let arguments = |index| vec![array(), Obj::mk_nat(index), pair()];
+    let (exit, _, _) = alone(vec![store.clone(), answer(3)], 4, arguments(0));
+    assert!(matches!(exit, Exit::Returned(_)));
+    let (exit, held, _) = alone(vec![store, answer(3)], 4, arguments(1));
+    assert!(matches!(exit, Exit::Early));
+    assert!(held[0].try_array_view().is_some_and(|(size, _)| size == 1));
+    assert!(held[2].is_exclusive_ctor(0, 2), "the value is still there");
+
+    let push = row(2, "extern:Array.push", &[0, 1], &[A::Owned, A::Owned]);
+    let (exit, _, _) = alone(vec![push.clone(), answer(2)], 3, vec![array(), pair()]);
+    assert!(matches!(exit, Exit::Returned(_)));
+    let no_array = vec![Obj::mk_nat(5), pair()];
+    let (exit, held, _) = alone(vec![push, answer(2)], 3, no_array);
+    assert!(matches!(exit, Exit::Early));
+    assert_eq!(held[0].unbox(), 5);
+    assert!(held[1].is_exclusive_ctor(0, 2), "the value is still there");
+}
+
+/// Two cells wait at once, each in a place of its own.
+#[test]
+fn every_cell_taken_apart_is_built_over() {
+    let r = Register::new;
+    let part = |dst, src, field| I::CtorField {
+        dst: r(dst),
+        src: r(src),
+        expected_tag: 0,
+        expected_fields: 2,
+        field,
+    };
+    let make = |dst, fields: [u16; 2]| I::Ctor {
+        dst: r(dst),
+        tag: 0,
+        fields: fields.map(r).to_vec(),
+        scalar_bytes: Vec::new(),
+    };
+    let code = vec![
+        part(2, 0, 0),
+        part(3, 1, 1),
+        I::Drop { src: r(0) },
+        I::Drop { src: r(1) },
+        make(4, [2, 3]),
+        make(5, [3, 2]),
+        make(6, [4, 5]),
+        I::Return { src: r(6) },
+    ];
+    let (exit, _, reuses) = alone(code.clone(), 7, vec![pair(), pair()]);
+    let Exit::Returned(value) = exit else {
+        panic!("nothing here leaves the lane");
+    };
+    let numbers =
+        [0, 1].map(|side| [0, 1].map(|field| value.ctor_child(side).ctor_child(field).unbox()));
+    assert_eq!(numbers, [[3, 4], [4, 3]]);
+    assert_eq!(reuses, 2);
+    // A cell that somebody else still holds is left alone.
+    let shared = pair();
+    let (_, _, reuses) = alone(code, 7, vec![shared.clone_ref(), pair()]);
+    assert_eq!(reuses, 1);
+    assert_eq!(shared.ctor_child(0).unbox(), 3);
+}
+
+/// Turns of a loop over one integer, first of 64 bits and then of 8, end to end.
+#[test]
+fn integers_stay_words_from_the_first_turn_to_the_last() {
+    const FACTOR: u64 = 0xD134_2543_DE82_EF95;
+    let r = Register::new;
+    let next = |family: &str, factor: I| {
+        vec![
+            I::JumpIfZero {
+                cond: r(0),
+                zero: Pc::new(9),
+                nonzero: Pc::new(1),
+            },
+            factor,
+            of_number(3, family, 2),
+            integers(4, &format!("extern:{family}.mul"), &[1, 3]),
+            integers(5, &format!("extern:{family}.xor"), &[4, 1]),
+            integers(6, &format!("extern:{family}.add"), &[5, 3]),
+            I::Drop { src: r(1) },
+            native(
+                7,
+                "extern:Nat.pred",
+                &[0],
+                &[A::Borrowed],
+                ResultOwnership::Owned,
+            ),
+            I::TailCall {
+                function: flbc::FunctionId::new(1),
+                args: vec![r(7), r(6)],
+                argument_ownership: vec![A::Owned; 2],
+                result_ownership: R::Erased,
+            },
+            I::Return { src: r(1) },
+        ]
+    };
+    let large = I::NatBig {
+        dst: r(2),
+        limbs_le: vec![FACTOR],
+    };
+    let turn = |state: u64, factor: u64| (state.wrapping_mul(factor) ^ state).wrapping_add(factor);
+    let expected = (0..50).fold(7u64, |state, _| turn(state, FACTOR));
+    let (exit, _, _) = alone(next("UInt64", large), 8, vec![Obj::mk_nat(50), boxed(7)]);
+    let Exit::Returned(value) = exit else {
+        panic!("a loop over integers of 64 bits leaves the lane");
+    };
+    assert_eq!(unboxed(&value), Some(expected as usize));
+
+    let small = I::Nat {
+        dst: r(2),
+        value: 77,
+    };
+    let expected = (0..50).fold(7u64, |state, _| turn(state, 77) & 0xFF);
+    let (exit, _, _) = alone(
+        next("UInt8", small),
+        8,
+        vec![Obj::mk_nat(50), Obj::mk_nat(7)],
+    );
+    let Exit::Returned(value) = exit else {
+        panic!("a loop over bytes leaves the lane");
+    };
+    assert_eq!(value.unbox() as u64, expected);
+}
+
+/// What is no integer of the width at hand is left as it was found.
+#[test]
+fn a_value_that_is_no_such_integer_is_handed_back() {
+    let r = Register::new;
+    let get = |dst| {
+        native(
+            dst,
+            "extern:Array.getInternal",
+            &[0, 1],
+            &[A::Borrowed, A::Borrowed],
+            ResultOwnership::Owned,
+        )
+    };
+    let doubled = vec![
+        get(2),
+        integers(3, "extern:UInt64.add", &[2, 2]),
+        I::Return { src: r(3) },
+    ];
+    let array = |item| vec![Obj::mk_array(vec![item]), Obj::mk_nat(0)];
+    let (exit, _, _) = alone(doubled.clone(), 4, array(boxed(usize::MAX)));
+    assert!(matches!(exit, Exit::Returned(value) if unboxed(&value) == Some(usize::MAX - 1)));
+    for other in [Obj::mk_nat(5), pair()] {
+        let shape = other.is_scalar();
+        let (exit, held, _) = alone(doubled.clone(), 4, array(other));
+        assert!(matches!(exit, Exit::Early));
+        assert_eq!(held[2].is_scalar(), shape, "the element is still there");
+    }
+
+    let byte = vec![
+        integers(1, "extern:UInt8.complement", &[0]),
+        I::Return { src: r(1) },
+    ];
+    let (exit, _, _) = alone(byte.clone(), 2, vec![Obj::mk_nat(255)]);
+    assert!(matches!(exit, Exit::Returned(value) if value.unbox() == 0));
+    let (exit, held, _) = alone(byte, 2, vec![Obj::mk_nat(256)]);
+    assert!(matches!(exit, Exit::Early));
+    assert_eq!(held[0].unbox(), 256);
+
+    // A number has less room than an integer of 64 bits.
+    let number = vec![
+        native(
+            1,
+            "extern:UInt64.toNat",
+            &[0],
+            &[A::Scalar],
+            ResultOwnership::Owned,
+        ),
+        I::Return { src: r(1) },
+    ];
+    let most = MAX_SMALL_NAT_USIZE;
+    let (exit, _, _) = alone(number.clone(), 2, vec![boxed(most)]);
+    assert!(matches!(exit, Exit::Returned(value) if value.unbox() == most));
+    let (exit, held, _) = alone(number, 2, vec![boxed(most + 1)]);
+    assert!(matches!(exit, Exit::Early));
+    assert_eq!(unboxed(&held[0]), Some(most + 1));
+}
+
+/// What is known of a register's value ends with that value and with the block that found it out,
+/// and what is known of a literal is no more than what it is.
+#[test]
+fn nothing_is_known_of_a_value_for_longer_than_it_lasts() {
+    let r = Register::new;
+    let flip = |dst, src| integers(dst, "extern:UInt8.complement", &[src]);
+    let left_at = |code: Vec<I>, registers, arguments, register: usize, value| {
+        let (exit, held, _) = alone(code, registers, arguments);
+        assert!(matches!(exit, Exit::Early));
+        assert_eq!(held[register].unbox(), value);
+    };
+
+    // The register is written again, with a number that is no byte.
+    let sum = native(
+        0,
+        "extern:Nat.add",
+        &[0, 0],
+        &[A::Borrowed, A::Borrowed],
+        ResultOwnership::Owned,
+    );
+    let again = vec![flip(1, 0), sum, flip(2, 0), I::Return { src: r(2) }];
+    left_at(again, 3, vec![Obj::mk_nat(200)], 0, 400);
+
+    // Only one of the two ways to the last block has looked at the number.
+    let joined = vec![
+        I::JumpIfZero {
+            cond: r(0),
+            zero: Pc::new(3),
+            nonzero: Pc::new(1),
+        },
+        flip(2, 1),
+        I::Jump { target: Pc::new(3) },
+        flip(3, 1),
+        I::Return { src: r(3) },
+    ];
+    let run = |way, number| vec![Obj::mk_nat(way), Obj::mk_nat(number)];
+    left_at(joined.clone(), 4, run(0, 300), 1, 300);
+    for way in [0, 1] {
+        let (exit, _, _) = alone(joined.clone(), 4, run(way, 5));
+        assert!(matches!(exit, Exit::Returned(value) if value.unbox() == 250));
+    }
+
+    let literal = vec![
+        I::Nat {
+            dst: r(0),
+            value: 300,
+        },
+        flip(1, 0),
+        I::Return { src: r(1) },
+    ];
+    left_at(literal, 2, Vec::new(), 0, 300);
+    // The same number as the second operand, where a literal has its own way in.
+    let literal = vec![
+        I::Nat {
+            dst: r(1),
+            value: 300,
+        },
+        integers(2, "extern:UInt8.add", &[0, 1]),
+        I::Return { src: r(2) },
+    ];
+    left_at(literal, 3, vec![Obj::mk_nat(5)], 0, 5);
+
+    // Each of two ways looks at the number for itself, whichever of them is translated first.
+    let apart = vec![
+        I::JumpIfZero {
+            cond: r(0),
+            zero: Pc::new(3),
+            nonzero: Pc::new(1),
+        },
+        flip(2, 1),
+        I::Return { src: r(2) },
+        flip(3, 1),
+        I::Return { src: r(3) },
+    ];
+    for way in [0, 1] {
+        left_at(apart.clone(), 4, run(way, 300), 1, 300);
+    }
+
+    // A register that holds a byte first and a larger number later.
+    let doubled = native(
+        1,
+        "extern:Nat.add",
+        &[0, 0],
+        &[A::Borrowed, A::Borrowed],
+        ResultOwnership::Owned,
+    );
+    let later = vec![flip(1, 0), doubled, flip(2, 1), I::Return { src: r(2) }];
+    left_at(later, 3, vec![Obj::mk_nat(200)], 1, 400);
+
+    // A literal that no word can stand for, read as a number and copied to one.
+    for limb in [u64::MAX, 1 << 63] {
+        let large = I::NatBig {
+            dst: r(1),
+            limbs_le: vec![limb],
+        };
+        let less = |dst, from| {
+            native(
+                dst,
+                "extern:Nat.sub",
+                &[from, 0],
+                &[A::Borrowed, A::Borrowed],
+                ResultOwnership::Owned,
+            )
+        };
+        let copy = I::Copy {
+            dst: r(2),
+            src: r(1),
+        };
+        let read = vec![large.clone(), less(2, 1), I::Return { src: r(2) }];
+        left_at(read, 3, vec![Obj::mk_nat(1)], 0, 1);
+        let copied = vec![large, copy, less(3, 2), I::Return { src: r(3) }];
+        left_at(copied, 4, vec![Obj::mk_nat(1)], 0, 1);
+    }
+
+    // A register that is an integer of 64 bits on one way and a number on the other.
+    let either = vec![
+        I::JumpIfZero {
+            cond: r(0),
+            zero: Pc::new(3),
+            nonzero: Pc::new(1),
+        },
+        integers(2, "extern:UInt64.complement", &[1]),
+        I::Jump { target: Pc::new(4) },
+        I::Nat {
+            dst: r(2),
+            value: 7,
+        },
+        I::Return { src: r(2) },
+    ];
+    let way = |way| alone(either.clone(), 3, vec![Obj::mk_nat(way), boxed(5)]).0;
+    assert!(matches!(way(1), Exit::Returned(value) if unboxed(&value) == Some(!5)));
+    assert!(matches!(way(0), Exit::Returned(value) if value.is_scalar() && value.unbox() == 7));
+
+    // Two elements of an array, one after the other in the same register.
+    let get = |index| {
+        native(
+            3,
+            "extern:Array.getInternal",
+            &[0, index],
+            &[A::Borrowed, A::Borrowed],
+            ResultOwnership::Owned,
+        )
+    };
+    let both = vec![
+        get(1),
+        integers(4, "extern:UInt64.complement", &[3]),
+        I::Drop { src: r(3) },
+        get(2),
+        integers(5, "extern:UInt64.xor", &[4, 3]),
+        I::Return { src: r(5) },
+    ];
+    let items = Obj::mk_array(vec![boxed(5), boxed(7)]);
+    let (exit, _, _) = alone(both, 6, vec![items, Obj::mk_nat(0), Obj::mk_nat(1)]);
+    assert!(matches!(exit, Exit::Returned(value) if unboxed(&value) == Some(!5 ^ 7)));
+}
+
+/// What the general loop would refuse stays with the general loop: an argument that is no such
+/// integer, and a box where the function promises a scalar.
+#[test]
+fn an_integer_enters_and_leaves_only_as_what_it_is() {
+    let r = Register::new;
+    let flipped = vec![
+        integers(1, "extern:UInt64.complement", &[0]),
+        I::Return { src: r(1) },
+    ];
+    let run = |promise, argument| promising(promise, flipped.clone(), 2, vec![argument]);
+    for other in [pair(), Obj::mk_nat(5)] {
+        assert!(run(R::Erased, other).is_none());
+    }
+    for promise in [R::Erased, R::Owned] {
+        let (exit, _, _) = run(promise, boxed(5)).unwrap();
+        assert!(matches!(exit, Exit::Returned(value) if unboxed(&value) == Some(!5)));
+    }
+    // The box of a zero is not the number zero.
+    let mut tested = flipped.clone();
+    tested[1] = I::ScalarTagTest {
+        dst: r(2),
+        src: r(1),
+        expected_tag: 0,
+    };
+    tested.push(I::Return { src: r(2) });
+    let (exit, _, _) = alone(tested, 3, vec![boxed(usize::MAX)]);
+    assert!(matches!(exit, Exit::Returned(value) if value.unbox() == 0));
+    for promise in [R::Scalar, R::OwnedOrScalar] {
+        let (exit, held, _) = run(promise, boxed(5)).unwrap();
+        assert!(matches!(exit, Exit::Early));
+        assert_eq!(unboxed(&held[1]), Some(!5), "the result is not lost");
+    }
+}
+
+/// Every operation at every width, on the values at the edges, against the machine's own integers
+/// of that width. A shift takes its distance modulo the width, and nothing divided by zero is zero.
+#[test]
+fn each_width_computes_like_the_machine() {
+    use super::fixed::{Alone, Arithmetic, Width};
+    macro_rules! check {
+        ($width:expr, $int:ty) => {{
+            let bits = <$int>::BITS as $int;
+            let edges = [
+                0,
+                1,
+                2,
+                bits - 1,
+                bits,
+                bits + 1,
+                bits + bits / 2,
+                <$int>::MAX / 3,
+                <$int>::MAX / 2,
+                <$int>::MAX / 2 + 1,
+                <$int>::MAX - 1,
+                <$int>::MAX,
+            ];
+            assert_eq!($width.largest(), <$int>::MAX as usize);
+            for a in edges {
+                for (operation, expected) in [
+                    (Alone::Complement, !a),
+                    (Alone::Negate, a.wrapping_neg()),
+                    (Alone::Log2, a.checked_ilog2().unwrap_or(0) as $int),
+                ] {
+                    assert_eq!(
+                        operation.on($width, a as usize),
+                        expected as usize,
+                        "{operation:?} at {:?} of {a}",
+                        $width
+                    );
+                }
+                for b in edges {
+                    for (operation, expected) in [
+                        (Arithmetic::Add, a.wrapping_add(b)),
+                        (Arithmetic::Sub, a.wrapping_sub(b)),
+                        (Arithmetic::Mul, a.wrapping_mul(b)),
+                        (Arithmetic::Div, a.checked_div(b).unwrap_or(0)),
+                        (Arithmetic::Mod, a.checked_rem(b).unwrap_or(a)),
+                        (Arithmetic::And, a & b),
+                        (Arithmetic::Or, a | b),
+                        (Arithmetic::Xor, a ^ b),
+                        (Arithmetic::ShiftLeft, a << (b % bits)),
+                        (Arithmetic::ShiftRight, a >> (b % bits)),
+                    ] {
+                        let answer = operation.on($width, a as usize, b as usize);
+                        assert_eq!(
+                            answer, expected as usize,
+                            "{operation:?} at {:?} of {a} and {b}",
+                            $width
+                        );
+                        if operation.commutes() {
+                            assert_eq!(answer, operation.on($width, b as usize, a as usize));
+                        }
+                    }
+                }
+            }
+        }};
+    }
+    check!(Width::Eight, u8);
+    check!(Width::Sixteen, u16);
+    check!(Width::ThirtyTwo, u32);
+    check!(Width::SixtyFour, u64);
+}
+
+/// The fast loop decodes some of these operations itself. Each still means what its row says.
+#[test]
+fn a_decoded_operation_is_the_one_of_its_row() {
+    use super::super::fast_loop::FastNatBinOp as Op;
+    use super::fixed::Fixed;
+    for (operation, row) in [
+        (Op::UInt8Add, "extern:UInt8.add"),
+        (Op::UInt8Sub, "extern:UInt8.sub"),
+        (Op::UInt8Mul, "extern:UInt8.mul"),
+        (Op::UInt8DecEq, "extern:UInt8.decEq"),
+        (Op::UInt8DecLe, "extern:UInt8.decLe"),
+        (Op::UInt8DecLt, "extern:UInt8.decLt"),
+        (Op::UInt32Add, "extern:UInt32.add"),
+        (Op::UInt32Sub, "extern:UInt32.sub"),
+        (Op::UInt32Mul, "extern:UInt32.mul"),
+        (Op::UInt32DecEq, "extern:UInt32.decEq"),
+        (Op::UInt32DecLe, "extern:UInt32.decLe"),
+        (Op::UInt32DecLt, "extern:UInt32.decLt"),
+    ] {
+        let decoded = Fixed::of_decoded(operation);
+        assert!(decoded.is_some(), "{row}");
+        assert_eq!(decoded, Fixed::of(row), "{row}");
+    }
+    assert_eq!(Fixed::of_decoded(Op::Add), None);
 }

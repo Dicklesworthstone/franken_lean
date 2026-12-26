@@ -20,6 +20,7 @@ impl Preparation<'_> {
             || self.array_record_forbidden(family)?
             || self.thunk_record_forbidden(family)?
             || self.task_record_forbidden(family)?
+            || self.word_record_forbidden(family)?
         {
             return Ok(false);
         }

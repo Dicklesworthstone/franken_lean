@@ -265,6 +265,7 @@ pub struct ExternTable {
     entries: HashMap<Name, Vec<ExternEntry>>,
 }
 
+#[derive(Clone)]
 struct CachedExterns {
     base_env: Environment,
     last_env: Environment,
@@ -276,6 +277,12 @@ struct CachedExterns {
 thread_local! {
     static EXTERNS_CACHE: std::cell::RefCell<Option<CachedExterns>> =
         const { std::cell::RefCell::new(None) };
+}
+
+/// What this thread has kept, for the threads that call the result ([`crate::warm`]).
+pub(crate) fn hand_over() -> crate::warm::Installer {
+    let kept = EXTERNS_CACHE.with_borrow(Clone::clone);
+    Box::new(move || EXTERNS_CACHE.set(kept.clone()))
 }
 
 impl ExternTable {

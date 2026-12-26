@@ -59,7 +59,7 @@ pub fn registrations(
     let start = prior.map_or(0, |state| state.len());
     let mut old_entries = prior.map(|state| state.entries());
     let mut remaining = max_work;
-    let mut classes = BTreeSet::new();
+    let mut classes = OrdSet::new();
     let mut positions = BTreeMap::<Name, Name>::new();
     let mut captured_models = BTreeMap::<Name, Option<DerivedIndex>>::new();
     let mut captured_rows = Vec::new();

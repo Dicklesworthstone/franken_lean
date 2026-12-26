@@ -37,6 +37,7 @@ fln-ledger = { path = "../fln-ledger" }
 fln-mcp = { path = "../fln-mcp" }
 fln-olean = { path = "../fln-olean" }
 fln-parse = { path = "../fln-parse" }
+fln-rt = { path = "../fln-rt" }
 fln-server = { path = "../fln-server" }
 fln-syntax = { path = "../fln-syntax" }
 fln-trace = { path = "../fln-trace" }
@@ -45,4 +46,3 @@ fln-unsafe-jit = { path = "../fln-unsafe-jit" }
 
 [dev-dependencies]
 fln-elab = { path = "../fln-elab" }
-fln-rt = { path = "../fln-rt" }

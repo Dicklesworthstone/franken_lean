@@ -30,6 +30,18 @@ impl Context {
         actual: &Expr,
         expected: &Expr,
     ) -> Result<(), NatDefinitionElabError> {
+        // Between closed types nothing is left to assign, and elaborating the term has as a rule
+        // just compared them: the same answer stands here. A refusal is the unifier's to explain.
+        if self.tactic_transparency.is_none() {
+            let actual = self.instantiate(actual)?;
+            let expected = self.instantiate(expected)?;
+            if !has_holes(&actual)
+                && !has_holes(&expected)
+                && matches!(self.coercion_eq(&actual, &expected), Ok(true))
+            {
+                return Ok(());
+            }
+        }
         self.unify_assigning_synthetic_opaque(&[(actual.clone(), expected.clone())])
     }
 
@@ -144,6 +156,7 @@ impl Context {
             self.flush(false)?;
         }
         self.refuse_new_natural_holes(&term.value, frame.first_name)?;
+        self.refuse_stuck_instances(frame.first_name)?;
         let count = frame
             .holes
             .iter()
@@ -1046,6 +1059,7 @@ impl Context {
                 .holes
                 .sort_by(|(_, left), (_, right)| left.id.0.cmp(&right.id.0));
         }
+        self.refuse_stuck_instances(frame.first_name)?;
         let suffix = if frame.placeholders {
             "refine'"
         } else {
@@ -1076,11 +1090,9 @@ impl Context {
         first_name: u64,
     ) -> Result<(), NatDefinitionElabError> {
         let value = self.instantiate(value)?;
-        let source = Name::from_components(["_fln_source"]);
         let unassigned = self.txn.mvars.collect_mvars(&value);
         let fresh_natural = unassigned.iter().any(|id| {
-            matches!(id.0.leaf_view(), LeafView::Num(index) if index >= first_name)
-                && id.0.parent() == source
+            made_since(id, first_name)
                 && self.txn.mvars.get_decl(id).is_some_and(|declaration| {
                     declaration.kind == MetavarKind::Natural && declaration.delayed.is_none()
                 })
@@ -1090,11 +1102,50 @@ impl Context {
         }
         Ok(())
     }
+
+    /// The pin elaborates a tactic's term with `synthesizeSyntheticMVars (postpone := .no)`
+    /// (vendored `Lean/Elab/Tactic/ElabTerm.lean:29-60`), which reports an instance problem that
+    /// is still stuck. After `refine ⟨?w, ⟨inferInstance⟩⟩`, a later tactic that decides `?w`
+    /// comes too late for an instance over it.
+    fn refuse_stuck_instances(&self, first_name: u64) -> Result<(), NatDefinitionElabError> {
+        let stuck = self
+            .instance_goals
+            .iter()
+            .any(|id| made_since(id, first_name) && !self.txn.mvars.is_assigned(id));
+        if stuck {
+            return Err(failure(SourceInferenceError::InstanceSynthesisRequired(
+                None,
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Whether `id` took its name when `first_name` or a later one was the next.
+fn made_since(id: &MVarId, first_name: u64) -> bool {
+    matches!(id.0.leaf_view(), LeafView::Num(index) if index >= first_name)
+        && id
+            .0
+            .parent_ref()
+            .is_some_and(|parent| crate::is_spelled(parent, &["_fln_source"]))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_is_as_old_as_its_number() {
+        let made = |number| MVarId(Name::num(Name::from_components(["_fln_source"]), number));
+        assert!(made_since(&made(7), 7) && made_since(&made(8), 7) && !made_since(&made(6), 7));
+        let other = |parent: &str| MVarId(Name::num(Name::from_components([parent]), 9));
+        assert!(!made_since(&other("_fln_target"), 7));
+        assert!(!made_since(&MVarId(Name::num(Name::anonymous(), 9)), 7));
+        assert!(!made_since(
+            &MVarId(Name::from_components(["_fln_source"])),
+            0
+        ));
+    }
 
     fn fixture() -> (Context, Expr, MVarId) {
         let budget = Budget::for_stack_bytes(2 * 1024 * 1024);

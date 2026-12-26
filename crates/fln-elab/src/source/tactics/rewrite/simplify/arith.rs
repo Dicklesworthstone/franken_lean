@@ -1053,6 +1053,19 @@ fn cleanup_type_annotations(mut expr: &Expr) -> &Expr {
     }
 }
 
+impl SimpAppArgInfo {
+    /// Which of `count` arguments are rewritten; one past the telescope is.
+    fn visited(self, count: usize) -> Vec<bool> {
+        let mut visit: Vec<bool> = self
+            .kinds
+            .into_iter()
+            .map(|kind| kind == SimpArgKind::Eq)
+            .collect();
+        visit.resize(count, true);
+        visit
+    }
+}
+
 impl Context {
     /// Argument policy for the complete application, shared with theorem
     /// matching. Computing it again at a function prefix would mistake later
@@ -1071,7 +1084,9 @@ impl Context {
             ExprNode::FVar { id } => self.txn.lctx.find(id).map(|local| local.type_.clone()),
             _ => None,
         }?;
-        Some(self.simp_arith_argument_kinds_with_args(&type_, args))
+        let mut info = self.compute_simp_argument_info(&type_, args);
+        self.keep_matcher_dependencies(head, &mut info);
+        Some(info.visited(args.len()))
     }
 
     /// Positions in an application spine `head a_0 ... a_{k-1}` whose binder
@@ -1151,7 +1166,32 @@ impl Context {
             }
             _ => return Ok(None),
         };
-        Ok(Some(self.compute_simp_argument_info(&type_, args)))
+        let mut info = self.compute_simp_argument_info(&type_, args);
+        self.keep_matcher_dependencies(head, &mut info);
+        Ok(Some(info))
+    }
+
+    /// The pin never casts a matcher's later arguments (`mkCongrSimp?` gives none for one, vendored
+    /// Lean/Meta/Tactic/Simp/Types.lean:774, and `simpMatchDiscrs?` rewrites along plain arrows):
+    /// a discriminant that a proof after it speaks of stays as it is.
+    fn keep_matcher_dependencies(&self, head: &Expr, info: &mut SimpAppArgInfo) {
+        let ExprNode::Const { name, .. } = head.node() else {
+            return;
+        };
+        if !matches!(
+            crate::source::matcher::journal::find(&self.txn.env, name),
+            Ok(Some(_))
+        ) {
+            return;
+        }
+        for argument in 0..info.kinds.len() {
+            if info.deps[argument + 1..]
+                .iter()
+                .any(|earlier| earlier.contains(&argument))
+            {
+                info.kinds[argument] = SimpArgKind::Fixed;
+            }
+        }
     }
 
     /// Argument-aware `getCongrSimpKinds` and `fixKindsForDependencies` over the
@@ -1159,22 +1199,6 @@ impl Context {
     /// non-dependent motive `fun _ _ _ => β` passed to a matcher
     /// `Option.elim.match_1` or recursor) that ignore parameters of
     /// `motive d₁ ... dₖ`, mirroring `simpMatchDiscrs?` / `simpAppUsingCongr`.
-    /// An argument past the telescope is rewritten.
-    pub(super) fn simp_arith_argument_kinds_with_args(
-        &self,
-        type_: &Expr,
-        args: &[&Expr],
-    ) -> Vec<bool> {
-        let info = self.compute_simp_argument_info(type_, args);
-        let mut visit: Vec<bool> = info
-            .kinds
-            .into_iter()
-            .map(|kind| kind == SimpArgKind::Eq)
-            .collect();
-        visit.resize(args.len(), true);
-        visit
-    }
-
     fn compute_simp_argument_info(&self, type_: &Expr, args: &[&Expr]) -> SimpAppArgInfo {
         let count = args.len();
         let mut binders: Vec<(&Expr, BinderInfo)> = Vec::new();

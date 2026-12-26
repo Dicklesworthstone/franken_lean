@@ -11,8 +11,8 @@ use fln_elab::reducibility::{ReducibilityError, ReducibilityTable};
 pub struct SourceDeclarationAdmission {
     pub engine: Engine,
     pub declaration: Declaration,
-    pub base_logical_root: LogicalRoot,
-    pub result_logical_root: LogicalRoot,
+    pub base_logical_root: DeferredRoot,
+    pub result_logical_root: DeferredRoot,
     pub checker: CheckerAgreement,
     pub admissions: Vec<DeclarationAdmission>,
 }
@@ -22,8 +22,8 @@ impl SourceDeclarationAdmission {
             engine: primary.engine.clone(),
             declaration: primary.declaration.clone(),
             checker: primary.checker,
-            base_logical_root: primary.base_logical_root,
-            result_logical_root: primary.result_logical_root,
+            base_logical_root: primary.base_logical_root.clone(),
+            result_logical_root: primary.result_logical_root.clone(),
             admissions: vec![primary],
         }
     }
@@ -64,7 +64,7 @@ impl Engine {
     pub(crate) fn local_function_reducibilities(
         &self,
     ) -> Result<ReducibilityTable, EngineExecutionError> {
-        ReducibilityTable::read(self.environment()).map_err(reducibility_error)
+        ReducibilityTable::read_shared(self.environment()).map_err(reducibility_error)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -144,10 +144,10 @@ impl Engine {
             }
         }
         if updated {
-            batch.result_logical_root = batch.engine.logical_root(options);
+            batch.result_logical_root = batch.engine.deferred_root(options);
             if let Some(last) = batch.admissions.last_mut() {
                 last.engine = batch.engine.clone();
-                last.result_logical_root = batch.result_logical_root;
+                last.result_logical_root = batch.result_logical_root.clone();
             }
         }
         if helpers.is_empty() {
@@ -220,7 +220,7 @@ impl Engine {
                         &fln_elab::source::scope::SourceScope::default(),
                     )?;
                 }
-                admitted.result_logical_root = admitted.engine.logical_root(options);
+                admitted.result_logical_root = admitted.engine.deferred_root(options);
             }
             if let Declaration::Defn(definition) = &admitted.declaration {
                 if let Some((_, status)) = helper_reducibilities
@@ -229,20 +229,20 @@ impl Engine {
                 {
                     admitted.engine.environment =
                         set_reducibility(&admitted.engine, &definition.base.name, *status)?;
-                    admitted.result_logical_root = admitted.engine.logical_root(options);
+                    admitted.result_logical_root = admitted.engine.deferred_root(options);
                 }
                 if let Some(record) = helper_equations
                     .iter()
                     .find(|record| record.declaration == definition.base.name)
                 {
                     record_equation_info(&mut admitted.engine, &admitted.declaration, record)?;
-                    admitted.result_logical_root = admitted.engine.logical_root(options);
+                    admitted.result_logical_root = admitted.engine.deferred_root(options);
                 }
             }
             batch.engine = admitted.engine.clone();
             batch.admissions.push(admitted);
         }
-        batch.result_logical_root = batch.engine.logical_root(options);
+        batch.result_logical_root = batch.engine.deferred_root(options);
         Ok(Outcome::Complete(batch))
     }
 
@@ -310,12 +310,12 @@ mod tests {
         let finish = |batch, updates: &[(Name, Reducibility)]| {
             engine.finish_local_function_batch(batch, &[], updates, &[], &options, limits)
         };
-        let before = batch.result_logical_root;
+        let before = batch.result_logical_root.clone();
         let updated = finish(batch, &[(name.clone(), Reducibility::Irreducible)])
             .unwrap()
             .into_complete()
             .unwrap();
-        let root = updated.result_logical_root;
+        let root = updated.result_logical_root.clone();
         assert_ne!(root, before);
         let mut batch = finish(updated, &[]).unwrap().into_complete().unwrap();
         assert_eq!(batch.result_logical_root, root);

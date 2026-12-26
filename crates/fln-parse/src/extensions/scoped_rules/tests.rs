@@ -90,7 +90,7 @@ fn malformed_imported_scope_metadata_is_rejected_before_any_mutation() {
         assert!(file.import_native(&invalid).is_err());
         assert_eq!(file.generation, generation);
         assert!(file.export_native().unwrap().is_empty());
-        assert!(Rc::ptr_eq(&file.grammar(), &before));
+        assert!(Arc::ptr_eq(&file.grammar(), &before));
         file.import_native(&module).unwrap();
         assert_eq!(count(&file.grammar()), 1);
         declare(&mut file, "open scoped Choice");
@@ -175,7 +175,7 @@ fn dependent_open_views_match_separate_commands_without_leaking_temporary_prefix
     // Repeating a simple open must not manufacture new activation epochs.
     let before = grouped.grammar();
     declare(&mut grouped, "open Library Parser Term");
-    assert!(Rc::ptr_eq(&before, &grouped.grammar()));
+    assert!(Arc::ptr_eq(&before, &grouped.grammar()));
 }
 
 #[test]

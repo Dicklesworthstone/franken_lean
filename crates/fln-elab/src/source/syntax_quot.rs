@@ -50,11 +50,11 @@ pub(super) fn is_quotation_syntax(syntax: &Syntax) -> bool {
     let Some(kind) = syntax.kind() else {
         return false;
     };
-    *kind == parser_kind(&["Term", "quot"])
-        || *kind == parser_kind(&["Term", "dynamicQuot"])
-        || *kind == parser_kind(&["Tactic", "quot"])
-        || *kind == parser_kind(&["Tactic", "quotSeq"])
-        || *kind == parser_kind(&["Command", "quot"])
+    crate::is_parser_kind(kind, &["Term", "quot"])
+        || crate::is_parser_kind(kind, &["Term", "dynamicQuot"])
+        || crate::is_parser_kind(kind, &["Tactic", "quot"])
+        || crate::is_parser_kind(kind, &["Tactic", "quotSeq"])
+        || crate::is_parser_kind(kind, &["Command", "quot"])
 }
 
 /// Unwrap a syntax quotation node into `(category_name, body_syntax)`.

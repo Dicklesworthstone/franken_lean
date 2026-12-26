@@ -18,7 +18,7 @@ use super::*;
 const DEPENDENCIES: &str = include_str!("string_append/dependencies.txt");
 
 fn name(label: &str) -> Name {
-    Name::from_components(label.split('.'))
+    crate::spelled::name(label)
 }
 
 fn dependency_name(

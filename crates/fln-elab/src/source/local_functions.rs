@@ -522,12 +522,13 @@ impl Context {
             reference = Expr::app(reference, Expr::fvar(local.id.clone()));
         }
         let type_ = value.type_.clone();
+        let lift_context = self.txn.lctx.clone();
         self.deferred_local_functions.push(Deferred {
             id,
             value,
             captures,
             lift_name,
-            lift_context: self.txn.lctx.clone(),
+            lift_context,
             partial_marker,
             capture_names,
             attributes,

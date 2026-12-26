@@ -1,9 +1,10 @@
 //! The fast loops are invisible: generated programs of several functions answer,
 //! count, stop and release exactly as in the general loop.
 //!
-//! Functions take up to nine parameters (numbers, arrays, records, lists), moved
-//! or lent, branch on what they compute, and call each other, last or not, by name
-//! or through a closure over some of the arguments, supplied at once or in two steps.
+//! Functions take up to nine parameters (numbers, integers of 8, 32 and 64 bits, arrays,
+//! records, lists), moved or lent, branch on what they compute, and call each other, last or
+//! not, by name or through a closure over some of the arguments, supplied at once or in two
+//! steps.
 #![forbid(unsafe_code)]
 
 use fln_comp::flbc::{
@@ -16,6 +17,7 @@ use fln_rt::obj::{Obj, shadow};
 use fln_vm::extern_row::{ArgumentOwnership as CA, Ownership, ResultOwnership as CR};
 use fln_vm::extern_table_generated::EXTERN_ROWS;
 use fln_vm::interpreter::{CancellationProbe, ExecutionLimits, VmExit, execute};
+use std::sync::{Mutex, PoisonError};
 
 /// Never cancels, but keeps a run in the general loop.
 struct NeverCancelled;
@@ -31,21 +33,64 @@ enum Kind {
     Number,
     /// Of numbers.
     Array,
+    /// Of arrays of numbers.
+    Rows,
     /// A number and an array.
     Record,
     /// Empty is the scalar 0; otherwise a number and a list.
     List,
+    /// Integers of 8, 32 and 64 bits. Only the last is kept in a box.
+    Byte,
+    Half,
+    Wide,
+    /// Of integers of 64 bits.
+    Words,
+    /// An integer of 64 bits and a number.
+    Seal,
 }
 
-const KINDS: [Kind; 4] = [Kind::Number, Kind::Array, Kind::Record, Kind::List];
+const KINDS: [Kind; 10] = [
+    Kind::Number,
+    Kind::Array,
+    Kind::Rows,
+    Kind::Record,
+    Kind::List,
+    Kind::Byte,
+    Kind::Half,
+    Kind::Wide,
+    Kind::Words,
+    Kind::Seal,
+];
+const PLAIN: &[Kind] = KINDS.first_chunk::<5>().unwrap();
+const INTEGERS: &[Kind] = &[
+    Kind::Number,
+    Kind::Byte,
+    Kind::Half,
+    Kind::Wide,
+    Kind::Wide,
+    Kind::Words,
+    Kind::Seal,
+];
 const RECORD: u8 = 0;
 const CONS: u8 = 1;
+const SEAL: u8 = 2;
 
 impl Kind {
     fn result(self) -> C {
         match self {
-            Self::Array | Self::Record => C::Owned,
+            Self::Array | Self::Rows | Self::Record => C::Owned,
+            Self::Wide | Self::Words | Self::Seal => C::Owned,
             Self::Number | Self::List => C::OwnedOrScalar,
+            Self::Byte | Self::Half => C::Scalar,
+        }
+    }
+
+    /// The library's name of an integer type.
+    fn family(self) -> &'static str {
+        match self {
+            Self::Byte => "UInt8",
+            Self::Half => "UInt32",
+            _ => "UInt64",
         }
     }
 }
@@ -68,6 +113,15 @@ impl Random {
             self.below(9) as u64
         }
     }
+
+    /// Of any size up to 64 bits.
+    fn bits(&mut self) -> u64 {
+        match self.below(3) {
+            0 => self.number(),
+            1 => [255, 256, 1 << 32, 1 << 63, u64::MAX, 0x9E37_79B9_7F4A_7C15][self.below(6)],
+            _ => self.0 >> self.below(64),
+        }
+    }
 }
 
 struct Signature {
@@ -81,14 +135,63 @@ type Values = Vec<(u16, Kind)>;
 struct Body<'a> {
     random: &'a mut Random,
     signatures: &'a [Signature],
+    kinds: &'static [Kind],
     code: Vec<I>,
     next: u16,
     fuel: u16,
     result: Kind,
+    /// Whether a register may be written again while it can still be read.
+    rewrites: bool,
 }
 
 const fn r(index: u16) -> Register {
     Register::new(index)
+}
+
+fn native(dst: u16, name: &str, args: &[u16]) -> I {
+    let row = EXTERN_ROWS.iter().find(|row| row.id == name).unwrap();
+    let ownership = Ownership::parse(row.ownership).unwrap();
+    I::Intrinsic {
+        dst: r(dst),
+        row: name.to_owned(),
+        args: args.iter().copied().map(r).collect(),
+        argument_ownership: ownership
+            .argument_ownership(args.len())
+            .unwrap()
+            .into_iter()
+            .map(|argument| match argument {
+                CA::Borrowed => A::Borrowed,
+                CA::Owned => A::Owned,
+                CA::Unique => A::Unique,
+                CA::Scalar => A::Scalar,
+            })
+            .collect(),
+        result_ownership: match ownership.result_ownership().unwrap() {
+            CR::Borrowed => R::Borrowed,
+            CR::Owned => R::Owned,
+            CR::Scalar => R::Scalar,
+            CR::RawObject => R::RawObject,
+        },
+    }
+}
+
+fn made(dst: u16, tag: u8, fields: &[u16]) -> I {
+    I::Ctor {
+        dst: r(dst),
+        tag,
+        fields: fields.iter().copied().map(r).collect(),
+        scalar_bytes: Vec::new(),
+    }
+}
+
+fn part(dst: u16, src: u16, tag: u8, field: u16) -> I {
+    I::CtorField {
+        dst: r(dst),
+        src: r(src),
+        expected_tag: tag,
+        expected_fields: 2,
+        field,
+    }
 }
 
 impl Body<'_> {
@@ -105,53 +208,36 @@ impl Body<'_> {
 
     fn row(&mut self, name: &str, args: &[u16]) -> u16 {
         let dst = self.fresh();
-        let row = EXTERN_ROWS.iter().find(|row| row.id == name).unwrap();
-        let ownership = Ownership::parse(row.ownership).unwrap();
-        self.code.push(I::Intrinsic {
-            dst: r(dst),
-            row: name.to_owned(),
-            args: args.iter().copied().map(r).collect(),
-            argument_ownership: ownership
-                .argument_ownership(args.len())
-                .unwrap()
-                .into_iter()
-                .map(|argument| match argument {
-                    CA::Borrowed => A::Borrowed,
-                    CA::Owned => A::Owned,
-                    CA::Unique => A::Unique,
-                    CA::Scalar => A::Scalar,
-                })
-                .collect(),
-            result_ownership: match ownership.result_ownership().unwrap() {
-                CR::Borrowed => R::Borrowed,
-                CR::Owned => R::Owned,
-                CR::Scalar => R::Scalar,
-                CR::RawObject => R::RawObject,
-            },
-        });
+        self.code.push(native(dst, name, args));
         dst
+    }
+
+    /// An integer of this kind, from a number that may be too large for it.
+    fn integer(&mut self, kind: Kind) -> u16 {
+        let value = self.random.bits();
+        let number = if value >> 63 == 0 {
+            self.nat(value)
+        } else {
+            let dst = self.fresh();
+            let limbs_le = vec![value];
+            self.code.push(I::NatBig {
+                dst: r(dst),
+                limbs_le,
+            });
+            dst
+        };
+        self.row(&format!("extern:{}.ofNat", kind.family()), &[number])
     }
 
     fn make(&mut self, tag: u8, fields: &[u16]) -> u16 {
         let dst = self.fresh();
-        self.code.push(I::Ctor {
-            dst: r(dst),
-            tag,
-            fields: fields.iter().copied().map(r).collect(),
-            scalar_bytes: Vec::new(),
-        });
+        self.code.push(made(dst, tag, fields));
         dst
     }
 
     fn field(&mut self, src: u16, tag: u8, field: u16) -> u16 {
         let dst = self.fresh();
-        self.code.push(I::CtorField {
-            dst: r(dst),
-            src: r(src),
-            expected_tag: tag,
-            expected_fields: 2,
-            field,
-        });
+        self.code.push(part(dst, src, tag, field));
         dst
     }
 
@@ -175,9 +261,15 @@ impl Body<'_> {
                 let value = self.random.number();
                 self.nat(value)
             }
-            Kind::Array => {
+            Kind::Byte | Kind::Half | Kind::Wide => self.integer(kind),
+            Kind::Array | Kind::Rows | Kind::Words => {
+                let item = match kind {
+                    Kind::Rows => Kind::Array,
+                    Kind::Words => Kind::Wide,
+                    _ => Kind::Number,
+                };
                 let items: Vec<Register> = (0..self.random.below(5))
-                    .map(|_| r(self.read(values, Kind::Number)))
+                    .map(|_| r(self.read(values, item)))
                     .collect();
                 let dst = self.fresh();
                 self.code.push(I::Array { dst: r(dst), items });
@@ -189,6 +281,13 @@ impl Body<'_> {
                     self.read(values, Kind::Array),
                 ];
                 self.make(RECORD, &fields)
+            }
+            Kind::Seal => {
+                let fields = [
+                    self.read(values, Kind::Wide),
+                    self.read(values, Kind::Number),
+                ];
+                self.make(SEAL, &fields)
             }
             Kind::List => self.nat(0),
         };
@@ -318,6 +417,26 @@ impl Body<'_> {
     }
 
     fn operation(&mut self, values: &mut Values) {
+        if self.rewrites && self.random.below(8) == 0 {
+            let numbers = values.iter().filter(|value| value.1 == Kind::Number);
+            let numbers: Vec<u16> = numbers.map(|value| value.0).collect();
+            if !numbers.is_empty() {
+                let dst = r(numbers[self.random.below(numbers.len())]);
+                let value = self.random.number();
+                self.code.push(I::Nat { dst, value });
+            }
+        }
+        let has_integers = self.kinds.contains(&Kind::Wide);
+        if has_integers && self.random.below(3) != 0 {
+            let made = self.integer_operation(values);
+            values.push(made);
+            return;
+        }
+        let (item, holder) = match self.random.below(3) {
+            0 if has_integers => (Kind::Wide, Kind::Words),
+            0 => (Kind::Array, Kind::Rows),
+            _ => (Kind::Number, Kind::Array),
+        };
         let (made, kind) = match self.random.below(13) {
             0..=3 => {
                 const ROWS: [&str; 7] = [
@@ -337,48 +456,48 @@ impl Body<'_> {
                 (self.row(row, &args), Kind::Number)
             }
             4 => {
-                let array = self.read(values, Kind::Array);
+                let array = self.read(values, holder);
                 (self.row("extern:Array.size", &[array]), Kind::Number)
             }
-            5 | 6 => {
-                let array = self.read(values, Kind::Array);
-                let index = self.index(values, array);
+            5 if self.random.below(2) == 0 => {
+                // Outside its array this one reports a panic, so there is an element.
+                let value = self.take(values, item);
+                let array = self.take(values, holder);
+                let array = self.row("extern:Array.push", &[array, value]);
+                values.push((array, holder));
+                let number = self.read(values, Kind::Number);
+                let size = self.row("extern:Array.size", &[array]);
+                let index = self.row("extern:Nat.mod", &[number, size]);
+                let default = self.read(values, item);
                 (
-                    self.row("extern:Array.getInternal", &[array, index]),
-                    Kind::Number,
+                    self.row("extern:Array.get!Internal", &[default, array, index]),
+                    item,
                 )
             }
-            7 => {
-                let array = self.read(values, Kind::Array);
+            5 | 6 => {
+                let array = self.read(values, holder);
                 let index = self.index(values, array);
-                let value = self.take(values, Kind::Number);
-                let dst = self.fresh();
-                self.code.push(I::Copy {
-                    dst: r(dst),
-                    src: r(array),
-                });
-                if value != index && self.random.below(2) == 0 {
+                (self.row("extern:Array.getInternal", &[array, index]), item)
+            }
+            7 => {
+                let array = self.read(values, holder);
+                let index = self.index(values, array);
+                let mut value = self.take(values, item);
+                let changed = self.copy(array);
+                if value == index {
+                    value = self.copy(value);
+                } else if self.random.below(2) == 0 {
                     values.retain(|kept| kept.0 != array);
                 }
-                let value = if value == index {
-                    let dst = self.fresh();
-                    self.code.push(I::Copy {
-                        dst: r(dst),
-                        src: r(value),
-                    });
-                    dst
-                } else {
-                    value
-                };
                 (
-                    self.row("extern:Array.set", &[dst, index, value]),
-                    Kind::Array,
+                    self.row("extern:Array.set", &[changed, index, value]),
+                    holder,
                 )
             }
             8 => {
-                let value = self.take(values, Kind::Number);
-                let array = self.take(values, Kind::Array);
-                (self.row("extern:Array.push", &[array, value]), Kind::Array)
+                let value = self.take(values, item);
+                let array = self.take(values, holder);
+                (self.row("extern:Array.push", &[array, value]), holder)
             }
             9 => {
                 let fields = [
@@ -403,7 +522,7 @@ impl Body<'_> {
                 (self.make(CONS, &fields), Kind::List)
             }
             _ => {
-                let kind = KINDS[self.random.below(KINDS.len())];
+                let kind = self.kinds[self.random.below(self.kinds.len())];
                 let src = self.read(values, kind);
                 let dst = self.fresh();
                 self.code.push(I::Copy {
@@ -414,6 +533,74 @@ impl Body<'_> {
             }
         };
         values.push((made, kind));
+    }
+
+    fn integer_operation(&mut self, values: &mut Values) -> (u16, Kind) {
+        const BINARY: [&str; 10] = [
+            "add",
+            "sub",
+            "mul",
+            "div",
+            "mod",
+            "land",
+            "lor",
+            "xor",
+            "shiftLeft",
+            "shiftRight",
+        ];
+        const INTEGER: [Kind; 5] = [Kind::Wide, Kind::Wide, Kind::Wide, Kind::Half, Kind::Byte];
+        let kind = INTEGER[self.random.below(INTEGER.len())];
+        let family = kind.family();
+        let any = |names: &[&str], random: &mut Random| {
+            format!("extern:{family}.{}", names[random.below(names.len())])
+        };
+        match self.random.below(12) {
+            0..=4 => {
+                let row = any(&BINARY, self.random);
+                let args = [self.read(values, kind), self.read(values, kind)];
+                (self.row(&row, &args), kind)
+            }
+            5 => {
+                let row = any(&["complement", "neg", "log2"], self.random);
+                let args = [self.read(values, kind)];
+                (self.row(&row, &args), kind)
+            }
+            6 => {
+                let row = any(&["decEq", "decLe", "decLt"], self.random);
+                let args = [self.read(values, kind), self.read(values, kind)];
+                (self.row(&row, &args), Kind::Number)
+            }
+            7 => {
+                let args = [self.read(values, kind)];
+                let row = format!("extern:{family}.toNat");
+                (self.row(&row, &args), Kind::Number)
+            }
+            8 => {
+                let args = [self.read(values, Kind::Number)];
+                let row = format!("extern:{family}.ofNat");
+                (self.row(&row, &args), kind)
+            }
+            9 => {
+                let others = [Kind::Byte, Kind::Half, Kind::Wide].map(|to| (to, to.family()));
+                let others = others.into_iter().filter(|(to, _)| *to != kind);
+                let (to, name) = others.clone().nth(self.random.below(2)).unwrap();
+                let args = [self.read(values, kind)];
+                let row = format!("extern:{family}.to{name}");
+                (self.row(&row, &args), to)
+            }
+            10 => {
+                let args = [self.read(values, Kind::Wide), self.read(values, Kind::Wide)];
+                (self.row("extern:mixHash", &args), Kind::Wide)
+            }
+            _ => {
+                let seal = self.read(values, Kind::Seal);
+                if self.random.below(3) == 0 {
+                    (self.field(seal, SEAL, 1), Kind::Number)
+                } else {
+                    (self.field(seal, SEAL, 0), Kind::Wide)
+                }
+            }
+        }
     }
 
     /// Inside the array, unless it is empty; now and then any number at all.
@@ -438,24 +625,42 @@ impl Body<'_> {
         }
         if height > 0 && self.random.below(3) != 0 {
             let list = (self.random.below(3) == 0).then(|| self.read(&mut values, Kind::List));
+            // One test holds for the empty list, the other for any other.
+            let mut by_shape = false;
             let condition = match list {
                 Some(list) => {
-                    let dst = self.fresh();
-                    self.code.push(I::ScalarTagTest {
-                        dst: r(dst),
-                        src: r(list),
-                        expected_tag: 0,
+                    let (dst, src) = (r(self.fresh()), r(list));
+                    by_shape = self.random.below(2) == 0;
+                    self.code.push(if by_shape {
+                        I::CtorTest {
+                            dst,
+                            src,
+                            expected_tag: CONS,
+                            expected_fields: 2,
+                        }
+                    } else {
+                        I::ScalarTagTest {
+                            dst,
+                            src,
+                            expected_tag: 0,
+                        }
                     });
-                    dst
+                    dst.get()
                 }
                 None => {
-                    let args = [
-                        self.read(&mut values, Kind::Number),
-                        self.read(&mut values, Kind::Number),
-                    ];
-                    let tests = ["extern:Nat.decLe", "extern:Nat.decEq", "extern:Nat.decLt"];
-                    let test = tests[self.random.below(tests.len())];
-                    self.row(test, &args)
+                    let kind = match self.random.below(3) {
+                        0 | 1 if self.kinds.contains(&Kind::Wide) => {
+                            [Kind::Wide, Kind::Wide, Kind::Byte, Kind::Half][self.random.below(4)]
+                        }
+                        _ => Kind::Number,
+                    };
+                    let family = match kind {
+                        Kind::Number => "Nat",
+                        kind => kind.family(),
+                    };
+                    let args = [self.read(&mut values, kind), self.read(&mut values, kind)];
+                    let test = ["decLe", "decEq", "decLt"][self.random.below(3)];
+                    self.row(&format!("extern:{family}.{test}"), &args)
                 }
             };
             let branch = self.code.len();
@@ -466,10 +671,15 @@ impl Body<'_> {
                 nonzero: target(branch + 1),
             });
             let mut full = values.clone();
-            if let Some(list) = list {
-                let head = self.field(list, CONS, 0);
-                let tail = self.field(list, CONS, 1);
-                full.extend([(head, Kind::Number), (tail, Kind::List)]);
+            let open = |body: &mut Self, values: &mut Values| {
+                if let Some(list) = list {
+                    let head = body.field(list, CONS, 0);
+                    let tail = body.field(list, CONS, 1);
+                    values.extend([(head, Kind::Number), (tail, Kind::List)]);
+                }
+            };
+            if !by_shape {
+                open(self, &mut full);
             }
             self.block(full, height - 1);
             self.code[branch] = I::JumpIfZero {
@@ -477,6 +687,9 @@ impl Body<'_> {
                 zero: target(branch + 1),
                 nonzero: target(self.code.len()),
             };
+            if by_shape {
+                open(self, &mut values);
+            }
             self.block(values, height - 1);
             return;
         }
@@ -496,6 +709,11 @@ impl Body<'_> {
 /// Each function's first argument is fuel, so every program ends.
 fn generated(seed: u64) -> ValidatedProgram {
     let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let kinds = match seed % 3 {
+        0 => PLAIN,
+        1 => INTEGERS,
+        _ => &KINDS,
+    };
     let mut signatures = vec![Signature {
         parameters: Vec::new(),
         result: Kind::Number,
@@ -503,8 +721,9 @@ fn generated(seed: u64) -> ValidatedProgram {
     for _ in 0..1 + random.below(3) {
         let parameters = std::iter::once((Kind::Number, A::Borrowed))
             .chain((0..random.below(9)).map(|_| {
-                let kind = KINDS[random.below(KINDS.len())];
-                let mode = if kind == Kind::Number || random.below(2) == 0 {
+                let kind = kinds[random.below(kinds.len())];
+                let is_number = matches!(kind, Kind::Number | Kind::Byte | Kind::Half);
+                let mode = if is_number || random.below(2) == 0 {
                     A::Borrowed
                 } else {
                     A::Owned
@@ -514,7 +733,7 @@ fn generated(seed: u64) -> ValidatedProgram {
             .collect();
         signatures.push(Signature {
             parameters,
-            result: KINDS[random.below(KINDS.len())],
+            result: kinds[random.below(kinds.len())],
         });
     }
     signatures[0].result = signatures[1].result;
@@ -525,10 +744,12 @@ fn generated(seed: u64) -> ValidatedProgram {
         let mut body = Body {
             random: &mut random,
             signatures: &signatures,
+            kinds,
             code: Vec::new(),
             next: arity,
             fuel: 0,
             result: signature.result,
+            rewrites: seed.is_multiple_of(4),
         };
         let mut values: Values = signature
             .parameters
@@ -603,6 +824,11 @@ fn written(value: &Obj, room: &mut usize) -> String {
             .collect();
         return format!("[{size}: {}]", items.join(", "));
     }
+    if let Some(bits) = value.try_ctor_scalar_u64(0)
+        && value.header().other == 0
+    {
+        return format!("box {bits}");
+    }
     format!(
         "{}({}, {})",
         value.obj_tag(),
@@ -629,12 +855,16 @@ fn run(
     }
 }
 
+/// The record of live objects is one for the whole process, and tests run at once.
+static RECORDING: Mutex<()> = Mutex::new(());
+
 /// What the fast loop makes of the program, checked against the general one.
 fn agree(
     program: &ValidatedProgram,
     limits: ExecutionLimits,
     name: &str,
 ) -> (String, Option<(u64, u64)>) {
+    let _alone = RECORDING.lock().unwrap_or_else(PoisonError::into_inner);
     shadow::enable();
     let fast = run(program, limits, None);
     let (events, live) = shadow::disable_and_drain();
@@ -654,7 +884,7 @@ fn agree(
 #[test]
 fn generated_programs_of_many_functions_end_alike_in_every_loop() {
     let (mut answers, mut refusals, mut wide, mut closures) = (0, 0, 0, 0);
-    for seed in 1..=1200u64 {
+    for seed in 1..=2400u64 {
         let program = generated(seed);
         let name = format!("program {seed}");
         wide += usize::from(program.functions().iter().any(|function| {
@@ -696,11 +926,230 @@ fn generated_programs_of_many_functions_end_alike_in_every_loop() {
             agree(&program, limits, &name);
         }
     }
-    assert!(answers > 600, "{answers} programs answer");
+    assert!(answers > 1200, "{answers} programs answer");
     assert!(refusals > 30, "{refusals} programs are refused");
     assert!(wide > 300, "{wide} programs have a wide tail call");
     assert!(
         closures > 300,
         "{closures} programs end in a closure's call"
     );
+}
+
+/// Arity, registers and code.
+type Written = (u16, u16, Vec<I>);
+
+/// A program that calls the first of these functions with `argument`, for such a `result`.
+fn by_hand(argument: u64, functions: &[Written], result: C) -> Program {
+    let entry = vec![
+        I::Nat {
+            dst: r(0),
+            value: argument,
+        },
+        I::Call {
+            dst: r(1),
+            function: FunctionId::new(1),
+            args: vec![r(0)],
+            argument_ownership: vec![A::Borrowed],
+            result_ownership: result,
+        },
+        I::Return { src: r(1) },
+    ];
+    let functions = std::iter::once((0, 2, entry))
+        .chain(functions.iter().cloned())
+        .enumerate()
+        .map(|(index, (arity, register_count, code))| Function {
+            id: FunctionId::new(index as u32),
+            arity,
+            parameter_ownership: vec![A::Borrowed; arity.into()],
+            result_ownership: if index == 1 { result } else { C::OwnedOrScalar },
+            register_count,
+            code,
+        })
+        .collect();
+    Program::new(FunctionId::new(0), functions)
+}
+
+fn call(dst: u16, function: u32, argument: u16) -> I {
+    I::Call {
+        dst: r(dst),
+        function: FunctionId::new(function),
+        args: vec![r(argument)],
+        argument_ownership: vec![A::Borrowed],
+        result_ownership: C::OwnedOrScalar,
+    }
+}
+
+/// Shapes that the generated programs do not happen to have.
+#[test]
+fn unusual_programs_end_alike_in_every_loop() {
+    let nat = |dst, value| I::Nat { dst: r(dst), value };
+    let add = |dst, a, b| native(dst, "extern:Nat.add", &[a, b]);
+    let give = |src| I::Return { src: r(src) };
+    let to_last = |args: &[u16]| I::TailCall {
+        function: FunctionId::new(2),
+        args: args.iter().copied().map(r).collect(),
+        argument_ownership: vec![A::Borrowed; args.len()],
+        result_ownership: C::OwnedOrScalar,
+    };
+    let unless_zero = |cond, zero, nonzero| I::JumpIfZero {
+        cond: r(cond),
+        zero: Pc::new(zero),
+        nonzero: Pc::new(nonzero),
+    };
+    let cases: Vec<(&str, u64, Vec<Written>, &str)> = vec![
+        (
+            // Register 2 is free while 3 is written, and is then written again.
+            "a register written twice",
+            10,
+            vec![(
+                1,
+                6,
+                vec![
+                    nat(1, 1),
+                    add(2, 0, 1),
+                    add(3, 2, 1),
+                    nat(4, 5),
+                    add(2, 0, 4),
+                    add(5, 3, 2),
+                    give(5),
+                ],
+            )],
+            "27",
+        ),
+        (
+            // Of the two results, one is an object and the other could be a word.
+            "a register that receives two results",
+            10,
+            vec![
+                (
+                    1,
+                    4,
+                    vec![
+                        call(1, 2, 0),
+                        add(2, 1, 0),
+                        call(1, 3, 0),
+                        add(3, 1, 2),
+                        give(3),
+                    ],
+                ),
+                (
+                    1,
+                    3,
+                    vec![nat(1, 15), native(2, "extern:Nat.gcd", &[0, 1]), give(2)],
+                ),
+                (1, 3, vec![nat(1, 1), add(2, 0, 1), give(2)]),
+            ],
+            "26",
+        ),
+        (
+            "one value in two fields",
+            7,
+            vec![(
+                1,
+                8,
+                vec![
+                    made(1, RECORD, &[0, 0]),
+                    made(2, RECORD, &[1, 1]),
+                    part(3, 2, RECORD, 0),
+                    part(4, 2, RECORD, 1),
+                    part(5, 3, RECORD, 0),
+                    part(6, 4, RECORD, 1),
+                    add(7, 5, 6),
+                    give(7),
+                ],
+            )],
+            "14",
+        ),
+        (
+            "one value for two parameters of the next turn",
+            3,
+            vec![
+                (1, 2, vec![made(1, RECORD, &[0, 0]), to_last(&[0, 1, 1])]),
+                (
+                    3,
+                    8,
+                    vec![
+                        unless_zero(0, 1, 5),
+                        part(3, 1, RECORD, 0),
+                        part(4, 2, RECORD, 1),
+                        add(5, 3, 4),
+                        give(5),
+                        native(6, "extern:Nat.pred", &[0]),
+                        made(7, RECORD, &[0, 0]),
+                        to_last(&[6, 7, 7]),
+                    ],
+                ),
+            ],
+            "2",
+        ),
+        (
+            "a native operation that is refused in the middle of a block",
+            7,
+            vec![(
+                1,
+                3,
+                vec![
+                    native(1, "extern:String.length", &[0]),
+                    add(2, 0, 1),
+                    give(2),
+                ],
+            )],
+            "refused",
+        ),
+    ];
+    // Both ways out of a branch use one object as a number.
+    let either = |argument, answer| {
+        let code = vec![
+            nat(1, 12),
+            native(2, "extern:Nat.gcd", &[0, 1]),
+            unless_zero(0, 3, 5),
+            add(3, 2, 1),
+            give(3),
+            add(4, 2, 2),
+            give(4),
+        ];
+        let name = "an object that is a number on both ways";
+        (name, argument, vec![(1, 5, code)], answer)
+    };
+    let mut programs: Vec<(&str, Program, &str)> = cases
+        .into_iter()
+        .chain([either(0, "24"), either(8, "8")])
+        .map(|(name, argument, functions, answer)| {
+            (
+                name,
+                by_hand(argument, &functions, C::OwnedOrScalar),
+                answer,
+            )
+        })
+        .collect();
+    let number = by_hand(7, &[(1, 1, vec![give(0)])], C::Owned);
+    programs.push(("a number returned for an object", number, "refused"));
+    for (name, program, answer) in programs {
+        let program = flbc::validate(program).unwrap();
+        let mut forms = vec![program.clone()];
+        // The rewritten registers cannot get drops.
+        if let Ok(owned) = flbc::insert_ownership(&program, OwnershipLimits::default()) {
+            forms.push(owned.into_program());
+        }
+        for program in &forms {
+            let limits = ExecutionLimits::default();
+            let (ending, usage) = agree(program, limits, name);
+            assert!(ending.starts_with(answer), "{name}: {ending}");
+            let (steps, depth) = usage.expect("the default allowance is enough");
+            for max_steps in 0..steps {
+                let limits = ExecutionLimits {
+                    max_steps,
+                    ..limits
+                };
+                agree(program, limits, name);
+            }
+            for max_stack_depth in 0..depth {
+                let limits = ExecutionLimits {
+                    max_stack_depth,
+                    ..limits
+                };
+                agree(program, limits, name);
+            }
+        }
+    }
 }

@@ -282,16 +282,17 @@ impl Context {
         if captured.is_some()
             && (cx.auxiliary_declarations.len() > prior_aux_len || cx.matcher_state.is_some())
         {
-            self.txn.env = cx.txn.env;
+            self.txn.env = cx.txn.env.clone();
             self.auxiliary_declarations
                 .extend(cx.auxiliary_declarations.drain(prior_aux_len..));
-            self.auxiliary_visibility = cx.auxiliary_visibility;
-            self.private_decl_world = cx.private_decl_world;
-            self.aux_names = cx.aux_names;
-            self.header_aux_names = cx.header_aux_names;
-            self.aux_lemma_cache = cx.aux_lemma_cache;
+            self.auxiliary_visibility = std::mem::take(&mut cx.auxiliary_visibility);
+            self.private_decl_world = cx.private_decl_world.take();
+            self.aux_names = cx.aux_names.take();
+            self.header_aux_names = cx.header_aux_names.take();
             self.noncomputable_definition |= cx.noncomputable_definition;
-            if let Some(cx_matchers) = cx.matcher_state {
+            let cx_matchers = cx.matcher_state.take();
+            self.aux_lemma_cache = cx.aux_lemma_cache;
+            if let Some(cx_matchers) = cx_matchers {
                 self.matcher_state
                     .get_or_insert_with(|| Box::new(MatcherState::default()))
                     .matchers
@@ -1903,7 +1904,7 @@ impl Context {
 
     /// Whether `syntax` (after stripping parens and `x@p` aliases) is a plain
     /// hole `_` or non-constructor variable identifier at `expected`.
-    fn is_simple_var_or_hole_pattern(
+    pub(in crate::source) fn is_simple_var_or_hole_pattern(
         &mut self,
         mut syntax: &Syntax,
         expected: &Expr,
@@ -3561,7 +3562,7 @@ pub(in crate::source) fn match_parts(
 }
 
 /// The discriminants (including optional `h :` equality binder names) and alternatives of a
-/// `match` with no explicit motive or `generalizing` modifier.
+/// `match` with no explicit motive or `generalizing` modifier, whether of a term or of `do`.
 pub(in crate::source) fn match_parts_with_eqs(
     body: &Syntax,
 ) -> Option<(Vec<WrittenDiscriminant<'_>>, Vec<WrittenAlternative<'_>>)> {
@@ -3579,7 +3580,8 @@ pub(in crate::source) fn match_parts_with_eqs(
     };
     if !matches!(keyword, Syntax::Atom { val, .. } if val == "match")
         || !matches!(with, Syntax::Atom { val, .. } if val == "with")
-        || !null_args(generalizing)?.is_empty()
+        || !(null_args(generalizing)?.is_empty()
+            || crate::source::matching::is_do_match(generalizing))
         || !null_args(motive)?.is_empty()
     {
         return None;

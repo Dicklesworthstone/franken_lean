@@ -230,7 +230,8 @@ impl Preparation<'_> {
                                         || self.st_ref_record_forbidden(&constructor.induct)?
                                         || self.array_record_forbidden(&constructor.induct)?
                                         || self.thunk_record_forbidden(&constructor.induct)?
-                                        || self.task_record_forbidden(&constructor.induct)?)
+                                        || self.task_record_forbidden(&constructor.induct)?
+                                        || self.word_record_forbidden(&constructor.induct)?)
                                 {
                                     return Ok(None);
                                 }

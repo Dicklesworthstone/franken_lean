@@ -30,7 +30,8 @@ pub(super) struct Store {
     substring: Option<(Name, Name)>,
     slice: Option<Name>,
     byte: Option<[Name; 3]>,
-    word64: Option<[Name; 3]>,
+    /// The constructors around a `UInt64`, or none when the word is native.
+    word64: Option<Option<[Name; 3]>>,
     word_to_nat: Option<(IntrinsicBinding, Expr)>,
     hash: hash::Store,
     byte_view: Option<Expr>,
@@ -392,12 +393,18 @@ impl Preparation<'_> {
         if self.string_bootstrap.word64.is_some() {
             return Ok(());
         }
-        let (word, word_fields) = self.string_bootstrap_record(c("UInt64"), 1)?;
-        let (bits, bits_fields) = self.string_bootstrap_record(word_fields[0].clone(), 1)?;
-        let (finite, finite_fields) = self.string_bootstrap_record(bits_fields[0].clone(), 2)?;
-        if finite_fields != [c("Nat"), proofs::erased_type()] {
-            return Err(unsupported("String hash checked UInt64 fields"));
-        }
+        let constructors = if self.word_is_native(ValueType::UInt64)? {
+            None
+        } else {
+            let (word, word_fields) = self.string_bootstrap_record(c("UInt64"), 1)?;
+            let (bits, bits_fields) = self.string_bootstrap_record(word_fields[0].clone(), 1)?;
+            let (finite, finite_fields) =
+                self.string_bootstrap_record(bits_fields[0].clone(), 2)?;
+            if finite_fields != [c("Nat"), proofs::erased_type()] {
+                return Err(unsupported("String hash checked UInt64 fields"));
+            }
+            Some([word, bits, finite])
+        };
         if self.environment.contains(&name(NATIVE_WORD64))
             || self.environment.contains(&name(NATIVE_WORD_TO_NAT))
         {
@@ -430,17 +437,20 @@ impl Preparation<'_> {
         binding.name = name(NATIVE_WORD_TO_NAT);
         self.string_bootstrap.word_to_nat =
             Some((binding, function(&[c(NATIVE_WORD64)], c("Nat"))));
-        self.string_bootstrap.word64 = Some([word, bits, finite]);
+        self.string_bootstrap.word64 = Some(constructors);
         Ok(())
     }
 
     fn string_bootstrap_word64_from_native(&mut self, value: Expr) -> Result<Expr, IngressError> {
         self.string_bootstrap_word64()?;
-        let [word, bits, finite] = self
+        let Some([word, bits, finite]) = self
             .string_bootstrap
             .word64
             .clone()
-            .expect("checked word layout");
+            .expect("checked word layout")
+        else {
+            return Ok(value);
+        };
         let natural = Expr::app(c(NATIVE_WORD_TO_NAT), value);
         let mut result = Expr::app(
             Expr::app(Expr::const_(finite, vec![]), natural),

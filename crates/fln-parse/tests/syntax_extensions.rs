@@ -444,7 +444,7 @@ fn exhausting_anonymous_syntax_names_is_bounded_and_publishes_no_parser() {
     };
     assert_eq!(attempts.get(), limit);
     assert!(grammar.declared().is_empty());
-    assert!(std::rc::Rc::ptr_eq(&before, &grammar.grammar()));
+    assert!(std::sync::Arc::ptr_eq(&before, &grammar.grammar()));
     let declaration = grammar
         .try_declare_with_macro_builtins(parsed.syntax(), &|_| None, &|_| false)
         .unwrap()
@@ -1372,7 +1372,7 @@ fn unsupported_runtime_macro_bodies_preserve_the_previous_snapshot() {
         assert_eq!(after.rules, snapshot.rules);
         assert_eq!(after.orders, snapshot.orders);
         assert_eq!(after.activations, snapshot.activations);
-        assert!(std::rc::Rc::ptr_eq(&file.grammar(), &before));
+        assert!(std::sync::Arc::ptr_eq(&file.grammar(), &before));
     }
 }
 

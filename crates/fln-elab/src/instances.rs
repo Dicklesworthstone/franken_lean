@@ -15,6 +15,7 @@ pub mod numeric;
 pub mod scoped;
 pub mod slg_table;
 
+use crate::ordered::{OrdMap, OrdSet};
 use fln_core::expr::{BinderInfo, Expr, ExprNode};
 use fln_core::name::{LeafView, Name};
 use fln_env::constants::{ConstantInfo, DefinitionSafety, ReducibilityHints};
@@ -110,30 +111,39 @@ pub struct InstanceEntry {
 }
 
 /// Each `(declaration, scope)` pair's slot in its candidate list.
-type Positions = BTreeMap<(Name, Option<Name>), usize>;
+type Positions = OrdMap<(Name, Option<Name>), usize>;
 
-/// A registry built from a valid prefix, its positions, and the prefix lengths it covers.
-type PrefixSeed = (
-    std::sync::Arc<InstanceRegistry>,
-    std::sync::Arc<Positions>,
-    (usize, usize),
-);
+/// The candidates of each class. Copies of the map share the lists too.
+type Candidates = OrdMap<Name, std::sync::Arc<Vec<InstanceEntry>>>;
+
+/// Both journals folded in the order of their rows, hidden rows included: what the next row is
+/// added to. Copies share their entries, so the fold of a journal with one more row costs the row.
+#[derive(Debug, Clone, Default)]
+struct Fold {
+    registry: InstanceRegistry,
+    positions: Positions,
+    /// The instances declared here rather than activated from an import.
+    native: OrdSet<Name>,
+}
+
+/// A fold of a valid prefix, and the lengths of the prefixes it covers.
+type PrefixSeed = (std::sync::Arc<Fold>, (usize, usize));
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InstanceRegistry {
-    classes: BTreeSet<Name>,
-    instances: BTreeMap<Name, Vec<InstanceEntry>>,
+    classes: OrdSet<Name>,
+    instances: Candidates,
     imported: imported::Metadata,
     /// Dormant namespace registrations, in their original journal order.
-    scoped: BTreeMap<Name, BTreeMap<Name, Vec<InstanceEntry>>>,
+    scoped: OrdMap<Name, Candidates>,
     /// Last registration event of each `(declaration, persistent scope)` pair.
     /// Priority updates preserve search order but still clear a prior lexical
     /// erasure, so their event position is distinct from `InstanceEntry::order`.
-    updates: BTreeMap<(Name, Option<Name>), usize>,
+    updates: OrdMap<(Name, Option<Name>), usize>,
     /// Class identity established while validating each ordinary journal row.
     /// Cross-journal checks must not re-resolve hidden implementation declarations
     /// through the logical environment after validating their imported rows.
-    instance_classes: BTreeMap<Name, Name>,
+    instance_classes: OrdMap<Name, Name>,
     /// Erased global/local rows retained only for `native_instances`: erasure
     /// changes candidate availability, never a declaration's reducibility.
     inactive: Vec<InstanceEntry>,
@@ -142,9 +152,102 @@ pub struct InstanceRegistry {
     local_indices: BTreeMap<Name, Option<std::sync::Arc<export::DerivedIndex>>>,
     /// A missing entry is a legacy row; a present `None` records that indexing
     /// was unsupported at registration and must not be retried in a later epoch.
-    captured_indices: BTreeMap<Name, Option<std::sync::Arc<export::DerivedIndex>>>,
+    captured_indices: OrdMap<Name, Option<std::sync::Arc<export::DerivedIndex>>>,
     /// The pin's discrimination tree over `imported`, built on first use.
     index: discr_tree::IndexCell,
+}
+
+/// What a row of the journal says, as far as that can be told without the rows before it.
+enum Row {
+    Class(Name),
+    Instance {
+        class: Name,
+        declaration: Name,
+        priority: u32,
+        /// 1 registers an instance that is not there yet, 2 an instance, 3 a scoped one.
+        operation: u8,
+        /// The class of the declaration's type.
+        of: Result<Name, InstanceRegistryError>,
+        /// The scope and the registration-time model, for an instance of `class`.
+        rest: Result<InstanceRest, InstanceRegistryError>,
+    },
+}
+
+/// A scope, and the model of a row that has one.
+type InstanceRest = (Option<Name>, Option<Option<export::DerivedIndex>>);
+
+impl Row {
+    fn read(env: &Environment, payload: &[u8]) -> Result<Self, InstanceRegistryError> {
+        if payload.len() > MAX_ENTRY_BYTES {
+            return Err(InstanceRegistryError::Limit);
+        }
+        let mut bytes: &[u8] = payload;
+        if take(&mut bytes, MAGIC.len())? != MAGIC {
+            return Err(InstanceRegistryError::Malformed);
+        }
+        let tag = take(&mut bytes, 1)?[0];
+        let class = read_name(&mut bytes)?;
+        match tag {
+            0 => {
+                validate_class(env, &class)?;
+                if !bytes.is_empty() {
+                    return Err(InstanceRegistryError::Malformed);
+                }
+                Ok(Self::Class(class))
+            }
+            // Tags 4/5/6 retain the same strict/global/scoped operations as
+            // 1/2/3, with a registration-time model trailer. Old readers reject
+            // these tags instead of silently deriving a different current path.
+            1..=6 => {
+                let operation = (tag - 1) % 3 + 1;
+                let declaration = read_name(&mut bytes)?;
+                let priority = u32::from_le_bytes(
+                    take(&mut bytes, 4)?
+                        .try_into()
+                        .map_err(|_| InstanceRegistryError::Malformed)?,
+                );
+                let of = validate_instance(env, &declaration);
+                let rest = Self::read_rest(env, &class, &declaration, tag, bytes);
+                Ok(Self::Instance {
+                    class,
+                    declaration,
+                    priority,
+                    operation,
+                    of,
+                    rest,
+                })
+            }
+            _ => Err(InstanceRegistryError::Malformed),
+        }
+    }
+
+    fn read_rest(
+        env: &Environment,
+        class: &Name,
+        declaration: &Name,
+        tag: u8,
+        mut bytes: &[u8],
+    ) -> Result<InstanceRest, InstanceRegistryError> {
+        let scope = if matches!(tag, 3 | 6) {
+            Some(read_name(&mut bytes)?)
+        } else {
+            None
+        };
+        if scope.as_ref().is_some_and(Name::is_anonymous) {
+            return Err(InstanceRegistryError::Malformed);
+        }
+        let captured = if tag >= 4 {
+            let model = captured::read(&mut bytes)?;
+            captured::validate(env, class, declaration, model.as_ref())?;
+            Some(model)
+        } else {
+            None
+        };
+        if !bytes.is_empty() {
+            return Err(InstanceRegistryError::Malformed);
+        }
+        Ok((scope, captured))
+    }
 }
 
 fn extension_name() -> Name {
@@ -320,8 +423,7 @@ fn beta(function: &Expr, args: &[Expr]) -> Option<Expr> {
 /// address the original slots, including rows hidden by a public projection.
 pub(crate) struct InstanceReplay {
     env: Environment,
-    registry: std::sync::Arc<InstanceRegistry>,
-    positions: std::sync::Arc<Positions>,
+    fold: std::sync::Arc<Fold>,
 }
 
 fn unsorted_prefix_lengths(cached: &Environment, env: &Environment) -> Option<(usize, usize)> {
@@ -359,46 +461,43 @@ impl InstanceReplay {
         env: &Environment,
         previous: Option<Box<Self>>,
     ) -> Result<Box<Self>, InstanceRegistryError> {
-        let (registry, positions) = InstanceRegistry::read_unsorted_arc_from(env, previous)?;
         Ok(Box::new(Self {
             env: env.clone(),
-            registry,
-            positions,
+            fold: InstanceRegistry::read_unsorted_arc_from(env, previous)?,
         }))
     }
 
-    pub(crate) fn native_instances(&self) -> impl Iterator<Item = &Name> {
+    /// Each instance declared here with its class.
+    fn native_classes(&self) -> impl Iterator<Item = (&Name, &Name)> {
+        let classes = &self.fold.registry.instance_classes;
+        let native = self.fold.native.iter();
+        native.filter_map(|name| Some((name, classes.get(name)?)))
+    }
+
+    /// The instances declared here whose names and classes are visible.
+    pub(crate) fn visible_native_instances(&self) -> OrdSet<Name> {
         // The unfiltered fold has one class per declaration, even if it
         // occurs in multiple scopes. When `metadata_validation` is absent,
         // every row was validated directly against `self.env` (or a monotone
         // ancestor), so every native declaration and class is guaranteed visible.
-        let check_visibility = self.env.has_imported_metadata_validation();
-        self.registry
-            .instance_classes
-            .iter()
-            .filter_map(move |(name, class)| {
-                (!self.registry.imported.instances.contains_key(name)
-                    && (!check_visibility || (self.env.contains(name) && self.env.contains(class))))
-                .then_some(name)
-            })
+        if !self.env.has_imported_metadata_validation() {
+            return self.fold.native.clone();
+        }
+        self.native_classes()
+            .filter(|(name, class)| self.env.contains(name) && self.env.contains(class))
+            .map(|(name, _)| name.clone())
+            .collect()
     }
 
     pub(crate) fn hidden_native_instance_names(&self) -> BTreeSet<Name> {
         if !self.env.has_imported_metadata_validation() {
             return BTreeSet::new();
         }
-        let mut hidden = BTreeSet::new();
-        for (name, class) in &self.registry.instance_classes {
-            if !self.registry.imported.instances.contains_key(name) {
-                if !self.env.contains(name) {
-                    hidden.insert(name.clone());
-                }
-                if !self.env.contains(class) {
-                    hidden.insert(class.clone());
-                }
-            }
-        }
-        hidden
+        self.native_classes()
+            .flat_map(|(name, class)| [name, class])
+            .filter(|name| !self.env.contains(name))
+            .cloned()
+            .collect()
     }
 }
 
@@ -443,14 +542,25 @@ impl InstanceRegistry {
         {
             return Ok(hit);
         }
-        let (raw, hidden) = Self::read_with_hidden_names(env)?;
-        let registry = std::sync::Arc::new(raw);
-        let hidden_names = std::sync::Arc::new(hidden);
+        let fold = Self::read_unsorted_arc_from(env, None)?;
+        let earlier = SHARED_UNSCOPED
+            .try_with(|cell| {
+                let borrow = cell.borrow();
+                borrow
+                    .as_ref()
+                    .filter(|entry| entry.goes_on_in(env))
+                    .cloned()
+            })
+            .ok()
+            .flatten();
+        let (view, hidden_names) = Self::view(env, &fold.registry, earlier.as_ref());
+        let registry = std::sync::Arc::new(view);
         let _ = SHARED_UNSCOPED.try_with(|cell| {
             *cell.borrow_mut() = Some(SharedUnscopedEntry {
                 base_env: env.clone(),
                 last_env: env.clone(),
                 hidden_names: std::sync::Arc::clone(&hidden_names),
+                fold,
                 registry: std::sync::Arc::clone(&registry),
             });
         });
@@ -461,123 +571,129 @@ impl InstanceRegistry {
         [extension_name(), imported::name()]
     }
 
-    fn read_with_hidden_names(
+    /// The rows of `fold` whose names are visible in `env`, each class's candidates in search
+    /// order, and the names that are not. Every entry is answered for by itself, so of the view
+    /// that `earlier` holds only what changed in the fold since is looked at again.
+    fn view(
         env: &Environment,
-    ) -> Result<(Self, BTreeSet<Name>), InstanceRegistryError> {
-        let (unsorted, _) = Self::read_unsorted_arc_from(env, None)?;
-        let mut out = (*unsorted).clone();
-        let mut hidden = BTreeSet::new();
-        // When `metadata_validation` is absent, every class and instance row in
-        // `unsorted` was validated directly against `env` (or a monotone
-        // ancestor), so all ~50k visibility checks are guaranteed true.
-        if env.has_imported_metadata_validation() {
-            out.classes.retain(|name| {
-                let ok = env.contains(name);
-                if !ok {
-                    hidden.insert(name.clone());
-                }
-                ok
-            });
-            for (class, entries) in &mut out.instances {
-                let class_visible = env.contains(class);
-                if !class_visible && !entries.is_empty() {
-                    hidden.insert(class.clone());
-                }
-                entries.retain(|row| {
-                    let decl_visible = env.contains(&row.declaration);
-                    if !decl_visible {
-                        hidden.insert(row.declaration.clone());
-                    }
-                    class_visible && decl_visible
-                });
-            }
-            for classes in out.scoped.values_mut() {
-                for (class, entries) in classes {
-                    let class_visible = env.contains(class);
-                    if !class_visible && !entries.is_empty() {
-                        hidden.insert(class.clone());
-                    }
-                    entries.retain(|row| {
-                        let decl_visible = env.contains(&row.declaration);
-                        if !decl_visible {
-                            hidden.insert(row.declaration.clone());
-                        }
-                        class_visible && decl_visible
-                    });
-                }
-            }
-            out.imported.classes.retain(|name, _| {
-                let ok = env.contains(name);
-                if !ok {
-                    hidden.insert(name.clone());
-                }
-                ok
-            });
-            out.imported.instances.retain(|name, _| {
-                let ok = env.contains(name);
-                if !ok {
-                    hidden.insert(name.clone());
-                }
-                ok
-            });
-            out.imported.scopes.retain(|name, _| {
-                let ok = env.contains(name);
-                if !ok {
-                    hidden.insert(name.clone());
-                }
-                ok
-            });
-            out.imported.instance_classes.retain(|name, class| {
-                let n_ok = env.contains(name);
-                let c_ok = env.contains(class);
-                if !n_ok {
-                    hidden.insert(name.clone());
-                }
-                if !c_ok {
-                    hidden.insert(class.clone());
-                }
-                n_ok && c_ok
-            });
-            out.instance_classes.retain(|name, class| {
-                let n_ok = env.contains(name);
-                let c_ok = env.contains(class);
-                if !n_ok {
-                    hidden.insert(name.clone());
-                }
-                if !c_ok {
-                    hidden.insert(class.clone());
-                }
-                n_ok && c_ok
-            });
-            out.updates.retain(|(name, _), _| {
-                let ok = env.contains(name);
-                if !ok {
-                    hidden.insert(name.clone());
-                }
-                ok
-            });
-            out.captured_indices.retain(|name, _| {
-                let ok = env.contains(name);
-                if !ok {
-                    hidden.insert(name.clone());
-                }
-                ok
-            });
-        }
-        for entries in out.instances.values_mut() {
+        fold: &Self,
+        earlier: Option<&SharedUnscopedEntry>,
+    ) -> (Self, std::sync::Arc<BTreeSet<Name>>) {
+        let none = Self::default();
+        let (old, before, mut hidden_names) = match earlier {
+            Some(entry) => (
+                &entry.fold.registry,
+                entry.registry.as_ref(),
+                std::sync::Arc::clone(&entry.hidden_names),
+            ),
+            None => (&none, &none, std::sync::Arc::default()),
+        };
+        let mut out = fold.clone();
+        let sorted = |mut entries: Vec<InstanceEntry>| {
             entries.sort_by(|a, b| {
                 b.priority
                     .cmp(&a.priority)
                     .then_with(|| b.order.cmp(&a.order))
             });
+            Some(std::sync::Arc::new(entries))
+        };
+        // When `metadata_validation` is absent, every class and instance row in
+        // `fold` was validated directly against `env` (or a monotone
+        // ancestor), so all ~50k visibility checks are guaranteed true.
+        if !env.has_imported_metadata_validation() {
+            out.instances =
+                fold.instances
+                    .projected(&old.instances, &before.instances, |_, rows| {
+                        sorted(rows.to_vec())
+                    });
+        } else {
+            let hidden = std::cell::RefCell::new(BTreeSet::new());
+            let visible = |name: &Name| {
+                let visible = env.contains(name);
+                if !visible {
+                    hidden.borrow_mut().insert(name.clone());
+                }
+                visible
+            };
+            let visible_rows = |class: &Name, rows: &[InstanceEntry]| -> Vec<InstanceEntry> {
+                let class_visible = rows.is_empty() || visible(class);
+                let rows = rows.iter().filter(|row| visible(&row.declaration));
+                rows.filter(|_| class_visible).cloned().collect()
+            };
+            let both = |name: &Name, class: &Name| {
+                let (name_visible, class_visible) = (visible(name), visible(class));
+                (name_visible && class_visible).then(|| class.clone())
+            };
+            out.classes = fold
+                .classes
+                .projected(&old.classes, &before.classes, visible);
+            out.instances =
+                fold.instances
+                    .projected(&old.instances, &before.instances, |class, rows| {
+                        sorted(visible_rows(class, rows))
+                    });
+            out.scoped = fold
+                .scoped
+                .projected(&old.scoped, &before.scoped, |_, classes| {
+                    let rows = |(class, rows): (&Name, &std::sync::Arc<Vec<InstanceEntry>>)| {
+                        let rows = visible_rows(class, rows);
+                        (class.clone(), std::sync::Arc::new(rows))
+                    };
+                    Some(classes.iter().map(rows).collect())
+                });
+            let (imported, old_imported, before_imported) =
+                (&fold.imported, &old.imported, &before.imported);
+            out.imported = imported::Metadata {
+                classes: imported.classes.projected(
+                    &old_imported.classes,
+                    &before_imported.classes,
+                    |name, parameters| visible(name).then(|| parameters.clone()),
+                ),
+                instances: imported.instances.projected(
+                    &old_imported.instances,
+                    &before_imported.instances,
+                    |name, parameters| visible(name).then(|| parameters.clone()),
+                ),
+                scopes: imported.scopes.projected(
+                    &old_imported.scopes,
+                    &before_imported.scopes,
+                    |name, scopes| visible(name).then(|| scopes.clone()),
+                ),
+                instance_classes: imported.instance_classes.projected(
+                    &old_imported.instance_classes,
+                    &before_imported.instance_classes,
+                    both,
+                ),
+            };
+            out.instance_classes = fold.instance_classes.projected(
+                &old.instance_classes,
+                &before.instance_classes,
+                both,
+            );
+            out.updates = fold
+                .updates
+                .projected(&old.updates, &before.updates, |(name, _), at| {
+                    visible(name).then_some(*at)
+                });
+            out.captured_indices = fold.captured_indices.projected(
+                &old.captured_indices,
+                &before.captured_indices,
+                |name, index| visible(name).then(|| index.clone()),
+            );
+            let mut hidden = hidden.into_inner();
+            if !hidden.is_empty() {
+                std::sync::Arc::make_mut(&mut hidden_names).append(&mut hidden);
+            }
         }
-        Ok((out, hidden))
+        out.index = discr_tree::IndexCell::after(before);
+        (out, hidden_names)
     }
 
     /// [`Self::read`] before candidates are put in search order, with the slot of
     /// every registered declaration: the state [`Self::apply_row`] extends.
     fn read_unsorted(env: &Environment) -> Result<(Self, Positions), InstanceRegistryError> {
-        Self::read_unsorted_arc_from(env, None).map(|(r, p)| ((*r).clone(), (*p).clone()))
+        let fold = Self::read_unsorted_arc_from(env, None)?;
+        Ok((fold.registry.clone(), fold.positions.clone()))
     }
 
     /// Shared unfiltered/unsorted fold backing both [`Self::read_arc`] and
@@ -586,19 +702,15 @@ impl InstanceRegistry {
     fn read_unsorted_arc_from(
         env: &Environment,
         previous: Option<Box<InstanceReplay>>,
-    ) -> Result<(std::sync::Arc<Self>, std::sync::Arc<Positions>), InstanceRegistryError> {
+    ) -> Result<std::sync::Arc<Fold>, InstanceRegistryError> {
         let [inst_ext, imp_ext] = Self::journal_names();
         let inst_exts = [&inst_ext, &imp_ext];
         // Fast path 1: caller-supplied replay already has exact journals.
         if let Some(prior) = previous.as_ref()
             && env.preserves_extensions_from(&prior.env, &inst_exts)
         {
-            let hit = (
-                std::sync::Arc::clone(&prior.registry),
-                std::sync::Arc::clone(&prior.positions),
-            );
-            record_shared_unsorted(env, &hit.0, &hit.1, &inst_exts);
-            return Ok(hit);
+            record_shared_unsorted(env, &prior.fold, &inst_exts);
+            return Ok(std::sync::Arc::clone(&prior.fold));
         }
         // Fast path 2: thread-local unsorted LRU cache already has exact journals
         // (preserving earliest ancestor across speculative/auxiliary sibling forks).
@@ -622,11 +734,7 @@ impl InstanceRegistry {
                     let entry = borrow.remove(pos);
                     borrow.push(entry);
                 }
-                let entry = borrow.last()?;
-                Some((
-                    std::sync::Arc::clone(&entry.registry),
-                    std::sync::Arc::clone(&entry.positions),
-                ))
+                Some(std::sync::Arc::clone(&borrow.last()?.fold))
             })
             .ok()
             .flatten()
@@ -639,11 +747,8 @@ impl InstanceRegistry {
             if !metadata.classes.is_empty() || !metadata.instances.is_empty() {
                 return Err(InstanceRegistryError::Malformed);
             }
-            let empty = (
-                std::sync::Arc::new(Self::default()),
-                std::sync::Arc::new(Positions::new()),
-            );
-            record_shared_unsorted(env, &empty.0, &empty.1, &inst_exts);
+            let empty = std::sync::Arc::new(Fold::default());
+            record_shared_unsorted(env, &empty, &inst_exts);
             return Ok(empty);
         };
         if extension.descriptor != descriptor() {
@@ -657,7 +762,7 @@ impl InstanceRegistry {
         // entries in `SHARED_UNSORTED` (checking both `last_env` and `base_env`).
         let prior_seed = previous.and_then(|prior| {
             let starts = unsorted_prefix_lengths(&prior.env, env)?;
-            Some((prior.registry, prior.positions, starts))
+            Some((prior.fold, starts))
         });
         let shared_seed = SHARED_UNSORTED
             .try_with(|cell| {
@@ -669,13 +774,9 @@ impl InstanceRegistry {
                     if let Some(starts) = starts
                         && best
                             .as_ref()
-                            .is_none_or(|b| starts.0 + starts.1 > b.2.0 + b.2.1)
+                            .is_none_or(|b| starts.0 + starts.1 > b.1.0 + b.1.1)
                     {
-                        best = Some((
-                            std::sync::Arc::clone(&entry.registry),
-                            std::sync::Arc::clone(&entry.positions),
-                            starts,
-                        ));
+                        best = Some((std::sync::Arc::clone(&entry.fold), starts));
                     }
                 }
                 best
@@ -684,7 +785,7 @@ impl InstanceRegistry {
             .flatten();
         let best_seed = match (prior_seed, shared_seed) {
             (Some(a), Some(b)) => {
-                if a.2.0 + a.2.1 >= b.2.0 + b.2.1 {
+                if a.1.0 + a.1.1 >= b.1.0 + b.1.1 {
                     Some(a)
                 } else {
                     Some(b)
@@ -695,78 +796,136 @@ impl InstanceRegistry {
             (None, None) => None,
         };
 
-        let (mut out, mut positions, (ordinary_start, imported_start)) = match best_seed {
-            Some((reg, pos, starts)) => (
-                std::sync::Arc::unwrap_or_clone(reg),
-                std::sync::Arc::unwrap_or_clone(pos),
-                starts,
-            ),
-            None => (Self::default(), Positions::new(), (0, 0)),
-        };
+        let (seed, (ordinary_start, imported_start)) = best_seed.unwrap_or_default();
+        let Fold {
+            registry: mut out,
+            mut positions,
+            mut native,
+        } = (*seed).clone();
+        let seed = &seed.registry;
         // Keep a stable slot per declaration. Attribute updates replace its
         // priority in place, just as the Reference's DiscrTree.insertVal does;
         // re-registering an existing instance does not make it a newer peer.
-        for (order, (entry, validation)) in env
-            .metadata_validation_entries(&extension_name())
-            .enumerate()
-            .skip(ordinary_start)
-        {
-            out.apply_row(validation, &mut positions, order, &entry.payload)?;
+        let journal = extension_name();
+        let rows = env.metadata_validation_entries(&journal);
+        for (order, row) in fln_parse::shares::read_rows(
+            rows.enumerate().skip(ordinary_start),
+            256,
+            |(order, (entry, validation))| (order, Row::read(validation, &entry.payload)),
+        ) {
+            out.record(row?, &mut positions, order)?;
         }
         out.imported = imported::read_from(env, out.imported, imported_start)?;
+        for (name, ..) in out.instance_classes.changes(&seed.instance_classes) {
+            native.insert(name.clone());
+        }
+        for (name, ..) in out.imported.instances.changes(&seed.imported.instances) {
+            native.remove(name);
+        }
+        for (name, ..) in out.instance_classes.changes(&seed.instance_classes) {
+            if out.imported.instances.contains_key(name) {
+                native.remove(name);
+            }
+        }
         // Recheck agreement across both complete journals. An update on
-        // one side can invalidate an earlier row on the other.
-        for name in out.imported.classes.keys() {
-            if !out.classes.contains(name) {
-                return Err(InstanceRegistryError::UnknownClass(name.clone()));
-            }
+        // one side can invalidate an earlier row on the other, so every name is
+        // checked of which either journal says something else than in the seed.
+        // Classes and candidates are never taken away.
+        let changed = out.imported.classes.changes(&seed.imported.classes);
+        if let Some(name) = changed
+            .map(|(name, ..)| name)
+            .filter(|name| !out.classes.contains(name))
+            .min()
+        {
+            return Err(InstanceRegistryError::UnknownClass(name.clone()));
         }
-        for (name, parameters) in &out.imported.instances {
-            let class = out
-                .imported
-                .instance_classes
-                .get(name)
-                .ok_or(InstanceRegistryError::Malformed)?;
-            if !out.classes.contains(class) {
-                return Err(InstanceRegistryError::UnknownClass(class.clone()));
-            }
-            if out.instance_classes.get(name) != Some(class) {
+        let mut changed: Vec<&Name> = (out.imported.instances)
+            .changes(&seed.imported.instances)
+            .map(|(name, ..)| name)
+            .chain(
+                (out.imported.instance_classes)
+                    .changes(&seed.imported.instance_classes)
+                    .map(|(name, ..)| name),
+            )
+            .chain(
+                (out.imported.scopes)
+                    .changes(&seed.imported.scopes)
+                    .map(|(name, ..)| name),
+            )
+            .chain(
+                (out.instance_classes)
+                    .changes(&seed.instance_classes)
+                    .map(|(name, ..)| name),
+            )
+            .chain(
+                (out.captured_indices)
+                    .changes(&seed.captured_indices)
+                    .map(|(name, ..)| name),
+            )
+            .collect();
+        // Each of the maps gives its names in this order.
+        changed.sort_by(|a, b| a.quick_cmp(b));
+        changed.dedup();
+        let refused = fln_parse::shares::read_rows(changed.into_iter(), 256, |name| {
+            out.journals_agree_on(name).err().map(|error| (name, error))
+        });
+        if let Some((_, error)) = (refused.into_iter().flatten()).min_by_key(|(name, _)| *name) {
+            return Err(error);
+        }
+        let fold = std::sync::Arc::new(Fold {
+            registry: out,
+            positions,
+            native,
+        });
+        record_shared_unsorted(env, &fold, &inst_exts);
+        Ok(fold)
+    }
+
+    /// Whether what the imported journal says of the instance `name` agrees with the ordinary one.
+    fn journals_agree_on(&self, name: &Name) -> Result<(), InstanceRegistryError> {
+        let Some(parameters) = self.imported.instances.get(name) else {
+            return Ok(());
+        };
+        let class = self
+            .imported
+            .instance_classes
+            .get(name)
+            .ok_or(InstanceRegistryError::Malformed)?;
+        if !self.classes.contains(class) {
+            return Err(InstanceRegistryError::UnknownClass(class.clone()));
+        }
+        if self.instance_classes.get(name) != Some(class) {
+            return Err(InstanceRegistryError::Malformed);
+        }
+        let scopes = self
+            .imported
+            .scopes
+            .get(name)
+            .ok_or(InstanceRegistryError::Malformed)?;
+        for scope in scopes {
+            let present = match scope {
+                Some(namespace) => self
+                    .scoped
+                    .get(namespace)
+                    .and_then(|classes| classes.get(class))
+                    .is_some_and(|rows| rows.iter().any(|row| &row.declaration == name)),
+                None => self
+                    .instances
+                    .get(class)
+                    .is_some_and(|rows| rows.iter().any(|row| &row.declaration == name)),
+            };
+            if !present {
                 return Err(InstanceRegistryError::Malformed);
             }
-            let scopes = out
-                .imported
-                .scopes
-                .get(name)
-                .ok_or(InstanceRegistryError::Malformed)?;
-            for scope in scopes {
-                let present = match scope {
-                    Some(namespace) => out
-                        .scoped
-                        .get(namespace)
-                        .and_then(|classes| classes.get(class))
-                        .is_some_and(|rows| rows.iter().any(|row| &row.declaration == name)),
-                    None => out
-                        .instances
-                        .get(class)
-                        .is_some_and(|rows| rows.iter().any(|row| &row.declaration == name)),
-                };
-                if !present {
-                    return Err(InstanceRegistryError::Malformed);
-                }
-            }
-            if let Some(captured) = out.captured_instance_index(name)
-                && captured.is_none_or(|captured| {
-                    captured.keys != parameters.keys
-                        || captured.synth_order != parameters.synth_order
-                })
-            {
-                return Err(InstanceRegistryError::Malformed);
-            }
         }
-        let reg_arc = std::sync::Arc::new(out);
-        let pos_arc = std::sync::Arc::new(positions);
-        record_shared_unsorted(env, &reg_arc, &pos_arc, &inst_exts);
-        Ok((reg_arc, pos_arc))
+        if let Some(captured) = self.captured_instance_index(name)
+            && captured.is_none_or(|captured| {
+                captured.keys != parameters.keys || captured.synth_order != parameters.synth_order
+            })
+        {
+            return Err(InstanceRegistryError::Malformed);
+        }
+        Ok(())
     }
 
     /// Validate one journal row and fold it into the registry, as [`Self::read`]
@@ -778,35 +937,31 @@ impl InstanceRegistry {
         order: usize,
         payload: &[u8],
     ) -> Result<(), InstanceRegistryError> {
-        if payload.len() > MAX_ENTRY_BYTES {
-            return Err(InstanceRegistryError::Limit);
-        }
-        let mut bytes: &[u8] = payload;
-        if take(&mut bytes, MAGIC.len())? != MAGIC {
-            return Err(InstanceRegistryError::Malformed);
-        }
-        let tag = take(&mut bytes, 1)?[0];
-        let class = read_name(&mut bytes)?;
-        match tag {
-            0 => {
-                validate_class(env, &class)?;
+        self.record(Row::read(env, payload)?, positions, order)
+    }
+
+    /// Check a row against the rows before it, and fold it in.
+    fn record(
+        &mut self,
+        row: Row,
+        positions: &mut Positions,
+        order: usize,
+    ) -> Result<(), InstanceRegistryError> {
+        match row {
+            Row::Class(class) => {
                 if !self.classes.insert(class) {
                     return Err(InstanceRegistryError::Malformed);
                 }
             }
-            // Tags 4/5/6 retain the same strict/global/scoped operations as
-            // 1/2/3, with a registration-time model trailer. Old readers reject
-            // these tags instead of silently deriving a different current path.
-            1..=6 => {
-                let operation = (tag - 1) % 3 + 1;
-                let declaration = read_name(&mut bytes)?;
-                let priority = u32::from_le_bytes(
-                    take(&mut bytes, 4)?
-                        .try_into()
-                        .map_err(|_| InstanceRegistryError::Malformed)?,
-                );
-                if !self.classes.contains(&class) || validate_instance(env, &declaration)? != class
-                {
+            Row::Instance {
+                class,
+                declaration,
+                priority,
+                operation,
+                of,
+                rest,
+            } => {
+                if !self.classes.contains(&class) || of? != class {
                     return Err(InstanceRegistryError::Malformed);
                 }
                 if operation == 1 && self.instance_classes.contains_key(&declaration) {
@@ -821,17 +976,8 @@ impl InstanceRegistry {
                 }
                 self.instance_classes
                     .insert(declaration.clone(), class.clone());
-                let scope = if operation == 3 {
-                    Some(read_name(&mut bytes)?)
-                } else {
-                    None
-                };
-                if scope.as_ref().is_some_and(Name::is_anonymous) {
-                    return Err(InstanceRegistryError::Malformed);
-                }
-                if tag >= 4 {
-                    let model = captured::read(&mut bytes)?;
-                    captured::validate(env, &class, &declaration, model.as_ref())?;
+                let (scope, captured) = rest?;
+                if let Some(model) = captured {
                     if self
                         .captured_instance_index(&declaration)
                         .is_some_and(|previous| {
@@ -845,14 +991,10 @@ impl InstanceRegistry {
                         .insert(declaration.clone(), model.map(std::sync::Arc::new));
                 }
                 let entries = match &scope {
-                    Some(scope) => self
-                        .scoped
-                        .entry(scope.clone())
-                        .or_default()
-                        .entry(class)
-                        .or_default(),
-                    None => self.instances.entry(class).or_default(),
+                    Some(scope) => self.scoped.or_default(scope.clone()).or_default(class),
+                    None => self.instances.or_default(class),
                 };
+                let entries = std::sync::Arc::make_mut(entries);
                 let key = (declaration.clone(), scope);
                 self.updates.insert(key.clone(), order);
                 if let Some(&slot) = positions.get(&key) {
@@ -875,10 +1017,6 @@ impl InstanceRegistry {
                     });
                 }
             }
-            _ => return Err(InstanceRegistryError::Malformed),
-        }
-        if !bytes.is_empty() {
-            return Err(InstanceRegistryError::Malformed);
         }
         Ok(())
     }
@@ -891,12 +1029,19 @@ impl InstanceRegistry {
     pub fn is_instance(&self, declaration: &Name) -> bool {
         self.instances
             .values()
-            .flatten()
+            .flat_map(|rows| rows.iter())
             .any(|row| &row.declaration == declaration)
     }
 
+    /// [`Self::is_instance`] for a registry read from an environment, which nobody changes.
+    pub(crate) fn has_active_instance(&self, declaration: &Name) -> bool {
+        self.index.names(self).contains(declaration)
+    }
+
     pub fn candidates(&self, class: &Name) -> &[InstanceEntry] {
-        self.instances.get(class).map_or(&[], Vec::as_slice)
+        self.instances
+            .get(class)
+            .map_or(&[], |rows| rows.as_slice())
     }
     /// Conservative candidates for a structural goal in this exact active view.
     /// Metavariables are wildcards; unreadable or exhausted query keys retain
@@ -929,6 +1074,16 @@ impl InstanceRegistry {
         work_left: &mut usize,
     ) -> Result<&discr_tree::InstanceIndex, InstanceRegistryError> {
         self.index.get(self, env, work_left)
+    }
+    /// [`Self::instance_index`] for a search. As at the pin, which keeps this index with the
+    /// environment, it costs the command that asks first nothing: all threads that elaborate a
+    /// file share it, and which of them asks first is chance.
+    pub(crate) fn search_index(
+        &self,
+        env: &Environment,
+    ) -> Result<&discr_tree::InstanceIndex, InstanceRegistryError> {
+        const MOST_WORK: usize = 2_000_000;
+        self.instance_index(env, &mut MOST_WORK.clone())
     }
     pub fn imported_class_parameters(&self, class: &Name) -> Option<&imported::ClassParameters> {
         self.imported.classes.get(class)
@@ -963,10 +1118,11 @@ impl InstanceRegistry {
     /// an imported instance's status is its module's own `reducibilityCore` entry.
     pub fn native_instances(&self) -> impl Iterator<Item = &Name> {
         let mut seen = BTreeSet::new();
-        self.instances
-            .values()
-            .chain(self.scoped.values().flat_map(|classes| classes.values()))
-            .flatten()
+        let active = self.instances.in_key_order().into_iter();
+        let scoped = self.scoped.in_key_order().into_iter();
+        active
+            .chain(scoped.flat_map(|(_, classes)| classes.in_key_order()))
+            .flat_map(|(_, rows)| rows.iter())
             .chain(self.inactive.iter())
             .map(|entry| &entry.declaration)
             .filter(move |name| !self.imported.instances.contains_key(*name) && seen.insert(*name))
@@ -975,7 +1131,7 @@ impl InstanceRegistry {
     /// Namespaces with dormant instances. Opening names and activating scoped
     /// registrations are separate operations on the source-scope plane.
     pub fn instance_namespaces(&self) -> impl Iterator<Item = &Name> {
-        self.scoped.keys()
+        self.scoped.in_key_order().into_iter().map(|(name, _)| name)
     }
 
     fn is_scoped_instance(&self, declaration: &Name) -> bool {
@@ -1170,18 +1326,42 @@ pub(crate) fn registry_identity(env: &Environment) -> (Option<[u8; 32]>, Option<
 
 const MAX_SHARED_ENTRIES: usize = 4;
 
+#[derive(Clone)]
 struct SharedUnsortedEntry {
     base_env: Environment,
     last_env: Environment,
-    registry: std::sync::Arc<InstanceRegistry>,
-    positions: std::sync::Arc<Positions>,
+    fold: std::sync::Arc<Fold>,
 }
 
+#[derive(Clone)]
 struct SharedUnscopedEntry {
     base_env: Environment,
     last_env: Environment,
     hidden_names: std::sync::Arc<BTreeSet<Name>>,
+    /// What `registry` is a view of.
+    fold: std::sync::Arc<Fold>,
     registry: std::sync::Arc<InstanceRegistry>,
+}
+
+impl SharedUnscopedEntry {
+    /// Whether each entry of the view would come out the same in `env`, as long as the fold says
+    /// the same of it there.
+    fn goes_on_in(&self, env: &Environment) -> bool {
+        let anchor = &self.last_env;
+        match (
+            anchor.has_imported_metadata_validation(),
+            env.has_imported_metadata_validation(),
+        ) {
+            // Neither view leaves anything out.
+            (false, false) => true,
+            (true, true) => {
+                env.has_same_metadata_validation(anchor)
+                    && env.is_declaration_extension_of(anchor)
+                    && env.hidden_names_still_absent(anchor, &self.hidden_names)
+            }
+            _ => false,
+        }
+    }
 }
 
 struct SharedScopedEntry {
@@ -1217,6 +1397,27 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// Read what [`hand_over`] hands over. `replay` gets the fold that the reducibility table reads
+/// too, as soon as it is there.
+pub(crate) fn read_for_hand_over(
+    env: &Environment,
+    replay: impl FnOnce(Box<InstanceReplay>),
+) -> Option<std::sync::Arc<InstanceRegistry>> {
+    replay(InstanceReplay::read(env, None).ok()?);
+    let (registry, _) = InstanceRegistry::read_shared_with_hidden_names(env).ok()?;
+    Some(registry)
+}
+
+/// What this thread has kept, for the threads that call the result ([`crate::warm`]).
+pub(crate) fn hand_over() -> crate::warm::Installer {
+    let unsorted = SHARED_UNSORTED.with_borrow(Clone::clone);
+    let unscoped = SHARED_UNSCOPED.with_borrow(Clone::clone);
+    Box::new(move || {
+        SHARED_UNSORTED.set(unsorted.clone());
+        SHARED_UNSCOPED.set(unscoped.clone());
+    })
+}
+
 fn shared_env_matches(
     cached: &Environment,
     hidden: &BTreeSet<Name>,
@@ -1247,16 +1448,11 @@ fn shared_env_matches_pair(
     false
 }
 
-fn record_shared_unsorted(
-    env: &Environment,
-    registry: &std::sync::Arc<InstanceRegistry>,
-    positions: &std::sync::Arc<Positions>,
-    inst_exts: &[&Name],
-) {
+fn record_shared_unsorted(env: &Environment, fold: &std::sync::Arc<Fold>, inst_exts: &[&Name]) {
     let _ = SHARED_UNSORTED.try_with(|cell| {
         let mut borrow = cell.borrow_mut();
         if let Some(pos) = borrow.iter_mut().rposition(|entry| {
-            std::sync::Arc::ptr_eq(&entry.registry, registry)
+            std::sync::Arc::ptr_eq(&entry.fold, fold)
                 && (env.preserves_extensions_from(&entry.last_env, inst_exts)
                     || env.preserves_extensions_from(&entry.base_env, inst_exts))
         }) {
@@ -1274,8 +1470,7 @@ fn record_shared_unsorted(
         borrow.push(SharedUnsortedEntry {
             base_env: env.clone(),
             last_env: env.clone(),
-            registry: std::sync::Arc::clone(registry),
-            positions: std::sync::Arc::clone(positions),
+            fold: std::sync::Arc::clone(fold),
         });
     });
 }
@@ -2056,12 +2251,12 @@ mod tests {
         parameters.keys.push(discr_tree::Key::Const(class, 0));
         let foreign = imported::register_instance(&native, &name, &parameters).unwrap();
         let replay = InstanceReplay::read(&native, None).unwrap();
-        assert_eq!(replay.native_instances().collect::<Vec<_>>(), [&name]);
+        assert!(replay.visible_native_instances().iter().eq([&name]));
         assert_eq!(replay.prefix(&foreign), Some((2, 0)));
         let replay = InstanceReplay::read(&foreign, Some(replay)).unwrap();
-        assert!(replay.native_instances().next().is_none());
+        assert!(replay.visible_native_instances().is_empty());
         assert_eq!(
-            *replay.registry,
+            replay.fold.registry,
             InstanceRegistry::read_unsorted(&foreign).unwrap().0
         );
         assert!(replay.prefix(&native).is_none());
@@ -2328,8 +2523,8 @@ mod tests {
         assert!(std::sync::Arc::ptr_eq(&first_arc, &grown_arc));
         let replay2 = InstanceReplay::read(&grown, Some(replay1)).unwrap();
         assert!(std::sync::Arc::ptr_eq(
-            &replay2.registry,
-            &InstanceReplay::read(&grown, None).unwrap().registry
+            &replay2.fold,
+            &InstanceReplay::read(&grown, None).unwrap().fold
         ));
 
         // Sibling fork from the cached ancestor `env` (e.g. after a speculative

@@ -31,8 +31,8 @@ struct Local {
 }
 struct Indexer<'a> {
     env: &'a Environment,
-    classes: &'a BTreeSet<Name>,
-    imported_classes: &'a BTreeMap<Name, imported::ClassParameters>,
+    classes: &'a OrdSet<Name>,
+    imported_classes: &'a OrdMap<Name, imported::ClassParameters>,
     remaining: &'a mut usize,
     locals: Vec<Local>,
     capture_aliases: bool,
@@ -59,8 +59,8 @@ fn without_ascription(expr: &Expr) -> Expr {
 
 pub(super) fn derive(
     env: &Environment,
-    classes: &BTreeSet<Name>,
-    imported_classes: &BTreeMap<Name, imported::ClassParameters>,
+    classes: &OrdSet<Name>,
+    imported_classes: &OrdMap<Name, imported::ClassParameters>,
     expected_class: Option<&Name>,
     declaration: &Name,
     remaining: &mut usize,
@@ -83,8 +83,8 @@ pub(super) fn derive(
 
 pub(super) fn derive_local(
     env: &Environment,
-    classes: &BTreeSet<Name>,
-    imported_classes: &BTreeMap<Name, imported::ClassParameters>,
+    classes: &OrdSet<Name>,
+    imported_classes: &OrdMap<Name, imported::ClassParameters>,
     declaration: &Name,
     remaining: &mut usize,
 ) -> std::result::Result<Option<DerivedIndex>, InstanceRegistryError> {
@@ -106,8 +106,8 @@ pub(super) fn derive_local(
 
 pub(super) fn derive_registration(
     env: &Environment,
-    classes: &BTreeSet<Name>,
-    imported_classes: &BTreeMap<Name, imported::ClassParameters>,
+    classes: &OrdSet<Name>,
+    imported_classes: &OrdMap<Name, imported::ClassParameters>,
     declaration: &Name,
     remaining: &mut usize,
 ) -> std::result::Result<Option<DerivedIndex>, InstanceRegistryError> {

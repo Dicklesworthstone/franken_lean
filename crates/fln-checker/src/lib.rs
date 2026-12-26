@@ -147,7 +147,7 @@
 //! ### Deliberately on the SCHEMA side, with the reason
 //!
 //! `Expr`'s `PartialEq` compares the data word first and then walks the
-//! structure on a heap worklist (`expr.rs:565`). The data word is a fast
+//! structure on a heap worklist (`expr.rs:517`). The data word is a fast
 //! **reject** only, so a hash collision costs a structural walk and cannot
 //! manufacture a false "equal". Sharing it is therefore safe in the direction
 //! that matters. It still inherits the flag correctness above, which is why
@@ -413,7 +413,7 @@
 //! cite crates/fln-kernel/src/tc.rs:7469 :: if s1 >= e.loose_bvar_range() {
 //! cite crates/fln-hash/src/canon.rs:1408 :: impl Canonical for Expr
 //! cite crates/fln-hash/src/canon.rs:897 :: pub trait Canonical: Sized
-//! cite crates/fln-core/src/expr.rs:565 :: impl PartialEq for Expr
+//! cite crates/fln-core/src/expr.rs:517 :: impl PartialEq for Expr
 //! cite crates/fln-conformance/src/witness.rs:585 :: id: "B3-INDEPENDENT-CHECKER"
 //! cite tools/structure-guard/src/checks.rs:1140 :: code: "FLN-STRUCT-037"
 //! cite tools/structure-guard/tests/seeded.rs:1414 :: fn the_checker_boundary_baseline_is_clean

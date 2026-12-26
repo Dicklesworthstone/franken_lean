@@ -34,7 +34,7 @@ use fln_parse::DefinitionParseError;
 use fln_syntax::tree::Syntax;
 
 use crate::{
-    Engine, EngineAdmissionError, EngineAdmissionLimits, EngineExecutionError, LogicalRoot,
+    DeferredRoot, Engine, EngineAdmissionError, EngineAdmissionLimits, EngineExecutionError,
 };
 
 /// Failure returned by [`check_source_definitions_parallel`].
@@ -85,9 +85,9 @@ pub struct ParallelSourceCheck {
     /// Immutable successor engine carrying every dual-checked declaration.
     pub engine: Engine,
     /// Logical root of the base engine before this batch.
-    pub base_logical_root: LogicalRoot,
+    pub base_logical_root: DeferredRoot,
     /// Logical root of the successor engine after canonical-order commit.
-    pub result_logical_root: LogicalRoot,
+    pub result_logical_root: DeferredRoot,
     /// Canonical committed command order produced by the scheduler.
     pub committed_order: Vec<CommandId>,
     /// Number of speculative rebases performed by the scheduler.
@@ -278,7 +278,7 @@ fn check_in_source_order(
     worker_threads: usize,
     limits: EngineAdmissionLimits,
 ) -> Result<Outcome<ParallelSourceCheck>, ParallelElabError> {
-    let base_logical_root = engine.logical_root(options);
+    let base_logical_root = engine.deferred_root(options);
     let mut next = engine.clone();
     for (index, source) in sources.iter().enumerate() {
         next = match source_outcome(next.admit_source_declaration(source, options, limits)) {
@@ -295,7 +295,7 @@ fn check_in_source_order(
     }
     Ok(Outcome::Complete(ParallelSourceCheck {
         base_logical_root,
-        result_logical_root: next.logical_root(options),
+        result_logical_root: next.deferred_root(options),
         engine: next,
         committed_order: (0..sources.len()).map(CommandId).collect(),
         retry_count: 0,
@@ -676,7 +676,7 @@ pub(crate) fn check_source_definitions_parallel_with_declarations(
 
     Ok(Outcome::Complete(Some((
         ParallelSourceCheck {
-            result_logical_root: result_engine.logical_root(options),
+            result_logical_root: result_engine.deferred_root(options),
             engine: result_engine,
             base_logical_root: batch.base_logical_root,
             committed_order: scheduled.committed_order,

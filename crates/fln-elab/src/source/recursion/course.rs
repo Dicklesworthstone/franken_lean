@@ -898,10 +898,9 @@ impl Context {
                 .as_ref()
                 .is_none_or(|aux| aux.prefix().to_display_string().starts_with("_fln"));
             let saved_aux_names = need_aux_names.then(|| {
-                self.aux_names.replace(tactics::AuxNames::new(
-                    f_name.parent(),
-                    self.auxiliary_declarations_are_private(),
-                ))
+                let private = self.auxiliary_declarations_are_private();
+                let names = tactics::AuxNames::new(f_name.parent(), private);
+                self.aux_names.replace(names)
             });
             let abstract_result =
                 self.abstract_nested_proofs_in_context(&mut f_value_closed, &f_type_closed);

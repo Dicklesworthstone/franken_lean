@@ -875,20 +875,20 @@ fn mutual_structural(
                 if context.noncomputable_definition {
                     return Err(refusal("computable ordinary mutual definition"));
                 }
-                let (piece, equation_body) = context
-                    .mutual_structural_member
+                let member = context.mutual_structural_member.take();
+                let (piece, equation_body) = member
                     .and_then(recursion::StructuralMember::into_piece)
                     .ok_or_else(|| failure(SourceInferenceError::Scope))?;
                 if let Some(body) = equation_body {
                     observations.push(StructuralMatch {
                         name: wrapper.base.name.clone(),
                         body,
-                        patterns: context.equation_patterns,
-                        macros: context.equation_macros,
+                        patterns: context.equation_patterns.take(),
+                        macros: context.equation_macros.take(),
                         sections: captures.len(),
                         // enter_declaration puts a qualified member's body in
                         // its own namespace. Replay short peer names there too.
-                        scope: *context.source_scope,
+                        scope: context.source_scope.into_inner(),
                     });
                 }
                 wrapper.safety = DefinitionSafety::Safe;

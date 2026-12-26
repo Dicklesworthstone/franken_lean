@@ -235,6 +235,27 @@ fn codec_round_trips_shared_nodes_literals_and_named_universes() {
 }
 
 #[test]
+fn equal_patterns_are_written_alike_however_they_are_shared() {
+    let (_, row) = fixture();
+    let part = || Expr::app(c("f"), Expr::app(c("g"), Expr::bvar(0).unwrap()));
+    let pair = |left: Expr, right: Expr| Expr::app(Expr::app(c("f"), left), right);
+    let encoded = |pattern: Expr| {
+        let row = GrindPattern {
+            patterns: vec![pattern],
+            ..row.clone()
+        };
+        let encoded = codec::encode(&row).unwrap();
+        assert_eq!(codec::decode(&encoded).unwrap(), row);
+        encoded
+    };
+    let one = part();
+    assert_eq!(
+        encoded(pair(one.clone(), one)),
+        encoded(pair(part(), part()))
+    );
+}
+
+#[test]
 fn explicit_resource_bounds_remain_typed_and_do_not_publish() {
     let (env, row) = fixture();
     let too_many_parameters = GrindPattern {

@@ -211,7 +211,7 @@ impl CommandBuild {
                     key: None,
                     record: ModuleRecordLookup::NotConsulted,
                     record_write: ModuleRecordWrite::NotAttempted,
-                    result_root: module.commands.batch.result_logical_root,
+                    result_root: module.commands.batch.result_logical_root.get(),
                 })
                 .collect();
             (
@@ -805,7 +805,7 @@ fn run_loaded(
     let worker = std::thread::Builder::new()
         .name("fln-imported-source-run".to_owned())
         .stack_size(OLEAN_CHECK_KERNEL_STACK_BYTES)
-        .spawn(move || super::reuse::with_cli_import_overrides(cli_overrides, move || {
+        .spawn(move || super::reuse::with_cli_import_overrides(cli_overrides, move || fln_parse::extensions::with_file_history(move || {
             let _header_warmup = (jobs.get() >= 2).then(|| crate::source_check::HeaderWarmup::start(jobs.get()));
             let mut main_entered = false;
             let output = crate::stdout_capture::optional_json(
@@ -922,6 +922,50 @@ fn run_loaded(
                 return None;
             }
             let bind_sidecar = matches!(&publication, SourcePublication::Flbc { sidecar: Some(_), .. });
+            let mut limits = SourceProgramLimits::new(fln::EngineExecutionLimits::for_user_program(
+                fln::Budget::for_stack_bytes(OLEAN_CHECK_KERNEL_STACK_BYTES),
+            ));
+            limits.execution.vm = vm_limits;
+            // The command loop's own thread is one of the jobs.
+            limits.execution.proof_workers = jobs.get() - 1;
+            // `lean` prints values and publishes no program of an evaluation.
+            limits.execution.kept_printers = ordinary_lean;
+            limits.modules.source.max_bytes = max_bytes;
+            if ordinary_lean {
+                // The pin's `lean` has no limit on commands. One takes at least a byte, so here
+                // the bytes are what is limited.
+                limits.modules.source.max_commands = max_bytes;
+            }
+            // A caller that keeps imports between requests may have this one already, and
+            // imported macros read each module's own declarations.
+            if macro_config.is_none() && base_cache.is_none() {
+                loaded.foresee(jobs, posture, limits.modules);
+            }
+            let inputs: Vec<_> = names.iter().zip(sources).map(|(name, source)| {
+                SourceModuleInput { name, source }
+            }).collect();
+            let mut preflight_limits = limits.modules;
+            preflight_limits.source.worker_threads = jobs.get();
+            // Unless the imports bring syntax, the source is checked while they are read. What
+            // that finds is looked at in its turn: an import that cannot be read, and all else
+            // that comes before, is reported first.
+            let mut checked_beside = None;
+            if ordinary_lean
+                && macro_config.is_none()
+                && jobs.get() >= 2
+                && loaded.has_external_imports()
+                && matches!(macros::roots_may_provide_user_extensions(&loaded.olean_roots), Ok(false))
+            {
+                checked_beside = Some(std::thread::scope(|scope| {
+                    // The outcome is kept, and `resolve_macros` asks for it.
+                    let reader = scope.spawn(|| {
+                        let _ = loaded.oleans();
+                    });
+                    let checked = preflight_lean_source_program(&inputs, preflight_limits);
+                    let _ = reader.join();
+                    checked
+                }));
+            }
             let macro_inputs = match loaded.resolve_macros(macro_config.as_ref(), bind_sidecar) {
                 Ok(prepared) => prepared,
                 Err(error) => {
@@ -964,19 +1008,11 @@ fn run_loaded(
                     imported_paths.push(policy.clone());
                 }
                 for import in imports {
-                    let mut family = vec![import.artifact_path.clone()];
-                    for (part, suffix) in import.parts[1..]
-                        .iter()
-                        .zip(["olean.server", "olean.private"])
-                    {
-                        if !part.is_empty() {
-                            family.push(import.artifact_path.with_extension(suffix));
-                        }
-                    }
+                    let mut family: Vec<_> = import.paths().map(Path::to_path_buf).collect();
                     // The selected provider's code companion must survive
                     // alongside the exact logical parts used by this build.
                     for suffix in ["ir", "ir.sig", "ilean"] {
-                        let companion = import.artifact_path.with_extension(suffix);
+                        let companion = import.artifact_path().with_extension(suffix);
                         if companion.is_file() {
                             family.push(companion);
                         }
@@ -1009,56 +1045,38 @@ fn run_loaded(
                     ), presentation));
                 }
             }
-            let inputs: Vec<_> = names.iter().zip(sources).map(|(name, source)| {
-                SourceModuleInput { name, source }
-            }).collect();
-            let mut limits = SourceProgramLimits::new(fln::EngineExecutionLimits::for_user_program(
-                fln::Budget::for_stack_bytes(OLEAN_CHECK_KERNEL_STACK_BYTES),
-            ));
-            limits.execution.vm = vm_limits;
-            limits.modules.source.max_bytes = max_bytes;
             // Preserve graph/header/byte limits before admission. Imported
             // macro sessions parse bodies after the selected grammar is bound.
-            // Overlap syntax preflight with parallel `.olean` reading when
-            // external imports are present; always check preflight errors first.
-            let run_preflight = || {
-                if macro_inputs.is_some() {
-                    preflight_source_program_headers(&inputs, limits.modules, ordinary_lean)
-                } else if ordinary_lean {
-                    preflight_lean_source_program(&inputs, limits.modules)
-                } else {
-                    preflight_source_program(&inputs, limits.modules)
+            let preflight = if macro_inputs.is_some() {
+                preflight_source_program_headers(&inputs, preflight_limits, ordinary_lean)
+                    .map(|()| None)
+            } else if let Some(checked) = checked_beside {
+                checked.map(Some)
+            } else if ordinary_lean {
+                preflight_lean_source_program(&inputs, preflight_limits).map(Some)
+            } else {
+                preflight_source_program(&inputs, preflight_limits).map(Some)
+            };
+            let checked_syntax = match preflight {
+                Ok(checked) => checked,
+                Err(error)
+                    if ordinary_lean
+                        && fln::source_check::modules::execution::lean_preflight_allows_command_continuation(
+                            &error, &inputs, &names[0],
+                        ) =>
+                {
+                    None
+                }
+                Err(error) => {
+                    return Some(module_failure(
+                        error,
+                        presentation,
+                        &names[0],
+                        &sources[0],
+                        &display,
+                    ));
                 }
             };
-            let preflight = if macro_inputs.is_none()
-                && loaded.has_external_imports()
-                && jobs.get() >= 2
-            {
-                std::thread::scope(|scope| {
-                    let olean_warmup = scope.spawn(|| {
-                        let _ = loaded.oleans();
-                    });
-                    let res = run_preflight();
-                    let _ = olean_warmup.join();
-                    res
-                })
-            } else {
-                run_preflight()
-            };
-            if let Err(error) = preflight
-                && !(ordinary_lean
-                    && fln::source_check::modules::execution::lean_preflight_allows_command_continuation(
-                        &error, &inputs, &names[0],
-                    ))
-            {
-                return Some(module_failure(
-                    error,
-                    presentation,
-                    &names[0],
-                    &sources[0],
-                    &display,
-                ));
-            }
             if matches!(&publication, SourcePublication::LeanArtifacts { ilean: Some(_), .. })
                 && let Err(error) = preflight_ilean(&inputs)
             {
@@ -1092,6 +1110,8 @@ fn run_loaded(
                             jobs,
                             posture,
                             macro_inputs.as_ref(),
+                            // The next file of this cache can ask for other views.
+                            None,
                         ) {
                             Ok(base) => base,
                             Err(error) => {
@@ -1124,6 +1144,7 @@ fn run_loaded(
                     jobs,
                     posture,
                     macro_inputs.as_ref(),
+                    Some(limits.modules),
                 ) {
                     Ok((_, base)) => base,
                     Err(error) => {
@@ -1269,7 +1290,8 @@ fn run_loaded(
                     })
                 } else {
                     receipt.execute_lean_source_modules_with_observer_and_validation(
-                        &inputs, &names[0], &fln::KVMap::new(), limits, None, evaluation_presentation,
+                        &inputs, checked_syntax.as_ref(), &names[0], &fln::KVMap::new(), limits, None,
+                        evaluation_presentation,
                         &mut observe, &mut validate,
                     ).map_err(execution_failure)
                 }
@@ -1417,7 +1439,7 @@ fn run_loaded(
                 Some(output) if build_log && !main_entered => Some(build_log_output(output)),
                 output => output,
             }
-        }));
+        })));
     let output = match worker {
         Err(error) => Some(failure(
             Failure::resource(format!("could not start imported source worker: {error}")),
@@ -1736,19 +1758,7 @@ fn prepare_publication<'a>(
                 &current_image
             }
         };
-        let oleans = loaded.oleans()?;
-        let imports: Vec<_> = oleans
-            .iter()
-            .map(|import| {
-                let [exported, server, private] = &import.parts;
-                fln::OleanModuleInput {
-                    name: &import.name,
-                    artifact: exported,
-                    server_artifact: (!server.is_empty()).then_some(server.as_slice()),
-                    private_artifact: (!private.is_empty()).then_some(private.as_slice()),
-                }
-            })
-            .collect();
+        let imports = oleans::inputs(loaded.oleans()?)?;
         let sidecar = fln::build_source_program_flbc_sidecar(
             sources,
             &imports,
@@ -2143,8 +2153,8 @@ fn render(
                     commands.batch.executions.len(),
                     commands.batch.source_evaluation_indices.len(),
                     commands.checks.len(),
-                    json_string(&commands.batch.base_logical_root.to_string()),
-                    json_string(&commands.batch.result_logical_root.to_string()),
+                    json_string(&commands.batch.base_logical_root.get().to_string()),
+                    json_string(&commands.batch.result_logical_root.get().to_string()),
                 ),
             )?;
         } else {
@@ -2399,7 +2409,7 @@ fn render_commands(
                         &format!(
                             "{{\"command\":{command},\"event\":{},\"environmentLogicalRoot\":{},\"checker\":{{\"schema\":{},\"ground\":{}}}{fields}}}",
                             json_string(if example { "example" } else { "check" }),
-                            json_string(&check.environment_root.to_string()),
+                            json_string(&check.environment_root.get().to_string()),
                             json_string(check.checker.schema),
                             json_string(checker_ground_name(check.checker.ground)),
                         ),

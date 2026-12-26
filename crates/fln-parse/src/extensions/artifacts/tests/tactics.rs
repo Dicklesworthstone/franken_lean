@@ -219,7 +219,7 @@ fn unsupported_identifier_dispatch_refuses_the_entire_import() {
             .is_err(),
             "accepted {category_name} includeIdent={include_ident}"
         );
-        assert!(Rc::ptr_eq(&before, &file.grammar()));
+        assert!(Arc::ptr_eq(&before, &file.grammar()));
         assert!(!file.grammar().table().contains("mustNotLeak!"));
     }
 }

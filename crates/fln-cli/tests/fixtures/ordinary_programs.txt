@@ -2175,3 +2175,747 @@ axiom a : True
 opaque b : Nat
 #eval b
 #check a
+=== match_numeral_q1
+def go (f : Nat) : Id Nat := do
+  let acc := 1
+  let r := (match f with | 0 => acc | _ => acc + 1)
+  return r
+#eval (go 2).run
+=== match_numeral_q2
+def go (f : Nat) : Nat :=
+  let acc := 1
+  let r := (match f with | 0 => acc | _ => acc + 1)
+  r
+#eval go 2
+=== match_numeral_q3
+def go (f : Nat) : Id Nat := do
+  let r := (match f with | 0 => 5 | _ => 5 + 1)
+  return r
+#eval (go 2).run
+=== match_numeral_rb
+def go (f : Nat) : Id Nat := do
+  let r := (match f with | _ => 5 + 1)
+  return r
+=== match_numeral_o1
+def go (x : Nat) : Option (Nat × Nat) := do
+  let mut acc := (x, 1)
+  for _ in [1, 2] do
+    acc := (match acc with | (a, b) => (a, b + 1))
+  return acc
+#eval go 3
+=== match_numeral_o2
+def go (x : Nat) : IO (Nat × Nat) := do
+  let mut acc := (x, 1)
+  for _ in [1, 2] do
+    acc := (match acc with | (a, b) => (a, b + 1))
+  return acc
+#eval go 3
+=== match_numeral_o3
+def go : Id Nat := do
+  let mut acc := 1
+  for _ in [1, 2] do
+    acc := (match acc with | b => b + 1)
+  return acc
+#eval go.run
+=== match_numeral_o4
+def go (f : Nat) : Id Nat := do
+  let mut acc := 1
+  for _ in [1, 2] do
+    acc := (match f with | 0 => acc | _ => acc + 1)
+  return acc
+#eval (go 2).run
+=== match_numeral_o5
+def go (f : Nat) : Id Nat := do
+  let mut acc := 1
+  acc := (match f with | 0 => acc | _ => acc + 1)
+  return acc
+#eval (go 2).run
+=== match_numeral_o6
+def go (f : Nat) : Id Nat := do
+  let mut acc := 1
+  while acc < 3 do
+    acc := (match f with | 0 => acc | _ => acc + 1)
+  return acc
+#eval (go 2).run
+=== match_numeral_sa
+def go (f : Nat) : String :=
+  let r := (match f with | _ => (5 : Nat) + 1)
+  toString r
+=== match_numeral_sb
+def go (f : Nat) : String :=
+  let r := (match f with | _ => id 5)
+  toString r
+=== match_numeral_u5
+def go (f : Nat) : Id Nat := do
+  let r := 5 + 1
+  let s ← pure 3
+  pure (r + s)
+=== match_numeral_u6
+def go (f : Nat) : Id Nat := do
+  let r : Nat := (match f with | _ => 5 + 1)
+  let s ← pure 3
+  pure (r + s)
+=== loop_default_pm_a
+def f (b : UInt64) : UInt64 := Id.run do
+  let mut r := 1
+  for _ in [0:3] do
+    r := r * b
+  return r
+#eval f 5
+=== loop_default_pm_b
+def f (b e : UInt64) : UInt64 := Id.run do
+  let mut r := 1
+  let mut e := e
+  while e > 0 do
+    r := r * b
+    e := e >>> 1
+  return r
+#eval f 5 3
+=== loop_default_pm_c
+def f (b e : Nat) : Nat := Id.run do
+  let mut r := 1
+  let mut e := e
+  while e > 0 do
+    if e % 2 == 1 then r := r * b
+    e := e / 2
+  return r
+#eval f 5 3
+=== loop_default_pm_d
+def f (b e : UInt64) : UInt64 := Id.run do
+  let mut r := 1
+  let mut e := e
+  while e > 0 do
+    if e % 2 == 1 then r := r * b
+    e := e / 2
+  return r
+#eval f 5 3
+=== loop_default_pm_e
+def f (b e : UInt64) : UInt64 := Id.run do
+  let mut r := 1
+  let mut e := e
+  while e > 0 do
+    if e &&& 1 == 1 then r := r * b
+    e := e >>> 1
+  return r
+#eval f 5 3
+=== loop_default_pm_g
+def f (b m : UInt64) : UInt64 := Id.run do
+  let mut r := 1
+  let mut b := b % m
+  if true then r := r * b % m
+  return r
+#eval f 5 3
+=== loop_default_pm_h
+def f (b m : UInt64) : UInt64 := Id.run do
+  let mut r := 1
+  for _ in [0:3] do
+    if true then r := r * b % m
+  return r
+#eval f 5 3
+=== loop_default_fl_a
+def f (b : UInt64) : UInt64 := Id.run (forIn [0:3] 1 (fun _ r => pure (ForInStep.yield (r * b))))
+#eval f 5
+=== loop_default_fl_b
+def f (b : UInt64) : UInt64 := Id.run (do
+  let r ← forIn [0:3] 1 (fun _ r => pure (ForInStep.yield (r * b)))
+  return r)
+#eval f 5
+=== loop_default_fl_c
+def f (b : UInt64) : UInt64 := Id.run (do
+  let r := 1
+  let r ← forIn [0:3] r (fun _ r => pure (ForInStep.yield (r * b)))
+  return r)
+#eval f 5
+=== loop_default_fl_d
+def f (b : UInt64) : UInt64 := Id.run do
+  let mut r := 1
+  for _ in [0:3] do
+    r := b * r
+  return r
+#eval f 5
+=== loop_default_fl_e
+def f (b : UInt64) : UInt64 := Id.run do
+  let mut r := 1
+  for _ in [0:3] do
+    r := b
+  return r
+#eval f 5
+=== loop_default_fl_g
+def f (b : UInt64) : UInt64 := Id.run do
+  let mut r := 1
+  for _ in [0:3] do
+    r := r + 1
+  return r
+#eval f 5
+=== loop_default_fl_h
+def f (b : Nat) : Int := Id.run do
+  let mut r := 1
+  for i in [0:3] do
+    r := r + (i : Int)
+  return r
+#eval f 5
+=== loop_default_fl_i
+def f : Float := Id.run do
+  let mut r := 1
+  for i in [0:3] do
+    r := r * 2.5
+  return r
+#eval f
+=== loop_default_fl_j
+def f : Nat := Id.run do
+  let mut r := []
+  for i in [0:3] do
+    r := i :: r
+  return r.length
+#eval f
+=== loop_default_co_a
+def f (r0 : Int) : Int := Id.run do
+  let mut r := r0
+  for x in [1, 2, 3] do r := r + x
+  return r
+#eval f 5
+=== loop_default_co_b
+def f : Float := Id.run do
+  let mut r := 0
+  for x in [1.5, 2.5] do r := r + x
+  return r
+#eval f
+=== loop_default_co_c
+def f (xs : List Int) : Int := Id.run do
+  let mut r := 0
+  for x in xs do r := r + x
+  return r
+#eval f [1, -5]
+=== loop_default_co_d
+def f : Int := Id.run do
+  let mut r := 0
+  for x in [1, 2, 3] do r := r + x
+  return r
+#eval f
+def g : Nat := Id.run do
+  let mut r := 0
+  for x in [1, 2, 3] do r := r + x.succ
+  return r
+#eval g
+=== loop_default_co_e
+def f (xs : Array UInt64) : IO Unit := do
+  let mut r := 0
+  let mut n := 0
+  for x in xs do
+    r := r + x
+    n := n + 1
+  IO.println s!"{r} {n}"
+#eval f #[1, 2]
+def g (xs : Array Float) : IO Float := do
+  let mut r := 0
+  for h : i in [0:xs.size] do
+    r := r + xs[i]!
+  return r / 2
+#eval g #[1, 2]
+=== loop_default_co_g
+def f (xs : List (Nat × Int)) : Int := Id.run do
+  let mut best := 0
+  for (_, v) in xs do
+    if v > best then best := v
+  return best
+#eval f [(1, 2), (3, 7)]
+def h (xs : List Int) : Int × Nat := Id.run do
+  let mut s := 0
+  let mut c := 0
+  for x in xs do
+    s := s + x
+    if x < 0 then break
+    c := c + 1
+  return (s, c)
+#eval h [4, 5, -1, 9]
+=== loop_default_co_h
+def f (xs : List Int) : Int := Id.run do
+  let mut s := 1
+  for x in xs do
+    for y in xs do
+      s := s * x + y
+  return s
+#eval f [4, 5, -1, 9]
+def g (xs : List Int) : Option Int := do
+  let mut s := 0
+  for x in xs do
+    if x == 0 then none
+    s := s + x
+  return s
+#eval g [4, 5]
+def k (n : Int) : Int := Id.run do
+  let mut s := 0
+  let mut n := n
+  while n > 0 do
+    s := s + n
+    n := n - 1
+  return s
+#eval k 4
+=== simp_offset_rest
+-- The hole of `?n + 1` stands for `n` where the term is `n + 0 + 1`.
+theorem induct (m n : Nat) : m + n = n + m := by
+  induction n with
+  | zero => rw [Nat.zero_add, Nat.add_zero]
+  | succ n ih => simp only [Nat.add_succ, Nat.succ_add, ih]
+example (m n : Nat) (ih : m + n = n + m) : m + (n + 1) = n + 1 + m := by
+  simp only [Nat.add_succ, ih]
+  trace_state
+  simp only [Nat.succ_add, Nat.add_zero]
+example (m n : Nat) (ih : m + n = n + m) : Nat.succ (n + m) = m + (n + 1) := by
+  simp only [Nat.add_succ, ih]
+example (m n : Nat) (ih : m + n = n + m) : m + (n + 1) = n + 1 + m := by
+  simp only [Nat.add_succ, Nat.succ_add]
+  exact congrArg Nat.succ ih
+example (f : Nat → Nat) (h : ∀ n, f (n + 1) = n) (k : Nat) : f (k + 0 + 1) = k := by
+  simp only [h]
+example (f : Nat → Nat) (h : ∀ n, f (n + 1) = n) (k : Nat) : f (k + 1 + 1) = k + 1 := by
+  rw [h]
+example (f : Nat → Nat) (h : ∀ n, f (n + 1) = n) (k : Nat) : f (k + 1 + 1) = k + 1 := by
+  simp only [h]
+=== stuck_instance_wc
+class Mark (A : Type) where
+structure Box (A : Type) where
+  a : A
+instance any (A : Type) : Mark (Box A) := ⟨⟩
+#check (inferInstance : Mark (Box _))
+=== stuck_instance_wf
+class Mark (A : Type) where
+structure Box (A : Type) where
+  a : A
+instance token : Mark (Box Nat) := ⟨⟩
+instance (priority := 2000) any (A : Type) : Mark (Box A) := ⟨⟩
+example : ∃ A : Type, Nonempty (Mark (Box A)) := by
+  refine ⟨?w, ⟨(inferInstance : Mark (Box ?w))⟩⟩
+  exact Nat
+=== stuck_instance_we (refused)
+class Mark (A : Type) where
+structure Box (A : Type) where
+  a : A
+instance token : Mark (Box Nat) := ⟨⟩
+instance any (A : Type) : Mark (Box A) := ⟨⟩
+example : True := by
+  have h : ∃ A : Type, Nonempty (Mark (Box A)) := ⟨_, ⟨inferInstance⟩⟩
+  trivial
+=== stuck_instance_wh (refused)
+class Mark (A : Type) where
+structure Box (A : Type) where
+  a : A
+instance token : Mark (Box Nat) := ⟨⟩
+example : ∃ A : Type, Nonempty (Mark (Box A)) := by
+  refine ⟨?w, ⟨(inferInstance : Mark (Box ?w))⟩⟩
+  exact Nat
+=== refine_hole_x1
+example : ∃ n : Nat, n = 0 := by
+  refine ⟨?w, ?h⟩
+  exact 0
+  rfl
+=== refine_hole_x4
+example : ∃ (α : Type), Nonempty (Inhabited (List α)) := by
+  refine ⟨?a, ⟨inferInstance⟩⟩
+  exact Nat
+=== refine_hole_x9
+theorem t {α : Type} [Add α] (a : α) : ∃ x, x = a + a := ⟨_, rfl⟩
+example : ∃ x : Nat, x = 1 + 1 := by
+  apply t
+=== refine_hole_xb
+example : ∃ (α : Type), Nonempty (Inhabited α) := by
+  refine Exists.intro ?a (Nonempty.intro ?b)
+  exact Nat
+  infer_instance
+=== refine_hole_x2 (refused)
+example : ∃ (α : Type) (x : α), x = x := by
+  refine ⟨?a, default, rfl⟩
+  exact Nat
+=== refine_hole_x3 (refused)
+example : ∃ (α : Type) (x : α), x = x := by
+  exact ⟨_, (default : _), rfl⟩
+=== refine_hole_x5 (refused)
+example : ∃ (α : Type), Nonempty (Inhabited α) := by
+  refine ⟨?a, ⟨inferInstance⟩⟩
+  exact Nat
+=== refine_hole_x6 (refused)
+example : ∃ (α : Type), Nonempty (Inhabited α) := by
+  apply Exists.intro
+  apply Nonempty.intro
+  infer_instance
+  exact Nat
+=== refine_hole_x7 (refused)
+example : ∃ (α : Type), Nonempty (Inhabited α) := by
+  constructor
+  · exact ⟨inferInstance⟩
+  · exact Nat
+=== refine_hole_xa (refused)
+example : ∃ (α : Type), Nonempty (Inhabited α) := by
+  have h : ∃ (α : Type), Nonempty (Inhabited α) := by
+    refine ⟨?a, ⟨inferInstance⟩⟩
+    exact Nat
+  exact h
+=== refine_hole_xc (refused)
+example (p : Prop) (h : p) : ∃ q : Prop, q ∧ Nonempty (Decidable (q ∨ True)) := by
+  refine ⟨?q, ?h, ⟨inferInstance⟩⟩
+  exact p
+  exact h
+=== let_pattern_else_1
+def f (x : List Nat) : Nat := Id.run do
+  let [] := x | return 99
+  return 1
+#eval (f [], f [1])
+=== let_pattern_else_10
+def f (x : Nat × List Nat) : Nat := Id.run do
+  match x with
+  | (n, []) => return n
+  | _ => return 99
+#eval (f (1, []), f (1, [2, 3]))
+=== let_pattern_else_2
+def f (x : List Nat) : Nat := Id.run do
+  let [a] := x | return 99
+  return a
+#eval (f [], f [1])
+=== let_pattern_else_3
+def f (x : List Nat) : Nat := Id.run do
+  let a :: [] := x | return 99
+  return a
+#eval (f [], f [1])
+=== let_pattern_else_4
+def f (x : Nat × List Nat) : IO Nat := do
+  let (n, []) ← pure x | return 99
+  return n
+#eval f (1, [])
+#eval f (1, [2])
+=== let_pattern_else_5
+def f (x : Option (List Nat)) : Nat := Id.run do
+  let some [] := x | return 99
+  return 1
+#eval (f none, f (some []))
+=== let_pattern_else_6
+def f (x : Nat × List Nat) : Nat := Id.run do
+  let (n, []) := x | return 99
+  return n
+#eval (f (1, []), f (1, [2]))
+=== let_pattern_else_7
+def f (x : Nat × List Nat) : Nat := Id.run do
+  let (n, [b, c]) := x | return 99
+  return n + b + c
+#eval (f (1, []), f (1, [2, 3]))
+=== let_pattern_else_8
+def f (x : Nat × List Nat) : Nat := Id.run do
+  if let (n, []) := x then return n
+  return 99
+#eval (f (1, []), f (1, [2, 3]))
+=== let_pattern_else_9
+def f (x : Nat × List Nat) : Nat := Id.run do
+  let (n, .nil) := x | return 99
+  return n
+#eval (f (1, []), f (1, [2, 3]))
+=== match_on_mentioned_arm_typed_eq_simp_all4
+theorem t (n : Nat) (b : Bool) (h : b = false) : (match b with | true => (1 : Nat) | false => 0) = 0 := by
+  simp_all
+=== match_on_mentioned_def_id_eq
+def f (n : Nat) (b : Bool) (h : b = false) : Nat := id (match b with | true => 1 | false => 0)
+set_option pp.explicit true in
+#print f
+=== match_on_mentioned_def_plus_dep
+def f (n : Nat) (b : Bool) (v : Fin (cond b 2 3)) (h : b = false) : Nat := (match b with | true => 1 | false => 0) + n
+set_option pp.explicit true in
+#print f
+=== match_on_mentioned_def_returns_chain
+theorem f (n : Nat) (b : Bool) (h : b = false) (g : h = h) : b = false := id (match b with | true => h | false => h)
+set_option pp.explicit true in
+#print f
+=== match_on_mentioned_def_some_chain
+def f (n : Nat) (b : Bool) (h : b = false) (g : h = h) : Option Nat := some (match b with | true => 1 | false => 0)
+set_option pp.explicit true in
+#print f
+=== match_on_mentioned_eq_fun_dep_cases2
+theorem t (n : Nat) (b : Bool) (v : Fin (cond b 2 3)) (h : b = false) : (fun (_ : Nat) => match b with | true => 1 | false => 0) = fun _ => 0 := by
+  trace_state
+  cases b <;> simp_all
+=== match_on_mentioned_fun_eq_simp_all4
+theorem t (n : Nat) (b : Bool) (h : b = false) : (fun (_ : Nat) => match b with | true => 1 | false => 0) n = 0 := by
+  simp_all
+=== match_on_mentioned_id_eq_split5
+theorem t (n : Nat) (b : Bool) (h : b = false) : id (match b with | true => 1 | false => 0) = 0 := by
+  trace_state
+  split <;> simp_all
+=== match_on_mentioned_if_eq_split5
+theorem t (n : Nat) (b : Bool) (h : b = false) : (if n = n then (match b with | true => 1 | false => 0) else 5) = 0 := by
+  trace_state
+  split <;> simp_all
+=== match_on_mentioned_let_eq_rw1
+theorem t (n : Nat) (b : Bool) (h : b = false) : (let x := match b with | true => 1 | false => 0; x) = 0 := by
+  rw [h]
+=== match_on_mentioned_lit_eq_simp0
+set_option pp.explicit true in
+theorem t (n : Nat) (b : Bool) (h : b = false) : (match b with | true => 1 | false => 0) = 0 := by
+  trace_state
+  simp [h]
+=== match_on_mentioned_nested_eq_rw1
+theorem t (n : Nat) (b : Bool) (h : b = false) : (match b with | true => 1 | false => match b with | true => 2 | false => 0) = 0 := by
+  rw [h]
+=== match_on_mentioned_not_eq_split5
+theorem t (n : Nat) (b : Bool) (h : b = false) : ¬ (match b with | true => True | false => False) := by
+  trace_state
+  split <;> simp_all
+=== match_on_mentioned_pair_chain_simp0
+theorem t (n : Nat) (b : Bool) (h : b = false) (g : h = h) : (match b with | true => 1 | false => 0, n).1 = 0 := by
+  simp [h]
+=== match_on_mentioned_pair_dep_cases2
+theorem t (n : Nat) (b : Bool) (v : Fin (cond b 2 3)) (h : b = false) : (match b with | true => 1 | false => 0, n).1 = 0 := by
+  trace_state
+  cases b <;> simp_all
+=== match_on_mentioned_some_dep_subst1
+theorem t (n : Nat) (b : Bool) (v : Fin (cond b 2 3)) (h : b = false) : some (match b with | true => 1 | false => 0) = some 0 := by
+  trace_state
+  subst h; rfl
+=== match_on_mentioned_some_eq_rw1
+set_option pp.explicit true in
+theorem t (n : Nat) (b : Bool) (h : b = false) : some (match b with | true => 1 | false => 0) = some 0 := by
+  trace_state
+  rw [h]
+=== match_on_mentioned_succ_chain_subst1
+theorem t (n : Nat) (b : Bool) (h : b = false) (g : h = h) : Nat.succ (match b with | true => 1 | false => 0) = 1 := by
+  trace_state
+  subst h; rfl
+=== match_on_mentioned_two_eq_split5
+theorem t (n : Nat) (b : Bool) (h : b = false) : (match b, n with | true, _ => 1 | false, _ => 0) = 0 := by
+  split <;> simp_all
+=== match_on_mentioned_two_known_eq_subst3
+set_option pp.explicit true in
+theorem t (n : Nat) (b : Bool) (h : b = false) : (match b, n with | true, _ => 1 | false, _ => 0) = n - n := by
+  trace_state
+  subst h; simp
+=== match_on_mentioned_typed_lit_eq_subst3
+theorem t (n : Nat) (b : Bool) (h : b = false) : (match b with | true => 1 | false => 0) = (0 : Nat) := by
+  trace_state
+  subst h; simp
+=== match_on_mentioned_uses_eq_subst2
+theorem t (n : Nat) (b : Bool) (h : b = false) : (match b with | true => (by cases h) | false => 0) = (0 : Nat) := by
+  subst h; rfl
+=== match_on_mentioned_wild_chain_subst1
+theorem t (n : Nat) (b : Bool) (h : b = false) (g : h = h) : (match b with | true => 1 | _ => 0) = 0 := by
+  trace_state
+  subst h; rfl
+=== pattern_bool_bare_pair_left_match_full
+def f (x : Bool × Nat) : Nat := match x with
+  | (true, n) => n
+  | (false, n) => n + 10
+#eval [f (true, 1), f (false, 1), f (true, 2), f (false, 2)]
+=== pattern_bool_bare_pair_match_full
+def f (x : Nat × Bool) : Nat := match x with
+  | (n, true) => n
+  | (n, false) => n + 10
+#eval [f (1, true), f (1, false), f (2, true), f (2, false)]
+=== pattern_char_pair_equations_short
+def f : Nat × Char → Nat
+  | (n, 'a') => n
+  | _ => 99
+#eval [f (1, 'a'), f (1, 'b'), f (2, 'a'), f (2, 'b')]
+=== pattern_char_struct_let_else_full
+structure S where
+  a : Nat
+  b : Char
+def f (x : S) : Nat := Id.run do
+  let ⟨n, 'a'⟩ := x | return 99
+  return n
+#eval [f (S.mk 1 'a'), f (S.mk 1 'b'), f (S.mk 2 'a'), f (S.mk 2 'b')]
+=== pattern_char_triple_fun_short
+def f : Nat × Char × Nat → Nat := fun
+  | (n, 'a', _) => n
+  | _ => 99
+#eval [f (1, 'a', 3), f (1, 'b', 3), f (2, 'a', 3), f (2, 'b', 3)]
+=== pattern_enum_full_pair_proof_full
+inductive C where | r | g
+def f (x : Nat × C) : Nat := match x with
+  | (n, C.r) => n
+  | (n, C.g) => n + 10
+theorem t : f (1, C.r) = 1 := rfl
+theorem u : f (2, C.r) = 2 := by simp [f]
+#eval [f (1, C.r), f (1, C.g), f (2, C.r), f (2, C.g)]
+=== pattern_nil_list_let_else_full
+def f (x : List (Nat × (List Nat))) : Nat := Id.run do
+  let (n, []) :: _ := x | return 99
+  return n
+#eval [f [(1, [])], f [(1, [7])], f [(2, [])], f [(2, [7])]]
+=== pattern_nil_pair_let_else_short
+def f (x : Nat × (List Nat)) : Nat := Id.run do
+  let (n, []) := x | return 99
+  return n
+#eval [f (1, []), f (1, [7]), f (2, []), f (2, [7])]
+=== rw_motive_2
+theorem t (n m : Nat) (h : n = m) (v : Fin n) (p : (k : Nat) → Fin k → Prop) (q : p n v) : p n v := by
+  first | rw [h] | skip
+  exact q
+=== rw_motive_3
+theorem t (n m : Nat) (h : n = m) (v : Fin n) (p : (k : Nat) → Fin k → Prop) (q : p n v) : p n v := by
+  try rw [h]
+  exact q
+=== rw_motive_4
+theorem t (l : List Nat) (n : Nat) (h : l.length = n) (i : Nat) (hi : i < l.length) (g : l[i] = 3) : l[i] = 3 := by
+  try rw [h] at hi
+  exact g
+=== rw_motive_5
+theorem t (l r : List Nat) (h : l = r) (i : Nat) (hi : i < l.length) : l[i] = l[i] := by
+  first | rw [h] | rfl
+=== wf_match_3
+def halve (n : Nat) : Nat :=
+  let r := match n with
+    | 0 => 0
+    | 1 => 0
+    | k + 2 => 1 + halve k
+  r
+termination_by n
+#eval halve 11
+=== wf_match_5
+def go (t : List Nat) : Id Nat :=
+  if let x :: xs := t then do
+    let r ← go xs
+    return x + r
+  else do
+    return 0
+termination_by t
+#eval (go [1, 2, 3]).run
+=== wf_match_6
+def go (t : List Nat) : Option Nat := do
+  match t with
+  | [] => return 0
+  | x :: xs =>
+    let r ← go xs
+    return x + r
+termination_by t
+#eval go [1, 2, 3]
+=== wf_match_8
+def count : List Nat → Nat → Nat
+  | [], acc => acc
+  | x :: xs, acc => (match x with | 0 => count xs acc | k + 1 => count xs (acc + k))
+termination_by xs => xs.length
+#eval count [1, 2, 3] 0
+=== arms_wait
+-- The arm's `Decidable (a = 1)` waits for the type of the matched numeral, which is settled last.
+def fromOption : Bool := match some 1 with
+  | some a => if a = 1 then true else false
+  | none => false
+def fromList : Bool := match [1, 2] with
+  | a :: _ => if a = 1 then true else false
+  | _ => false
+def nested : Nat :=
+  let s := [(1, 2), (3, 4)]
+  match s with
+  | (a, b) :: (c, _) :: _ => if a < b then (if b = c then 0 else c) else 9
+  | _ => 7
+def pick : String :=
+  let s := (3, "a")
+  match s with
+  | (n, t) => if n > 2 then t else "none"
+def two : Bool := match 1, some 2 with
+  | a, some b => if a < b then true else false
+  | _, _ => false
+def ifLet : Bool := if let some a := some 1 then decide (a = 1) else false
+#eval (fromOption, fromList, nested, pick, two, ifLet)
+#eval (fun | (a, b) => if a ≤ b then a else b) (4, 5)
+#eval [(1, 2), (3, 4)].map fun (a, b) => if a = 1 then b else a
+=== arms_wait_do
+def zipped (xs : List Nat) : IO Unit := do
+  for x in xs, i in [0, 1, 2] do
+    if i = 1 then IO.println s!"{x}"
+#eval zipped [1, 2, 3, 4]
+def byHand (xs : List Nat) : IO Unit := do
+  let mut s := [0, 1, 2]
+  for x in xs do
+    match s with
+    | [] => break
+    | i :: s' =>
+      s := s'
+      if i = 1 then continue
+      IO.println s!"{x} {i}"
+#eval byHand [1, 2, 3, 4]
+def total (xs : List Nat) : Nat := Id.run do
+  let mut seen := [10, 20]
+  let mut sum := 0
+  for x in xs do
+    match seen with
+    | [] => sum := sum + x
+    | y :: rest =>
+      seen := rest
+      if y < 15 then sum := sum + 1 else sum := sum + y
+  return sum
+#eval total [1, 2, 3]
+=== constructor_field
+-- A field of a pattern may be a constructor without a dot: `true`, `none`, or one of an open name.
+def first (p : Nat × Bool) : Nat := match p with
+  | (n, true) => n
+  | (_, false) => 0
+def both : Bool × Bool → Nat
+  | (true, true) => 1
+  | (true, false) => 2
+  | (false, _) => 3
+def count : List Bool → Nat
+  | true :: xs => count xs + 1
+  | false :: xs => count xs
+  | [] => 0
+def result (x : Except String Bool) : Nat := match x with
+  | .ok true => 1
+  | .ok false => 2
+  | .error _ => 3
+def absent (o : Option Nat) : Nat := match (1, o) with
+  | (a, none) => a
+  | (_, _) => 0
+#eval (first (5, true), first (5, false), both (true, false), both (false, true))
+#eval (count [true, false, true], result (.ok false), absent none, absent (some 3))
+#eval [(1, true), (2, false), (3, true)].filterMap fun
+  | (n, true) => some n
+  | (_, false) => none
+inductive Color where | red | green
+open Color in
+def opened (p : Nat × Color) : Nat := match p with
+  | (n, red) => n
+  | (_, green) => 0
+namespace Color
+def inside (p : Nat × Color) : Nat := match p with
+  | (n, red) => n + 1
+  | (_, green) => 1
+#eval (opened (3, red), opened (3, green), inside (3, red), inside (3, green))
+end Color
+-- A name that no constructor has is a variable.
+def nothing : Nat := 1
+def shadows (p : Nat × Bool) : Nat := match p with
+  | (nothing, true) => nothing
+  | (nothing, _) => nothing + 1
+#eval (shadows (5, true), shadows (5, false))
+theorem second_false (p : Nat × Bool) (h : p.2 = false) :
+    (match p with | (n, true) => n | (_, false) => 0) = 0 := by
+  obtain ⟨a, b⟩ := p
+  cases b with
+  | true => cases h
+  | false => rfl
+=== constructor_field_missing (refused)
+-- `true` is no variable here, so the case of `false` is missing.
+def g (p : Bool × Bool) : Bool := match p with
+  | (true, x) => x
+=== dependent_numeral
+-- The type of `v` mentions the first discriminant, and the type of the numeral is settled last.
+def a (n : Nat) (v : Fin (n + 1)) : Bool := match n + 1, v, 5 with
+  | _, _, a => if a = 5 then true else false
+def b (n : Nat) (v : Fin (n + 1)) : Bool := match n + 1, v, some 1 with
+  | _, w, some a => if a = 1 ∧ w.val = 0 then true else false
+  | _, _, none => false
+def c (n : Nat) (v : Fin (n + 1)) : Bool := match n + 1, v with
+  | m, w => match some 1 with
+    | some a => if a = m then true else w.val == 0
+    | none => false
+def d (n : Nat) (v : Fin (n + 1)) : Nat := match n + 1, v, 5 with
+  | m, w, a => m + w.val + a
+#eval (a 2 1, b 2 0, b 2 1, c 2 0, c 2 1, d 2 1)
+=== example_matcher
+example : Bool := match some 1 with
+  | some a => a == 1
+  | none => false
+example : Bool := match some 1 with
+  | some a => if a = 1 then true else false
+  | none => false
+example (b : Bool) : Nat := match (1, b) with
+  | (a, true) => a
+  | (_, false) => 0
+example : (match some 1 with | some a => a | none => 0) = 1 := rfl
+=== refine_a_numeral_hole
+def annotated : Nat := by refine (7 : ?_)
+theorem computes : annotated = 7 := by rfl

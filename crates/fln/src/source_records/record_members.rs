@@ -322,7 +322,7 @@ impl Engine {
             private.engine.environment,
             false,
         )?;
-        private.result_logical_root = private.engine.logical_root(options);
+        private.result_logical_root = private.engine.deferred_root(options);
         let mut projected = match public.admit_declarations(&interfaces, options, limits)? {
             Outcome::Complete(projected) => projected,
             Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
@@ -348,7 +348,7 @@ impl Engine {
             true,
         )?
         .with_imported_metadata_validation(&validation.environment);
-        projected.result_logical_root = projected.engine.logical_root(options);
+        projected.result_logical_root = projected.engine.deferred_root(options);
         Ok(Outcome::Complete(PublicSourceAdmission {
             public: projected,
             private_implementation: Some(private),
@@ -575,7 +575,7 @@ impl Engine {
                         ))
                     })?;
                 }
-                batch.result_logical_root = batch.engine.logical_root(options);
+                batch.result_logical_root = batch.engine.deferred_root(options);
                 Outcome::Complete(batch)
             }
             Outcome::Inconclusive(reason) => Outcome::Inconclusive(reason),
@@ -712,7 +712,7 @@ impl Engine {
                 }
             }
         }
-        batch.result_logical_root = batch.engine.logical_root(options);
+        batch.result_logical_root = batch.engine.deferred_root(options);
         Ok(Outcome::Complete(batch))
     }
 }

@@ -796,9 +796,10 @@ pub(super) fn run_collecting(
         } else {
             Vec::new()
         };
+        let before = (imports.work, imports.bytes);
         let (imported_base, complete_external_replayed, local_declarations) = match contexts {
             Some(contexts) => {
-                match contexts.project_complete(&steps, &mut imports, cancellation)? {
+                match contexts.finished_world(&steps, options, &mut imports, cancellation)? {
                     Some(Outcome::Complete(engine)) => (engine, true, None),
                     Some(Outcome::Inconclusive(reason)) => {
                         return Ok(Outcome::Inconclusive(reason));
@@ -1054,6 +1055,9 @@ pub(super) fn run_collecting(
                                 return Ok(Outcome::InternalFault(fault));
                             }
                         };
+                    }
+                    if let Some(contexts) = contexts {
+                        contexts.keep_world(&steps, options, &imported, before, &imports);
                     }
                 }
                 imported = match contexts::finish_imports(

@@ -376,7 +376,11 @@ pub fn registrations(
             }
         }
     }
-    acyclic(&entries, entries.keys(), &mut meter.remaining)?;
+    acyclic(
+        |name| entries.get(name),
+        entries.keys(),
+        &mut meter.remaining,
+    )?;
     Ok(Registrations {
         structures,
         projections,
