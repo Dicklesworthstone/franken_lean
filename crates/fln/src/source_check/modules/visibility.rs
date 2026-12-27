@@ -386,19 +386,22 @@ impl<'a> PublicWorld<'a> {
                 if public_decls.is_empty() {
                     continue;
                 }
-                let private_decls =
-                    match equations::realize(private.environment(), &request, limits.kernel) {
-                        Ok(declarations) => Ok(declarations),
-                        Err(fln_elab::NatDefinitionElabError::Inference(
-                            fln_elab::source::SourceInferenceError::EquationTheorem(_),
-                        )) => continue,
-                        Err(error) => Err(error),
-                    };
-                match crate::source_records::elaboration_outcome(private_decls)? {
-                    Outcome::Complete(local) if local == public_decls => {}
-                    Outcome::Complete(_) => continue,
-                    Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                    Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                // The publisher makes this comparison. A draft goes by its usual outcome.
+                if !crate::look_ahead::draft::is_draft() {
+                    let private_decls =
+                        match equations::realize(private.environment(), &request, limits.kernel) {
+                            Ok(declarations) => Ok(declarations),
+                            Err(fln_elab::NatDefinitionElabError::Inference(
+                                fln_elab::source::SourceInferenceError::EquationTheorem(_),
+                            )) => continue,
+                            Err(error) => Err(error),
+                        };
+                    match crate::source_records::elaboration_outcome(private_decls)? {
+                        Outcome::Complete(local) if local == public_decls => {}
+                        Outcome::Complete(_) => continue,
+                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                    }
                 }
                 for decl in public_decls {
                     let admitted = match public.admit_declaration(decl, options, limits)? {

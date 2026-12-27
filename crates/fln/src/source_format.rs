@@ -8,8 +8,10 @@
 
 use crate::pretty::format::{Behavior, Format, FormatRenderError, FormatRenderLimits};
 use crate::{DefinitionExecution, Environment, Expr, Name, VmExit, VmValueKind, vm_value_kind};
-use fln_core::expr::{BinderInfo, ExprNode};
-use fln_core::level::Level;
+use fln_core::expr::{BinderInfo, ExprNode, FVarId, Literal, MVarId, NatLit};
+use fln_core::fast_map::FastMap;
+use fln_core::level::{LMVarId, Level};
+use fln_core::options::{DataValue, KVMap};
 use fln_env::constants::ConstantInfo;
 use fln_rt::obj::{Header, Obj};
 use std::fmt;
@@ -219,8 +221,8 @@ fn validate_lean_expr_contract(environment: &Environment) -> Result<(), Error> {
     Ok(())
 }
 
-/// Decode a checked `Lean.Expr` returned by `Lean.ToExpr.toExpr` under bounded
-/// projection limits. Grants no kernel admission authority to the decoded term.
+/// Read a checked `Lean.Expr` returned by `Lean.ToExpr.toExpr` under bounded
+/// limits. Grants no kernel admission authority to the decoded term.
 pub(crate) fn decode_expr_vm(
     environment: &Environment,
     runtime_type: &Expr,
@@ -234,33 +236,380 @@ pub(crate) fn decode_expr_vm(
     let VmExit::Returned(returned) = exit else {
         return Err(Error::NonReturningExit);
     };
-    let mut conversion =
-        fln_rt::convert::Conversion::with_budgets(limits.max_nodes, limits.max_text_bytes);
-    conversion
-        .check_expr(&returned.value)
-        .map(|checked| checked.expression().clone())
-        .map_err(|error| match error {
-            fln_rt::convert::ConvertError::NodeBudgetExhausted {
-                visited, budget, ..
-            } => Error::Limit {
-                resource: "nodes",
-                limit: budget,
-                observed: visited,
-            },
-            fln_rt::convert::ConvertError::ByteBudgetExhausted {
-                visited, budget, ..
-            } => Error::Limit {
-                resource: "text bytes",
-                limit: budget,
-                observed: visited,
-            },
-            fln_rt::convert::ConvertError::NativeOverflow { .. } => Error::IntegerRange,
-            fln_rt::convert::ConvertError::NativeHeap(_) => Error::AllocationFailure,
-            fln_rt::convert::ConvertError::MalformedCompat { family, .. }
-            | fln_rt::convert::ConvertError::UnsupportedConstructor { family, .. } => {
-                Error::Representation { expected: family }
+    ExprReader::new(limits).read(&returned.value)
+}
+
+/// Read a value of the checked type `Lean.Name`. Whether it carries its hash depends on how the
+/// program that built it was compiled; a hash that is there has to be that of the name.
+pub fn decode_name(value: &Obj, limits: Limits) -> Result<Name, Error> {
+    ExprReader::new(limits).name(value)
+}
+
+const LEVEL: &str = "Lean.Level";
+const NAME: &str = "Lean.Name";
+
+/// Reads a term that compiled source built. All fields of a constructor are children of its object
+/// there; the runtime's own objects keep scalars behind the children instead. Where the pin keeps
+/// a word with each value, that is the first child, and has to be [`Expr::data`] of what is read,
+/// or its counterpart for a level or a name.
+struct ExprReader {
+    limits: Limits,
+    nodes: usize,
+    text_bytes: usize,
+    /// What the objects say that are already read. The root keeps all of them alive.
+    names: FastMap<usize, Name>,
+    exprs: FastMap<usize, Expr>,
+    levels: FastMap<usize, Level>,
+}
+
+enum Part {
+    Expr(Obj),
+    Level(Obj),
+}
+
+impl ExprReader {
+    fn new(limits: Limits) -> Self {
+        Self {
+            limits,
+            nodes: 0,
+            text_bytes: 0,
+            names: FastMap::default(),
+            exprs: FastMap::default(),
+            levels: FastMap::default(),
+        }
+    }
+
+    fn read(mut self, root: &Obj) -> Result<Expr, Error> {
+        let mut pending = Vec::new();
+        push(&mut pending, Part::Expr(root.clone_ref()))?;
+        while let Some(part) = pending.last() {
+            Self::step(&mut self.nodes, self.limits.max_nodes)?;
+            let missing = match part {
+                Part::Expr(value) if self.exprs.contains_key(&value.identity_token()) => None,
+                Part::Level(value) if self.levels.contains_key(&value.identity_token()) => None,
+                Part::Expr(value) => {
+                    let value = value.clone_ref();
+                    self.expr(&value)?
+                }
+                Part::Level(value) => {
+                    let value = value.clone_ref();
+                    self.level(&value)?
+                }
+            };
+            match missing {
+                Some(part) => push(&mut pending, part)?,
+                None => {
+                    pending.pop();
+                }
             }
-        })
+        }
+        self.exprs
+            .remove(&root.identity_token())
+            .ok_or_else(|| invalid(LEAN_EXPR))
+    }
+
+    fn step(nodes: &mut usize, limit: usize) -> Result<(), Error> {
+        *nodes = nodes.saturating_add(1);
+        if *nodes > limit {
+            return Err(Error::Limit {
+                resource: "nodes",
+                limit,
+                observed: *nodes,
+            });
+        }
+        Ok(())
+    }
+
+    /// Which of the constructors without fields `value` is. Native code makes them tagged numbers,
+    /// compiled source makes them objects.
+    fn enumerator(value: &Obj, expected: &'static str) -> Result<usize, Error> {
+        if value.is_scalar() {
+            return Ok(value.unbox());
+        }
+        constructor(value, 0, expected).map(usize::from)
+    }
+
+    /// The constructor of `value`, its `count(constructor)` fields, and the word before them.
+    fn fields(
+        value: &Obj,
+        count: impl Fn(u8) -> Option<usize>,
+        expected: &'static str,
+    ) -> Result<(u8, Vec<Obj>, Option<u64>), Error> {
+        let VmValueKind::Ctor(tag) = vm_value_kind(value) else {
+            return Err(invalid(expected));
+        };
+        let len = usize::from(value.header().other);
+        let first = count(tag)
+            .and_then(|count| len.checked_sub(count))
+            .filter(|first| *first <= 1)
+            .ok_or_else(|| invalid(expected))?;
+        let word = match first {
+            0 => None,
+            _ => Some(
+                child(value, 0, expected)?
+                    .try_ctor_scalar_u64(0)
+                    .ok_or_else(|| invalid(expected))?,
+            ),
+        };
+        let fields = (first..len).map(|index| child(value, index, expected));
+        Ok((tag, fields.collect::<Result<_, _>>()?, word))
+    }
+
+    fn small(value: &Obj, expected: &'static str) -> Result<u64, Error> {
+        if value.is_scalar() {
+            return u64::try_from(value.unbox()).map_err(|_| Error::IntegerRange);
+        }
+        match value.try_mpz_view() {
+            Some((_, 0.., [limb])) => Ok(*limb),
+            Some(_) => Err(Error::IntegerRange),
+            None => Err(invalid(expected)),
+        }
+    }
+
+    fn name(&mut self, value: &Obj) -> Result<Name, Error> {
+        let mut components = Vec::new();
+        let mut rest = value.clone_ref();
+        let mut name = loop {
+            if let Some(known) = self.names.get(&rest.identity_token()) {
+                break known.clone();
+            }
+            if Self::enumerator(&rest, NAME) == Ok(0) {
+                break Name::anonymous();
+            }
+            Self::step(&mut self.nodes, self.limits.max_nodes)?;
+            let count = |tag| matches!(tag, 1 | 2).then_some(2);
+            let (tag, fields, mut word) = Self::fields(&rest, count, NAME)?;
+            if word.is_none() {
+                // A name that native code made keeps its hash behind the two children.
+                word = rest.try_ctor_scalar_u64(2 * size_of::<usize>());
+            }
+            let object = std::mem::replace(&mut rest, fields[0].clone_ref());
+            push(&mut components, (object, tag, fields, word))?;
+        };
+        while let Some((object, tag, fields, word)) = components.pop() {
+            name = if tag == 1 {
+                let limit = self.limits.max_text_bytes;
+                Name::str(name, owned_text(&fields[1], &mut self.text_bytes, limit)?)
+            } else {
+                Name::num(name, Self::small(&fields[1], NAME)?)
+            };
+            if word.is_some_and(|word| word != name.hash()) {
+                return Err(invalid("Lean.Name.hash"));
+            }
+            self.names.insert(object.identity_token(), name.clone());
+        }
+        Ok(name)
+    }
+
+    /// The name in an `FVarId`, `MVarId` or `LMVarId`, which are records of one field.
+    fn id(&mut self, value: &Obj) -> Result<Name, Error> {
+        if constructor(value, 1, NAME)? != 0 {
+            return Err(invalid(NAME));
+        }
+        self.name(&child(value, 0, NAME)?)
+    }
+
+    fn metadata(&mut self, value: &Obj) -> Result<KVMap, Error> {
+        const MAP: &str = "Lean.KVMap";
+        if constructor(value, 1, MAP)? != 0 {
+            return Err(invalid(MAP));
+        }
+        let mut entries = Vec::new();
+        let mut rest = child(value, 0, MAP)?;
+        while Self::enumerator(&rest, MAP) != Ok(0) {
+            Self::step(&mut self.nodes, self.limits.max_nodes)?;
+            if constructor(&rest, 2, MAP)? != 1 {
+                return Err(invalid(MAP));
+            }
+            let entry = child(&rest, 0, MAP)?;
+            if constructor(&entry, 2, MAP)? != 0 {
+                return Err(invalid(MAP));
+            }
+            let key = self.name(&child(&entry, 0, MAP)?)?;
+            let data = child(&entry, 1, MAP)?;
+            let tag = constructor(&data, 1, "Lean.DataValue")?;
+            let content = child(&data, 0, "Lean.DataValue")?;
+            let data = match tag {
+                0 => {
+                    let limit = self.limits.max_text_bytes;
+                    DataValue::OfString(owned_text(&content, &mut self.text_bytes, limit)?)
+                }
+                1 => DataValue::OfBool(Self::boolean(&content)?),
+                2 => DataValue::OfName(self.name(&content)?),
+                3 => DataValue::OfNat(Self::small(&content, "Nat")?),
+                _ => {
+                    return Err(Error::UnsupportedContract {
+                        family: "Lean.DataValue",
+                    });
+                }
+            };
+            push(&mut entries, (key, data))?;
+            rest = child(&rest, 1, MAP)?;
+        }
+        Ok(KVMap::from_entries(entries))
+    }
+
+    fn boolean(value: &Obj) -> Result<bool, Error> {
+        match Self::enumerator(value, "Bool")? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(invalid("Bool")),
+        }
+    }
+
+    fn literal(&mut self, value: &Obj) -> Result<Literal, Error> {
+        const LITERAL: &str = "Lean.Literal";
+        let tag = constructor(value, 1, LITERAL)?;
+        let content = child(value, 0, LITERAL)?;
+        match tag {
+            0 if content.is_scalar() => Ok(Literal::Nat(NatLit::from_u64(Self::small(
+                &content, LITERAL,
+            )?))),
+            0 => match content.try_mpz_view() {
+                Some((_, 0.., limbs)) => Ok(Literal::Nat(NatLit::from_limbs_le(limbs.to_vec()))),
+                _ => Err(invalid(LITERAL)),
+            },
+            1 => {
+                let limit = self.limits.max_text_bytes;
+                owned_text(&content, &mut self.text_bytes, limit).map(Literal::Str)
+            }
+            _ => Err(invalid(LITERAL)),
+        }
+    }
+
+    fn known_expr(&self, value: &Obj) -> Result<Expr, Part> {
+        let known = self.exprs.get(&value.identity_token());
+        known.cloned().ok_or_else(|| Part::Expr(value.clone_ref()))
+    }
+
+    fn known_level(&self, value: &Obj) -> Result<Level, Part> {
+        let known = self.levels.get(&value.identity_token());
+        known.cloned().ok_or_else(|| Part::Level(value.clone_ref()))
+    }
+
+    /// Read `value`, or say which part of it has to be read first.
+    fn expr(&mut self, value: &Obj) -> Result<Option<Part>, Error> {
+        let count = |tag| {
+            [1, 1, 1, 1, 2, 2, 4, 4, 5, 1, 2, 3]
+                .get(usize::from(tag))
+                .copied()
+        };
+        let (tag, fields, word) = Self::fields(value, count, LEAN_EXPR)?;
+        macro_rules! known {
+            ($read:expr) => {
+                match $read {
+                    Ok(known) => known,
+                    Err(missing) => return Ok(Some(missing)),
+                }
+            };
+        }
+        let term = match tag {
+            0 => {
+                let index = u32::try_from(Self::small(&fields[0], LEAN_EXPR)?);
+                Expr::bvar(index.map_err(|_| Error::IntegerRange)?)
+                    .map_err(|_| Error::IntegerRange)?
+            }
+            1 => Expr::fvar(FVarId(self.id(&fields[0])?)),
+            2 => Expr::mvar(MVarId(self.id(&fields[0])?)),
+            3 => Expr::sort(known!(self.known_level(&fields[0]))),
+            4 => {
+                let mut levels = Vec::new();
+                let mut rest = fields[1].clone_ref();
+                while Self::enumerator(&rest, "List") != Ok(0) {
+                    Self::step(&mut self.nodes, self.limits.max_nodes)?;
+                    if constructor(&rest, 2, "List")? != 1 {
+                        return Err(invalid("List"));
+                    }
+                    let level = child(&rest, 0, "List")?;
+                    push(&mut levels, known!(self.known_level(&level)))?;
+                    rest = child(&rest, 1, "List")?;
+                }
+                Expr::const_(self.name(&fields[0])?, levels)
+            }
+            5 => Expr::app(
+                known!(self.known_expr(&fields[0])),
+                known!(self.known_expr(&fields[1])),
+            ),
+            6 | 7 => {
+                let info = match Self::enumerator(&fields[3], "Lean.BinderInfo")? {
+                    0 => BinderInfo::Default,
+                    1 => BinderInfo::Implicit,
+                    2 => BinderInfo::StrictImplicit,
+                    3 => BinderInfo::InstImplicit,
+                    _ => return Err(invalid("Lean.BinderInfo")),
+                };
+                let type_ = known!(self.known_expr(&fields[1]));
+                let body = known!(self.known_expr(&fields[2]));
+                let binder = self.name(&fields[0])?;
+                if tag == 6 {
+                    Expr::lam(binder, type_, body, info)
+                } else {
+                    Expr::forall_e(binder, type_, body, info)
+                }
+            }
+            8 => {
+                let type_ = known!(self.known_expr(&fields[1]));
+                let bound = known!(self.known_expr(&fields[2]));
+                let body = known!(self.known_expr(&fields[3]));
+                let independent = Self::boolean(&fields[4])?;
+                Expr::let_e(self.name(&fields[0])?, type_, bound, body, independent)
+            }
+            9 => Expr::lit(self.literal(&fields[0])?),
+            10 => {
+                let expr = known!(self.known_expr(&fields[1]));
+                Expr::mdata(self.metadata(&fields[0])?, expr)
+            }
+            _ => {
+                let body = known!(self.known_expr(&fields[2]));
+                Expr::proj(
+                    self.name(&fields[0])?,
+                    Self::small(&fields[1], LEAN_EXPR)?,
+                    body,
+                )
+            }
+        };
+        if word.is_some_and(|word| word != term.data().0) {
+            return Err(invalid("Lean.Expr.data"));
+        }
+        self.exprs.insert(value.identity_token(), term);
+        Ok(None)
+    }
+
+    /// Like [`Self::expr`].
+    fn level(&mut self, value: &Obj) -> Result<Option<Part>, Error> {
+        if Self::enumerator(value, LEVEL) == Ok(0) {
+            self.levels.insert(value.identity_token(), Level::zero());
+            return Ok(None);
+        }
+        let count = |tag| {
+            [1, 2, 2, 1, 1]
+                .get(usize::from(tag).checked_sub(1)?)
+                .copied()
+        };
+        let (tag, fields, word) = Self::fields(value, count, LEVEL)?;
+        let mut parts = Vec::new();
+        if (1..=3).contains(&tag) {
+            for field in &fields {
+                match self.known_level(field) {
+                    Ok(level) => parts.push(level),
+                    Err(missing) => return Ok(Some(missing)),
+                }
+            }
+        }
+        let level = match (tag, parts.as_slice()) {
+            (1, [level]) => level.clone().succ(),
+            (2, [left, right]) => Level::max(left.clone(), right.clone()),
+            (3, [left, right]) => Level::imax(left.clone(), right.clone()),
+            (4, _) => Ok(Level::param(self.name(&fields[0])?)),
+            _ => Ok(Level::mvar(LMVarId(self.id(&fields[0])?))),
+        }
+        .map_err(|_| Error::IntegerRange)?;
+        if word.is_some_and(|word| word != level.data().0) {
+            return Err(invalid("Lean.Level.data"));
+        }
+        self.levels.insert(value.identity_token(), level);
+        Ok(None)
+    }
 }
 
 fn name(label: &str) -> Name {
@@ -524,6 +873,35 @@ fn child(value: &Obj, index: usize, expected: &'static str) -> Result<Obj, Error
     value.try_ctor_child(index).ok_or_else(|| invalid(expected))
 }
 
+/// The text of a string object, if `used` and it stay within `limit` together.
+fn owned_text(value: &Obj, used: &mut usize, limit: usize) -> Result<String, Error> {
+    // The borrowed safe membrane view performs no allocation. Check the
+    // aggregate byte budget before either a UTF-8 scan or a text copy.
+    let Some((size, _, length, bytes)) = value.try_borrow_string_view() else {
+        return Err(invalid("String"));
+    };
+    let content = bytes.get(..size - 1).ok_or_else(|| invalid("String"))?;
+    let observed = used.saturating_add(content.len());
+    if observed > limit || used.checked_add(content.len()).is_none() {
+        return Err(Error::Limit {
+            resource: "text bytes",
+            limit,
+            observed,
+        });
+    }
+    let text = std::str::from_utf8(content).map_err(|_| invalid("String"))?;
+    if text.chars().count() != length {
+        return Err(invalid("String"));
+    }
+    let mut owned = String::new();
+    owned
+        .try_reserve_exact(text.len())
+        .map_err(|_| Error::AllocationFailure)?;
+    owned.push_str(text);
+    *used = observed;
+    Ok(owned)
+}
+
 fn push<T>(values: &mut Vec<T>, value: T) -> Result<(), Error> {
     values
         .try_reserve(1)
@@ -634,33 +1012,7 @@ impl Decoder {
 
     fn text(&mut self, value: &Obj) -> Result<String, Error> {
         self.node()?;
-        // The borrowed safe membrane view performs no allocation. Check the
-        // aggregate byte budget before either a UTF-8 scan or a text copy.
-        let Some((size, _, length, bytes)) = value.try_borrow_string_view() else {
-            return Err(invalid("String"));
-        };
-        let content = bytes.get(..size - 1).ok_or_else(|| invalid("String"))?;
-        let observed = self.text_bytes.saturating_add(content.len());
-        if observed > self.limits.max_text_bytes
-            || self.text_bytes.checked_add(content.len()).is_none()
-        {
-            return Err(Error::Limit {
-                resource: "text bytes",
-                limit: self.limits.max_text_bytes,
-                observed,
-            });
-        }
-        let text = std::str::from_utf8(content).map_err(|_| invalid("String"))?;
-        if text.chars().count() != length {
-            return Err(invalid("String"));
-        }
-        let mut owned = String::new();
-        owned
-            .try_reserve_exact(text.len())
-            .map_err(|_| Error::AllocationFailure)?;
-        owned.push_str(text);
-        self.text_bytes = observed;
-        Ok(owned)
+        owned_text(value, &mut self.text_bytes, self.limits.max_text_bytes)
     }
 
     fn decode(mut self, root: &Obj) -> Result<Format, Error> {

@@ -71,7 +71,16 @@ fn exact_st_contracts_require_explicit_externs_and_meter_comparisons() {
             )
             .unwrap()
         );
-        assert!(work > 100, "the complete representation is traversed");
+        let representation = if label == "Void.mk" {
+            model::world()
+        } else {
+            model::references()
+        };
+        assert!(
+            work > representation.len(),
+            "{label}: {work} steps cannot have compared the {} constants of the representation",
+            representation.len()
+        );
         for max_nodes in [0, 1, work / 2, work - 1] {
             assert!(
                 matches!(

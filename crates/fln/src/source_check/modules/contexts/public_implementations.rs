@@ -334,6 +334,233 @@ fn public_implementation_types_and_safe_bodies_still_require_public_dependencies
     );
 }
 
+/// v4.36.0's `Std.Sync.Channel` exports `Flavors.ctorElim` with a body that has its type only
+/// where `Flavors.casesOn` unfolds, and exports `Flavors.casesOn` as a header.
+/// `Std.Data.DHashMap.Internal.Model` exports theorem headers whose statements need such a body.
+#[test]
+fn an_exported_body_may_need_a_definition_exported_without_its_body() {
+    let header = ConstantVal {
+        name: name("Carrier"),
+        level_params: Vec::new(),
+        type_: Expr::sort(Level::succ(Level::zero()).unwrap()),
+    };
+    let carrier = definition(
+        header.name.clone(),
+        header.type_.clone(),
+        constant(name("Nat")),
+        DefinitionSafety::Safe,
+    );
+    let withheld = ConstantInfo::Axiom(AxiomVal {
+        base: header,
+        is_unsafe: false,
+    });
+    let of_carrier = |value| {
+        definition(
+            name("implementation"),
+            constant(name("Carrier")),
+            value,
+            DefinitionSafety::Safe,
+        )
+    };
+    let exposed = of_carrier(natural(7));
+    let predicate = definition(
+        name("OfNumber"),
+        Expr::forall_e(
+            Name::anonymous(),
+            constant(name("Nat")),
+            Expr::sort(Level::zero()),
+            BinderInfo::Default,
+        ),
+        Expr::lam(
+            Name::anonymous(),
+            constant(name("Nat")),
+            constant(name("True")),
+            BinderInfo::Default,
+        ),
+        DefinitionSafety::Safe,
+    );
+    // `OfNumber implementation` takes a `Carrier` for a `Nat`.
+    let (statements, theorems): (Vec<_>, Vec<_>) = ["first", "second", "third"]
+        .into_iter()
+        .map(|label| {
+            let base = ConstantVal {
+                name: name(label),
+                level_params: Vec::new(),
+                type_: Expr::app(constant(name("OfNumber")), constant(name("implementation"))),
+            };
+            let theorem = ConstantInfo::Thm(TheoremVal {
+                value: constant(name("True.intro")),
+                all: vec![base.name.clone()],
+                base: base.clone(),
+            });
+            let header = ConstantInfo::Axiom(AxiomVal {
+                base,
+                is_unsafe: false,
+            });
+            (header, theorem)
+        })
+        .unzip();
+    let exported = [
+        &[withheld.clone(), exposed.clone(), predicate.clone()][..],
+        &statements,
+    ]
+    .concat();
+    let complete = [
+        &[carrier.clone(), exposed.clone(), predicate][..],
+        &theorems,
+    ]
+    .concat();
+    let checked = receipt(&exported, &complete)
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    let projected = project(&checked).unwrap().into_complete().unwrap();
+    let environment = projected.checked.engine.environment();
+    assert_eq!(environment.find(&name("Carrier")), Some(&withheld));
+    assert_eq!(environment.find(exposed.name()), Some(&exposed));
+    for statement in &statements {
+        assert_eq!(environment.find(statement.name()), Some(statement));
+    }
+
+    // The exported file alone does not carry its check.
+    let primary = checked.contexts.modules[&name("Implementations")]
+        .public
+        .as_ref()
+        .unwrap()
+        .decoded
+        .as_ref()
+        .clone();
+    let alone = checked.contexts.origin.check_decoded_olean(
+        primary,
+        &KVMap::new(),
+        OleanCheckLimits::new(8 << 20, limits().source.admission.kernel),
+    );
+    assert!(
+        matches!(&alone, Err(error) if error.to_string().contains("TypeMismatch")),
+        "{:?}",
+        alone.err()
+    );
+
+    // A body the complete module refuses, or one the two parts disagree about, gives no receipt.
+    let wrong = of_carrier(constant(name("Bool.true")));
+    assert!(
+        receipt(
+            &[withheld.clone(), wrong.clone()],
+            &[carrier.clone(), wrong]
+        )
+        .is_err()
+    );
+    assert!(receipt(&[withheld, of_carrier(natural(8))], &[carrier, exposed]).is_err());
+}
+
+/// `Lean.Elab.Syntax` exports `toParserDescr.processAlias._unsafe_rec` with the syntax object of a
+/// quotation in its metadata. The exported part read by itself has it at an offset, the complete
+/// module at an address.
+#[test]
+fn an_exported_body_may_name_its_syntax_objects_from_the_start_of_its_file() {
+    use fln_core::options::{DataValue, SyntaxHandle};
+    let module = name("Implementations");
+    let owner_at = |handle: Option<u64>, value: u64| {
+        let ConstantInfo::Defn(mut owner) = owner(DefinitionSafety::Unsafe) else {
+            unreachable!()
+        };
+        let call = Expr::let_e(
+            Name::anonymous(),
+            constant(name("Nat")),
+            natural(value),
+            owner.value.clone(),
+            false,
+        );
+        owner.value = match handle {
+            Some(handle) => Expr::mdata(
+                KVMap::from_entries(vec![(
+                    name("_patWithRef"),
+                    DataValue::OfSyntax(SyntaxHandle(handle)),
+                )]),
+                call,
+            ),
+            None => call,
+        };
+        owner
+    };
+    let written = ConstantInfo::Defn(owner_at(None, 1));
+    let mut receipt = receipt(std::slice::from_ref(&written), &[helper(), written.clone()])
+        .unwrap()
+        .into_complete()
+        .unwrap();
+
+    // The writer refuses syntax objects, so both parts get theirs here.
+    let admission = limits().source.admission;
+    let admitted = |base: &Engine, owner: DefinitionVal| {
+        let checked =
+            base.admit_declarations(&[Declaration::Defn(owner)], &KVMap::new(), admission);
+        checked.unwrap().into_complete().unwrap().engine
+    };
+    let with_helper = {
+        let ConstantInfo::Defn(helper) = helper() else {
+            unreachable!()
+        };
+        admitted(&receipt.contexts.origin, helper)
+    };
+    let decode = admission.checker.decode;
+    let owner_name = fln_admission::decode_checker_name(written.name(), decode).unwrap();
+    let reading = |owner: DefinitionVal| {
+        let read = admitted(&with_helper, owner).checker_environment.unwrap();
+        let read = read.find(&owner_name).unwrap().clone();
+        fln_checker::environment::ConstantEntry::new(owner_name.clone(), read).reading_digest()
+    };
+    let public = receipt.contexts.modules[&module].public.as_ref().unwrap();
+    let (base, length) = (public.decoded.header.base_addr, public.artifact_len);
+    let offset = 0x40;
+    assert!(offset + 8 < length);
+    let complete = admitted(&with_helper, owner_at(Some(base + offset), 1));
+    let entries: Vec<_> = [private("helper"), written.name().clone()]
+        .iter()
+        .map(|name| complete.environment().entry(name).unwrap())
+        .collect();
+    receipt.contexts.declarations = complete;
+    receipt.contexts.modules.get_mut(&module).unwrap().entries = entries;
+
+    let mut run = |exported: DefinitionVal, checker_reads: DefinitionVal| {
+        let part = receipt.contexts.modules.get_mut(&module).unwrap();
+        let decoded = Arc::make_mut(&mut part.public.as_mut().unwrap().decoded);
+        decoded.constants = vec![ConstantInfo::Defn(exported)];
+        decoded.independent =
+            crate::IndependentReading::Read(vec![(owner_name.clone(), reading(checker_reads))]);
+        project(&receipt)
+    };
+    // The same body at the offset of the same object, or read at its address.
+    for handle in [offset, base + offset] {
+        let exported = owner_at(Some(handle), 1);
+        let checked = run(exported.clone(), exported)
+            .unwrap()
+            .into_complete()
+            .unwrap();
+        let environment = checked.checked.engine.environment();
+        assert_eq!(
+            environment.find(written.name()),
+            Some(&ConstantInfo::Defn(owner_at(Some(base + offset), 1)))
+        );
+        assert!(!environment.contains(&private("helper")));
+        assert!(environment.contains(&name("answer")));
+    }
+    // Another object, no object, another body, or a body that the checker reads differently.
+    let at_offset = || owner_at(Some(offset), 1);
+    for (exported, checker_reads) in [
+        (owner_at(Some(offset + 8), 1), owner_at(Some(offset + 8), 1)),
+        (owner_at(None, 1), owner_at(None, 1)),
+        (owner_at(Some(offset), 2), owner_at(Some(offset), 2)),
+        (at_offset(), owner_at(Some(offset), 2)),
+        (at_offset(), owner_at(Some(base + offset), 1)),
+    ] {
+        let refused = run(exported, checker_reads).unwrap_err().to_string();
+        assert!(
+            refused.contains("exported implementation has no exact checked entry"),
+            "{refused}"
+        );
+    }
+}
+
 #[test]
 fn missing_or_changed_private_implementations_never_create_a_public_receipt() {
     let exported = owner(DefinitionSafety::Unsafe);

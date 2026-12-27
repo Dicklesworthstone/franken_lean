@@ -274,7 +274,8 @@ impl Preparation<'_> {
             || ["decEq", "decLe", "decLt"]
                 .into_iter()
                 .any(|suffix| name == &super::name(&format!("_fln_runtime_nat_{suffix}")))
-            || name.parent().parent() == super::name(words::DECISION))
+            || name.parent().parent() == super::name(words::DECISION)
+            || name.parent() == super::name(computed_fields::cache_word::CACHED_READ))
             || self.environment.contains(name)
             || self.has_private_callable(name)
         {

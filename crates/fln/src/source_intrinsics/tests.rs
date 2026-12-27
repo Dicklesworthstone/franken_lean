@@ -34,6 +34,39 @@ fn renamed(expr: &Expr) -> Expr {
     }
 }
 
+#[test]
+fn a_comparison_costs_the_same_whether_or_not_the_two_terms_are_one_object() {
+    let nat = || Expr::const_(name("Nat"), Vec::new());
+    let arrow =
+        |label, domain, body| Expr::forall_e(name(label), domain, body, BinderInfo::Default);
+    let term = |label| {
+        arrow(
+            label,
+            arrow(label, nat(), nat()),
+            arrow(label, nat(), nat()),
+        )
+    };
+    let cost = |actual: &Expr, expected: &Expr| {
+        let mut visited = 0;
+        let limits = IngressLimits::default();
+        let mut comparison = Comparison {
+            visited: &mut visited,
+            limits,
+        };
+        assert!(comparison.expression(actual, expected).unwrap());
+        visited
+    };
+    let one = term("n");
+    assert_eq!(cost(&one, &one), cost(&one, &term("n")));
+    // Terms that differ in a label are still walked, and that costs the same as well.
+    let shared = arrow("a", nat(), nat());
+    let together = arrow("a", shared.clone(), shared);
+    let apart = arrow("a", arrow("a", nat(), nat()), arrow("a", nat(), nat()));
+    let expected = term("b");
+    assert_eq!(cost(&together, &expected), cost(&apart, &expected));
+    assert!(cost(&together, &expected) > cost(&one, &one));
+}
+
 fn admitted(change_helper: bool, annotations: bool) -> Engine {
     admitted_model(change_helper, annotations, false)
 }

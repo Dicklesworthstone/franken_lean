@@ -5,6 +5,7 @@
 //! be generated without recursive host-stack growth or a second trusted checker.
 
 use super::*;
+use fln_core::fast_map::FastMap;
 
 enum Task {
     Visit(Expr),
@@ -48,6 +49,157 @@ impl Context {
         // temporary binder context into the surrounding source elaboration.
         self.txn.lctx.truncate(checkpoint);
         result
+    }
+
+    /// A function's codomain at `argument`: the pin's `Expr.instantiateBetaRevRange` for one
+    /// argument (vendored `Lean/Meta/InferType.lean:20-95`), by which both `inferType` and the
+    /// application elaborator read the type of an applied function. Where `argument` is a
+    /// `fun` that the codomain applies, that application is contracted, once: with
+    /// `motive := fun _ _ => Nat` the result `motive x h` is `Nat`, and an induction hypothesis
+    /// `motive y _` has type `Nat`, so that `rec y h + 1` asks for `HAdd Nat Nat _`.
+    pub(super) fn instantiate_codomain(
+        &mut self,
+        codomain: &Expr,
+        argument: &Expr,
+    ) -> Result<Expr, NatDefinitionElabError> {
+        let mut function = argument;
+        while let ExprNode::MData { expr, .. } = function.node() {
+            function = expr;
+        }
+        if !matches!(function.node(), ExprNode::Lam { .. }) || !codomain.has_loose_bvars() {
+            return self.substitute(codomain, argument);
+        }
+        let scope = |_| failure(SourceInferenceError::Scope);
+        let mut done: FastMap<(Expr, u32), Expr> = FastMap::default();
+        let mut work = vec![(codomain.clone(), 0_u32, false)];
+        while let Some((term, cut, children_done)) = work.pop() {
+            if term.loose_bvar_range() <= cut || done.contains_key(&(term.clone(), cut)) {
+                continue;
+            }
+            self.tick()?;
+            // The arguments of an application of the parameter itself, last one first.
+            let mut applied = Vec::new();
+            let mut head = &term;
+            while let ExprNode::App { f, a } = head.node() {
+                applied.push(a.clone());
+                head = f;
+            }
+            if applied.is_empty() || !matches!(head.node(), ExprNode::BVar { idx } if *idx == cut) {
+                applied.clear();
+            }
+            if !children_done {
+                work.push((term.clone(), cut, true));
+                if !applied.is_empty() {
+                    work.extend(applied.into_iter().map(|a| (a, cut, false)));
+                    continue;
+                }
+                match term.node() {
+                    ExprNode::App { f, a } => {
+                        work.push((a.clone(), cut, false));
+                        work.push((f.clone(), cut, false));
+                    }
+                    ExprNode::Lam {
+                        binder_type, body, ..
+                    }
+                    | ExprNode::ForallE {
+                        binder_type, body, ..
+                    } => {
+                        work.push((body.clone(), cut.saturating_add(1), false));
+                        work.push((binder_type.clone(), cut, false));
+                    }
+                    ExprNode::LetE {
+                        type_, value, body, ..
+                    } => {
+                        work.push((body.clone(), cut.saturating_add(1), false));
+                        work.push((value.clone(), cut, false));
+                        work.push((type_.clone(), cut, false));
+                    }
+                    ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => {
+                        work.push((expr.clone(), cut, false));
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            let get = |child: &Expr, cut: u32| {
+                done.get(&(child.clone(), cut))
+                    .cloned()
+                    .unwrap_or_else(|| child.clone())
+            };
+            let result = if applied.is_empty() {
+                match term.node() {
+                    ExprNode::BVar { .. } => term
+                        .subst_loose(cut, std::slice::from_ref(argument))
+                        .map_err(scope)?,
+                    ExprNode::App { f, a } => Expr::app(get(f, cut), get(a, cut)),
+                    ExprNode::Lam {
+                        binder_name,
+                        binder_type,
+                        body,
+                        binder_info,
+                    } => Expr::lam(
+                        binder_name.clone(),
+                        get(binder_type, cut),
+                        get(body, cut.saturating_add(1)),
+                        *binder_info,
+                    ),
+                    ExprNode::ForallE {
+                        binder_name,
+                        binder_type,
+                        body,
+                        binder_info,
+                    } => Expr::forall_e(
+                        binder_name.clone(),
+                        get(binder_type, cut),
+                        get(body, cut.saturating_add(1)),
+                        *binder_info,
+                    ),
+                    ExprNode::LetE {
+                        decl_name,
+                        type_,
+                        value,
+                        body,
+                        non_dep,
+                    } => Expr::let_e(
+                        decl_name.clone(),
+                        get(type_, cut),
+                        get(value, cut),
+                        get(body, cut.saturating_add(1)),
+                        *non_dep,
+                    ),
+                    ExprNode::MData { data, expr } => Expr::mdata(data.clone(), get(expr, cut)),
+                    ExprNode::Proj {
+                        struct_name,
+                        idx,
+                        expr,
+                    } => Expr::proj(struct_name.clone(), *idx, get(expr, cut)),
+                    _ => term.clone(),
+                }
+            } else {
+                // `betaRev`: one contraction, through as many `fun`s as there are arguments.
+                let arguments: Vec<_> = applied.iter().rev().map(|a| get(a, cut)).collect();
+                let lifted = function.lift_loose(0, cut).map_err(scope)?;
+                let mut body = &lifted;
+                let mut taken = 0;
+                while taken < arguments.len() {
+                    match body.node() {
+                        ExprNode::Lam { body: inner, .. } => {
+                            body = inner;
+                            taken += 1;
+                        }
+                        ExprNode::MData { expr, .. } => body = expr,
+                        _ => break,
+                    }
+                }
+                let (bound, rest) = arguments.split_at(taken);
+                let contracted = body.subst_loose(0, bound).map_err(scope)?;
+                rest.iter().cloned().fold(contracted, Expr::app)
+            };
+            done.insert((term, cut), result);
+        }
+        Ok(done
+            .remove(&(codomain.clone(), 0))
+            .unwrap_or_else(|| codomain.clone()))
     }
 
     fn reconstruct_type(
@@ -160,7 +312,7 @@ impl Context {
                     let ExprNode::ForallE { body, .. } = type_.node() else {
                         return Ok(None);
                     };
-                    types.push(self.substitute(body, &argument)?);
+                    types.push(self.instantiate_codomain(body, &argument)?);
                 }
                 Task::Projection {
                     structure,

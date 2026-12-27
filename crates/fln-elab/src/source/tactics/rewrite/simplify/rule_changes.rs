@@ -324,6 +324,7 @@ impl PostRuleIndex {
             unkeyed,
             unfold_rules,
             unfold_rule_defs,
+            undeclared,
             premise_unfold_rules,
             procedure_rules,
             dsimprocs,
@@ -347,6 +348,8 @@ impl PostRuleIndex {
         debug_assert!(discharger_rule.is_none() && !has_local_assumption);
         debug_assert!(!has_decide && !has_auto_unfold && *dsimprocs == NatSimprocs::default());
         debug_assert!(local_locations.is_empty() && local_permutes.is_empty());
+        // An index with such a rule is not kept.
+        debug_assert!(undeclared.is_empty());
         let new = fresh.by_head.counted_from(run.to);
         let shared = match shared {
             Some(shared) if run.changes.is_empty() => Arc::clone(&shared.rules),
@@ -392,6 +395,7 @@ impl PostRuleIndex {
             unkeyed,
             unfold_rules: run.positions(unfold_rules, fresh.unfold_rules),
             unfold_rule_defs,
+            undeclared: fresh.undeclared,
             premise_unfold_rules: run.positions(premise_unfold_rules, fresh.premise_unfold_rules),
             prove_rules: run.positions(prove_rules, fresh.prove_rules),
             pre_theorems: run.with(pre_theorems, Arc::unwrap_or_clone(fresh.pre_theorems)),

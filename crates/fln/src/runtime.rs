@@ -33,7 +33,9 @@ mod native_intrinsics;
 mod noncomputable;
 mod partial;
 mod phases;
-pub(crate) use phases::source::{ImportPhase, ImportPhases, check_evaluation, check_example};
+pub(crate) use phases::source::{
+    ImportPhase, ImportPhases, PhasedNames, check_evaluation, check_example,
+};
 mod projections;
 mod proofs;
 mod records;
@@ -57,6 +59,7 @@ use fln_comp::ingress::{
     BoolCaseBinding, CallableBindings, ConstructorCaseBinding, NatCaseBinding,
 };
 use std::collections::HashSet;
+use std::sync::Arc;
 
 pub(super) struct Preparation<'a> {
     environment: &'a Environment,
@@ -69,17 +72,17 @@ pub(super) struct Preparation<'a> {
     // One immutable admitted environment per preparation; cache only successful reads.
     pub(super) externs: Option<fln_elab::externs::ExternTable>,
     implementations: Option<fln_elab::implemented_by::ImplementedByTable>,
-    csimp: Option<fln_elab::csimp::Rules>,
-    imported_csimp: Option<fln_elab::csimp::Rules>,
+    csimp: Option<Arc<fln_elab::csimp::Rules>>,
+    imported_csimp: Option<Arc<fln_elab::csimp::Rules>>,
     csimp_owner: Option<Name>,
     name_model_checked: bool,
     computed_fields: computed_fields::Store,
     /// Supplied by the execution caller; never infer a kernel stack budget
     /// from ingress limits or use an uncalibrated default during validation.
     computed_field_kernel: Option<Budget>,
-    noncomputable: Option<BTreeSet<Name>>,
+    noncomputable: Option<Arc<BTreeSet<Name>>>,
     /// `@[macro_inline]` definitions, read once from this immutable environment.
-    macro_inline: Option<BTreeSet<Name>>,
+    macro_inline: Option<Arc<BTreeSet<Name>>>,
     /// Opaques whose values may run; see `Engine::executable_opaques`. None
     /// unless the caller names its engine's set.
     executable_opaques: Option<&'a BTreeSet<Name>>,
@@ -624,6 +627,9 @@ impl<'a> Preparation<'a> {
         if let Some(value) = self.imported_float_call(head, args)? {
             return Ok(Some(value));
         }
+        if let Some(value) = self.cache_word_call(head, args)? {
+            return Ok(Some(value));
+        }
         if let Some(action) = self.stdout_call(head, args)? {
             return Ok(Some(action));
         }
@@ -748,6 +754,10 @@ impl<'a> Preparation<'a> {
             return Ok(());
         }
         if let Some(value) = self.imported_float_call(expr, &[])? {
+            tasks.push(Task::Visit(value));
+            return Ok(());
+        }
+        if let Some(value) = self.cache_word_call(expr, &[])? {
             tasks.push(Task::Visit(value));
             return Ok(());
         }

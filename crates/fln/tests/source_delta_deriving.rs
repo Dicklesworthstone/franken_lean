@@ -122,7 +122,7 @@ theorem differentOtherCount : Not (@Eq OtherCount fourOther {rhs}) := by decide
     }
     assert!(matches!(
         refused(&typed("fourOther"), 10),
-        SourceInferenceError::Tactic(TacticError::DecisionNotTrue)
+        SourceInferenceError::Tactic(TacticError::DecideFalse { .. })
     ));
     for alias in ["Count", "OtherCount"] {
         for class in ["Inhabited", "BEq", "DecidableEq", "SizeOf"] {

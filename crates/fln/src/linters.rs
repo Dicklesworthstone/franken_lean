@@ -437,8 +437,8 @@ pub(crate) fn deprecated_assignment_syntax(command: &Syntax, options: &KVMap) ->
     })
 }
 
-/// Whether `type_` is a proposition: under its binders, an application of a constant whose
-/// type ends in `Prop`, or a bound variable ranging over `Prop`. Anything undecided is not.
+/// Whether `type_` is a proposition: under its binders, an application of a variable whose
+/// type ends in `Prop`. Anything undecided is not.
 fn is_proposition(type_: &Expr) -> bool {
     let mut binders: Vec<&Expr> = Vec::new();
     let mut body = type_;
@@ -464,9 +464,7 @@ fn is_proposition(type_: &Expr) -> bool {
         ExprNode::BVar { idx } => usize::try_from(*idx)
             .ok()
             .and_then(|idx| binders.len().checked_sub(idx + 1))
-            .is_some_and(|binder| {
-                matches!(binders[binder].node(), ExprNode::Sort { level } if level.is_zero())
-            }),
+            .is_some_and(|binder| ends_in_prop_type(binders[binder])),
         _ => false,
     }
 }

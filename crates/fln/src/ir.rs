@@ -2542,7 +2542,7 @@ impl SourceSignature {
             .try_reserve_exact(model.fields.len())
             .map_err(|_| CompileError::Allocation)?;
         for field in &model.fields {
-            let result = source_without_metadata(&field.result_type, meter)?;
+            let result = source_without_metadata(&field.representation, meter)?;
             prefix.push(primitive(result).ok_or_else(unsupported_layout)?);
         }
         for (layout, ctor) in self.constructor_fields.iter_mut().zip(&model.constructors) {

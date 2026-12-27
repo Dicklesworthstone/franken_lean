@@ -9,6 +9,8 @@
 //!   1. `authority_digest = CheckerIdentity::admission_authority().digest()`
 //!   2. `inputs_digest    = ImportClosureKey` (all `.olean` part bytes + roots + options + checker)
 //!   3. `logical_root     = ImportReuseRecord.result_root`
+//!   4. `worlds::HOST` within the metadata, for the authority decides only what is admitted:
+//!      what else an import knows is worked out by this crate and those below it.
 //! - **Fail-closed fallback:** Any missing file, 1-byte tamper, truncation,
 //!   version mismatch, or post-restore logical-root mismatch returns `None` and
 //!   falls straight through to full `rebuild_reused_olean_set` / council admission.
@@ -49,7 +51,8 @@ pub(super) mod worlds;
 
 const META_MAGIC: [u8; 8] = *b"FLNMETA1";
 // Version 8 binds journal replay costs, permutations and omitted owner positions.
-const META_VERSION: u32 = 8;
+// Version 9 binds the code that worked the metadata out.
+const META_VERSION: u32 = 9;
 
 /// Lazy, mmap-backed per-module owner table decoded from the cryptographically
 /// sealed `FLNMETA1` section on first demand instead of allocating 52K+ `Name`s
@@ -794,10 +797,12 @@ fn encode_metadata_blob(
     import: &SourceOleanImport,
     decls_merkle_root: Digest,
     limits: &SourceOleanImportLimits,
+    host: &str,
 ) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(256 * 1024);
     out.extend_from_slice(&META_MAGIC);
     write_u32(&mut out, META_VERSION);
+    write_bytes(&mut out, host.as_bytes());
     SealedImportLimits::from_limits(limits).write_to(&mut out);
     out.extend_from_slice(&decls_merkle_root.0);
     out.extend_from_slice(&import.checked.base_logical_root.0.0);
@@ -1030,6 +1035,18 @@ pub(super) fn try_publish_sealed_base_image(
     limits: &SourceOleanImportLimits,
     import: &SourceOleanImport,
 ) -> Result<(), String> {
+    publish_image_of(worlds::HOST, path, key, checker, limits, import)
+}
+
+/// [`try_publish_sealed_base_image`] by the code that `host` stands for.
+pub(super) fn publish_image_of(
+    host: &str,
+    path: &Path,
+    key: ImportClosureKey,
+    checker: CheckerIdentity,
+    limits: &SourceOleanImportLimits,
+    import: &SourceOleanImport,
+) -> Result<(), String> {
     let env = import.engine.environment();
     if env.has_assumptions() || env.has_base_layer() {
         return Ok(());
@@ -1038,7 +1055,7 @@ pub(super) fn try_publish_sealed_base_image(
         std::fs::create_dir_all(parent).map_err(|e| format!("create baseimg dir: {e}"))?;
     }
     let (decls_merkle_root, digests_blob) = env.export_declaration_digests_blob();
-    let meta_blob = encode_metadata_blob(import, decls_merkle_root, limits)?;
+    let meta_blob = encode_metadata_blob(import, decls_merkle_root, limits, host)?;
     let constants: Vec<_> = env.constants().map(|(_, info)| info.clone()).collect();
     let seal = BaseImageSeal {
         authority_digest: checker.digest().0,
@@ -1299,6 +1316,10 @@ pub(super) fn try_open_sealed_base_image(
     }
     if r.read_u32()? != META_VERSION {
         return Err("unsupported FLNMETA1 version".to_owned());
+    }
+    let host = r.read_u32()? as usize;
+    if r.read_slice(host)? != worlds::HOST.as_bytes() {
+        return Err("this image was made by other code".to_owned());
     }
     // 2. Enforce strict limit subsumption BEFORE calling `store.load(key)`:
     //    if any budget ceiling in `limits` is tighter than what succeeded when

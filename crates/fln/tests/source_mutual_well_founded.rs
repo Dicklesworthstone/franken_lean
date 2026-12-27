@@ -443,6 +443,57 @@ fn the_default_decreasing_tactic_proves_each_call() {
     });
 }
 
+/// The pin looks for the names of the induction principles whatever makes a recursion end.
+#[test]
+fn a_measured_function_whose_induction_principle_is_taken_is_refused() {
+    const F: &str =
+        "def f (n : Nat) : Nat := if h : 0 < n then f (n - 1) else 0\ntermination_by n\n";
+    const PAIR: &str = "mutual
+def a (n : Nat) : Nat := if h : 0 < n then b (n - 1) else 0
+termination_by n
+def b (n : Nat) : Nat := if h : 0 < n then a (n - 1) else 1
+termination_by n
+end
+";
+    on_large_stack(|base| {
+        for (source, declaration, taken) in [
+            (format!("def f.induct : Nat := 1\n{F}"), "f", "f.induct"),
+            (
+                format!("def f.mutual_induct : Nat := 1\n{F}"),
+                "f",
+                "f.mutual_induct",
+            ),
+            // Its own local function, which is declared before it.
+            (format!("{F}  where induct : Nat := 1\n"), "f", "f.induct"),
+            (format!("def b.induct : Nat := 1\n{PAIR}"), "b", "b.induct"),
+        ] {
+            let message = format!(
+                "failed to declare `{declaration}` because `{taken}` has already been declared"
+            );
+            let printed = oracle(&source, false);
+            assert!(printed.contains(&message), "{source}\n{printed}");
+            let error = base
+                .check_source_files(
+                    &[source.as_bytes()],
+                    &KVMap::new(),
+                    SourceCheckLimits::new(limits()),
+                )
+                .err()
+                .unwrap_or_else(|| panic!("the pin refuses this program:\n{source}"));
+            assert!(error.to_string().contains(&message), "{source}\n{error}");
+        }
+        for source in [
+            format!("def g.induct : Nat := 1\n{F}"),
+            format!("{F}  where other : Nat := 1\n"),
+            // A group has one principle for all, under the name of its first function.
+            format!("def b.mutual_induct : Nat := 1\n{PAIR}"),
+        ] {
+            oracle(&source, true);
+            check(base, &source);
+        }
+    });
+}
+
 /// `vendor/lean4-src/tests/elab/mutwf2.lean`: equations and termination_by only.
 const EX1: &str = "namespace Ex1
 mutual

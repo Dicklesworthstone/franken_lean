@@ -5,9 +5,10 @@
 //! workers go ahead of the draft in turn: they read the next declarations and elaborate that much
 //! of them in the environments that the draft has now. When the draft comes to one of them it takes
 //! the result, unless it has reason to expect another one: the syntax or the scopes are not the
-//! same, or a name that was looked for in vain has been declared since. Attributes that were added
-//! since can make a difference too, but seldom do. If one does, the draft is wrong from there on,
-//! and the publisher finds what depends on it to be of no use, as it compares everything.
+//! same, a name that was looked for in vain has been declared since, or a definition could share a
+//! matcher that has. Attributes that were added since can make a difference too, but seldom do. If
+//! one does, the draft is wrong from there on, and the publisher finds what depends on it to be of
+//! no use, as it compares everything.
 //!
 //! Which earlier declarations a later one needs is guessed from the words of its text. A command
 //! that moves the scope is followed in advance ([`Stretch`]), and an attribute is taken to be of no
@@ -90,39 +91,55 @@ impl Work {
             scope.simp_arg_lint.clone_from(lint);
             Arc::new(scope)
         };
-        let scope = self.scopes.command_scope(&self.source).ok()?;
-        let lint = lint(&scope);
-        let mut place = Place {
-            engine: self.engine.clone(),
-            scope: here(scope.clone(), &lint),
-            public: None,
-            hides_body: false,
-            options: self.options.clone(),
-            limits: self.limits,
-            recovery: self.recovery,
+        // The first words tell how the rest is read, and what was read tells whether that was right.
+        let is_exported = {
+            let prefix = self.scopes.current.for_command_prefix(&self.source).ok()?;
+            prefix.exports_declaration()
         };
-        let syntax = if scope.exports_declaration() {
+        let place = |scope: SourceScope| {
+            let lint = lint(&scope);
+            let place = Place {
+                engine: self.engine.clone(),
+                scope: here(scope, &lint),
+                public: None,
+                hides_body: false,
+                options: self.options.clone(),
+                limits: self.limits,
+                recovery: self.recovery,
+            };
+            (place, lint)
+        };
+        let (syntax, place) = if is_exported {
             let ScopedCommandSyntax::Definition(parsed) =
                 parse_scoped_command(&self.source).ok()?
             else {
                 return None;
             };
             let syntax = parsed.syntax().clone();
-            let shown = scope.for_declaration(&syntax).ok()?.expose_definitions;
+            let scope = self.scopes.declaration_scope(&syntax).ok()?;
+            if !scope.exports_declaration() {
+                return None;
+            }
+            let shown = scope.expose_definitions;
+            let (mut place, lint) = place(scope);
             let of_importers =
                 std::mem::replace(&mut place.scope, here(self.scopes.current.clone(), &lint));
             place.public = Some((self.public.clone(), of_importers));
             place.hides_body = elab::is_definition_body(&syntax) && !shown;
             place.recovery = false;
-            syntax
+            (syntax, place)
         } else {
             let parsed = fln_parse::parse_source_command(&self.source).ok()?;
             if is_active_command_macro(parsed.syntax()) {
                 return None;
             }
+            let scope = self.scopes.declaration_scope(parsed.syntax()).ok()?;
+            if scope.exports_declaration() {
+                return None;
+            }
             let names = resolver(environment, &scope);
             let parsed = SourceGrammar::expand_command(parsed, names).ok()?;
-            parsed.into_syntax()
+            (parsed.into_syntax(), place(scope).0)
         };
         let is_declaration = elab::is_theorem(&syntax)
             || elab::is_instance(&syntax)
@@ -538,8 +555,7 @@ impl Ahead {
                 task: Arc::clone(&task),
                 start: Rc::clone(start),
             });
-            // The draft needs this before anybody needs a proof.
-            lock(&board.pool).submit_first(task);
+            lock(&board.pool).submit_needed(entry.index, task);
         }
     }
 
@@ -604,6 +620,7 @@ impl Ahead {
             .front_mut()
             .filter(|entry| entry.index == self.current)?;
         let Begun { task, start } = entry.begun.take()?;
+        lock(&board.pool).needs(&task);
         let Sighted {
             syntax: read,
             place,
@@ -611,8 +628,14 @@ impl Ahead {
             seen,
         } = *task.finish()?;
         let is_same = read == *syntax && place.is_like(here) && start.answers(&seen, here);
-        let is_likely =
-            is_same || read == *syntax && place.is_like(here) && start.is_likely(&seen, here);
+        let is_likely = is_same
+            || read == *syntax
+                && place.is_like(here)
+                && start.is_likely(&seen, here)
+                && !matches!(&outline, Outline::Definition(found) if elab::matcher::could_be_shared(
+                    here.engine.environment(),
+                    &found.elaborated.candidate.elaborated.matchers,
+                ));
         lock(&board.pool).free_later((read, place, seen));
         is_likely.then_some((outline, is_same))
     }

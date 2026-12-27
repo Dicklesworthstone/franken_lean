@@ -3,6 +3,7 @@
 //! This is a versioned source journal, not the Reference's serialized extension.
 //! Entries select existing safe definitions or proposition lemmas; they carry no
 //! proof authority. The ordinary elaborator and both checkers validate all uses.
+use crate::journal_memo::{JournalMemo, Prefix};
 use crate::macro_inline::Kind as InlineKind;
 use crate::ordered::{OrdMap, OrdSet};
 use fln_core::{
@@ -1396,23 +1397,30 @@ pub(in crate::source) fn read_with_erased(
     with_replay(env, |replay| replay.finish(env))
 }
 
-/// A replayed journal prefix and the environment whose journal it is.
-#[derive(Clone)]
-struct Replayed {
-    anchor: Environment,
-    replay: Replay,
-}
-
 thread_local! {
-    static REPLAYED: std::cell::RefCell<Option<Replayed>> = const { std::cell::RefCell::new(None) };
+    /// The journals replayed last. A replay goes on in an environment that adds declarations and
+    /// rows: the rows it has were validated against admitted declarations and stay valid.
+    static REPLAYED: std::cell::RefCell<JournalMemo<Replay>> =
+        const { std::cell::RefCell::new(JournalMemo::new()) };
     /// Where this thread looks before it reads a whole journal itself.
     static AHEAD: std::cell::RefCell<Option<ReplayAhead>> = const { std::cell::RefCell::new(None) };
+}
+
+/// What this thread has replayed and where it looks for more, for the threads that call the result
+/// ([`crate::warm`]).
+pub(crate) fn hand_over() -> crate::warm::Installer {
+    let replayed = REPLAYED.with_borrow(Clone::clone);
+    let ahead = AHEAD.with_borrow(Clone::clone);
+    Box::new(move || {
+        REPLAYED.set(replayed.clone());
+        AHEAD.set(ahead.clone());
+    })
 }
 
 /// The replay of a file's imports, read by one thread for all. Each that needs it adds the rows
 /// of the file to a copy of its own.
 #[derive(Clone, Default)]
-pub(crate) struct ReplayAhead(Arc<Mutex<Option<Replayed>>>);
+pub(crate) struct ReplayAhead(Arc<Mutex<JournalMemo<Replay>>>);
 
 impl ReplayAhead {
     /// Read the journal of `env`. Who asks for the replay meanwhile waits. A journal that cannot
@@ -1437,7 +1445,7 @@ impl ReplayAhead {
     ) -> Result<R, SimpSetError> {
         let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let found = with_replay(env, read)?;
-        *slot = REPLAYED.take();
+        *slot = REPLAYED.with_borrow(Clone::clone);
         Ok(found)
     }
 
@@ -1446,26 +1454,9 @@ impl ReplayAhead {
         Box::new(move || AHEAD.set(Some(ahead.clone())))
     }
 
-    fn prefix_of(&self, env: &Environment, journal: &Name) -> Option<Replayed> {
+    fn prefix_of(&self, env: &Environment, journal: &Name) -> Option<Prefix<Replay, 1>> {
         let slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let replayed = slot.as_ref()?;
-        replayed
-            .is_prefix_of(env, journal)
-            .then(|| replayed.clone())
-    }
-}
-
-impl Replayed {
-    /// Whether `env` only adds declarations and rows to what was replayed: rows already
-    /// validated against admitted declarations stay valid, and only the new ones are read.
-    fn is_prefix_of(&self, env: &Environment, journal: &Name) -> bool {
-        env.is_declaration_extension_of(&self.anchor)
-            && env.has_same_metadata_validation(&self.anchor)
-            && matches!(
-                (self.anchor.extension(journal), env.extension(journal)),
-                (Some(old), Some(new))
-                    if old.len() == self.replay.rows && new.shares_structural_prefix(old)
-            )
+        slot.prefix(env, [journal])
     }
 }
 
@@ -1484,13 +1475,13 @@ fn with_replay<R>(
     }
     check_journal_capacity(extension.len(), extension.payload_bytes())?;
     let mut replay = REPLAYED
-        .take()
-        .filter(|cached| cached.is_prefix_of(env, &expected.name))
+        .with_borrow(|replayed| replayed.prefix(env, [&expected.name]))
         .or_else(|| {
             let ahead = AHEAD.with_borrow(Clone::clone)?;
             ahead.prefix_of(env, &expected.name)
         })
-        .map_or_else(Replay::default, |cached| cached.replay);
+        .filter(|known| known.table.rows == known.rows[0])
+        .map_or_else(Replay::default, |known| known.table);
     let replayed = replay.rows;
     for (row, validation) in env
         .metadata_validation_entries(&expected.name)
@@ -1499,10 +1490,7 @@ fn with_replay<R>(
         replay.apply(replay.rows, row.payload.as_ref(), validation)?;
     }
     let found = read(&mut replay);
-    REPLAYED.set(Some(Replayed {
-        anchor: env.clone(),
-        replay,
-    }));
+    REPLAYED.with_borrow_mut(|replayed| replayed.put(env, &[&expected.name], replay));
     Ok(found)
 }
 
@@ -1551,6 +1539,24 @@ struct SortedRules {
     rules: Arc<Vec<SimpEntry>>,
     origins: OrdSet<Name>,
     changed: Vec<Name>,
+    /// With imported metadata, where the rules were sorted. For each that was left out because a
+    /// name of it is not visible there, `hidden` has such a name.
+    anchor: Option<Environment>,
+    hidden: Arc<BTreeSet<Name>>,
+}
+
+impl SortedRules {
+    /// Whether the rules that are visible in `env`, which adds to where they were sorted, are the
+    /// same ones, but for those of the origins that changed.
+    fn holds_in(&self, env: &Environment) -> bool {
+        match &self.anchor {
+            None => !env.has_imported_metadata_validation(),
+            Some(anchor) => {
+                env.has_same_metadata_validation(anchor)
+                    && env.hidden_names_still_absent(anchor, &self.hidden)
+            }
+        }
+    }
 }
 
 impl Replay {
@@ -1690,16 +1696,21 @@ impl Replay {
         Ok(())
     }
 
-    /// Whether `entry` is a rule in `env`. Without imported metadata every row was validated
-    /// against `env` or what it extends, so all its names are there.
-    fn applies(&self, env: &Environment, entry: &SimpEntry) -> bool {
-        (!env.has_imported_metadata_validation()
-            || (env.contains(&entry.declaration)
-                && entry.proof.as_ref().is_none_or(|proof| env.contains(proof))))
-            && (self.suppressed.is_empty()
-                || !self
-                    .suppressed
-                    .contains(&(entry.declaration.clone(), entry.reverse)))
+    /// Whether `entry` is a rule in `env`. If it is none because a name of it is not visible, that
+    /// name goes to `hidden`. Without imported metadata every row was validated against `env` or
+    /// what it extends, so all its names are there.
+    fn applies(&self, env: &Environment, entry: &SimpEntry, hidden: &mut Vec<Name>) -> bool {
+        if env.has_imported_metadata_validation() {
+            let mut names = std::iter::once(&entry.declaration).chain(&entry.proof);
+            if let Some(name) = names.find(|name| !env.contains(name)) {
+                hidden.push(name.clone());
+                return false;
+            }
+        }
+        self.suppressed.is_empty()
+            || !self
+                .suppressed
+                .contains(&(entry.declaration.clone(), entry.reverse))
     }
 
     /// Whether some rule in `env` is registered for `declaration`.
@@ -1708,22 +1719,18 @@ impl Replay {
             .into_iter()
             .filter_map(|post| self.active.get(&(declaration.clone(), post)))
             .flat_map(|group| group.rules.iter())
-            .any(|entry| self.applies(env, entry))
+            .any(|entry| self.applies(env, entry, &mut Vec::new()))
     }
 
     /// The rules visible in `env`, in their order of application.
     fn finish(&mut self, env: &Environment) -> SimpSelection {
         let sorted = match self.sorted.take() {
-            // A rule whose declaration is hidden now may be visible later, so with imported
-            // metadata nothing is kept.
-            Some(known)
-                if !env.has_imported_metadata_validation()
-                    && known.changed.len() <= MOST_CHANGED_ORIGINS =>
-            {
+            Some(known) if known.changed.len() <= MOST_CHANGED_ORIGINS && known.holds_in(env) => {
                 self.sorted_again(env, known)
             }
             _ => {
-                let applying = |entry: &&SimpEntry| self.applies(env, entry);
+                let mut hidden = Vec::new();
+                let applying = |entry: &&SimpEntry| self.applies(env, entry, &mut hidden);
                 let mut rules: Vec<SimpEntry> = (self.active.values())
                     .flat_map(|group| group.rules.iter())
                     .filter(applying)
@@ -1735,6 +1742,8 @@ impl Replay {
                     rules: Arc::new(rules),
                     origins,
                     changed: Vec::new(),
+                    anchor: env.has_imported_metadata_validation().then(|| env.clone()),
+                    hidden: Arc::new(hidden.into_iter().collect()),
                 }
             }
         };
@@ -1744,26 +1753,23 @@ impl Replay {
             suppressed: Arc::clone(&self.suppressed),
             origins: sorted.origins.clone(),
         };
-        if !env.has_imported_metadata_validation() {
-            self.sorted = Some(sorted);
-        }
+        self.sorted = Some(sorted);
         selection
     }
 
     /// Take out the rules of the origins that may have changed and put in what they have now.
     fn sorted_again(&self, env: &Environment, known: SortedRules) -> SortedRules {
+        if known.changed.is_empty() {
+            return known;
+        }
         let SortedRules {
             rules,
             mut origins,
             mut changed,
+            anchor,
+            mut hidden,
         } = known;
-        if changed.is_empty() {
-            return SortedRules {
-                rules,
-                origins,
-                changed,
-            };
-        }
+        let mut hidden_now = Vec::new();
         changed.sort_unstable_by(Name::quick_cmp);
         changed.dedup();
         let mut next = Vec::with_capacity(rules.len() + changed.len());
@@ -1778,7 +1784,10 @@ impl Replay {
             for post in [false, true] {
                 let group = self.active.get(&(origin.clone(), post));
                 let rules = group.into_iter().flat_map(|group| group.rules.iter());
-                for rule in rules.filter(|rule| self.applies(env, rule)) {
+                for rule in rules {
+                    if !self.applies(env, rule, &mut hidden_now) {
+                        continue;
+                    }
                     let at = next.partition_point(|known| known.applies_before(rule).is_lt());
                     next.insert(at, rule.clone());
                     applies = true;
@@ -1790,10 +1799,15 @@ impl Replay {
                 origins.remove(&origin);
             }
         }
+        if !hidden_now.is_empty() {
+            Arc::make_mut(&mut hidden).extend(hidden_now);
+        }
         SortedRules {
             rules: Arc::new(next),
             origins,
             changed: Vec::new(),
+            anchor: anchor.map(|_| env.clone()),
+            hidden,
         }
     }
 }
@@ -2120,7 +2134,8 @@ mod tests {
         let ahead = ReplayAhead::default();
         let of_imports = on_a_new_thread(|| ahead.read_with_erased(&imports).unwrap());
         assert_eq!(of_imports.rules.len(), 1);
-        let is_there = || ahead.0.lock().unwrap().is_some();
+        let journal = descriptor().name;
+        let is_there = || ahead.prefix_of(&imports, &journal).is_some();
         // A journal that does not begin with those rows is read for itself.
         let another = row(&env, &names[1]);
         let expected_there = on_a_new_thread(|| read_with_erased(&another).unwrap());
@@ -2143,7 +2158,75 @@ mod tests {
             .push_extension_entry(&descriptor().name, MAGIC.to_vec())
             .unwrap();
         on_a_new_thread(|| ahead.read(&malformed));
-        assert!(ahead.0.lock().unwrap().is_none());
+        assert!(ahead.prefix_of(&malformed, &journal).is_none());
+    }
+
+    /// The sorted rules are used on in two worlds of the same imports, each of which hides others,
+    /// until a hidden one is declared.
+    #[test]
+    fn rules_are_sorted_anew_only_where_a_hidden_one_appears() {
+        use crate::journal_memo::testing::{anew, exposed};
+        use fln_core::{expr::Expr, level::Level};
+        use fln_env::constants::{ConstantVal, DefinitionVal, ReducibilityHints};
+
+        let name = |at: usize| Name::from_components([format!("def{at}").as_str()]);
+        let declare = |env: &Environment, at: usize| {
+            env.add_decl(ConstantInfo::Defn(DefinitionVal {
+                base: ConstantVal {
+                    name: name(at),
+                    level_params: Vec::new(),
+                    type_: Expr::sort(Level::one()),
+                },
+                value: Expr::sort(Level::zero()),
+                hints: ReducibilityHints::Abbrev,
+                safety: DefinitionSafety::Safe,
+                all: vec![name(at)],
+            }))
+            .unwrap()
+        };
+        let mut complete = Environment::new();
+        for at in 0..12 {
+            complete = declare(&complete, at);
+        }
+        for at in 0..12 {
+            complete = update(&complete, &name(at), Some((1000, false))).unwrap();
+        }
+        let journals = [descriptor().name];
+        let mut worlds = [2, 3].map(|hides| {
+            exposed(&complete, &journals, |shown| {
+                (0..12).any(|at| at % hides != 0 && *shown == name(at))
+            })
+        });
+        let rules = |env: &Environment| read_with_erased(env).unwrap().rules;
+        let mut before = worlds.each_ref().map(rules);
+        assert_eq!(before.each_ref().map(|rules| rules.len()), [6, 8]);
+        for at in 20..24 {
+            for (world, before) in worlds.iter_mut().zip(&mut before) {
+                *world = declare(world, at);
+                assert!(Arc::ptr_eq(before, &rules(world)), "{at}");
+                *world = update(world, &name(at), Some((100, false))).unwrap();
+                let next = rules(world);
+                assert_eq!(next.len(), before.len() + 1);
+                assert_eq!(next, anew(|| rules(world)));
+                *before = next;
+            }
+        }
+        // A thread that is given what this one has replayed goes on with it.
+        let given = hand_over();
+        for (world, before) in worlds.iter().zip(&before) {
+            assert!(!Arc::ptr_eq(before, &anew(|| rules(world))));
+            let there = anew(|| {
+                given();
+                rules(world)
+            });
+            assert!(Arc::ptr_eq(before, &there));
+        }
+        for (world, before) in worlds.iter().zip(&before) {
+            let world = declare(world, 0);
+            let next = rules(&world);
+            assert_eq!(next.len(), before.len() + 1);
+            assert_eq!(next, anew(|| rules(&world)));
+        }
     }
 
     #[test]

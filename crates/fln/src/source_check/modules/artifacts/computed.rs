@@ -546,7 +546,9 @@ fn projection_body(
 ) -> Result<Option<PureCompilerSignature>, SourceModuleCheckError> {
     let field = &model.fields[slot];
     meter.work(model.inline_fields.len())?;
-    if !model.inline_fields.contains(&field.name) {
+    // How the pin's compiler describes a slot declared through a definition is not
+    // established here, so that signature is not written.
+    if !model.inline_fields.contains(&field.name) || field.representation != field.result_type {
         return Ok(None);
     }
     let ExprNode::Const { name: result, .. } = field.result_type.node() else {

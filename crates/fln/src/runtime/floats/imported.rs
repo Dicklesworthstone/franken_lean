@@ -215,6 +215,16 @@ impl Preparation<'_> {
                 "Float primitive requires its complete admitted model",
             ));
         }
+        self.scalar_bind_primitive(requested, primitive_binding)
+    }
+
+    /// The private name of the native function behind `requested`, whose meaning the caller
+    /// has checked.
+    pub(in crate::runtime) fn scalar_bind_primitive(
+        &mut self,
+        requested: &Name,
+        binding: impl FnOnce(&Name) -> Result<IntrinsicBinding, IngressError>,
+    ) -> Result<Name, IngressError> {
         let private = Name::str(
             name("_fln_runtime_float_native"),
             requested.to_display_string(),
@@ -225,7 +235,7 @@ impl Preparation<'_> {
         if self.environment.contains(&private) {
             return Err(unsupported("Float private primitive name collision"));
         }
-        let mut binding = primitive_binding(requested)?;
+        let mut binding = binding(requested)?;
         let mut domains = Vec::new();
         for &argument in &binding.arguments {
             reserve(&mut domains, self.limits.max_application_args)?;
@@ -551,6 +561,19 @@ impl Preparation<'_> {
         if decision && binding.result != ValueType::Bool {
             return Err(unsupported("Float native decision result contract"));
         }
+        self.scalar_call(primitive, &binding, decision, arguments)
+            .map(Some)
+    }
+
+    /// `primitive` over the arguments of a source call. Words of a width that is kept as a
+    /// structure are converted on the way in and out.
+    pub(in crate::runtime) fn scalar_call(
+        &mut self,
+        primitive: Name,
+        binding: &IntrinsicBinding,
+        decision: bool,
+        arguments: &[Expr],
+    ) -> Result<Expr, IngressError> {
         let needs_adapter = decision
             || binding
                 .arguments
@@ -563,10 +586,10 @@ impl Preparation<'_> {
                     )
                 });
         if !needs_adapter {
-            return Ok(Some(apply(
+            return Ok(apply(
                 Expr::const_(primitive, Vec::new()),
                 arguments.iter().cloned(),
-            )));
+            ));
         }
         let mut domains = Vec::new();
         let mut operands = Vec::new();
@@ -601,7 +624,7 @@ impl Preparation<'_> {
         for domain in domains.into_iter().rev() {
             body = Expr::lam(Name::anonymous(), domain, body, BinderInfo::Default);
         }
-        self.float_adapter(type_, body, arguments).map(Some)
+        self.float_adapter(type_, body, arguments)
     }
 
     fn float_adapter(

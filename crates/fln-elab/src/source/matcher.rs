@@ -91,6 +91,72 @@ pub struct Matcher {
     pub info: journal::Row,
 }
 
+/// The sparse `casesOn`s that the matchers of `rows` apply, as far as `owner` may use them again.
+fn sparse_cases_in(rows: &[journal::Row], owner: &Name) -> Vec<Name> {
+    let mut found: Vec<Name> = Vec::new();
+    for row in rows.iter().filter(|row| row.is_shared_with(owner)) {
+        let mut stack = vec![&row.key];
+        while let Some(node) = stack.pop() {
+            match node.node() {
+                ExprNode::Const { name, .. }
+                    if matches!(
+                        name.leaf_view(),
+                        LeafView::Str(s) if s.starts_with("_sparseCasesOn_")
+                    ) && !found.contains(name) =>
+                {
+                    found.push(name.clone());
+                }
+                ExprNode::App { f, a } => stack.extend([f, a]),
+                ExprNode::Lam {
+                    binder_type, body, ..
+                }
+                | ExprNode::ForallE {
+                    binder_type, body, ..
+                } => stack.extend([binder_type, body]),
+                ExprNode::LetE {
+                    type_, value, body, ..
+                } => stack.extend([type_, value, body]),
+                ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => stack.push(expr),
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+/// Whether a definition that declares some of `matchers` itself could share one of them, or a
+/// sparse `casesOn` of theirs, in `env`. If it was elaborated before `env` had its latest
+/// declarations, it is likely to come out otherwise there.
+pub fn could_be_shared(env: &Environment, matchers: &[Matcher]) -> bool {
+    let mut own = matchers
+        .iter()
+        .filter_map(|matcher| Some((matcher, matcher.declaration.as_ref()?)))
+        .peekable();
+    if own.peek().is_none() {
+        return false;
+    }
+    let Ok(rows) = journal::read_local(env) else {
+        return true;
+    };
+    own.any(|(matcher, declaration)| {
+        let Some(owner) = declaration.base.name.parent_ref() else {
+            return true;
+        };
+        let key = |value: &DefinitionVal| erase_names(&value.value, &value.base.level_params);
+        rows.iter().any(|row| {
+            row.key == matcher.info.key
+                && row.compile == matcher.info.compile
+                && row.is_shared_with(owner)
+        }) || !matcher.sparse_cases.is_empty()
+            && sparse_cases_in(&rows, owner).iter().any(|name| {
+                env.find_defn(name).is_some_and(|known| {
+                    let known = key(known);
+                    matcher.sparse_cases.iter().any(|own| key(own) == known)
+                })
+            })
+    })
+}
+
 /// The matcher and the definition's value applying it.
 pub(in crate::source) struct Built {
     pub matcher: Matcher,
@@ -2829,40 +2895,10 @@ impl Context {
         let is_private_def = plan.owner_name.to_display_string().starts_with("_private");
         // Mirror Lean 4's `sparseCasesOnCacheExt` (`SparseCasesOn.lean:26-28`: `-- mere cache,
         // keep it local`): reuse only `_sparseCasesOn_*` combinators created in the current file
-        // (referenced by local `matcher::journal` rows whose key != `imported_key()`), never
-        // `.olean`-imported combinators from `Init` or upstream dependencies.
-        let imported_sentinel = journal::imported_key();
-        let mut local_sparse_candidates: Vec<Name> = Vec::new();
-        for row in journal::read_local(&self.txn.env)? {
-            if row.key == imported_sentinel || !row.is_shared_with(plan.owner_name) {
-                continue;
-            }
-            let mut stack = vec![&row.key];
-            while let Some(node) = stack.pop() {
-                match node.node() {
-                    ExprNode::Const { name, .. }
-                        if matches!(
-                            name.leaf_view(),
-                            LeafView::Str(s) if s.starts_with("_sparseCasesOn_")
-                        ) && !local_sparse_candidates.contains(name) =>
-                    {
-                        local_sparse_candidates.push(name.clone());
-                    }
-                    ExprNode::App { f, a } => stack.extend([f, a]),
-                    ExprNode::Lam {
-                        binder_type, body, ..
-                    }
-                    | ExprNode::ForallE {
-                        binder_type, body, ..
-                    } => stack.extend([binder_type, body]),
-                    ExprNode::LetE {
-                        type_, value, body, ..
-                    } => stack.extend([type_, value, body]),
-                    ExprNode::MData { expr, .. } | ExprNode::Proj { expr, .. } => stack.push(expr),
-                    _ => {}
-                }
-            }
-        }
+        // (referenced by local `matcher::journal` rows), never `.olean`-imported combinators from
+        // `Init` or upstream dependencies.
+        let local_sparse_candidates =
+            sparse_cases_in(&journal::read_local(&self.txn.env)?, plan.owner_name);
         let sparse_tags = crate::eliminator_tags::read(
             &self.txn.env,
             crate::eliminator_tags::TagKind::SparseCasesOn,

@@ -97,6 +97,14 @@ const ACCEPTED: &[(&str, &str, &str)] = &[
         "def d2 : Fin 10 := ⟨3, by native_decide⟩\n#print axioms d2\n",
         "'d2' depends on axioms: [d2._native.native_decide.ax_1]\n",
     ),
+    (
+        "guarded_open_decision_theorem",
+        "/--\nerror: Expected type must not contain free variables\n  n = 0\n\nHint: Use the \
+         `+revert` option to automatically clean up and revert free variables\n-/\n#guard_msgs in\n\
+         theorem openDecision (n : Nat) : n = 0 := by native_decide\n\
+         #print axioms openDecision\n",
+        "'openDecision' depends on axioms: [sorryAx]\n",
+    ),
 ];
 
 /// Accepted by the pin and here over a larger import, printing exactly what the pin prints.
@@ -210,14 +218,6 @@ const REFUSED: &[(&str, &str, &str, &str)] = &[
         TACTICS,
         "/--\nerror: Tactic `native_decide` evaluated that the proposition\n  2 + 2 = 5\nis \
          false\n-/\n#guard_msgs in\ntheorem guardedMulti : 2 + 2 = 5 := by\n  skip\n  native_decide\n",
-        "not implemented: `#guard_msgs`",
-    ),
-    (
-        "guarded_open_decision_theorem",
-        TACTICS,
-        "/--\nerror: Expected type must not contain free variables\n  n = 0\n\nHint: Use the \
-         `+revert` option to automatically clean up and revert free variables\n-/\n#guard_msgs in\n\
-         theorem openDecision (n : Nat) : n = 0 := by native_decide\n",
         "not implemented: `#guard_msgs`",
     ),
     // An instance's route does not carry the axiom to admission.
@@ -402,6 +402,41 @@ fn kernel_decide_matches_the_pin() {
              \x20 hidden.beq 3\n",
             "the pin moved"
         );
+    }
+}
+
+/// What the pin says about a false proposition and about one that mentions a local, and where.
+#[test]
+fn a_decision_that_fails_says_what_the_pin_says() {
+    let Some(lib) = pinned_lib() else {
+        return;
+    };
+    let root = workspace();
+    let program = "\
+theorem plain : 2 + 2 = 5 := by decide
+theorem late : 1 = 1 \u{2227} 3 < 2 := \u{27e8}by decide, by decide\u{27e9}
+example : 3 < 2 := by decide +kernel
+theorem open_ (n : Nat) (h : n = 0) : n + 0 = n := by decide
+theorem shadowed (n : Nat) : \u{2200} n : Nat, n = n := by intro n; decide
+example (n : Nat) : let m := n; m = 0 := by intro m; decide +kernel
+example : let m := 2; m = 3 := by intro m; decide
+theorem goesOn : 2 + 2 = 4 := by first | (have : 2 = 3 := by decide; rfl) | decide
+#print axioms goesOn
+#check @plain
+";
+    let ((code, stdout, stderr), pinned) = check(&lib, &root, "decision_fails", TACTICS, program);
+    assert_eq!(code, Some(1), "{stdout}{stderr}");
+    for said in [
+        "Tactic `decide` proved that the proposition\n  2 + 2 = 5\nis false",
+        "Expected type must not contain free variables\n  n + 0 = n\n\nHint: Use the `+revert` \
+         option to automatically clean up and revert free variables",
+        "'goesOn' does not depend on any axioms",
+    ] {
+        assert!(stdout.contains(said), "{said}\n{stdout}{stderr}");
+    }
+    if let Some((code, theirs)) = pinned {
+        assert_eq!(code, Some(1), "{theirs}");
+        assert_eq!(stdout, theirs, "{stderr}");
     }
 }
 

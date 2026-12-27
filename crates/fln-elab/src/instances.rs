@@ -2196,18 +2196,37 @@ mod tests {
                 .unwrap()
                 .is_class(&class)
         );
-        // A different scope set over the same environment re-reads, and every answer is a
-        // fresh read's.
+        // A namespace without instances of its own shares the view that is there already, and
+        // another scope set gets its own. Every answer is a fresh read's.
         let mut opened = none.clone();
         opened
             .activate(&registered, &Name::from_components(["N"]))
             .unwrap();
         let scoped_view = cache.read_with_scopes(&registered, &opened).unwrap();
-        assert!(!std::sync::Arc::ptr_eq(&after, &scoped_view));
-        assert_eq!(
-            *scoped_view,
-            InstanceRegistry::read_with_scopes(&registered, &opened).unwrap()
-        );
+        assert!(std::sync::Arc::ptr_eq(&after, &scoped_view));
+        let instance = Name::from_components(["i"]);
+        let with_instance = registered
+            .add_decl(cache_test_axiom("i", Expr::const_(class, vec![]), false))
+            .unwrap();
+        let mut local = opened.clone();
+        local
+            .register_local(&with_instance, &instance, 1000)
+            .unwrap();
+        let local_view = cache.read_with_scopes(&with_instance, &local).unwrap();
+        assert_ne!(*local_view, *scoped_view);
+        for (env, scopes, view) in [
+            (&registered, &opened, scoped_view),
+            (&with_instance, &local, local_view),
+        ] {
+            assert_eq!(
+                *view,
+                InstanceRegistry::read_with_scopes(env, scopes).unwrap()
+            );
+            assert!(std::sync::Arc::ptr_eq(
+                &view,
+                &cache.read_with_scopes(env, scopes).unwrap()
+            ));
+        }
         // A failed read is not kept.
         let broken = registered
             .push_extension_entry(&extension_name(), b"FLNINST\x02".to_vec())

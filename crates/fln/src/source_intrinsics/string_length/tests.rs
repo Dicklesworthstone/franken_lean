@@ -99,9 +99,10 @@ fn complete_public_string_contract_selects_the_existing_borrowed_native_row() {
         )
         .unwrap()
     );
+    let contract = model().len();
     assert!(
-        visited > 100,
-        "complete declarations and families were compared"
+        visited > contract,
+        "{visited} steps cannot have compared the {contract} declarations of the contract"
     );
     assert!(matches!(
         imported_string_length_matches(

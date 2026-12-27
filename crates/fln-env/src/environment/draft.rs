@@ -23,8 +23,8 @@
 //! environment is not observed, as when a table is built that others use later, there is no telling
 //! who relies on the answer, and the draft is of no use from then on.
 use super::{
-    DeclLineageToken, EnvError, Environment, NamedDigest, same_assumptions, same_base_layer,
-    same_journal,
+    DeclLineageToken, EnvError, Environment, NamedDigest, RegisteredExtension, same_assumptions,
+    same_base_layer, same_journal,
 };
 use crate::constants::{ConstantInfo, ConstantVal, TheoremVal};
 use crate::extensions::ExtensionEntry;
@@ -244,14 +244,17 @@ pub struct Correspondence {
     /// What those rows are about.
     skipped: FastSet<Name>,
     bound: Option<Bound>,
+    /// The journals that are bound on their own.
+    bound_alone: FastMap<Name, Bound>,
     has_ended: bool,
 }
 
 /// The worlds that a draft and the real environment are bound to
-/// ([`Environment::with_imported_metadata_validation`]), if these are not the same.
+/// ([`Environment::with_imported_metadata_validation`]), if these are not the same. Or those that
+/// one journal of each is bound to ([`Environment::with_journal_validated_in`]).
 struct Bound {
-    then: Arc<Environment>,
-    now: Arc<Environment>,
+    then: Environment,
+    now: Environment,
     /// Everything that only the real one has.
     extras: FastSet<Name>,
 }
@@ -260,26 +263,39 @@ impl Bound {
     /// What `draft` and `real` are bound to, if all constants of the one are the same in the other
     /// and the same rows are validated in them.
     fn of(draft: &Environment, real: &Environment) -> Option<Self> {
-        let then = draft.metadata_validation.as_ref()?;
-        let now = real.metadata_validation.as_ref()?;
+        let then = draft.metadata_validation.as_deref()?;
+        let now = real.metadata_validation.as_deref()?;
         let rows = |world: &Environment, journal: &Name| {
             let journal = world.extensions.get(journal);
             journal.map_or(0, |journal| journal.state.len())
         };
+        let same_rows = real.extensions.iter().all(|(journal, _)| {
+            rows(real, journal) + rows(then, journal) == rows(draft, journal) + rows(now, journal)
+        });
+        same_rows.then(|| Self::to(then, now)).flatten()
+    }
+
+    /// The same for one journal of the two.
+    fn alone(draft: &RegisteredExtension, real: &RegisteredExtension) -> Option<Self> {
+        let then = draft.validation.as_deref()?;
+        let now = real.validation.as_deref()?;
+        let same_rows = real.state.len() + then.rows.len() == draft.state.len() + now.rows.len();
+        same_rows
+            .then(|| Self::to(&then.world, &now.world))
+            .flatten()
+    }
+
+    fn to(then: &Environment, now: &Environment) -> Option<Self> {
         // Both have come from the same imports, and share these.
         let mut own = then.constants.changed_since(&now.constants, Arc::ptr_eq);
         (same_base_layer(&then.base_layer, &now.base_layer)
             && same_assumptions(&then.assumptions, &now.assumptions)
-            && own.all(|(name, _)| now.has_same_constant(then, name))
-            && real.extensions.iter().all(|(journal, _)| {
-                rows(real, journal) + rows(then, journal)
-                    == rows(draft, journal) + rows(now, journal)
-            }))
+            && own.all(|(name, _)| now.has_same_constant(then, name)))
         .then(|| {
             let extras = now.constants.added_since(&then.constants);
             Self {
-                then: Arc::clone(then),
-                now: Arc::clone(now),
+                then: then.clone(),
+                now: now.clone(),
                 extras: extras.map(|(name, _)| name.clone()).collect(),
             }
         })
@@ -317,6 +333,7 @@ impl Correspondence {
             apart: FastMap::default(),
             skipped: FastSet::default(),
             bound: None,
+            bound_alone: FastMap::default(),
             has_ended: false,
         }
     }
@@ -348,6 +365,9 @@ impl Correspondence {
                 return false;
             }
         }
+        if !self.follow_bound_journals(draft, real) {
+            return false;
+        }
         self.extras
             .extend(real.names_added_since(&self.real).into_iter().cloned());
         draft
@@ -362,6 +382,29 @@ impl Correspondence {
                 self.compare_rows(draft, real);
                 true
             }
+    }
+
+    /// Go on to the worlds that single journals have been bound to in this step.
+    fn follow_bound_journals(&mut self, draft: &Environment, real: &Environment) -> bool {
+        if draft.same_extension_maps(&self.draft) && real.same_extension_maps(&self.real) {
+            return true;
+        }
+        for (name, now) in real.extensions.iter() {
+            let Some(then) = draft.extensions.get(name) else {
+                continue;
+            };
+            if is_bound_as_in(then, &self.draft, name) && is_bound_as_in(now, &self.real, name) {
+                continue;
+            }
+            if then.validation.is_none() && now.validation.is_none() {
+                self.bound_alone.remove(name);
+            } else if let Some(bound) = Bound::alone(then, now) {
+                self.bound_alone.insert(name.clone(), bound);
+            } else {
+                return false;
+            }
+        }
+        true
     }
 
     /// Compare the rows that both have got in this step.
@@ -430,10 +473,23 @@ impl Correspondence {
 
     /// Whether the journal `name` tells a reader the same in `now` as in `then`.
     fn reads_alike(&self, then: &Environment, now: &Environment, name: &Name) -> bool {
-        now.has_same_rows(then, name)
-            || self
-                .rows_after_the_last_step(name, then, now, &mut Vec::new())
-                .is_some()
+        self.validates_alike(then, now, name)
+            && (now.has_same_rows(then, name)
+                || self
+                    .rows_after_the_last_step(name, then, now, &mut Vec::new())
+                    .is_some())
+    }
+
+    /// Whether the world that the journal `name` is bound to alone, if it is, gives the same
+    /// answers in `now` as in `then`.
+    fn validates_alike(&self, then: &Environment, now: &Environment, name: &Name) -> bool {
+        let is_as_in = |world: &Environment, last: &Environment| {
+            let journal = world.extensions.get(name);
+            journal.is_none_or(|journal| is_bound_as_in(journal, last, name))
+        };
+        is_as_in(then, &self.draft)
+            && is_as_in(now, &self.real)
+            && self.bound_alone.get(name).is_none_or(Bound::answers)
     }
 
     /// Whether what `observations` recorded of `then` is also so in `now`. Both have come from the
@@ -495,6 +551,14 @@ impl Correspondence {
     /// What only the real environment had after the last step.
     pub fn only_real(&self) -> impl Iterator<Item = &Name> {
         self.extras.iter()
+    }
+}
+
+/// Whether `journal`, named `name`, is bound to the same world alone as in `last`, or not at all.
+fn is_bound_as_in(journal: &RegisteredExtension, last: &Environment, name: &Name) -> bool {
+    match last.extensions.get(name) {
+        Some(last) => journal.has_same_validation(last),
+        None => journal.validation.is_none(),
     }
 }
 
@@ -907,6 +971,75 @@ mod tests {
         let (then, now) = (bound(&then), bound(&now));
         assert!(validation(&then).observer.is_none());
         assert!(holds(&follows(&then, &now).unwrap(), &now, |_| ()));
+    }
+
+    /// The same if only the journal `one` is bound. What was asked of the world it is bound to
+    /// matters to those who read that journal, and to nobody else.
+    #[test]
+    fn journals_that_are_bound_alone_to_corresponding_worlds_correspond() {
+        let start = row(&world(), "one", 1);
+        let draft = start.with_stand_in(statement("t", constant("P"))).unwrap();
+        let real = start.add_decl(axiom("t.aux")).unwrap();
+        let real = real.add_decl(theorem("t", "P", "t.aux")).unwrap();
+        let then = draft.add_decl(axiom("hidden")).unwrap();
+        let now = real.add_decl(axiom("hidden")).unwrap();
+        let bound = |world: &Environment| start.with_journal_validated_in(&n("one"), world);
+        let follows = |then: &Environment, now: &Environment| {
+            let mut both = Correspondence::new(&start);
+            both.advance(then, now).then_some(both)
+        };
+        assert!(follows(&bound(&then), &bound(&now)).is_some());
+        let unlike = real.add_decl(theorem("hidden", "P", "p")).unwrap();
+        for now in [&real, &world(), &unlike] {
+            assert!(follows(&bound(&then), &bound(now)).is_none());
+        }
+        assert!(follows(&bound(&then), &start).is_none());
+        assert!(follows(&start, &bound(&now)).is_none());
+        // The same rows are validated there on both sides.
+        let late = |world: &Environment| row(&bound(world), "one", 2);
+        let soon =
+            |world: &Environment| row(&start, "one", 2).with_journal_validated_in(&n("one"), world);
+        assert!(follows(&late(&then), &late(&now)).is_some());
+        assert!(follows(&soon(&then), &soon(&now)).is_some());
+        assert!(follows(&late(&then), &soon(&now)).is_none());
+
+        let read = |journal: &'static str| {
+            move |world: &Environment| assert!(world.extension(&n(journal)).is_some())
+        };
+        let asks: [fn(&Environment); 2] = [
+            |world| assert!(!world.contains(&n("t.aux"))),
+            |world| {
+                let Some(ConstantInfo::Thm(theorem)) = world.find(&n("t")) else {
+                    panic!("a theorem")
+                };
+                world.proof_of(theorem);
+            },
+        ];
+        for ask in asks {
+            let (then, now) = (bound(&then), bound(&now));
+            // Another journal has grown on both sides, so the shortcut for equal ones is no use.
+            let (then, now) = (row(&then, "two", 1), row(&now, "two", 1));
+            let mut both = follows(&then, &now).unwrap();
+            assert!(both.advance(&then, &now));
+            assert!(holds(&both, &now, read("one")) && holds(&both, &now, read("two")));
+            let (_, own) = then.metadata_validation_entries(&n("one")).next().unwrap();
+            ask(own);
+            assert!(!holds(&both, &now, read("one")));
+            assert!(holds(&both, &now, read("two")));
+            // A later step binds it again, to worlds that nobody has asked anything.
+            let (then, now) = (bound(&draft), bound(&real));
+            let (then, now) = (row(&then, "two", 1), row(&now, "two", 1));
+            assert!(both.advance(&then, &now));
+            assert!(holds(&both, &now, read("one")));
+        }
+        // Between two steps only one side has been bound to something else.
+        let (then, now) = (row(&bound(&then), "two", 1), row(&bound(&now), "two", 1));
+        let both = follows(&then, &now).unwrap();
+        let again = now.with_journal_validated_in(&n("one"), &unlike);
+        assert!(!holds(&both, &again, read("one")));
+        assert!(holds(&both, &again, read("two")));
+        let ahead = then.with_journal_validated_in(&n("one"), &draft);
+        assert!(!both.answers(&ahead, &now, &asked(&ahead, read("one"))));
     }
 
     fn validation(world: &Environment) -> &Environment {

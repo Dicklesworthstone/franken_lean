@@ -143,7 +143,8 @@ pub(crate) fn closure_matches(
         }
         while let Some(expression) = expressions.pop() {
             charge_catalog_node(visited, limits)?;
-            if !expressions_seen.insert(expression.allocation_identity()) {
+            // The term itself, not its address: the cost does not depend on sharing.
+            if !expressions_seen.insert(expression.clone()) {
                 continue;
             }
             match expression.node() {
@@ -168,7 +169,6 @@ pub(crate) fn closure_matches(
                 _ => {}
             }
         }
-        // The addresses above are only meaningful while the declaration is alive.
         expressions_seen.clear();
     }
     verified

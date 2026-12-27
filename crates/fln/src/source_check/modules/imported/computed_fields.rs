@@ -45,8 +45,15 @@ pub(super) fn candidate_count(
     Ok(count)
 }
 
+/// What one pass over one family may take. The largest family of the pinned library,
+/// `Lean.Expr`, takes 96,882 in its longest pass.
+const PASS: usize = 400_000;
+
 fn reserve(left: &mut usize, phases: usize, remaining_families: usize) -> Result<RecordBudget> {
-    let mut budget = RecordBudget::default();
+    let mut budget = RecordBudget {
+        max_nodes: PASS,
+        ..RecordBudget::default()
+    };
     // Reserve a fair share for every remaining candidate. Spending a complete
     // maximum allowance on each early (often inert) tag would otherwise impose
     // a fixed family-count ceiling even when all declarations are tiny.

@@ -59,6 +59,11 @@ impl Lifting {
             .iter()
             .map(|closed| [closed.term.type_.clone(), closed.term.value.clone()])
     }
+
+    /// Whether `name` is that of one of these functions.
+    pub fn declares(&self, name: &Name) -> bool {
+        self.names.contains(name)
+    }
 }
 
 impl Context {

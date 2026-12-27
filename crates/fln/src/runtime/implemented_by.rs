@@ -2,7 +2,7 @@
 //! specialization. Type reduction, dictionaries used as type metadata, and the
 //! original environments seen by either checker keep their logical definitions.
 use super::*;
-use fln_elab::implemented_by::{ImplementedByError, ImplementedByReadError, ImplementedByTable};
+use fln_elab::implemented_by::{ImplementedByError, ImplementedByTable};
 
 // Generated from the actual decoded pin, including declaration bodies, explicit
 // implementation edges, extern presence and recursive companions. Reproduce:
@@ -80,7 +80,8 @@ impl Preparation<'_> {
             self.visited += work;
             return Ok((true, self.visited, bytes));
         }
-        let matched = self.logical_name_implementation(requested)?;
+        // The pin's own family is a native one as well, but here its complete contract decides.
+        let matched = self.pinned_name_implementation(requested)?;
         Ok((matched, self.visited, bytes))
     }
 
@@ -102,32 +103,15 @@ impl Preparation<'_> {
 
     pub(super) fn implementations(&mut self) -> Result<&ImplementedByTable, IngressError> {
         if self.implementations.is_none() {
-            let table = ImplementedByTable::read_metered(self.environment, |amount| {
-                let observed = self.visited.saturating_add(amount);
-                if observed > self.limits.max_nodes {
-                    return Err(IngressError::ResourceLimit {
-                        resource: IngressResource::Nodes,
-                        limit: self.limits.max_nodes,
-                        observed,
-                    });
-                }
-                self.visited = observed;
-                Ok(())
-            })
-            .map_err(|error| match error {
-                ImplementedByReadError::Budget(error) => error,
-                ImplementedByReadError::Registry(ImplementedByError::Limit) => {
-                    IngressError::MetadataResourceExhausted {
+            self.tick_table()?;
+            let table =
+                ImplementedByTable::read(self.environment).map_err(|error| match error {
+                    ImplementedByError::Limit => IngressError::MetadataResourceExhausted {
                         kind: "native implemented_by journal capacity or validation",
-                    }
-                }
-                ImplementedByReadError::Registry(ImplementedByError::Cycle(_)) => {
-                    unsupported("implemented_by replacement cycle")
-                }
-                ImplementedByReadError::Registry(_) => {
-                    unsupported("invalid native implemented_by journal")
-                }
-            })?;
+                    },
+                    ImplementedByError::Cycle(_) => unsupported("implemented_by replacement cycle"),
+                    _ => unsupported("invalid native implemented_by journal"),
+                })?;
             self.implementations = Some(table);
         }
         Ok(self
@@ -168,6 +152,12 @@ impl Preparation<'_> {
         if self.native_computed_operation(requested)? {
             return Ok(false);
         }
+        self.pinned_name_implementation(requested)
+    }
+
+    /// Whether `requested`, one of [`NAME_OPERATIONS`], is implemented as in the pin. Anything else
+    /// that is said to implement it is an error.
+    fn pinned_name_implementation(&mut self, requested: &Name) -> Result<bool, IngressError> {
         let expected = Name::str(requested.clone(), "_override");
         if self.implementations()?.get(requested) != Some(&expected) {
             return Ok(false);
@@ -570,13 +560,14 @@ impl Preparation<'_> {
 
     pub(super) fn csimp_target(&mut self, requested: &Name) -> Result<Option<Name>, IngressError> {
         if self.csimp.is_none() {
-            self.compiler_metadata_work(&fln_elab::csimp::journal_name())?;
-            let rules = fln_elab::csimp::read(self.environment).map_err(|error| match error {
-                fln_elab::csimp::Error::Limit => IngressError::MetadataResourceExhausted {
-                    kind: "native csimp journal capacity",
-                },
-                _ => unsupported("invalid csimp constant replacement"),
-            })?;
+            self.tick_table()?;
+            let rules =
+                fln_elab::csimp::read_arc(self.environment).map_err(|error| match error {
+                    fln_elab::csimp::Error::Limit => IngressError::MetadataResourceExhausted {
+                        kind: "native csimp journal capacity",
+                    },
+                    _ => unsupported("invalid csimp constant replacement"),
+                })?;
             self.csimp = Some(rules);
         }
         if let Some(rules) = &self.csimp
@@ -596,14 +587,16 @@ impl Preparation<'_> {
         requested: &Name,
     ) -> Result<Option<Name>, IngressError> {
         if self.imported_csimp.is_none() {
-            self.compiler_metadata_work(&fln_elab::csimp::imported_journal_name())?;
+            self.tick_table()?;
             let rules =
-                fln_elab::csimp::read_imported(self.environment).map_err(|error| match error {
-                    fln_elab::csimp::Error::Limit => IngressError::MetadataResourceExhausted {
-                        kind: "imported csimp journal capacity",
+                fln_elab::csimp::read_imported_arc(self.environment).map_err(
+                    |error| match error {
+                        fln_elab::csimp::Error::Limit => IngressError::MetadataResourceExhausted {
+                            kind: "imported csimp journal capacity",
+                        },
+                        _ => unsupported("invalid imported csimp constant replacement"),
                     },
-                    _ => unsupported("invalid imported csimp constant replacement"),
-                })?;
+                )?;
             self.imported_csimp = Some(rules);
         }
         if let Some(rules) = &self.imported_csimp

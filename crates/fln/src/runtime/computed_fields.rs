@@ -5,9 +5,16 @@ use super::*;
 use fln_elab::computed_fields::{self as generated, ComputedFamily, ComputedFieldError};
 use fln_elab::records::RecordBudget;
 use std::collections::HashMap;
+pub(super) mod cache_word;
 mod cast;
 
 type CacheProjection = (ComputedFamily, usize, usize);
+
+/// What the list of claimed families may cost.
+const CLAIMS: usize = 4_096;
+/// What one phase of a family's validation may cost. `Lean.Expr`, the largest of the library, takes
+/// less than half of it in all of them together.
+const PHASE: usize = 400_000;
 
 #[derive(Default)]
 pub(super) struct Store {
@@ -93,30 +100,57 @@ impl Preparation<'_> {
         Ok(first)
     }
 
-    /// Each generator phase has its own bounded traversal. Reserve its whole
-    /// allowance before entering it, so validation cannot escape the aggregate
-    /// ingress limit even when a failed comparison visits its last node.
+    /// Each generator phase has its own bounded traversal. Reserve the whole
+    /// allowance before entering them, so validation cannot escape the aggregate
+    /// ingress limit even when a failed comparison visits its last node. The
+    /// phases differ much in what they need, so one of them may take all that is
+    /// reserved: the second result bounds their sum.
     fn computed_validation_budget(
         &mut self,
         phases: usize,
         cap: usize,
-    ) -> Result<RecordBudget, IngressError> {
+    ) -> Result<(RecordBudget, usize), IngressError> {
         self.tick()?;
         let remaining = self.limits.max_nodes.saturating_sub(self.visited);
-        let nodes = cap.min(remaining / phases.saturating_add(1));
-        if nodes == 0 {
-            return Err(IngressError::MetadataResourceExhausted {
-                kind: "computed-field provenance validation",
-            });
+        let whole = cap
+            .saturating_mul(phases)
+            .min(remaining - remaining / phases.saturating_add(1));
+        let nodes = cap.min(whole);
+        if remaining <= phases {
+            return Err(self.nodes_exhausted());
         }
-        self.visited = self.visited.saturating_add(nodes.saturating_mul(phases));
-        Ok(RecordBudget {
+        self.visited = self.visited.saturating_add(whole);
+        let budget = RecordBudget {
             max_binders: self
                 .limits
                 .max_context_depth
                 .min(self.limits.fir.max_constructors),
             max_nodes: nodes,
-        })
+        };
+        Ok((budget, whole))
+    }
+
+    fn nodes_exhausted(&self) -> IngressError {
+        IngressError::ResourceLimit {
+            resource: IngressResource::Nodes,
+            limit: self.limits.max_nodes,
+            observed: self.limits.max_nodes.saturating_add(1),
+        }
+    }
+
+    /// Why a validation that was allowed `whole` in all, and `cap` for each phase, failed. It was
+    /// the caller's own limit that stopped it if that left less than one phase may take.
+    fn validation_error(
+        &self,
+        error: ComputedFieldError,
+        whole: usize,
+        cap: usize,
+    ) -> IngressError {
+        if error == ComputedFieldError::ResourceLimit && whole < cap {
+            self.nodes_exhausted()
+        } else {
+            metadata_error(error)
+        }
     }
 
     fn computed_claims(&mut self) -> Result<&HashSet<Name>, IngressError> {
@@ -129,8 +163,14 @@ impl Preparation<'_> {
             {
                 Vec::new()
             } else {
-                let budget = self.computed_validation_budget(1, 4_096)?;
-                generated::families(self.environment, budget).map_err(metadata_error)?
+                let before = self.visited;
+                let (budget, whole) = self.computed_validation_budget(1, CLAIMS)?;
+                let (claims, used) = generated::families_with_work(self.environment, budget)
+                    .map_err(|error| self.validation_error(error, whole, CLAIMS))?;
+                // As for a family below: a reservation that was kept would also make a smaller
+                // limit suffice where a larger one was used up.
+                self.visited = before.saturating_add(used).saturating_add(1);
+                claims
             };
             let mut names = HashSet::new();
             names
@@ -162,12 +202,18 @@ impl Preparation<'_> {
         let kernel = self.computed_field_kernel.ok_or_else(|| {
             unsupported("computed-field validation requires the caller's calibrated kernel budget")
         })?;
-        let budget = self.computed_validation_budget(generated::VALIDATION_PHASES, 100_000)?;
-        let model = generated::validated_family(self.environment, family, kernel, budget)
-            .map_err(metadata_error)?
-            .ok_or_else(|| {
-                unsupported("computed-field provenance claim has no validated family")
-            })?;
+        let before = self.visited;
+        let (budget, whole) =
+            self.computed_validation_budget(generated::VALIDATION_PHASES, PHASE)?;
+        let (model, used) =
+            generated::validated_family_with_work(self.environment, family, kernel, budget, whole)
+                .map_err(|error| self.validation_error(error, whole, PHASE))?;
+        // The reservation bounds the work. What was not needed is given back, or a
+        // program that touches two families would have nothing left to compile with.
+        self.visited = before.saturating_add(used).saturating_add(1);
+        let model = model.ok_or_else(|| {
+            unsupported("computed-field provenance claim has no validated family")
+        })?;
         self.check_computed_cast_primitive()?;
         // The generator has no runtime initializer table. Its exact stored
         // bodies cannot authorize bypassing globals supplied by initialization.

@@ -235,6 +235,7 @@ impl Tables {
             grind_patterns::hand_over(),
             symm::hand_over(),
             crate::source::scope::simp::defeq::hand_over(),
+            crate::source::scope::simp::hand_over(),
             crate::source::simp_tables(),
         ];
         Self(kept.into_iter().map(Arc::from).collect())

@@ -382,7 +382,7 @@ impl Context {
         codomain: &Expr,
         argument: Expr,
     ) -> Result<(), NatDefinitionElabError> {
-        state.function.type_ = self.substitute(codomain, &argument)?;
+        state.function.type_ = self.instantiate_codomain(codomain, &argument)?;
         state.function.value = Expr::app(state.function.value.clone(), argument);
         Ok(())
     }

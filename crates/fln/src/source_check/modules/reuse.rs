@@ -613,6 +613,7 @@ mod composed_tests;
 
 #[cfg(test)]
 mod tests {
+    use super::super::base_image_cache::{publish_image_of, worlds::HOST};
     use super::super::imported::tests::{closure, inputs, limits, n, on_import_stack, pinned_lib};
     use super::*;
     use std::sync::Mutex;
@@ -1053,6 +1054,37 @@ mod tests {
         });
     }
 
+    /// What an image knows beside its declarations was worked out by this crate and those below
+    /// it. An image that other code made is not read, and it is made anew.
+    #[test]
+    fn an_image_that_other_code_made_is_made_anew() {
+        on_import_stack(|| {
+            let store = Images::new();
+            let checker = identity("host");
+            let roots = [n("Lib")];
+            let data = built_lib("prelude\nnoncomputable def Lib.v (P : Prop) := P\n");
+            let modules = [OleanModuleInput {
+                name: &roots[0],
+                artifact: &data,
+                server_artifact: None,
+                private_artifact: None,
+            }];
+            let key = ImportClosureKey::compute(&modules, &roots, &KVMap::new(), checker);
+            let path = store.base_image_path(key).unwrap();
+            let import = || import_with(&modules, &roots, reuse(checker, &store)).0;
+            let is_from_image =
+                |import: &SourceOleanImport| import.engine.environment().has_base_layer();
+            let cold = import();
+            assert!(!is_from_image(&cold));
+            assert!(is_from_image(&import()));
+            for (host, is_read) in [("other code", false), (HOST, true)] {
+                publish_image_of(host, &path, key, checker, &limits(1), &cold).unwrap();
+                assert_eq!(is_from_image(&import()), is_read, "{host}");
+                assert!(is_from_image(&import()), "{host}");
+            }
+        });
+    }
+
     #[test]
     fn a_sealed_image_obeys_tighter_metadata_limits_without_consulting_the_store() {
         use std::cell::Cell;
@@ -1361,13 +1393,21 @@ mod tests {
         const LIB: &[u8] = b"module\nprelude\n\
             @[expose] public noncomputable def Lib.shown (P : Prop) : Prop := P\n\
             public noncomputable def Lib.hidden (P : Prop) : Prop := P\n\
-            public theorem Lib.fact (P : Prop) (h : P) : P := h\n";
+            public theorem Lib.fact (P : Prop) (h : P) : P := h\n\
+            public inductive Lib.Token where | one\n\
+            @[expose] public def Lib.token : Lib.Token := Lib.Token.one\n";
         const SHOWN: &[u8] = b"module\nprelude\nimport Lib\n\
             theorem t (P : Prop) (h : P) : Lib.shown P := h\n";
         const HIDDEN: &[u8] = b"module\nprelude\nimport Lib\n\
             theorem t (P : Prop) (h : P) : Lib.hidden P := h\n";
         const ALL: &[u8] = b"module\nprelude\nimport all Lib\n\
             theorem t (P : Prop) (h : P) : Lib.hidden P := h\n";
+        const RUNTIME: &[u8] = b"module\nprelude\nimport Lib\n\
+            def x : Lib.Token := Lib.token\n";
+        const COMPTIME: &[u8] = b"module\nprelude\nmeta import Lib\n\
+            def x : Lib.Token := Lib.token\n";
+        const PUBLIC: &[u8] = b"module\nprelude\nimport Lib\n\
+            public axiom x : Lib.Token\n";
         on_import_stack(|| {
             let store = Directory(Images::new());
             let checker = identity("worlds");
@@ -1475,6 +1515,44 @@ mod tests {
             assert!(everything.is_ok());
             assert_eq!(everything, plain(ALL));
             assert_eq!(images(), files);
+
+            // An image knows which of its names have code and whether that may run, and which
+            // types the importers of this file will not see.
+            let program = super::super::execution::SourceProgramLimits::new(
+                EngineExecutionLimits::new(Budget::for_stack_bytes(2 * 1024 * 1024)),
+            );
+            // What `lean` says of the file. A command that fails does not end the run.
+            let run = |import: &SourceOleanImport, source| {
+                import
+                    .execute_source_modules_with_presentation(
+                        &[input(&main, source)],
+                        &main,
+                        &options,
+                        program,
+                        None,
+                        crate::EvaluationPresentation::Lean,
+                    )
+                    .map(|outcome| {
+                        let run = outcome.into_complete().expect("a whole run");
+                        (run.modules.iter())
+                            .flat_map(|module| &module.commands.warnings)
+                            .map(|message| message.message.clone())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_else(|error| vec![format!("{error:?}")])
+            };
+            let plain = |source| run(&import(source, ImportPostureRequest::Recheck), source);
+            assert!(plain(RUNTIME).is_empty());
+            for (source, reason) in [
+                (COMPTIME, "imported as `meta`; consider adding `import Lib`"),
+                (PUBLIC, "PrivatelyImported"),
+            ] {
+                let refused = plain(source);
+                assert!(refused.concat().contains(reason), "{refused:?}");
+                let import = import(source, reuse(checker, &store));
+                assert!(sealed(&import).0);
+                assert_eq!(run(&import, source), refused);
+            }
 
             // Neither image passes for the other, and a changed one passes for nothing. The run
             // makes that image again and gives the same answer.

@@ -256,6 +256,74 @@ fn changed_or_missing_recursive_callback_forwarding_refuses_without_a_variant() 
     }
 }
 
+/// `Nat.fold` hands its callback on with another proof (vendored `Init/Data/Nat/Fold.lean:30`).
+#[test]
+fn a_recursion_can_hand_its_callback_on_with_another_proof() {
+    // The type of `f` depends on `n`, so the match on `n` takes `f` and hands it to each branch.
+    const HEAD: &str = "def upto : (n : Nat) -> (f : (i : Nat) -> n = n -> Nat -> Nat) -> Nat -> Nat\n  | 0, _, e => e\n";
+    let engine = Engine::with_source_seed(limits().admission())
+        .unwrap()
+        .into_complete()
+        .unwrap();
+    let run = |recursion: &str, call: &str| {
+        let source = format!("{HEAD}  | Nat.succ m, f, e => {recursion}\n#eval {call}\n");
+        engine.execute_source_definitions(&[source.as_bytes()], &KVMap::new(), limits())
+    };
+    for (recursion, call, expected) in [
+        (
+            "f m rfl (upto m (fun i _ => f i rfl) e)",
+            "upto 5 (fun i _ e => Nat.add (Nat.mul e 10) i) 0",
+            "1234",
+        ),
+        (
+            "upto m (fun i _ => f i rfl) (f m rfl e)",
+            "upto 5 (fun i _ e => Nat.add (Nat.mul e 10) i) 0",
+            "43210",
+        ),
+        // The callback computes something before it asks for its last argument.
+        (
+            "f m rfl (upto m (fun i _ => f i rfl) e)",
+            "upto 3 (fun i _ => let k := Nat.mul i i; fun e => Nat.add e k) 100",
+            "105",
+        ),
+    ] {
+        let batch = run(recursion, call).unwrap().into_complete().unwrap();
+        let Some(VmExit::Returned(value)) = batch.executions.last().map(|last| &last.exit) else {
+            panic!("{call}")
+        };
+        assert_eq!(
+            fln_vm::interpreter::nat_decimal(&value.value).as_deref(),
+            Some(expected),
+            "{recursion}, {call}"
+        );
+    }
+    // For any type of result the match is one that all types share, and it is made for this one.
+    let source = b"def each {A : Type} : (n : Nat) -> (f : (i : Nat) -> n = n -> A -> A) -> A -> A
+  | 0, _, e => e
+  | Nat.succ m, f, e => f m rfl (each m (fun i _ => f i rfl) e)
+#eval each 5 (fun i _ e => Nat.add (Nat.mul e 10) i) 0
+";
+    let batch = engine.execute_source_definitions(&[source], &KVMap::new(), limits());
+    let batch = batch.unwrap().into_complete().unwrap();
+    let Some(VmExit::Returned(value)) = batch.executions.last().map(|last| &last.exit) else {
+        panic!("each")
+    };
+    assert_eq!(
+        fln_vm::interpreter::nat_decimal(&value.value).as_deref(),
+        Some("1234")
+    );
+    // That is another callback.
+    let error = run(
+        "f m rfl (upto m (fun i _ => f (Nat.succ i) rfl) e)",
+        "upto 3 (fun i _ => let k := Nat.mul i i; fun e => Nat.add e k) 100",
+    )
+    .unwrap_err();
+    assert!(
+        format!("{error:?}").contains("partial callback recursive forwarding"),
+        "{error:?}"
+    );
+}
+
 #[test]
 fn callback_variant_limits_and_reserved_names_fail_before_publication() {
     let engine = admit(consumer());

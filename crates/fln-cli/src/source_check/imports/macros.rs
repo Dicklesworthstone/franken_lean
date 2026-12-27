@@ -897,7 +897,7 @@ mod tests {
         );
         assert_eq!(many.jobs, fln::OleanFrontierJobs::SERIAL);
         assert_eq!(many.max_capture_bytes, single.max_capture_bytes);
-        assert_eq!(many.max_capture_bytes, MAX_OLEAN_BYTES);
+        assert_eq!(many.max_capture_bytes, 4 * MAX_OLEAN_BYTES);
     }
 
     #[test]

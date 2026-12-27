@@ -106,8 +106,8 @@ pub fn register_kind(
 }
 
 /// An unexposed public definition is an axiom in the public world. Only
-/// ordinary hints may cross this boundary. Bind the exact journal prefix to
-/// its checked implementation without making the private body reducible.
+/// ordinary hints may cross this boundary. Bind the exact prefix of this journal
+/// to its checked implementation without making the private body reducible.
 pub fn register_projected(
     public: &Environment,
     complete: &Environment,
@@ -132,7 +132,8 @@ pub fn register_projected(
     if signature.base != *base || signature.is_unsafe != is_unsafe {
         return Err(invalid());
     }
-    Ok(append(public, name, kind)?.with_imported_metadata_validation(complete))
+    let tagged = append(public, name, kind)?;
+    Ok(tagged.with_journal_validated_in(&kind.journal_name(), complete))
 }
 
 fn append(env: &Environment, name: &Name, kind: Kind) -> Result<Environment, MacroInlineError> {

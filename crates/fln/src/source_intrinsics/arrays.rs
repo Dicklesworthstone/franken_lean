@@ -434,7 +434,8 @@ fn check_closure(
         }
         while let Some(expression) = expressions.pop() {
             charge_catalog_node(visited, limits)?;
-            if !seen_expressions.insert(expression.allocation_identity()) {
+            // The term itself, not its address: the cost does not depend on sharing.
+            if !seen_expressions.insert(expression) {
                 continue;
             }
             match expression.node() {

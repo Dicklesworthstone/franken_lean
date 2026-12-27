@@ -657,9 +657,9 @@ fn missing_foreign_and_exhausted_division_contracts_never_grant_native_authority
             )
             .unwrap()
         );
-        assert!(
-            second_cached < second_uncached,
-            "expected cached extern table ({second_cached}) to avoid re-reading journal ({second_uncached})"
+        assert_eq!(
+            second_cached, second_uncached,
+            "the environment's extern table costs a program one step, read before or not"
         );
         let foreign = externs::register(
             &fixture.environment,

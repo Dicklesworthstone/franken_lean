@@ -223,6 +223,249 @@ impl Preparation<'_> {
         self.specialize_staged_callback(head, arguments)
     }
 
+    /// Whether `argument` is the callback bound at `slot`: the variable itself, or a function that
+    /// only hands its own parameters on to it. Proof erasure leaves `fun i h => f i (… : i < n + 1)`,
+    /// with which `Nat.fold` calls itself, in that form. All parameters have to belong to the first
+    /// stage of the callback, or work that it does between two of them would happen at another time.
+    fn forwards_callback(
+        &mut self,
+        entry: &Entry,
+        position: usize,
+        argument: &Expr,
+        slot: usize,
+    ) -> Result<bool, IngressError> {
+        let mut count = 0usize;
+        let mut body = argument;
+        loop {
+            self.tick()?;
+            match body.node() {
+                ExprNode::MData { expr, .. } => body = expr,
+                ExprNode::Lam { body: inner, .. } => {
+                    count = count.saturating_add(1);
+                    body = inner;
+                }
+                _ => break,
+            }
+        }
+        let ValueType::Closure(stage) = entry.parameter_types[position] else {
+            return Ok(false);
+        };
+        let width = self
+            .interfaces
+            .get(stage.get() as usize)
+            .map_or(0, |stage| stage.parameters.len());
+        let (head, arguments) = self.spine(body)?;
+        Ok(count <= width
+            && arguments.len() == count
+            && slot
+                .checked_add(count)
+                .is_some_and(|slot| proofs::is_local(&head, slot))
+            && arguments
+                .iter()
+                .rev()
+                .enumerate()
+                .all(|(own, argument)| proofs::is_local(argument, own)))
+    }
+
+    /// The body of a match made for these branches, if it gets a callback bound at one of `slots`.
+    /// It hands that on to the branches, which would take it as a parameter of their own.
+    fn callback_in_match(
+        &mut self,
+        head: &Expr,
+        arguments: &[Expr],
+        slots: &[usize],
+    ) -> Result<Option<Expr>, IngressError> {
+        self.tick()?;
+        let ExprNode::Const { name, .. } = head.node() else {
+            return Ok(None);
+        };
+        let is_callback =
+            |argument: &Expr| slots.iter().any(|slot| proofs::is_local(argument, *slot));
+        let is_branch = |argument: &Expr| matches!(argument.node(), ExprNode::Lam { .. });
+        if !arguments.iter().any(is_callback) || !arguments.iter().any(is_branch) {
+            return Ok(None);
+        }
+        match self.specialized_definition(name) {
+            Some(match_) => self.static_apply(&match_.value, arguments),
+            // One of the library, or the `casesOn` in it.
+            None => self.lazy_eliminator(head, arguments),
+        }
+    }
+
+    /// A match on `n` takes everything whose type depends on `n` and hands it back to its branches:
+    /// `(Nat.rec … (fun m _ f' => …) n) f`. If that is the callback bound at `slot`, the branches
+    /// can use that variable themselves. They have to: the type of `f'` does not have the stages
+    /// of this callback. `None` if the application is not of that form.
+    fn callback_in_minors(
+        &mut self,
+        head: &Expr,
+        arguments: &[Expr],
+        slot: usize,
+    ) -> Result<Option<Vec<Expr>>, IngressError> {
+        self.tick()?;
+        let ExprNode::Const { name, .. } = head.node() else {
+            return Ok(None);
+        };
+        let Some(ConstantInfo::Rec(rec)) = self.environment.find(name) else {
+            return Ok(None);
+        };
+        if rec.num_motives != 1 {
+            return Ok(None);
+        }
+        let motive = rec.num_params as usize;
+        let major = rec.num_indices as usize;
+        let last_minor = motive.saturating_add(rec.num_minors as usize);
+        let arity = last_minor.saturating_add(major).saturating_add(2);
+        let mut kept = Vec::new();
+        let mut handed = Vec::new();
+        for (index, argument) in arguments.iter().enumerate() {
+            self.tick()?;
+            if index >= arity && proofs::is_local(argument, slot) {
+                reserve(&mut handed, self.limits.max_application_args)?;
+                handed.push(index - arity);
+            } else {
+                reserve(&mut kept, self.limits.max_application_args)?;
+                kept.push(argument.clone());
+            }
+        }
+        if handed.is_empty() {
+            return Ok(None);
+        }
+        let mut type_ = rec.base.type_.clone();
+        for (index, argument) in kept.iter_mut().enumerate().take(last_minor + 1) {
+            self.tick()?;
+            let ExprNode::ForallE {
+                binder_type, body, ..
+            } = type_.node()
+            else {
+                return Err(unsupported("partial callback eliminator telescope"));
+            };
+            let is_motive = index == motive;
+            if index >= motive {
+                // What a branch gets first are the fields of the constructor and the results of
+                // the recursion. The motive gets the indices and the value that is matched on.
+                let mut own = major.saturating_add(1);
+                if !is_motive {
+                    own = 0;
+                    let mut premise = binder_type;
+                    while let ExprNode::ForallE { body, .. } = premise.node() {
+                        self.tick()?;
+                        own = own.saturating_add(1);
+                        premise = body;
+                    }
+                }
+                for position in handed.iter().rev() {
+                    let Some(without) =
+                        self.without_parameter(argument, own, *position, is_motive, slot)?
+                    else {
+                        return Ok(None);
+                    };
+                    *argument = without;
+                }
+            }
+            type_ = body.clone();
+        }
+        Ok(Some(kept))
+    }
+
+    /// `function` without the parameter that comes `position` places after its first `own` ones.
+    /// It uses the variable at `slot` instead. If this `is_type`, the later parameters are those of
+    /// the function type that it computes, and nothing may depend on the one that goes. `None` if
+    /// there are other computations in between.
+    fn without_parameter(
+        &mut self,
+        function: &Expr,
+        own: usize,
+        position: usize,
+        is_type: bool,
+        slot: usize,
+    ) -> Result<Option<Expr>, IngressError> {
+        let count = own.saturating_add(position);
+        let mut binders = Vec::new();
+        let mut body = function.clone();
+        let mut value = loop {
+            self.tick()?;
+            let in_type = is_type && binders.len() >= own;
+            let (name, domain, inner, info) = match body.node() {
+                ExprNode::MData { expr, .. } => {
+                    body = expr.clone();
+                    continue;
+                }
+                ExprNode::Lam {
+                    binder_name,
+                    binder_type,
+                    body,
+                    binder_info,
+                } if !in_type => (binder_name, binder_type, body, binder_info),
+                ExprNode::ForallE {
+                    binder_name,
+                    binder_type,
+                    body,
+                    binder_info,
+                } if in_type => (binder_name, binder_type, body, binder_info),
+                _ if in_type => {
+                    let exposed = self.type_head(&body)?;
+                    if exposed == body {
+                        return Ok(None);
+                    }
+                    body = exposed;
+                    continue;
+                }
+                // A function with its type stated, or one that already has some local variables.
+                ExprNode::LetE { .. } => match self.inert_callable(&body)? {
+                    Some(literal) => {
+                        body = literal;
+                        continue;
+                    }
+                    None => return Ok(None),
+                },
+                ExprNode::App { .. } => {
+                    let (mut head, arguments) = self.spine(&body)?;
+                    for argument in &arguments {
+                        self.tick()?;
+                        let (ExprNode::Lam { body, .. }, ExprNode::BVar { .. }) =
+                            (head.node(), argument.node())
+                        else {
+                            return Ok(None);
+                        };
+                        head = body.clone();
+                    }
+                    body = self.substitutions(&head, &arguments)?;
+                    continue;
+                }
+                _ => return Ok(None),
+            };
+            if binders.len() == count {
+                let mut inner = inner.clone();
+                if is_type && !self.local_absent(&inner)? {
+                    // A `let` that nothing uses does not make the type depend on it.
+                    inner = self.type_head(&inner)?;
+                    if !self.local_absent(&inner)? {
+                        return Ok(None);
+                    }
+                }
+                let same = slot
+                    .checked_add(count)
+                    .and_then(|slot| u32::try_from(slot).ok())
+                    .and_then(|slot| Expr::bvar(slot).ok())
+                    .ok_or_else(|| unsupported("partial callback forwarding scope"))?;
+                break self.substitution(&inner, &same)?;
+            }
+            reserve(&mut binders, self.limits.max_context_depth)?;
+            binders.push((name.clone(), domain.clone(), *info));
+            body = inner.clone();
+        };
+        for (index, (name, domain, info)) in binders.into_iter().enumerate().rev() {
+            self.tick()?;
+            value = if is_type && index >= own {
+                Expr::forall_e(name, domain, value, info)
+            } else {
+                Expr::lam(name, domain, value, info)
+            };
+        }
+        Ok(Some(value))
+    }
+
     fn partial_callback_body(
         &mut self,
         entry: &Entry,
@@ -247,7 +490,7 @@ impl Preparation<'_> {
                     if matches!(
                         expression.node(),
                         ExprNode::App { .. } | ExprNode::Const { .. }
-                    ) && let Some(arguments) =
+                    ) && let Some(mut arguments) =
                         self.partial_callback_recursion(&expression, origin, source)?
                     {
                         for &position in selected {
@@ -258,18 +501,15 @@ impl Preparation<'_> {
                                 .checked_sub(position.saturating_add(1))
                                 .and_then(|slot| slot.checked_add(depth))
                                 .ok_or_else(|| unsupported("partial callback forwarding scope"))?;
-                            let mut argument = arguments.get(position).ok_or_else(|| {
-                                unsupported("partial callback recursive forwarding")
-                            })?;
-                            while let ExprNode::MData { expr, .. } = argument.node() {
-                                self.tick()?;
-                                argument = expr;
+                            let changed = || unsupported("partial callback recursive forwarding");
+                            let argument = arguments.get(position).cloned().ok_or_else(changed)?;
+                            if !self.forwards_callback(entry, position, &argument, expected)? {
+                                return Err(changed());
                             }
-                            if !matches!(argument.node(), ExprNode::BVar { idx }
-                                if usize::try_from(*idx).ok() == Some(expected))
-                            {
-                                return Err(unsupported("partial callback recursive forwarding"));
-                            }
+                            arguments[position] = u32::try_from(expected)
+                                .ok()
+                                .and_then(|slot| Expr::bvar(slot).ok())
+                                .ok_or_else(changed)?;
                         }
                         reserve(&mut work, self.limits.max_nodes)?;
                         work.push(Work::Apply(arguments.len(), true));
@@ -281,13 +521,32 @@ impl Preparation<'_> {
                     }
                     match expression.node() {
                         ExprNode::App { .. } => {
-                            let (head, arguments) = self.spine(&expression)?;
-                            if let Some(exposed) =
-                                self.partial_callback_expose(&head, &arguments)?
-                            {
+                            let (head, mut arguments) = self.spine(&expression)?;
+                            let mut slots = Vec::new();
+                            for &position in selected {
+                                let slot = (entry.parameters.len() - position - 1)
+                                    .checked_add(depth)
+                                    .ok_or_else(|| {
+                                        unsupported("partial callback forwarding scope")
+                                    })?;
+                                reserve(&mut slots, self.limits.max_application_args)?;
+                                slots.push(slot);
+                            }
+                            let mut exposed = self.partial_callback_expose(&head, &arguments)?;
+                            if exposed.is_none() {
+                                exposed = self.callback_in_match(&head, &arguments, &slots)?;
+                            }
+                            if let Some(exposed) = exposed {
                                 reserve(&mut work, self.limits.max_nodes)?;
                                 work.push(Work::Visit(exposed, depth));
                                 continue;
+                            }
+                            for slot in slots {
+                                if let Some(without) =
+                                    self.callback_in_minors(&head, &arguments, slot)?
+                                {
+                                    arguments = without;
+                                }
                             }
                             reserve(&mut work, self.limits.max_nodes)?;
                             work.push(Work::Apply(arguments.len(), false));

@@ -938,9 +938,7 @@ fn complete<T>(outcome: Outcome<T>, phase: &str) -> Result<T, Failure> {
 }
 
 /// Read the checked `Array Lean.Name` result without executing `Name.toString` or
-/// flattening distinct names into the same path. Golem derives the ordinary
-/// constructor layout from `Lean.Name` in the admitted Prelude: anonymous, str
-/// (prefix, component), and num (prefix, index). This is a typed value observer,
+/// flattening distinct names into the same path. This is a typed value observer,
 /// not an ABI pointer decoder or an alternative declaration-admission path.
 fn module_roots(exit: &fln::VmExit, label: &str) -> Result<Vec<String>, Failure> {
     let malformed = || {
@@ -965,42 +963,46 @@ fn module_roots(exit: &fln::VmExit, label: &str) -> Result<Vec<String>, Failure>
     let mut roots = Vec::with_capacity(count);
     let mut bytes = 0usize;
     for index in 0..count {
+        let numeric = || {
+            Failure::unsupported(format!(
+                "lakefile.lean: {label} has a numeric module-name component"
+            ))
+        };
+        let too_long = || {
+            Failure::new(
+                "resource",
+                format!("lakefile.lean: {label} module-root text exceeds 64 KiB"),
+            )
+        };
+        let limits = fln::source_format::Limits {
+            max_nodes: 128,
+            max_text_bytes: MAX_CONFIG_BYTES,
+            ..Default::default()
+        };
         // The fallible header view above established this array bound.
-        let mut current = returned.value.array_child(index);
-        let mut components = Vec::new();
-        loop {
-            match fln::vm_value_kind(&current) {
-                fln::VmValueKind::Scalar if current.unbox() == 0 => break,
-                fln::VmValueKind::Ctor(0) if current.try_ctor_child(0).is_none() => break,
-                fln::VmValueKind::Ctor(2) => {
-                    return Err(Failure::unsupported(format!(
-                        "lakefile.lean: {label} has a numeric module-name component"
-                    )));
-                }
-                fln::VmValueKind::Ctor(1) if current.try_ctor_child(2).is_none() => {}
-                _ => return Err(malformed()),
-            }
-            if components.len() == 128 {
-                return Err(Failure::new(
+        let name = fln::source_format::decode_name(&returned.value.array_child(index), limits)
+            .map_err(|error| match error {
+                fln::source_format::Error::Limit {
+                    resource: "nodes", ..
+                } => Failure::new(
                     "resource",
                     format!("lakefile.lean: {label} has a module name exceeding 128 components"),
-                ));
-            }
-            let prefix = current.try_ctor_child(0).ok_or_else(malformed)?;
-            let component = current.try_ctor_child(1).ok_or_else(malformed)?;
-            let (_, _, _, buffer) = component.try_borrow_string_view().ok_or_else(malformed)?;
-            let value = buffer.strip_suffix(&[0]).ok_or_else(malformed)?;
+                ),
+                fln::source_format::Error::Limit { .. } => too_long(),
+                fln::source_format::Error::IntegerRange => numeric(),
+                _ => malformed(),
+            })?;
+        let mut components = Vec::new();
+        let mut rest = &name;
+        while let Some(prefix) = rest.parent_ref() {
+            let fln::LeafView::Str(value) = rest.leaf_view() else {
+                return Err(numeric());
+            };
             bytes = bytes
                 .checked_add(value.len())
                 .and_then(|bytes| bytes.checked_add(1))
                 .filter(|bytes| *bytes <= MAX_CONFIG_BYTES)
-                .ok_or_else(|| {
-                    Failure::new(
-                        "resource",
-                        format!("lakefile.lean: {label} module-root text exceeds 64 KiB"),
-                    )
-                })?;
-            let value = std::str::from_utf8(value).map_err(|_| malformed())?;
+                .ok_or_else(too_long)?;
             // In particular, a single quoted component `«A.B»` is not A.B.
             // Check before joining, so dots and path separators cannot alias.
             if value.is_empty()
@@ -1013,7 +1015,7 @@ fn module_roots(exit: &fln::VmExit, label: &str) -> Result<Vec<String>, Failure>
                 )));
             }
             components.push(value.to_owned());
-            current = prefix;
+            rest = prefix;
         }
         if components.is_empty() {
             return Err(Failure::unsupported(format!(

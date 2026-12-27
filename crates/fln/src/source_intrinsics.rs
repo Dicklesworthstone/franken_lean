@@ -66,29 +66,15 @@ pub(super) fn read_extern_attributes(
     visited: &mut usize,
     limits: IngressLimits,
 ) -> Result<(), IngressError> {
-    use fln_elab::externs::{ExternReadError, ExternTable};
+    use fln_elab::externs::{ExternError, ExternTable};
     charge_catalog_node(visited, limits)?;
     if cache.is_none() {
-        let table = ExternTable::read_metered(environment, |amount| {
-            let observed = visited.saturating_add(amount);
-            if observed > limits.max_nodes {
-                return Err(IngressError::ResourceLimit {
-                    resource: IngressResource::Nodes,
-                    limit: limits.max_nodes,
-                    observed,
-                });
-            }
-            *visited = observed;
-            Ok(())
-        })
-        .map_err(|error| match error {
-            ExternReadError::Budget(error) => error,
-            ExternReadError::Registry(fln_elab::externs::ExternError::Limit) => {
-                IngressError::MetadataResourceExhausted {
-                    kind: "native extern attribute journal capacity or allocation",
-                }
-            }
-            ExternReadError::Registry(_) => IngressError::UnsupportedNode {
+        // The environment's table, under its reader's own limits (`Preparation::tick_table`).
+        let table = ExternTable::read(environment).map_err(|error| match error {
+            ExternError::Limit => IngressError::MetadataResourceExhausted {
+                kind: "native extern attribute journal capacity or allocation",
+            },
+            _ => IngressError::UnsupportedNode {
                 kind: "invalid native extern attribute journal",
             },
         })?;
@@ -100,7 +86,7 @@ pub(super) fn read_extern_attributes(
 /// A present extern attribute is a separate execution contract. A complete
 /// logical model may justify a native optimization without one, but it must
 /// never override a conflicting explicit runtime implementation.
-fn extern_attribute_matches(
+pub(super) fn extern_attribute_matches(
     environment: &Environment,
     requested: &Name,
     required: bool,
@@ -537,7 +523,9 @@ impl Comparison<'_> {
         let mut compared = HashSet::new();
         while let Some((a, b)) = pending.pop() {
             self.tick()?;
-            if a.allocation_identity() == b.allocation_identity() {
+            // Equal terms, whether or not they are one object: an imported term may be either,
+            // and what is charged here must not tell which.
+            if a == b {
                 continue;
             }
             compared
@@ -546,7 +534,7 @@ impl Comparison<'_> {
                     resource: IngressResource::ProgramTables,
                     requested: compared.len().saturating_add(1),
                 })?;
-            if !compared.insert((a.allocation_identity(), b.allocation_identity())) {
+            if !compared.insert((a, b)) {
                 continue;
             }
             pending

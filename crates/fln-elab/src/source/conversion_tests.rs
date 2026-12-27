@@ -39,6 +39,76 @@ fn identity(value: Expr) -> Expr {
     )
 }
 
+/// `max 1 ?u = ?v + 1`, the sort of `{a // p a}` where `Option` wants a `Type`, and its universes.
+fn stuck_sorts(context: &mut Context) -> (Expr, Expr, Level, Level) {
+    let (u, v) = (context.level().unwrap(), context.level().unwrap());
+    let left = Expr::sort(Level::max(Level::one(), u.clone()).unwrap());
+    let right = Expr::sort(v.clone().succ().unwrap());
+    (left, right, u, v)
+}
+
+#[test]
+fn one_term_on_both_sides_is_no_equation_and_lets_the_others_be_solved() {
+    let mut context = context();
+    let first = unknown(&mut context);
+    let second = unknown(&mut context);
+    context.constrain(&first, &first).unwrap();
+    assert!(context.equations.is_empty());
+    let known = SourceEquation::inference(second.clone(), nat_const());
+    context.equations.push(known);
+    context.constrain(&first, &first).unwrap();
+    assert!(context.equations.is_empty());
+    assert_eq!(context.instantiate(&first).unwrap(), first);
+    assert_eq!(context.instantiate(&second).unwrap(), nat_const());
+}
+
+#[test]
+fn an_equation_of_sorts_waits_for_one_of_its_universes() {
+    let mut context = context();
+    let (left, right, u, v) = stuck_sorts(&mut context);
+    context.constrain(&left, &right).unwrap();
+    assert_eq!(context.equations.len(), 1);
+    assert!(context.equations[0].waits);
+    // Others are solved beside it, and nobody looks at it again.
+    let hole = unknown(&mut context);
+    context.constrain(&hole, &nat_const()).unwrap();
+    assert_eq!(context.instantiate(&hole).unwrap(), nat_const());
+    assert_eq!(context.equations.len(), 1);
+    assert!(context.equations[0].waits);
+    assert_eq!(context.waiting_equations(false).unwrap(), 1);
+    // One of its universes decides it.
+    let two = Level::one().succ().unwrap();
+    context.constrain(&Expr::sort(u), &Expr::sort(two)).unwrap();
+    assert!(context.equations.is_empty());
+    let v = context.instantiate(&Expr::sort(v)).unwrap();
+    assert_eq!(v, Expr::sort(Level::one()));
+}
+
+#[test]
+fn nothing_waits_where_it_could_be_decided_otherwise() {
+    let waiting = || {
+        let mut context = context();
+        let (left, right, ..) = stuck_sorts(&mut context);
+        context.constrain(&left, &right).unwrap();
+        assert!(context.equations[0].waits);
+        context
+    };
+    // The last attempt may approximate.
+    let mut last = waiting();
+    assert_eq!(last.waiting_equations(true).unwrap(), 0);
+    assert!(!last.equations[0].waits);
+    // Its universes can be assigned again once the scope is left that closed them.
+    let mut closed = waiting();
+    closed.txn.universes.restrict_assignments_to_new();
+    assert_eq!(closed.waiting_equations(false).unwrap(), 0);
+    // The equations of a selection are one question.
+    let mut selecting = waiting();
+    let hole = unknown(&mut selecting);
+    let selection = SourceEquation::selection(hole, nat_const());
+    selecting.equations.push(selection);
+    assert_eq!(selecting.waiting_equations(false).unwrap(), 0);
+}
+
 #[test]
 fn proof_conversion_can_borrow_only_the_exact_postponed_tactic_goal() {
     let mut context = context();

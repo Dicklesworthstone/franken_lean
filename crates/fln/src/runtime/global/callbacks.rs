@@ -609,7 +609,11 @@ impl Preparation<'_> {
             }
             sc_inert += self.visited - t0;
             let t0 = self.visited;
-            let vtype_none = !selected && self.value_type(&binder_type)?.is_none();
+            // A proposition has no runtime value. Its statement alone says so; to look for a
+            // representation would normalize everything it is about.
+            let vtype_none = !selected
+                && (self.rigid_sort_class(&binder_type, 0)? == Some(true)
+                    || self.value_type(&binder_type)?.is_none());
             sc_vtype += self.visited - t0;
             if vtype_none {
                 let t0 = self.visited;

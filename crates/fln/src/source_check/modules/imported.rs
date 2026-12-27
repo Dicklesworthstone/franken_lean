@@ -119,10 +119,12 @@ pub struct SourceOleanImportLimits {
     pub read_jobs: OleanFrontierJobs,
 }
 impl SourceOleanImportLimits {
-    /// Capture may use as many bytes as the caller allows the artifacts
-    /// themselves, never fewer than 64 MiB. The pinned `Init` closure (601
-    /// modules, 350 MiB of `.olean` parts) charges 300 MiB of extension
-    /// payloads, so a fixed 64 MiB made `import Init` a resource refusal.
+    /// Capture may use four times the bytes the caller allows the artifacts
+    /// themselves, never fewer than 64 MiB. An artifact stores a shared object
+    /// once and capture charges it wherever it is reached, in the closure's
+    /// private view and again in its exported one: the pinned `Lean` closure
+    /// (1,603 MiB of `.olean` parts) charges 4,361 MiB. The charge is not a
+    /// memory requirement, since only selected payloads are kept.
     /// Modules are checked one at a time on the calling thread unless the
     /// caller sets `jobs`.
     pub fn new(check: OleanCheckLimits) -> Self {
@@ -151,7 +153,10 @@ impl SourceOleanImportLimits {
                 ..DecodeLimits::default()
             },
             capture: OleanWalkBudget::default(),
-            max_capture_bytes: check.max_total_bytes.max(64 * 1024 * 1024),
+            max_capture_bytes: check
+                .max_total_bytes
+                .saturating_mul(4)
+                .max(64 * 1024 * 1024),
             max_roots: 256,
             jobs: OleanFrontierJobs::SERIAL,
             read_jobs: OleanFrontierJobs::SERIAL,

@@ -334,7 +334,7 @@ impl Preparation<'_> {
         admission: &DeclarationBatchAdmission,
         auxiliaries: &fln_elab::aux_recursors::AuxRecursors,
     ) -> Result<BTreeSet<Name>, IngressError> {
-        use fln_elab::aux_recursors::{self, AuxRecursorError, AuxRecursors};
+        use fln_elab::aux_recursors::{AuxRecursorError, AuxRecursors};
         use fln_elab::source::matcher::journal;
 
         let mut helpers = BTreeSet::new();
@@ -354,7 +354,7 @@ impl Preparation<'_> {
             }
         }
         if has_inductive {
-            self.compiler_metadata_work(&aux_recursors::no_confusion_journal_name())?;
+            self.tick_table()?;
             let names =
                 AuxRecursors::read_no_confusion(self.environment).map_err(|error| match error {
                     AuxRecursorError::Limit => IngressError::MetadataResourceExhausted {
@@ -367,7 +367,7 @@ impl Preparation<'_> {
         if has_matchers {
             // Match.lean's mkMatcherAuxDefinition registers every matcher
             // but calls compileDecl only with bootstrap.genMatcherCode.
-            self.compiler_metadata_work(&journal::journal_name())?;
+            self.tick_table()?;
             for row in journal::read(self.environment).map_err(|error| match error {
                 fln_elab::NatDefinitionElabError::Inference(
                     fln_elab::source::SourceInferenceError::ResourceLimit,
@@ -901,17 +901,12 @@ impl Preparation<'_> {
             };
             current = body;
         }
-        // Sharing is preserved by visiting each allocation once per binder
-        // depth. `unfolded` keeps the new terms alive while their identities
-        // are recorded.
-        let mut visited = BTreeSet::new();
-        let mut unfolded = Vec::new();
+        // Each term is visited once per binder depth.
+        let mut visited = HashSet::new();
         let mut stack = vec![(current.clone(), 0_u32)];
         while let Some((expr, depth)) = stack.pop() {
             self.tick()?;
-            if expr.loose_bvar_range() <= depth
-                || !visited.insert((expr.allocation_identity(), depth))
-            {
+            if expr.loose_bvar_range() <= depth || !visited.insert((expr.clone(), depth)) {
                 continue;
             }
             let below = depth
@@ -935,8 +930,6 @@ impl Preparation<'_> {
                 ExprNode::App { .. } => {
                     let (head, args) = self.spine(&expr)?;
                     if let Some(inlined) = self.macro_inline(&head, &args)? {
-                        reserve(&mut unfolded, self.limits.max_nodes)?;
-                        unfolded.push(inlined.clone());
                         stack.push((inlined, depth));
                         continue;
                     }
@@ -1324,7 +1317,7 @@ impl Preparation<'_> {
     pub(super) fn compiler_aux_recursors(
         &mut self,
     ) -> Result<fln_elab::aux_recursors::AuxRecursors, IngressError> {
-        self.compiler_metadata_work(&fln_elab::aux_recursors::journal_name())?;
+        self.tick_table()?;
         fln_elab::aux_recursors::AuxRecursors::read(self.environment).map_err(|error| match error {
             fln_elab::aux_recursors::AuxRecursorError::Limit => {
                 IngressError::MetadataResourceExhausted {
@@ -1340,17 +1333,19 @@ impl Preparation<'_> {
         declaration: &Name,
     ) -> Result<bool, IngressError> {
         if self.macro_inline.is_none() {
-            self.compiler_metadata_work(&fln_elab::macro_inline::journal_name())?;
-            self.macro_inline = Some(fln_elab::macro_inline::read(self.environment).map_err(
-                |error| match error {
-                    fln_elab::macro_inline::MacroInlineError::Limit => {
-                        IngressError::MetadataResourceExhausted {
-                            kind: "native macro_inline journal capacity",
-                        }
+            use fln_elab::macro_inline::{Kind, MacroInlineError, read_kind_arc};
+            self.tick_table()?;
+            // A failed read never populates the cache, and never means "nothing is tagged".
+            let names = read_kind_arc(self.environment, Kind::MacroInline).map_err(|error| {
+                if matches!(error, MacroInlineError::Limit) {
+                    IngressError::MetadataResourceExhausted {
+                        kind: "native macro_inline journal capacity",
                     }
-                    _ => unsupported("malformed native macro_inline journal"),
-                },
-            )?);
+                } else {
+                    unsupported("malformed native macro_inline journal")
+                }
+            })?;
+            self.macro_inline = Some(names);
         }
         Ok(self
             .macro_inline
@@ -1358,24 +1353,11 @@ impl Preparation<'_> {
             .is_some_and(|names| names.contains(declaration)))
     }
 
-    pub(super) fn compiler_metadata_work(&mut self, journal: &Name) -> Result<(), IngressError> {
-        if let Some(state) = self.environment.extension(journal) {
-            for entry in state.entries() {
-                let observed = self
-                    .visited
-                    .saturating_add(1)
-                    .saturating_add(entry.payload.len());
-                if observed > self.limits.max_nodes {
-                    return Err(IngressError::ResourceLimit {
-                        resource: IngressResource::Nodes,
-                        limit: self.limits.max_nodes,
-                        observed,
-                    });
-                }
-                self.visited = observed;
-            }
-        }
-        Ok(())
+    /// The charge for reading one of the environment's attribute tables. They are read once for
+    /// all programs and have limits of their own; a program pays for what it looks up. If it paid
+    /// for the rows, what it may do would depend on how much is imported beside what it uses.
+    pub(super) fn tick_table(&mut self) -> Result<(), IngressError> {
+        self.tick()
     }
 }
 
@@ -1384,6 +1366,77 @@ mod tests {
     use super::*;
     use fln_core::level::Level;
     use fln_env::constants::{ConstantVal, DefinitionSafety, DefinitionVal, ReducibilityHints};
+
+    #[test]
+    fn what_is_shared_in_memory_does_not_change_what_a_scan_for_parameters_costs() {
+        let environment = Environment::new();
+        let constant = |label| Expr::const_(name(label), Vec::new());
+        // The scan enters what mentions a parameter; the first one here has no use at run time.
+        let part = || Expr::app(constant("f"), Expr::bvar(1).unwrap());
+        let pair = |a, b| Expr::app(Expr::app(constant("pair"), a), b);
+        let shared = pair(part(), part());
+        let costs = [
+            pair(shared.clone(), shared),
+            pair(pair(part(), part()), pair(part(), part())),
+        ]
+        .map(|body| {
+            let binder = |body| Expr::lam(name("x"), constant("Nat"), body, BinderInfo::Default);
+            let value = binder(binder(body));
+            let mut preparation = Preparation::new(&environment, IngressLimits::default());
+            assert!(
+                preparation
+                    .entry_uses_no_parameter(Some(&value), &[false, true])
+                    .unwrap()
+            );
+            preparation.visited
+        });
+        assert_eq!(costs[0], costs[1]);
+    }
+
+    #[test]
+    fn attributes_of_declarations_that_a_program_does_not_use_cost_it_nothing() {
+        let axiom = |environment: &Environment, label: &str| {
+            environment
+                .add_decl(ConstantInfo::Axiom(fln_env::constants::AxiomVal {
+                    base: ConstantVal {
+                        name: name(label),
+                        level_params: Vec::new(),
+                        type_: Expr::sort(Level::one()),
+                    },
+                    is_unsafe: false,
+                }))
+                .unwrap()
+        };
+        let tag = |environment: &Environment, label: &str| {
+            let environment = axiom(environment, label);
+            let label = name(label);
+            let environment =
+                fln_elab::externs::register(&environment, &label, Vec::new()).unwrap();
+            let environment =
+                fln_elab::implemented_by::register(&environment, &label, &name("other")).unwrap();
+            fln_elab::noncomputable::register(&environment, &label).unwrap()
+        };
+        let costs = [1usize, 200].map(|others| {
+            let mut environment = axiom(&axiom(&Environment::new(), "other"), "plain");
+            environment = tag(&environment, "used");
+            for index in 0..others {
+                environment = tag(
+                    &environment,
+                    &format!("a long name that no program mentions{index}"),
+                );
+            }
+            let mut preparation = Preparation::new(&environment, IngressLimits::default());
+            for (label, tagged) in [("used", true), ("plain", false)] {
+                let label = name(label);
+                assert_eq!(preparation.has_extern_attribute(&label).unwrap(), tagged);
+                assert_eq!(preparation.has_implementation(&label).unwrap(), tagged);
+                assert_eq!(preparation.is_noncomputable_name(&label).unwrap(), tagged);
+                assert!(!preparation.compiler_macro_inline(&label).unwrap());
+            }
+            preparation.visited
+        });
+        assert_eq!(costs[0], costs[1]);
+    }
 
     #[test]
     fn compiler_type_transparency_is_isolated_and_resource_bounded() {

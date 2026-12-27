@@ -90,8 +90,13 @@ pub enum TacticError {
         native_tactic: bool,
     },
     /// `decide` on a goal that still mentions a local after its let-bound locals are unfolded
-    /// (the pin's `preprocessPropToDecide`; `decide +revert` is not read).
-    DecideFreeVariables,
+    /// (the pin's `preprocessPropToDecide`).
+    DecideFreeVariables {
+        proposition: Expr,
+        locals: Vec<crate::lctx::LocalDecl>,
+        lean_message: Option<String>,
+        offset: Option<BytePos>,
+    },
     /// Native execution returned `false`. The source door renders the
     /// proposition in the pin's diagnostic.
     NativeDecideFalse {
@@ -106,8 +111,8 @@ pub enum TacticError {
         dependency: Name,
         offset: Option<BytePos>,
     },
-    /// A rejected kernel decision whose instance computes `false`.
-    KernelDecideFalse {
+    /// `decide`, with or without `+kernel`, on a proposition whose instance computes `false`.
+    DecideFalse {
         proposition: Expr,
         lean_message: Option<String>,
         offset: Option<BytePos>,
@@ -385,8 +390,8 @@ impl std::fmt::Display for TacticError {
                     "Tactic `{tactic}` failed: Cannot simultaneously set both `+kernel` and `+native`"
                 )
             }
-            // The pin's words.
-            Self::DecideFreeVariables => {
+            // The pin's words, without the proposition and the hint it prints after them.
+            Self::DecideFreeVariables { .. } => {
                 write!(f, "Expected type must not contain free variables")
             }
             // The pin's words, without the proposition it prints between them.
@@ -403,7 +408,7 @@ impl std::fmt::Display for TacticError {
                 tactic.to_display_string(),
                 SourceInferenceError::NoncomputableDependency(dependency.clone())
             ),
-            Self::KernelDecideFalse { .. } => {
+            Self::DecideFalse { .. } => {
                 write!(f, "Tactic `decide` proved that the proposition is false")
             }
             Self::NativeDecideOpen {

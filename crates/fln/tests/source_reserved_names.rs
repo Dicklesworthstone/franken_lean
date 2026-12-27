@@ -281,6 +281,69 @@ fn a_definition_whose_equation_name_is_taken_is_refused() {
     }
 }
 
+/// The pin asks for these names only once it knows that the functions call one another, and before
+/// it asks whether they terminate. Both lists were run through the pinned `lean` v4.36.0
+/// (2026-12-26).
+#[test]
+fn a_recursive_function_whose_induction_principle_is_taken_is_refused() {
+    const COUNT: &str = "Nat → Nat\n  | 0 => 0\n  | n + 1 =>";
+    let mutual = |first: &str, second: &str| {
+        format!("mutual\ndef {first} : {COUNT} {second} n\ndef {second} : {COUNT} {first} n\nend\n")
+    };
+    for (source, message) in [
+        (
+            format!("def f.induct : Nat := 1\ndef f : {COUNT} f n\n"),
+            "failed to declare `f` because `f.induct` has already been declared",
+        ),
+        (
+            format!("def f.mutual_induct : Nat := 1\ndef f : {COUNT} f n\n"),
+            "failed to declare `f` because `f.mutual_induct` has already been declared",
+        ),
+        // It does not matter that this one never ends.
+        (
+            "def f.induct : Nat := 1\ndef f (n : Nat) : Nat := Nat.succ (f n)\n".to_owned(),
+            "failed to declare `f` because `f.induct` has already been declared",
+        ),
+        // Its own local functions are declared before it.
+        (
+            format!("def f : {COUNT} f n\n  where induct : Nat := 1\n"),
+            "failed to declare `f` because `f.induct` has already been declared",
+        ),
+        // A local function is one of them itself.
+        (
+            format!(
+                "def f.go.induct : Nat := 1\ndef f (n : Nat) : Nat := go n\n  where go : {COUNT} go n\n"
+            ),
+            "failed to declare `f.go` because `f.go.induct` has already been declared",
+        ),
+        (
+            format!("def b.induct : Nat := 1\n{}", mutual("a", "b")),
+            "failed to declare `b` because `b.induct` has already been declared",
+        ),
+        (
+            format!("def a.mutual_induct : Nat := 1\n{}", mutual("a", "b")),
+            "failed to declare `a` because `a.mutual_induct` has already been declared",
+        ),
+    ] {
+        let error = check(&source).expect_err(&source);
+        assert!(error.contains(message), "{source}\n{error}");
+    }
+    for source in [
+        // Nothing here calls itself.
+        format!("def f.induct : Nat := 1\ndef f : {COUNT} n\n"),
+        // A group has one principle for all, under the name of its first function.
+        format!("def b.mutual_induct : Nat := 1\n{}", mutual("a", "b")),
+        // Functions of one `mutual` block that do not call each other are no group.
+        format!(
+            "def a.induct : Nat := 1\nmutual\ndef a (n : Nat) : Nat := n\ndef b : {COUNT} b n\nend\n"
+        ),
+        // A name of the same end in another place.
+        format!("def g.induct : Nat := 1\ndef f : {COUNT} f n\n"),
+    ] {
+        check(&source).unwrap_or_else(|error| panic!("{source}\n{error}"));
+    }
+}
+
 #[test]
 fn names_no_predicate_claims_stay_free() {
     for source in [

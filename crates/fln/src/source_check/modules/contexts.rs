@@ -9,9 +9,54 @@ use std::sync::{Arc, OnceLock};
 #[derive(Debug)]
 struct PublicModule {
     decoded: Arc<DecodedOlean>,
+    artifact_len: u64,
     before: Environment,
     after: Environment,
     same_syntax: bool,
+}
+
+impl PublicModule {
+    /// Whether both readers find in this part the declaration that the complete module has under
+    /// the name of `constant`, but for the handles of syntax objects: an offset in this file here,
+    /// an address there. Neither reader interprets them, and no judgement depends on metadata.
+    fn states(
+        &self,
+        constant: &ConstantInfo,
+        complete: &ConstantInfo,
+        limits: OleanCheckLimits,
+    ) -> bool {
+        exported_header_agrees_with_base(
+            constant,
+            complete,
+            self.decoded.header.base_addr,
+            self.artifact_len,
+        ) && fln_admission::ArtifactReadings::new(&self.decoded.independent).is_ok_and(|readings| {
+            readings
+                .objection(constant, limits.admission.checker.decode)
+                .is_none()
+        })
+    }
+
+    /// This part without the declarations in `settled`, in both readings.
+    fn without(&self, settled: &BTreeSet<Name>, limits: OleanCheckLimits) -> Arc<DecodedOlean> {
+        if settled.is_empty() {
+            return Arc::clone(&self.decoded);
+        }
+        let mut decoded = (*self.decoded).clone();
+        decoded
+            .constants
+            .retain(|constant| !settled.contains(constant.name()));
+        if let IndependentReading::Read(rows) = &mut decoded.independent {
+            let settled: Vec<_> = settled
+                .iter()
+                .filter_map(|name| {
+                    fln_admission::decode_checker_name(name, limits.admission.checker.decode).ok()
+                })
+                .collect();
+            rows.retain(|(name, _)| !settled.contains(name));
+        }
+        Arc::new(decoded)
+    }
 }
 
 #[derive(Debug)]
@@ -625,27 +670,28 @@ impl<'a> ImportReplay<'a> {
                 ConstantInfo::Defn(_) | ConstantInfo::Opaque(_) | ConstantInfo::Ctor(_)
             )
         };
-        let mut phases = crate::runtime::ImportPhases::default();
+        // What the import record keeps in its image is read when somebody asks for a name.
+        let image = self.contexts.and_then(|contexts| {
+            let owners = contexts.image_replay.as_ref()?.owners.clone();
+            Some((owners, contexts.complete.environment().clone()))
+        });
+        let mut phased = Vec::new();
         for (module, reach) in &reached {
             if !reach.data || (reach.runtime && reach.comptime && reach.exported) {
                 continue;
             }
-            let import = crate::runtime::ImportPhase {
+            let import = Arc::new(crate::runtime::ImportPhase {
                 module: module.clone(),
                 runtime: reach.runtime,
                 comptime: reach.comptime,
                 exported: reach.exported,
-            };
-            let mut restrict = |name: &Name, code: bool| {
-                if code {
-                    phases.restrict(name, &import);
-                } else if !import.exported {
-                    phases.hide(name, module);
-                }
-            };
+            });
+            let mut names = Vec::new();
+            let mut restrict = |name: &Name, code: bool| names.push((name.clone(), code));
             let export = sources
                 .get(module)
                 .and_then(|source| self.exports.get(source));
+            let in_image = export.is_none() && image.is_some();
             if let Some(export) = export {
                 for declaration in &export.for_import(true).declarations {
                     match declaration {
@@ -671,29 +717,46 @@ impl<'a> ImportReplay<'a> {
                         Declaration::Quotient(_) => {}
                     }
                 }
-            } else if let Some(contexts) = self.contexts {
-                if let Some(checked) = contexts.modules.get(module) {
-                    for entry in &checked.entries {
-                        let declaration = entry.declaration();
-                        restrict(declaration.name(), has_code(declaration));
-                    }
+            } else if let Some(checked) = self
+                .contexts
+                .and_then(|contexts| contexts.modules.get(module))
+            {
+                for entry in &checked.entries {
+                    let declaration = entry.declaration();
+                    restrict(declaration.name(), has_code(declaration));
                 }
-                if let Some(names) = contexts
-                    .image_replay
-                    .as_ref()
-                    .and_then(|image| image.owners.get(module))
-                {
-                    let complete = contexts.complete.environment();
-                    for name in names {
-                        // Its kind is enough. What it says stays undecoded.
-                        if let Some(is_definition) = complete.is_defn_or_opaque(name) {
-                            restrict(name, is_definition || complete.is_ctor(name) == Some(true));
-                        }
+            }
+            if in_image || !names.is_empty() {
+                phased.push((import, names, in_image));
+            }
+        }
+        if phased.is_empty() {
+            return Ok(None);
+        }
+        let comptime_only = phased.iter().any(|(import, ..)| !import.runtime);
+        let names = move || {
+            let mut all = crate::runtime::PhasedNames::default();
+            for (import, names, in_image) in phased {
+                for (name, has_code) in names {
+                    all.add(name, has_code, &import);
+                }
+                let Some((owners, complete)) = image.as_ref().filter(|_| in_image) else {
+                    continue;
+                };
+                for name in owners.get(&import.module).into_iter().flatten() {
+                    // Its kind is enough. What it says stays undecoded.
+                    if let Some(is_definition) = complete.is_defn_or_opaque(name) {
+                        let has_code = is_definition || complete.is_ctor(name) == Some(true);
+                        all.add(name.clone(), has_code, &import);
                     }
                 }
             }
-        }
-        Ok((!phases.is_empty()).then_some(phases))
+            all
+        };
+        Ok(Some(crate::runtime::ImportPhases::new(
+            comptime_only,
+            names,
+        )))
     }
 
     /// Replay in graph postorder, after external projection and before any
@@ -1188,6 +1251,19 @@ fn exported_header_agrees_with_base(
     }
 }
 
+/// Whether the kernel refused a declaration, and not a missing constant, a limit or a fault.
+fn rejected_by_kernel(error: &OleanCheckError) -> bool {
+    use fln_admission::EngineAdmissionError as Refusal;
+    let OleanCheckError::Admission(refusal) = error else {
+        return false;
+    };
+    let refusal = match refusal {
+        Refusal::BatchDeclaration { error, .. } => error.as_ref(),
+        refusal => refusal,
+    };
+    matches!(refusal, Refusal::KernelRejected { .. })
+}
+
 fn unavailable(module: &Name, reason: &'static str) -> SourceModuleCheckError {
     SourceModuleCheckError::ImportContext {
         module: module.clone(),
@@ -1597,6 +1673,7 @@ impl ImportContexts {
             }
             module.public = Some(PublicModule {
                 decoded,
+                artifact_len: public_artifact_len,
                 before: journals.before,
                 after: journals.after,
                 same_syntax: same_syntax.contains(name),
@@ -1875,10 +1952,15 @@ impl ImportContexts {
     /// Theorem proof references must also stay visible, preserving dependency
     /// tracing.
     ///
-    /// The caller subsequently checks the unmodified primary artifact. Its
-    /// ordinary already-present path verifies the independent primary reading;
-    /// real exported headers and safe definition bodies retain ordinary admission,
+    /// The caller subsequently checks the primary artifact. Its ordinary
+    /// already-present path verifies the independent primary reading; real
+    /// exported headers and safe definition bodies retain ordinary admission,
     /// except a `_private` body citing a declaration the public world lacks.
+    ///
+    /// The answer names the bodies that equal their checked entries but for the
+    /// handles of syntax objects ([`PublicModule::states`]), such as those of
+    /// `Lean.Elab.Syntax`. The caller leaves them out: they are the only ones
+    /// that this function compares in both readings itself.
     fn project_checked_implementations(
         &self,
         name: &Name,
@@ -1887,7 +1969,7 @@ impl ImportContexts {
         options: &KVMap,
         limits: OleanCheckLimits,
         meter: &mut Meter,
-    ) -> Result<Outcome<()>, SourceModuleCheckError> {
+    ) -> Result<Outcome<BTreeSet<Name>>, SourceModuleCheckError> {
         let Some(public) = module.public.as_ref() else {
             return Err(unavailable(
                 name,
@@ -2075,6 +2157,9 @@ impl ImportContexts {
                 let Some(info) = module_entries.get(&dependency).copied().or_else(|| {
                     if all_private_induct {
                         self.foreign_private_entry(name, &mut foreign, &dependency)
+                            .or_else(|| {
+                                self.foreign_imported_entry(name, &mut foreign, &dependency)
+                            })
                     } else {
                         None
                     }
@@ -2149,6 +2234,7 @@ impl ImportContexts {
         // 2. Project exported unsafe/private definitions, theorems, and
         //    unexposed safe-definition `Axiom` headers whose types cite checked
         //    same-module private non-axiom entries (e.g. `IO.Promise.recOn`).
+        let mut settled = BTreeSet::new();
         for constant in &public.decoded.constants {
             let is_private_decl = has_prefix(&private_prefix, constant.name())
                 || (has_prefix(&private_root, constant.name())
@@ -2350,7 +2436,10 @@ impl ImportContexts {
                 self.declarations
                     .environment()
                     .entry(constant.name())
-                    .filter(|entry| entry.declaration() == constant)
+                    .filter(|entry| {
+                        entry.declaration() == constant
+                            || public.states(constant, entry.declaration(), limits)
+                    })
                     .ok_or_else(|| {
                         unavailable(name, "exported implementation has no exact checked entry")
                     })
@@ -2492,8 +2581,143 @@ impl ImportContexts {
                     error: Box::new(error),
                 })?;
             engine.checker_environment = None;
+            if entry.declaration() != constant {
+                settled.insert(constant.name().clone());
+            }
         }
-        Ok(Outcome::Complete(()))
+        Ok(Outcome::Complete(settled))
+    }
+
+    /// Take from the complete module what its exported part does not show by itself.
+    ///
+    /// The pin's kernel checks a declaration in the complete module, where every definition has
+    /// its body; the exported part gives some of them only as headers. So an exported
+    /// declaration can need a body that the exported world lacks: the body of
+    /// `Std.CloseableChannel.Flavors.ctorElim` has its type only where `Flavors.casesOn` unfolds,
+    /// and the statement of `Std.DHashMap.Internal.Raw₀.get_eq_getₘ` is one only where
+    /// `Raw₀.contains` does. After such a refusal, `engine` gets the entries of the exported safe
+    /// definitions, which the council has checked there, and of the exported theorem headers,
+    /// each of which the council checks now against everything but the theorem itself. All other
+    /// headers and every inductive family are left to ordinary admission, and so is a declaration
+    /// that differs from the complete one. `None` if the complete module does not answer.
+    #[allow(clippy::too_many_arguments)]
+    fn take_complete_checks(
+        &self,
+        name: &Name,
+        module: &ExternalModule,
+        exported: &[ConstantInfo],
+        engine: &Engine,
+        options: &KVMap,
+        limits: OleanCheckLimits,
+        meter: &mut Meter,
+    ) -> Result<Outcome<Option<Engine>>, SourceModuleCheckError> {
+        fn merge(
+            environment: Environment,
+            entries: &[EnvironmentEntry],
+            meter: &mut Meter,
+        ) -> Result<Option<Environment>, SourceModuleCheckError> {
+            meter.work(entries.len())?;
+            Ok(entries.iter().try_fold(environment, |environment, entry| {
+                crate::merge_frontier_entry(environment, entry).ok()
+            }))
+        }
+        let checked = self.declarations.environment();
+        let mut taken = Vec::new();
+        let mut headers = Vec::new();
+        let mut theorems = Vec::new();
+        for constant in exported {
+            if engine.environment().contains(constant.name()) {
+                continue;
+            }
+            let Some(entry) = checked.entry(constant.name()) else {
+                continue;
+            };
+            match (constant, entry.declaration()) {
+                (ConstantInfo::Defn(definition), complete)
+                    if definition.safety == DefinitionSafety::Safe && constant == complete =>
+                {
+                    taken.push(entry);
+                }
+                (ConstantInfo::Axiom(header), ConstantInfo::Thm(theorem))
+                    if !header.is_unsafe && header.base == theorem.base =>
+                {
+                    headers.push(header);
+                    theorems.push(entry);
+                }
+                _ => {}
+            }
+        }
+
+        // The complete module and all it imports, without the theorems in question.
+        let stated: BTreeSet<&Name> = headers.iter().map(|header| &header.base.name).collect();
+        let mut foreign = None;
+        let closure = &self.foreign_private_cache(name, &mut foreign).closure;
+        let mut world = self.origin.environment().clone();
+        for module in closure
+            .iter()
+            .filter_map(|import| self.modules.get(*import))
+            .chain([module])
+        {
+            let mut entries = module.entries.clone();
+            for (_, repeated) in &module.omitted_entries {
+                entries.extend(checked.entry(repeated));
+            }
+            entries.retain(|entry| !stated.contains(entry.declaration().name()));
+            let Some(environment) = merge(world, &entries, meter)? else {
+                return Ok(Outcome::Complete(None));
+            };
+            world = environment;
+        }
+
+        // Every header is checked where all the other theorems are: a range of them carries the
+        // world with the theorems outside it, and each half of a range adds the other half.
+        let mut pending = vec![(0..headers.len(), world)];
+        while let Some((range, world)) = pending.pop() {
+            if range.len() > 1 {
+                let middle = range.start + range.len() / 2;
+                for (half, rest) in [
+                    (middle..range.end, range.start..middle),
+                    (range.start..middle, middle..range.end),
+                ] {
+                    let Some(world) = merge(world.clone(), &theorems[rest], meter)? else {
+                        return Ok(Outcome::Complete(None));
+                    };
+                    pending.push((half, world));
+                }
+                continue;
+            }
+            let Some(header) = headers.get(range.start) else {
+                continue;
+            };
+            let mut complete = engine.clone();
+            complete.environment = world;
+            complete.checker_environment = None;
+            // The caller compares the header with the independent reading of the exported part.
+            let entry = match complete.admit_declaration_unrooted(
+                crate::Declaration::Axiom((*header).clone()),
+                options,
+                limits.admission,
+                fln_admission::ReadingCheck::Unread,
+            ) {
+                Ok(Outcome::Complete(admitted)) => {
+                    admitted.engine.environment.entry(&header.base.name)
+                }
+                Ok(Outcome::Inconclusive(reason)) => return Ok(Outcome::Inconclusive(reason)),
+                Ok(Outcome::InternalFault(fault)) => return Ok(Outcome::InternalFault(fault)),
+                Err(_) => None,
+            };
+            let Some(entry) = entry else {
+                return Ok(Outcome::Complete(None));
+            };
+            taken.push(entry);
+        }
+        let mut result = engine.clone();
+        let Some(environment) = merge(result.environment, &taken, meter)? else {
+            return Ok(Outcome::Complete(None));
+        };
+        result.environment = environment;
+        result.checker_environment = None;
+        Ok(Outcome::Complete(Some(result)))
     }
 
     /// Whether these are all modules of the closure in the order of their metadata, each with
@@ -2810,7 +3034,7 @@ impl ImportContexts {
                     )
                 })?;
                 limits.admission = meter.limits.source.admission;
-                match self.project_checked_implementations(
+                let settled = match self.project_checked_implementations(
                     name,
                     module,
                     &mut engine,
@@ -2818,40 +3042,58 @@ impl ImportContexts {
                     limits,
                     meter,
                 )? {
-                    Outcome::Complete(()) => {}
+                    Outcome::Complete(settled) => settled,
                     Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
                     Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                };
+                let decoded = public.without(&settled, limits);
+                let check = |engine: &Engine| {
+                    engine.check_decoded_olean((*decoded).clone(), options, limits)
+                };
+                let mut answer = check(&engine);
+                if answer.as_ref().is_err_and(rejected_by_kernel) {
+                    let exported = &decoded.constants;
+                    match self.take_complete_checks(
+                        name, module, exported, &engine, options, limits, meter,
+                    )? {
+                        Outcome::Complete(Some(completed)) => {
+                            engine = completed;
+                            answer = check(&engine);
+                        }
+                        Outcome::Complete(None) => {}
+                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                    }
                 }
-                engine =
-                    match engine.check_decoded_olean((*public.decoded).clone(), options, limits) {
-                        Ok(Outcome::Complete(checked)) => checked.engine,
-                        Ok(Outcome::Inconclusive(reason)) => {
+                engine = match answer {
+                    Ok(Outcome::Complete(checked)) => checked.engine,
+                    Ok(Outcome::Inconclusive(reason)) => {
+                        return Ok(Outcome::Inconclusive(reason));
+                    }
+                    Ok(Outcome::InternalFault(fault)) => {
+                        return Ok(Outcome::InternalFault(fault));
+                    }
+                    Err(error) => match fln_admission::frontier_error_verdict(error) {
+                        fln_admission::OleanModuleVerdict::Inconclusive(reason) => {
                             return Ok(Outcome::Inconclusive(reason));
                         }
-                        Ok(Outcome::InternalFault(fault)) => {
+                        fln_admission::OleanModuleVerdict::InternalFault(fault) => {
                             return Ok(Outcome::InternalFault(fault));
                         }
-                        Err(error) => match fln_admission::frontier_error_verdict(error) {
-                            fln_admission::OleanModuleVerdict::Inconclusive(reason) => {
-                                return Ok(Outcome::Inconclusive(reason));
-                            }
-                            fln_admission::OleanModuleVerdict::InternalFault(fault) => {
-                                return Ok(Outcome::InternalFault(fault));
-                            }
-                            fln_admission::OleanModuleVerdict::Failed(error) => {
-                                return Err(SourceModuleCheckError::ImportDeclarations {
-                                    module: name.clone(),
-                                    error: Box::new(error),
-                                });
-                            }
-                            _ => {
-                                return Err(unavailable(
-                                    name,
-                                    "an exported declaration check returned no verdict",
-                                ));
-                            }
-                        },
-                    };
+                        fln_admission::OleanModuleVerdict::Failed(error) => {
+                            return Err(SourceModuleCheckError::ImportDeclarations {
+                                module: name.clone(),
+                                error: Box::new(error),
+                            });
+                        }
+                        _ => {
+                            return Err(unavailable(
+                                name,
+                                "an exported declaration check returned no verdict",
+                            ));
+                        }
+                    },
+                };
             } else {
                 repeated.extend(module.omitted_entries.iter().map(|(_, copy)| (name, copy)));
                 for entry in &module.entries {

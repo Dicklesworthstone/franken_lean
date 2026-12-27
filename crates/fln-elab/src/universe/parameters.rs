@@ -34,19 +34,18 @@ pub fn instantiate<E>(
     if is_identity || !expr.has_level_param() {
         return Ok(expr.clone());
     }
-    let mut done = FastMap::<usize, Expr>::default();
-    // The borrowed expression pins the entire input DAG. Separate sort and
-    // constant fields may hold different handles to the same level node.
-    let mut level_done = FastMap::<usize, Level>::default();
+    // Keyed by the term and not by its address: the work that is counted must not depend on
+    // how much of the term happens to be shared in memory.
+    let mut done = FastMap::<&Expr, Expr>::default();
+    let mut level_done = FastMap::<&Level, Level>::default();
     let mut pending = vec![(expr, false)];
     while let Some((current, exit)) = pending.pop() {
         tick()?;
-        let id = current.allocation_identity();
-        if done.contains_key(&id) {
+        if done.contains_key(&current) {
             continue;
         }
         if !current.has_level_param() {
-            done.insert(id, current.clone());
+            done.insert(current, current.clone());
             continue;
         }
         if !exit
@@ -84,7 +83,7 @@ pub fn instantiate<E>(
             }
             continue;
         }
-        let child = |expr: &Expr| done[&expr.allocation_identity()].clone();
+        let child = |expr: &Expr| done[&expr].clone();
         let value = match current.node() {
             ExprNode::Sort { level } => Expr::sort(instantiate_param_level(
                 &mut tick,
@@ -150,27 +149,26 @@ pub fn instantiate<E>(
             } => Expr::proj(struct_name.clone(), *idx, child(expr)),
             _ => current.clone(),
         };
-        done.insert(id, value);
+        done.insert(current, value);
     }
-    Ok(done[&expr.allocation_identity()].clone())
+    Ok(done[&expr].clone())
 }
 
-fn instantiate_param_level<E>(
+fn instantiate_param_level<'a, E>(
     tick: &mut impl FnMut() -> Result<(), E>,
     scope: &impl Fn() -> E,
-    level: &Level,
+    level: &'a Level,
     substitutions: &FastMap<&Name, &Level>,
-    done: &mut FastMap<usize, Level>,
+    done: &mut FastMap<&'a Level, Level>,
 ) -> Result<Level, E> {
     let mut pending = vec![(level, false)];
     while let Some((current, exit)) = pending.pop() {
         tick()?;
-        let id = current.allocation_identity();
-        if done.contains_key(&id) {
+        if done.contains_key(&current) {
             continue;
         }
         if !current.has_param() {
-            done.insert(id, current.clone());
+            done.insert(current, current.clone());
             continue;
         }
         if !exit && !matches!(current.view(), LevelView::Param(_)) {
@@ -185,7 +183,7 @@ fn instantiate_param_level<E>(
             }
             continue;
         }
-        let child = |level: &Level| done[&level.allocation_identity()].clone();
+        let child = |level: &Level| done[&level].clone();
         let result = match current.view() {
             LevelView::Param(name) => substitutions
                 .get(name)
@@ -201,14 +199,47 @@ fn instantiate_param_level<E>(
             }
             _ => current.clone(),
         };
-        done.insert(id, result);
+        done.insert(current, result);
     }
-    Ok(done[&level.allocation_identity()].clone())
+    Ok(done[&level].clone())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An image of a library shares more of a term than the file it was made from does.
+    #[test]
+    fn the_work_does_not_depend_on_what_is_shared_in_memory() {
+        let u = Name::from_components(["u"]);
+        let leaf = || {
+            let level = Level::param(u.clone()).succ().unwrap().succ().unwrap();
+            let sort = Expr::sort(level.clone());
+            Expr::app(
+                Expr::const_(Name::from_components(["C"]), vec![level]),
+                sort,
+            )
+        };
+        let one = leaf();
+        let shared = Expr::app(Expr::app(one.clone(), one.clone()), one);
+        let apart = Expr::app(Expr::app(leaf(), leaf()), leaf());
+        let run = |expr: &Expr| {
+            let mut work = 0;
+            let tick = || {
+                work += 1;
+                Ok::<(), ()>(())
+            };
+            let value = instantiate(
+                tick,
+                || (),
+                expr,
+                std::slice::from_ref(&u),
+                &[Level::zero()],
+            );
+            (value.unwrap(), work)
+        };
+        assert_eq!(run(&shared), run(&apart));
+    }
 
     #[test]
     fn shared_level_substitution_is_simultaneous() -> Result<(), &'static str> {

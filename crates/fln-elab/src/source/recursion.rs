@@ -1802,6 +1802,8 @@ impl Context {
         // typed singleton declaration whose body syntactically mentions its own
         // leaf name, go straight to `well_founded_body` instead of elaborating
         // the entire body once in `ordinary_definition_body` only to discard it.
+        // (Which local functions it declares is known only from the latter. That
+        // matters where one could have the name of an induction principle.)
         // If the leaf name turns out to be shadowed (zero recursive calls),
         // fall back cleanly to `ordinary_definition_body`.
         let skip_ordinary = self.partial.is_none()
@@ -1813,7 +1815,10 @@ impl Context {
                     allowed: true,
                 }) if hint.has_explicit_measure()
             )
-            && syntax_mentions_leaf(syntax, name);
+            && syntax_mentions_leaf(syntax, name)
+            && !scope::INDUCTION_PRINCIPLES
+                .iter()
+                .any(|leaf| syntax_mentions_leaf(syntax, &Name::from_components([*leaf])));
         let initial_obligation = if skip_ordinary {
             None
         } else {
@@ -1827,7 +1832,13 @@ impl Context {
             };
             let obligation = match initial {
                 Ok(InitialBody::Complete(body)) => return Ok(body),
-                Ok(InitialBody::Recursive { obligation }) => obligation,
+                Ok(InitialBody::Recursive { obligation }) => self
+                    .ensure_own_induction_names_available()
+                    .map(|()| obligation),
+                Err(problem) => Err(problem),
+            };
+            let obligation = match obligation {
+                Ok(obligation) => obligation,
                 Err(problem) => {
                     self.restore_recursion_error(&mut snapshot, &problem);
                     return Err(problem);
@@ -1877,7 +1888,10 @@ impl Context {
                             hint,
                             header_parameters,
                         )? {
-                            Some(value) => value,
+                            Some(value) => {
+                                self.ensure_own_induction_names_available()?;
+                                value
+                            }
                             None => {
                                 self.retry_recursion_from(&snapshot);
                                 return match self

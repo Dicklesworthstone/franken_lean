@@ -172,8 +172,8 @@ pub fn register_projected(
     };
     signature::validate_projection(public, checked_complete, declaration, &mut spend)?;
     signature::validate(checked_complete, declaration, implementation, &mut spend)?;
-    Ok(append(public, declaration, implementation)?
-        .with_imported_metadata_validation(checked_complete))
+    let registered = append(public, declaration, implementation)?;
+    Ok(registered.with_journal_validated_in(&journal_name(), checked_complete))
 }
 
 fn append(
@@ -194,10 +194,11 @@ fn append(
         .map_err(|_| ImplementedByError::Malformed)
 }
 
+/// A copy shares the rows.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ImplementedByTable {
-    entries: HashMap<Name, Name>,
-    resolved: HashMap<Name, Name>,
+    entries: std::sync::Arc<HashMap<Name, Name>>,
+    resolved: std::sync::Arc<HashMap<Name, Name>>,
 }
 
 /// A table and what reading it is charged.
@@ -211,6 +212,48 @@ thread_local! {
 /// What this thread has kept, for the threads that call the result ([`crate::warm`]).
 pub(crate) fn hand_over() -> crate::warm::Installer {
     journal_memo::hand_over(&IMPLEMENTED_BY)
+}
+
+/// The last replacement of each declaration's chain of them.
+fn resolve_chains<E: From<ImplementedByError>>(
+    entries: &HashMap<Name, Name>,
+    spend: &mut impl FnMut(usize) -> Result<(), E>,
+) -> Result<HashMap<Name, Name>, E> {
+    spend(entries.len())?;
+    let mut roots = Vec::new();
+    roots
+        .try_reserve_exact(entries.len())
+        .map_err(|_| ImplementedByError::Limit)?;
+    roots.extend(entries.keys().cloned());
+    roots.sort_unstable();
+    let mut resolved = HashMap::new();
+    resolved
+        .try_reserve(roots.len())
+        .map_err(|_| ImplementedByError::Limit)?;
+    for root in roots {
+        let mut current = root;
+        let mut path = Vec::new();
+        let mut seen = HashSet::new();
+        while let Some(next) = entries.get(&current) {
+            spend(1)?;
+            if let Some(terminal) = resolved.get(&current) {
+                current = Name::clone(terminal);
+                break;
+            }
+            seen.try_reserve(1).map_err(|_| ImplementedByError::Limit)?;
+            if !seen.insert(current.clone()) {
+                return Err(ImplementedByError::Cycle(current).into());
+            }
+            path.try_reserve(1).map_err(|_| ImplementedByError::Limit)?;
+            path.push(current);
+            current = next.clone();
+        }
+        for declaration in path {
+            spend(1)?;
+            resolved.insert(declaration, current.clone());
+        }
+    }
+    Ok(resolved)
 }
 
 impl ImplementedByTable {
@@ -270,7 +313,7 @@ impl ImplementedByTable {
             return Err(ImplementedByError::Limit.into());
         }
         spend(extension.len())?;
-        let mut table = Self::default();
+        let mut entries = HashMap::new();
         for (entry, validation) in env.metadata_validation_entries(&ext_name) {
             if entry.payload.len() > MAX_ENTRY_BYTES {
                 return Err(ImplementedByError::Limit.into());
@@ -278,69 +321,32 @@ impl ImplementedByTable {
             spend(entry.payload.len())?;
             let (declaration, implementation) = decode_entry(&entry.payload)?;
             signature::validate(validation, &declaration, &implementation, &mut spend)?;
-            table
-                .entries
+            entries
                 .try_reserve(1)
                 .map_err(|_| ImplementedByError::Limit)?;
-            table.entries.insert(declaration, implementation);
+            entries.insert(declaration, implementation);
         }
-        table.resolve_chains(&mut spend)?;
+        let mut resolved = resolve_chains(&entries, &mut spend)?;
         let mut hidden_names = BTreeSet::new();
-        table.entries.retain(|name, _| {
+        entries.retain(|name, _| {
             let visible = env.contains(name);
             if !visible {
                 hidden_names.insert(name.clone());
             }
             visible
         });
-        table.resolved.retain(|name, _| {
+        resolved.retain(|name, _| {
             let visible = env.contains(name);
             if !visible {
                 hidden_names.insert(name.clone());
             }
             visible
         });
+        let table = Self {
+            entries: std::sync::Arc::new(entries),
+            resolved: std::sync::Arc::new(resolved),
+        };
         Ok(keep(recorded_charges, table, hidden_names))
-    }
-
-    fn resolve_chains<E: From<ImplementedByError>>(
-        &mut self,
-        spend: &mut impl FnMut(usize) -> Result<(), E>,
-    ) -> Result<(), E> {
-        spend(self.entries.len())?;
-        let mut roots = Vec::new();
-        roots
-            .try_reserve_exact(self.entries.len())
-            .map_err(|_| ImplementedByError::Limit)?;
-        roots.extend(self.entries.keys().cloned());
-        roots.sort_unstable();
-        self.resolved
-            .try_reserve(roots.len())
-            .map_err(|_| ImplementedByError::Limit)?;
-        for root in roots {
-            let mut current = root;
-            let mut path = Vec::new();
-            let mut seen = HashSet::new();
-            while let Some(next) = self.entries.get(&current) {
-                spend(1)?;
-                if let Some(terminal) = self.resolved.get(&current) {
-                    current = terminal.clone();
-                    break;
-                }
-                seen.try_reserve(1).map_err(|_| ImplementedByError::Limit)?;
-                if !seen.insert(current.clone()) {
-                    return Err(ImplementedByError::Cycle(current).into());
-                }
-                path.try_reserve(1).map_err(|_| ImplementedByError::Limit)?;
-                path.push(current);
-                current = next.clone();
-            }
-            for declaration in path {
-                spend(1)?;
-                self.resolved.insert(declaration, current.clone());
-            }
-        }
-        Ok(())
     }
 
     /// The explicit one-step attribute parameter.

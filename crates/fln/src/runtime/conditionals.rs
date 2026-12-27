@@ -233,47 +233,10 @@ impl Preparation<'_> {
         else {
             return Ok(None);
         };
-        if self.macro_inline.is_none() {
-            // Bound the metadata work before decoding. A failed read never
-            // populates the cache, and is never read as "nothing is tagged".
-            if let Some(state) = self
-                .environment
-                .extension(&fln_elab::macro_inline::journal_name())
-            {
-                for entry in state.entries() {
-                    let observed = self
-                        .visited
-                        .saturating_add(1)
-                        .saturating_add(entry.payload.len());
-                    if observed > self.limits.max_nodes {
-                        return Err(IngressError::ResourceLimit {
-                            resource: IngressResource::Nodes,
-                            limit: self.limits.max_nodes,
-                            observed,
-                        });
-                    }
-                    self.visited = observed;
-                }
-            }
-            let names =
-                fln_elab::macro_inline::read(self.environment).map_err(|error| match error {
-                    fln_elab::macro_inline::MacroInlineError::Limit => {
-                        IngressError::MetadataResourceExhausted {
-                            kind: "native macro_inline journal capacity",
-                        }
-                    }
-                    _ => unsupported("malformed native macro_inline journal"),
-                })?;
-            self.macro_inline = Some(names);
-        }
         // Simplify the constant before inspecting its inline tag. Expanding
         // the old body here would erase the call that the rule replaces.
         let effective = self.csimp_target(callee)?.unwrap_or_else(|| callee.clone());
-        if !self
-            .macro_inline
-            .as_ref()
-            .is_some_and(|names| names.contains(&effective))
-        {
+        if !self.compiler_macro_inline(&effective)? {
             return Ok(None);
         }
         // The journal read admitted only a non-mutual definition under this name.

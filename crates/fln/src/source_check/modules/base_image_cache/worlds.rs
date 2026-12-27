@@ -25,7 +25,7 @@ const WORLD_MAGIC: [u8; 8] = *b"FLNWRLD1";
 const WORLD_VERSION: u32 = 1;
 
 /// The code that makes a world out of admitted modules (`build.rs`).
-const HOST: &str = env!("FLN_IMPORT_HOST");
+pub(in crate::source_check::modules) const HOST: &str = env!("FLN_IMPORT_HOST");
 
 /// What a world is stored under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

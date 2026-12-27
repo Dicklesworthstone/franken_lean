@@ -50,6 +50,37 @@ fn an_unaffected_shared_sibling_does_not_exhaust_projection_lowering() {
     assert_eq!(engine.logical_root(&KVMap::new()), root);
 }
 
+/// The same constant shares other subterms when it is read from a sealed image than when it is
+/// read from its module.
+#[test]
+fn what_is_shared_in_memory_does_not_change_what_lowering_costs() {
+    fn separate(depth: usize) -> Expr {
+        match depth {
+            0 => nat::literal(1),
+            _ => plus(separate(depth - 1), separate(depth - 1)),
+        }
+    }
+    let engine = environment();
+    let projected = |receiver| {
+        let receiver = Expr::app(c("PruningBox.mk"), receiver);
+        Expr::proj(name("PruningBox"), 0, receiver)
+    };
+    let one = projected(shared(nat::literal(1), 4));
+    let other = || projected(separate(4));
+    for (together, apart) in [
+        (shared(nat::literal(1), 4), separate(4)),
+        (plus(one.clone(), one), plus(other(), other())),
+    ] {
+        assert_eq!(together, apart);
+        let [together, apart] = [together, apart].map(|input| {
+            let mut preparation = Preparation::new(engine.environment(), IngressLimits::default());
+            let output = preparation.lower_projections(&input).unwrap();
+            (output, preparation.visited)
+        });
+        assert_eq!(together, apart);
+    }
+}
+
 #[test]
 fn open_unaffected_subtrees_keep_their_exact_scope_and_strict_bindings() {
     let engine = environment();

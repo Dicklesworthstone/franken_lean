@@ -199,6 +199,220 @@ fn acceptance_1_numeric_eval_minimal_and_lean_importing_environments_match_pin()
     }
 }
 
+/// `Lean.Level.mkData`, `Lean.Expr.mkData` and `Lean.Expr.mkAppData` are opaque in the library:
+/// only their native functions make the word that every level and expression keeps.
+#[test]
+fn acceptance_1_the_words_that_levels_and_expressions_keep_match_pin() {
+    const WORDS: &str = r#"def Lean.Level.Data := UInt64
+instance : Inhabited Lean.Level.Data := inferInstanceAs (Inhabited UInt64)
+@[extern "lean_level_mk_data"]
+opaque Lean.Level.mkData (h : UInt64) (depth : Nat := 0) (hasMVar hasParam : Bool := false) :
+  Lean.Level.Data
+def Lean.Expr.Data := UInt64
+instance : Inhabited Lean.Expr.Data := inferInstanceAs (Inhabited UInt64)
+@[extern "lean_expr_mk_data"]
+opaque Lean.Expr.mkData (h : UInt64) (looseBVarRange : Nat := 0) (approxDepth : UInt32 := 0)
+  (hasFVar hasExprMVar hasLevelMVar hasLevelParam : Bool := false) : Lean.Expr.Data
+@[extern "lean_expr_mk_app_data"]
+opaque Lean.Expr.mkAppData (fData : Lean.Expr.Data) (aData : Lean.Expr.Data) : Lean.Expr.Data
+def word (n : UInt64) : UInt64 := n
+#eval word (Lean.Level.mkData 5)
+#eval word (Lean.Level.mkData 5 3 true false)
+#eval word (Lean.Level.mkData 0xffffffffff 7 false true)
+#eval word (Lean.Expr.mkData 5)
+#eval word (Lean.Expr.mkData 77 4 9 true false true false)
+#eval word (Lean.Expr.mkData 77 4 300 false true false true)
+def l : Lean.Expr.Data := Lean.Expr.mkData 77 4 9 true false true false
+#eval word (Lean.Expr.mkAppData l (Lean.Expr.mkData 5))
+#eval [1, 2, 3].map fun n => word (Lean.Level.mkData n n.toNat)
+#eval word ([l, l].foldl Lean.Expr.mkAppData (Lean.Expr.mkData 9))
+"#;
+    let _records = records();
+    let Some(lib) = reference_lib() else {
+        return;
+    };
+    assert_parity_success(
+        "at1-cached-words",
+        WORDS,
+        concat!(
+            "5\n3302829850629\n7709466296319\n",
+            "5\n75904957022285\n82459077115981\n",
+            "75912515560011\n[1099511627777, 2199023255554, 3298534883331]\n75914726226925\n",
+        ),
+        Some(&lib),
+    );
+    // Neither another type nor another function has that meaning: nothing is run, and the
+    // placeholder of the opaque declaration is not the answer.
+    let level = &WORDS[..WORDS.find("def Lean.Expr.Data").unwrap()];
+    for (there, instead, why) in [
+        (
+            "(depth : Nat := 0)",
+            "(depth : UInt64 := 0)",
+            "is not in the runtime catalogs",
+        ),
+        (
+            "lean_level_mk_data",
+            "another_function",
+            "native extern attribute does not match the supported ABI",
+        ),
+    ] {
+        assert!(level.contains(there));
+        let source = format!(
+            "{}def word (n : UInt64) : UInt64 := n\n#eval word (Lean.Level.mkData 5)\n",
+            level.replace(there, instead)
+        );
+        let output = run_native(&write_temp_lean("at1-other-words", &source), Some(&lib));
+        assert_eq!(output.status.code(), Some(1), "{source}\n{output:?}");
+        assert!(output.stdout.is_empty(), "{source}\n{output:?}");
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(said.contains(why), "{source}\n{output:?}");
+    }
+}
+
+/// The library's own `Lean.Level` and `Lean.Expr` keep their hash, depth and flags in every node.
+#[test]
+fn acceptance_1_programs_that_build_lean_expressions_match_pin() {
+    let _records = records();
+    if let Some(lib) = reference_lib() {
+        assert_parity_success(
+            "at1-lean-expressions",
+            concat!(
+                "import Lean.Expr\n",
+                "open Lean\n",
+                "def lvl : Level := .succ (.max .zero (.param `u))\n",
+                "#eval (lvl.hash, lvl.depth, lvl.hasParam, lvl.hasMVar)\n",
+                "def e1 : Expr := .lam `x (.const `Nat [lvl]) (.app (.bvar 0) (.bvar 3)) .default\n",
+                "#eval (e1.hash, e1.approxDepth, e1.looseBVarRange, e1.hasLevelParam)\n",
+                "#eval (Expr.app e1 (.lit (.natVal 5))).hash\n",
+                "#eval match e1 with | .lam n .. => n == `x | _ => false\n",
+            ),
+            concat!(
+                "(3398433868, 2, true, false)\n",
+                "(2559419936, 2, 3, true)\n",
+                "951160182\ntrue\n",
+            ),
+            Some(&lib),
+        );
+    }
+}
+
+/// A value whose type has a `ToExpr` instance is printed as the term that this instance makes.
+#[test]
+fn acceptance_1_every_shape_of_term_that_to_expr_makes_is_printed_as_by_the_pin() {
+    let _records = records();
+    let Some(lib) = reference_lib() else { return };
+    let source = r#"import Lean.ToExpr
+import Lean.Message
+open Lean
+
+inductive Shape where
+  | lam | all | letE | mdata | proj | sort | lit | bigLit | implicit | inst | nested | deep (n : Nat)
+
+def nat : Expr := .const `Nat []
+
+def succs : Nat → Expr
+  | 0 => .const `Nat.zero []
+  | n + 1 => .app (.const `Nat.succ []) (succs n)
+
+def Shape.term : Shape → Expr
+  | .lam => .lam `x nat (.app (.const `Nat.succ []) (.bvar 0)) .default
+  | .all => .forallE `x nat (.app (.app (.app (.const `Eq [.succ .zero]) nat) (.bvar 0)) (.bvar 0)) .default
+  | .letE => .letE `y nat (.lit (.natVal 3)) (.app (.const `Nat.succ []) (.bvar 0)) false
+  | .mdata => .mdata {} (.lit (.natVal 7))
+  | .proj => .proj `Prod 0 (.const `foo [])
+  | .sort => .sort (.imax (.succ .zero) (.max (.param `u) (.succ .zero)))
+  | .lit => .lit (.strVal "a\"b")
+  | .bigLit => .lit (.natVal (2 ^ 200))
+  | .implicit => .forallE `α (.sort (.succ .zero)) (.forallE `a (.bvar 0) (.bvar 1) .default) .implicit
+  | .inst => .forallE `i (.app (.const `Inhabited [.succ .zero]) nat) nat .instImplicit
+  | .nested => .app (.lam `f (.forallE `x nat nat .default) (.app (.bvar 0) (.lit (.natVal 1))) .default)
+      (.lam `z nat (.bvar 0) .default)
+  | .deep n => succs n
+
+instance : ToExpr Shape where
+  toExpr := Shape.term
+  toTypeExpr := .const `Shape []
+
+#eval Shape.lam
+#eval Shape.all
+#eval Shape.letE
+#eval Shape.mdata
+#eval Shape.proj
+#eval Shape.sort
+#eval Shape.lit
+#eval Shape.bigLit
+#eval Shape.implicit
+#eval Shape.inst
+#eval Shape.nested
+#eval Shape.deep 5
+#eval [Shape.lam, Shape.lit]
+#eval 5
+#eval "a\"b"
+#eval (1, "x", 'c')
+#eval some true
+#eval (none : Option Nat)
+#eval #[1, 2]
+#eval `foo.bar
+#eval ()
+"#;
+    let expected = r#"fun x => x.succ
+∀ (x : Nat), x = x
+let y := 3;
+y.succ
+7
+foo.1
+Sort (imax 1 (max u 1))
+"a\"b"
+1606938044258990275541962092341162602522202993782792835301376
+{α : Type} → α → α
+[i : Inhabited Nat] → Nat
+(fun f => f 1) fun z => z
+Nat.zero.succ.succ.succ.succ.succ
+[fun x => x.succ, "a\"b"]
+5
+"a\"b"
+(1, "x", 'c')
+some true
+none
+#[1, 2]
+`foo.bar
+()
+"#;
+    assert_parity_success("at1-to-expr", source, expected, Some(&lib));
+}
+
+/// The callback of a fold gets a proof that its argument is less than the bound, and every step
+/// hands it on with another one.
+#[test]
+fn acceptance_1_folds_over_the_numbers_below_a_bound_match_pin() {
+    let _records = records();
+    let Some(lib) = reference_lib() else { return };
+    let source = r#"import Init
+#eval Nat.fold 5 (fun _ _ e => e + 1) 0
+#eval (5).fold (fun i _ e => e * 10 + i) 7
+#eval Nat.foldTR 5 (fun i _ e => e * 10 + i) 7
+#eval Nat.foldRev 5 (fun i _ e => i :: e) ([] : List Nat)
+#eval Nat.fold 4 (fun i _ s => s ++ toString i) "x"
+#eval let a := #[3, 1, 4]; a.size.fold (fun i h s => s + a[i]) 0
+#eval Nat.fold 3 (fun i _ f => fun x => f (x + i)) id 10
+#eval Nat.fold 3 (fun i _ => let k := i * i; fun e => e + k) 100
+#eval Nat.foldRev 3 (fun i _ (e : Nat × Nat) => (e.1 + i, e.2 + 1)) (0, 0)
+#eval (Nat.all 5 (fun i _ => i < 5), Nat.any 5 (fun i _ => i == 7))
+def triangle (n : Nat) : Nat := n.fold (fun i _ e => e + i) 0
+#eval (List.range 6).map triangle
+#eval triangle 1000
+def mine {α : Type u} : (n : Nat) → (f : (i : Nat) → i < n → α → α) → (init : α) → α
+  | 0,      _, a => a
+  | .succ n, f, a => f n (by omega) (mine n (fun i h => f i (by omega)) a)
+#eval mine 5 (fun i _ e => e * 10 + i) 0
+"#;
+    let expected = concat!(
+        "5\n701234\n701234\n[0, 1, 2, 3, 4]\n\"x0123\"\n8\n13\n105\n(3, 3)\n(true, false)\n",
+        "[0, 0, 1, 3, 6, 10]\n499500\n1234\n",
+    );
+    assert_parity_success("at1-folds", source, expected, Some(&lib));
+}
+
 #[test]
 fn acceptance_1_overlapping_printers_and_absent_printer_cli() {
     let _records = records();

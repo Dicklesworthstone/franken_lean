@@ -467,3 +467,41 @@ fn lambda_scope_restoration_preserves_outer_bindings() {
     accepted("def shadow (x : Nat) : Nat -> Nat := fun x => x", &env());
     accepted("def shadow : Nat -> Nat := let x := 7; fun x => x", &env());
 }
+
+/// `Expr.instantiateBetaRevRange` at the pin (`Lean/Meta/InferType.lean`): where a codomain
+/// applies its parameter and the argument is a `fun`, that application is contracted.
+#[test]
+fn an_applied_function_contracts_its_codomain() {
+    let env = env();
+    for source in [
+        "def t (h : (m : Nat -> Type) -> m 0) : Nat := polyId (h (fun _ => Nat))",
+        // Under a binder, and more than once.
+        "def t (h : (m : Nat -> Type) -> ((x : Nat) -> m x) -> m 0) : (Nat -> Nat) -> Nat := \
+         polyId (h (fun _ => Nat))",
+        // The `fun` takes both arguments, or one of the two.
+        "def t (h : (m : Nat -> Nat -> Type) -> m 0 1) : Nat := polyId (h (fun _ _ => Nat))",
+        "def t (g : Nat -> Nat -> Type) (h : (m : Nat -> Nat -> Type) -> m 0 1) : g 0 1 := \
+         polyId (h (fun x => g x))",
+        // What the argument reads of its own context keeps its meaning under the binder.
+        "def t (P : Type) (h : (m : Nat -> Type) -> ((x : Nat) -> m x) -> m 0) : \
+         (Nat -> P) -> P := polyId (h (fun _ => P))",
+        // Nothing to contract: the argument is not a `fun`.
+        "def t (g : Nat -> Type) (h : (m : Nat -> Type) -> m 0) : g 0 := polyId (h g)",
+    ] {
+        let definition = accepted(source, &env);
+        let (mut body, mut type_) = (&definition.value, &definition.base.type_);
+        while let ExprNode::Lam { body: inner, .. } = body.node() {
+            let ExprNode::ForallE { body: result, .. } = type_.node() else {
+                panic!("{source}: {type_:?}")
+            };
+            (body, type_) = (inner, result);
+        }
+        let ExprNode::App { f, .. } = body.node() else {
+            panic!("{source}: {body:?}")
+        };
+        let ExprNode::App { a: inferred, .. } = f.node() else {
+            panic!("{source}: {body:?}")
+        };
+        assert!(inferred.is_alpha_equiv(type_), "{source}: {inferred:?}");
+    }
+}

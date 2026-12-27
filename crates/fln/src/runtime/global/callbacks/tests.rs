@@ -629,6 +629,45 @@ def genericConsumer {A : Type} (callback : Nat -> Nat -> Nat) : Nat := callback 
     }
 }
 
+/// Nothing of a proof is kept at run time, so what its statement says costs nothing.
+#[test]
+fn a_proof_argument_costs_the_same_whatever_it_is_about() {
+    let admission = EngineAdmissionLimits::new(Budget::for_stack_bytes(2 * 1024 * 1024));
+    let mut source = String::from(
+        "structure Both (left right : Prop) : Prop where\n  first : left\n  second : right\n\
+         inductive Holds0 : Prop where\n  | intro\n",
+    );
+    for level in 1..=12 {
+        let below = level - 1;
+        source += &format!("def Holds{level} : Prop := Both Holds{below} Holds{below}\n");
+    }
+    source += "axiom near : Holds1\naxiom far : Holds12\n\
+               def keepNear (n : Nat) (_ : Holds1) : Nat := n\n\
+               def keepFar (n : Nat) (_ : Holds12) : Nat := n\n";
+    let engine = Engine::with_source_seed(admission)
+        .unwrap()
+        .into_complete()
+        .unwrap()
+        .check_source_files(
+            &[source.as_bytes()],
+            &KVMap::new(),
+            SourceCheckLimits::new(admission),
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap()
+        .engine;
+    let cost = |function: &str, proof: &str| {
+        let mut preparation = Preparation::new(&engine.environment, IngressLimits::default());
+        let staged = preparation
+            .specialize_staged_callback(&call(function, []), &[nat::literal(0), call(proof, [])])
+            .unwrap();
+        assert!(staged.is_none(), "{function} takes no callback");
+        preparation.visited
+    };
+    assert_eq!(cost("keepNear", "near"), cost("keepFar", "far"));
+}
+
 #[test]
 fn first_order_functions_result_anchors_and_unknown_producers_keep_their_bindings() {
     let environment = environment(DefinitionSafety::Safe);

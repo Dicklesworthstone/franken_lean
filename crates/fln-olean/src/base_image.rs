@@ -110,7 +110,13 @@ pub struct BaseImageBuildOptions {
 impl Default for BaseImageBuildOptions {
     fn default() -> Self {
         Self {
-            arena_budget: ArenaBudget::default(),
+            // The arena takes about 90 bytes for each node of what is in memory already. A shared
+            // term is written and read once, so it does not matter how large one is unfolded: in
+            // `import Lean` there are some of more than 2^30 nodes.
+            arena_budget: ArenaBudget {
+                max_nodes: 1 << 26,
+                max_expanded_weight: u64::MAX,
+            },
             veb_dfs_clustering: true,
         }
     }
@@ -1604,6 +1610,17 @@ pub fn build_base_image_bytes(
         (TAG_DISCR_TREE_BLOB, aux.discr_tree_bytes),
     ];
 
+    // Places within a section are written as `u32`.
+    let own = section_payloads.iter().take(SECTION_COUNT - 2);
+    if own
+        .clone()
+        .any(|(_, data)| u32::try_from(data.len()).is_err())
+    {
+        return Err(BaseImageError::BudgetExhausted(
+            "a section of more than 4 GiB".to_owned(),
+        ));
+    }
+
     let mut image = vec![0u8; PAYLOAD_START_OFFSET];
     let mut section_entries: [(u32, u64, u64); SECTION_COUNT] = [(0, 0, 0); SECTION_COUNT];
     for (idx, &(tag, data)) in section_payloads.iter().enumerate() {
@@ -2239,10 +2256,12 @@ impl MappedBaseImage {
 
         let mut built: FastMap<u32, Expr> = FastMap::default();
         let mut stack: Vec<(u32, bool)> = vec![(root_id, false)];
+        // A node is entered once unless it is in itself, and puts at most four entries here.
+        let most = (count as usize).saturating_mul(4).saturating_add(1);
         let mut steps = 0usize;
         while let Some((cur, exiting)) = stack.pop() {
             steps += 1;
-            if steps > MAX_DECODE_DEPTH {
+            if steps > most {
                 return Err(BaseImageError::CorruptPayload(
                     "expr decode cycle/depth limit",
                 ));
@@ -3351,6 +3370,92 @@ mod tests {
         for h in handles {
             h.join().expect("reader thread clean");
         }
+    }
+
+    fn axiom_of(name: &Name, type_: Expr) -> ConstantInfo {
+        ConstantInfo::Axiom(AxiomVal {
+            base: ConstantVal {
+                name: name.clone(),
+                level_params: vec![],
+                type_,
+            },
+            is_unsafe: false,
+        })
+    }
+
+    const SEAL: BaseImageSeal = BaseImageSeal {
+        authority_digest: [1; 32],
+        inputs_digest: [2; 32],
+        logical_root: [3; 32],
+    };
+
+    fn image_of(constants: &[ConstantInfo]) -> (Vec<u8>, BaseImageBuildStats) {
+        let options = BaseImageBuildOptions::default();
+        build_base_image_bytes(constants, SEAL, BaseImageAuxBlobs::default(), options).unwrap()
+    }
+
+    /// A constant that the writer takes has to be readable, however large it is, and one that is
+    /// small only because its parts are shared is small.
+    #[test]
+    fn large_constants_read_back() {
+        let scratch = ScratchRoot::suite("baseimg-large").unwrap();
+        let name = mk_name(&["Large"]);
+        let doubled = (0..70).fold(Expr::const_(name.clone(), vec![]), |term, _| {
+            Expr::app(term.clone(), term)
+        });
+        let mut row: Vec<Expr> = (0..1 << 18)
+            .map(|n| Expr::lit(Literal::Nat(NatLit::from_u64(n))))
+            .collect();
+        while row.len() > 1 {
+            row = row
+                .chunks(2)
+                .map(|pair| Expr::app(pair[0].clone(), pair[1].clone()))
+                .collect();
+        }
+        for (label, term, nodes) in [
+            ("doubled", doubled, 71),
+            ("distinct", row.remove(0), (1 << 19) - 1),
+        ] {
+            let (bytes, stats) = image_of(&[axiom_of(&name, term)]);
+            assert_eq!(stats.expr_node_count, nodes, "{label}");
+            let path = scratch.join(label);
+            write_base_image_atomic(&path, &bytes).unwrap();
+            let image = MappedBaseImage::open(&path, Some(SEAL)).unwrap();
+            let read = image.get_constant(&name).unwrap().unwrap();
+            // Terms are compared node by node, so compare what is written of them.
+            assert!(image_of(&[read]).0 == bytes, "{label}");
+        }
+    }
+
+    #[test]
+    fn a_term_within_itself_is_refused() {
+        let scratch = ScratchRoot::suite("baseimg-cycle").unwrap();
+        let name = mk_name(&["f"]);
+        let constant = Expr::const_(name.clone(), vec![]);
+        let (mut bytes, _) = image_of(&[axiom_of(&name, Expr::app(constant.clone(), constant))]);
+        let number = |bytes: &[u8], at: usize| {
+            u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize
+        };
+        let entry = SECTION_DIR_OFFSET + 5 * SECTION_ENTRY_BYTES;
+        assert_eq!(number(&bytes, entry), TAG_EXPR_SLAB as usize);
+        let section = number(&bytes, entry + 8);
+        let count = number(&bytes, section);
+        let record =
+            |bytes: &[u8], id: usize| section + 4 + 4 * count + number(bytes, section + 4 + 4 * id);
+        let application = (0..count)
+            .find(|id| bytes[record(&bytes, *id)] == 5)
+            .unwrap();
+        let function = record(&bytes, application) + 1;
+        bytes[function..function + 4].copy_from_slice(&(application as u32).to_le_bytes());
+        let digest = compute_payload_seal(&SEAL, &bytes[SECTION_DIR_OFFSET..]);
+        bytes[128..160].copy_from_slice(&digest.0);
+        let path = scratch.join("cycle");
+        write_base_image_atomic(&path, &bytes).unwrap();
+        let image = MappedBaseImage::open(&path, Some(SEAL)).unwrap();
+        assert!(matches!(
+            image.get_constant(&name),
+            Err(BaseImageError::CorruptPayload(_))
+        ));
     }
 
     #[test]

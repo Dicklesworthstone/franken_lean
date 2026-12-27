@@ -526,7 +526,7 @@ impl Preparation<'_> {
             ) {
                 continue;
             }
-            if seen.contains(&expr.allocation_identity()) {
+            if seen.contains(&expr) {
                 continue;
             }
             self.tick()?;
@@ -535,7 +535,7 @@ impl Preparation<'_> {
                     resource: IngressResource::Nodes,
                     requested: seen.len().saturating_add(1),
                 })?;
-            seen.insert(expr.allocation_identity());
+            seen.insert(expr.clone());
             let mut push = |child: &Expr| -> Result<(), IngressError> {
                 if !matches!(
                     child.node(),
@@ -573,8 +573,7 @@ impl Preparation<'_> {
             return Ok(input.clone());
         }
         // Syntax absence is context-independent; projection layout selection
-        // is not. Keep one DAG summary while its borrowed input pins every
-        // source allocation. Unaffected subtrees keep all strict operations
+        // is not. Keep one summary by syntax. Unaffected subtrees keep all strict operations
         // and occurrences without expanding sharing into a tree of copies.
         let affected = affected::Affected::read(self, input)?;
         let mut tasks = vec![ProjectionFrame::Visit(input.clone())];

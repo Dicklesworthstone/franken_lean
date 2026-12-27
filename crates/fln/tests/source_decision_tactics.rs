@@ -558,7 +558,7 @@ fn decide_evaluates_the_pins_decidable_decide_against_the_real_prelude() {
             let negative = engine.check_source_files(&[NEGATIVE.as_bytes()], &KVMap::new(), limits);
             let rendered = format!("{negative:?}");
             assert!(
-                negative.is_err() && rendered.contains("DecisionNotTrue"),
+                negative.is_err() && rendered.contains("DecideFalse"),
                 "{NEGATIVE} must be refused as a false decision: {rendered}"
             );
             assert_eq!(engine.logical_root(&KVMap::new()), before);

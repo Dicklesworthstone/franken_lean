@@ -75,7 +75,14 @@ fn complete_opaque_contract_selects_existing_pure_rows_and_meters_every_comparis
             )
             .unwrap()
         );
-        assert!(work > 100, "both opaque and support contracts are visited");
+        let mut contract = 1 + scalar_records().len() + support().len();
+        if label == "String.Internal.isPrefixOf" {
+            contract += boolean_support().len();
+        }
+        assert!(
+            work > contract,
+            "{label}: {work} steps cannot have compared the {contract} declarations of the contract"
+        );
         let binding =
             executable_intrinsic_binding(&env, &name(label), &mut 0, IngressLimits::default())
                 .unwrap()
@@ -387,7 +394,7 @@ fn explicit_extern_cannot_override_a_selected_logical_nat_model() {
 }
 
 #[test]
-fn extern_table_is_metered_once_per_preparation_and_failures_are_retryable() {
+fn the_extern_table_costs_one_step_however_long_it_is_and_failures_are_retryable() {
     let env = environment(|_| {});
     let mut cache = None;
     let target = name("String.Internal.length");
@@ -397,7 +404,7 @@ fn extern_table_is_metered_once_per_preparation_and_failures_are_retryable() {
             &target,
             &mut 0,
             IngressLimits {
-                max_nodes: 2,
+                max_nodes: 0,
                 ..IngressLimits::default()
             },
             &mut cache
@@ -432,12 +439,26 @@ fn extern_table_is_metered_once_per_preparation_and_failures_are_retryable() {
         .unwrap()
         .is_some()
     );
-    let journal = env.extension(&fln_elab::externs::journal_name()).unwrap();
-    let bytes: usize = journal.entries().map(|entry| entry.payload.len()).sum();
+    assert_eq!(first, next, "a table that was read already costs the same");
+    let unused = "String.Internal.append";
+    let longer = (0..100).fold(env.clone(), |env, _| {
+        fln_elab::externs::register(&env, &name(unused), vec![canonical_entry(unused)]).unwrap()
+    });
+    let mut beside = 0;
+    assert!(
+        executable_intrinsic_binding_cached(
+            &longer,
+            &target,
+            &mut beside,
+            IngressLimits::default(),
+            &mut None
+        )
+        .unwrap()
+        .is_some()
+    );
     assert_eq!(
-        first - next,
-        1 + journal.len() + bytes,
-        "only repeated journal parsing is omitted; model checks and every lookup are still charged"
+        first, beside,
+        "attributes of declarations that a program does not use cost it nothing"
     );
     assert!(matches!(
         executable_intrinsic_binding_cached(

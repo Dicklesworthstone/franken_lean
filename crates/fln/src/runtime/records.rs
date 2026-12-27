@@ -279,7 +279,7 @@ impl Preparation<'_> {
                     for field in &model.fields {
                         self.tick()?;
                         reserve(&mut cached_fields, self.limits.max_context_depth)?;
-                        cached_fields.push(self.erase_runtime_type(&field.result_type)?);
+                        cached_fields.push(self.erase_runtime_type(&field.representation)?);
                     }
                 }
             }

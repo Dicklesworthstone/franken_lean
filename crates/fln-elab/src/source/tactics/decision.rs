@@ -217,6 +217,14 @@ pub(in crate::source) fn level_sources_in_order(
     Ok(found)
 }
 
+fn decided_false(proposition: Expr) -> NatDefinitionElabError {
+    error(TacticError::DecideFalse {
+        proposition,
+        lean_message: None,
+        offset: None,
+    })
+}
+
 impl Context {
     pub(super) fn decide_proof_goal(
         &mut self,
@@ -372,6 +380,16 @@ impl Context {
         self.decide_goal(goal, true)
     }
 
+    /// The refusal of a proposition that still mentions locals, with the locals to print it in.
+    fn decide_free_variables(&self, proposition: Expr) -> NatDefinitionElabError {
+        error(TacticError::DecideFreeVariables {
+            proposition,
+            locals: self.txn.lctx.decls().to_vec(),
+            lean_message: None,
+            offset: None,
+        })
+    }
+
     fn decide_goal(&mut self, goal: ProofGoal, kernel: bool) -> Result<(), NatDefinitionElabError> {
         self.txn.lctx = goal.lctx.clone();
         let sort = self
@@ -385,18 +403,21 @@ impl Context {
         // The pin's `preprocessPropToDecide` (Lean/Elab/Tactic/Decide.lean): let-bound locals are
         // unfolded, and a goal that still mentions a local is refused, even where a local
         // dictionary would decide it.
-        let unfolded = self.zeta_locals(&proposition)?;
-        if unfolded.has_fvar() {
-            return Err(error(TacticError::DecideFreeVariables));
+        let proposition = self.zeta_locals(&proposition)?;
+        if proposition.has_fvar() {
+            return Err(self.decide_free_variables(proposition));
         }
-        let proposition = if kernel { unfolded } else { proposition };
         let dictionary = self.decision_dictionary(&proposition)?;
         let computation = apps(
             self.decide_constant(),
             [proposition.clone(), dictionary.clone()],
         );
         if !kernel && !self.decision_computes_true(computation.clone())? {
-            return Err(error(TacticError::DecisionNotTrue));
+            return Err(if self.decision_computes_false(computation)? {
+                decided_false(proposition)
+            } else {
+                error(TacticError::DecisionNotTrue)
+            });
         }
         let reflexive = apps(
             constant("Eq.refl", vec![Level::one()]),
@@ -444,11 +465,7 @@ impl Context {
                         Outcome::Complete(Verdict::Rejected { .. })
                     ) && self.decision_computes_false(computation)? =>
                     {
-                        return Err(error(TacticError::KernelDecideFalse {
-                            proposition,
-                            lean_message: None,
-                            offset: None,
-                        }));
+                        return Err(decided_false(proposition));
                     }
                     result => result?,
                 };
@@ -579,7 +596,7 @@ impl Context {
         // is the one decided; one that still mentions a local is refused.
         let proposition = self.zeta_locals(&proposition)?;
         if proposition.has_fvar() {
-            return Err(error(TacticError::DecideFreeVariables));
+            return Err(self.decide_free_variables(proposition));
         }
         let unavailable = || {
             failure(SourceInferenceError::NativeEvaluation(
@@ -853,7 +870,8 @@ impl Context {
         let NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
             TacticError::NativeDecideFalse { offset, .. }
             | TacticError::NativeDecideNoncomputable { offset, .. }
-            | TacticError::KernelDecideFalse { offset, .. },
+            | TacticError::DecideFreeVariables { offset, .. }
+            | TacticError::DecideFalse { offset, .. },
         )) = &mut problem
         else {
             return Err(problem);

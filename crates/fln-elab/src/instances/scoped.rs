@@ -298,20 +298,42 @@ impl InstanceRegistry {
         // Keep the fresh read's refusal order, including for a cached base.
         scopes.validate_prefix(env)?;
         let registry = cache.read(env)?;
-        if scopes.activations.is_empty() {
+        if registry.is_view_of(scopes) {
             return Ok(registry);
         }
-        Self::apply_scopes(registry.as_ref().clone(), env, scopes).map(Arc::new)
+        Self::activated(registry.as_ref().clone(), env, scopes).map(Arc::new)
     }
 
     fn apply_scopes(
+        registry: Self,
+        env: &Environment,
+        scopes: &ActiveScopes,
+    ) -> Result<Self, InstanceRegistryError> {
+        if registry.is_view_of(scopes) {
+            return Ok(registry);
+        }
+        Self::activated(registry, env, scopes)
+    }
+
+    /// Whether `scopes` select just the instances of this dormant view. They do if they only open
+    /// namespaces, and none of these has instances of its own: most have none. [`Self::activated`]
+    /// would number the same rows in the same order again, and all threads share the index of this
+    /// one.
+    fn is_view_of(&self, scopes: &ActiveScopes) -> bool {
+        scopes.activations.iter().all(|entry| match &entry.kind {
+            ActivationKind::Namespace(namespace) => self
+                .scoped
+                .get(namespace)
+                .is_none_or(|classes| classes.values().all(|rows| rows.is_empty())),
+            ActivationKind::Local { .. } | ActivationKind::Erase(_) => false,
+        })
+    }
+
+    fn activated(
         mut registry: Self,
         env: &Environment,
         scopes: &ActiveScopes,
     ) -> Result<Self, InstanceRegistryError> {
-        if scopes.activations.is_empty() {
-            return Ok(registry);
-        }
         // Clone preserves an already published index, but that index describes
         // the dormant candidate set. The activated view must derive its own,
         // within its caller's budget, without changing the dormant cache.
@@ -590,6 +612,53 @@ mod tests {
             ));
             assert_eq!(*first, InstanceRegistry::read(&env).unwrap());
         }
+    }
+
+    #[test]
+    fn opening_a_namespace_without_instances_of_its_own_changes_no_view() {
+        let [global, later, scoped] =
+            ["global", "later", "scoped"].map(|name| Name::from_components([name]));
+        let rows = |registry: &InstanceRegistry| -> Vec<(Name, u32)> {
+            let rows = registry.candidates(&Name::from_components(["C"])).iter();
+            rows.map(|row| (row.declaration.clone(), row.priority))
+                .collect()
+        };
+        let mut env = cache_fixture(true);
+        let mut scopes = ActiveScopes::default();
+        // More instances, other priorities, and `M` and `O` opened in between.
+        for step in 0..6 {
+            env = match step {
+                1 => register_instance(&env, &later, 1000).unwrap(),
+                3 => set_instance(&env, &global, 1000).unwrap(),
+                4 => set_instance(&env, &later, 500).unwrap(),
+                _ => env,
+            };
+            if let Some(namespace) = [Some("M"), None, Some("O")].get(step).copied().flatten() {
+                let namespace = Name::from_components([namespace]);
+                scopes.activate(&env, &namespace).unwrap();
+            }
+            let cache = RegistryCache::default();
+            let dormant = cache.read(&env).unwrap();
+            let view = cache.read_with_scopes(&env, &scopes).unwrap();
+            assert!(Arc::ptr_eq(&dormant, &view), "{step}");
+            let anew = InstanceRegistry::activated(dormant.as_ref().clone(), &env, &scopes);
+            assert_eq!(rows(&anew.unwrap()), rows(&dormant), "{step}");
+            assert_eq!(rows(&dormant).len(), 1 + usize::from(step > 0), "{step}");
+        }
+        // `N` has one, and so does whoever declares or erases an instance.
+        let mut opened = scopes.clone();
+        opened
+            .activate(&env, &Name::from_components(["N"]))
+            .unwrap();
+        let view = InstanceRegistry::read_with_scopes(&env, &opened).unwrap();
+        assert!(candidate_names(&view).contains(&scoped));
+        let mut local = scopes.clone();
+        local.register_local(&env, &scoped, 1000).unwrap();
+        let view = InstanceRegistry::read_with_scopes(&env, &local).unwrap();
+        assert!(candidate_names(&view).contains(&scoped));
+        scopes.erase(&env, &global).unwrap();
+        let view = InstanceRegistry::read_with_scopes(&env, &scopes).unwrap();
+        assert_eq!(candidate_names(&view), [later]);
     }
 
     #[test]

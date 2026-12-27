@@ -922,10 +922,11 @@ def stringBoth (a b : String) : Bool :=
                     ..IngressLimits::default()
                 },
             );
-            assert!(matches!(
-                stopped.native_natural_decision_target(&name("String.decEq")),
-                Err(IngressError::ResourceLimit { .. })
-            ));
+            let answer = stopped.native_natural_decision_target(&name("String.decEq"));
+            assert!(
+                matches!(answer, Err(IngressError::ResourceLimit { .. })),
+                "{answer:?}"
+            );
             assert!(!stopped.text_decisions.string_decision);
             assert!(stopped.text_decisions.string_primitive.is_none());
             assert!(!stopped.has_private_callable(&target));
@@ -1176,10 +1177,11 @@ def stringBoth (a b : String) : Bool :=
                         ..IngressLimits::default()
                     },
                 );
-                assert!(matches!(
-                    stopped.native_natural_decision_target(&name(operation)),
-                    Err(IngressError::ResourceLimit { .. })
-                ));
+                let answer = stopped.native_natural_decision_target(&name(operation));
+                assert!(
+                    matches!(answer, Err(IngressError::ResourceLimit { .. })),
+                    "{operation}: {answer:?}"
+                );
             }
         });
     }

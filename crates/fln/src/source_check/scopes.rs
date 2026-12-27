@@ -6,6 +6,7 @@ use fln_elab::instances::scoped::ActiveScopes;
 use fln_elab::source::scope::options::OptionRefusal;
 use fln_elab::source::scope::{SourceScope, components};
 use fln_parse::command_scope::ScopeCommand;
+use fln_syntax::tree::Syntax;
 use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
 
@@ -589,14 +590,25 @@ impl Scopes {
         &self,
         source: &[u8],
     ) -> Result<SourceScope, fln_elab::NatDefinitionFrontendError> {
-        let mut scope = self.current.for_command_source(source)?;
+        Ok(self.of_its_world(self.current.for_command_source(source)?))
+    }
+
+    /// [`Self::command_scope`] of a declaration that has been read.
+    pub(crate) fn declaration_scope(
+        &self,
+        syntax: &Syntax,
+    ) -> Result<SourceScope, fln_elab::NatDefinitionElabError> {
+        Ok(self.of_its_world(self.current.for_declaration(syntax)?))
+    }
+
+    fn of_its_world(&self, mut scope: SourceScope) -> SourceScope {
         if scope.exports_declaration() {
             scope.instance_scopes = self.public_instances.clone();
             scope.symm_scopes = self.public_symm.clone();
             scope.ext_scopes = self.public_ext.clone();
             scope.named_simp = self.public_named_simp.clone();
         }
-        Ok(scope)
+        scope
     }
 
     /// Commit the two lexical successors only after their enclosing metadata
@@ -1497,6 +1509,43 @@ mod tests {
                 &Environment::new(),
             )
             .unwrap_or_else(|error| panic!("{}", error.message()));
+    }
+
+    /// Whoever reads a theorem ahead of the loop takes its scope from the syntax that he has.
+    #[test]
+    fn a_declaration_that_was_read_has_the_scope_of_its_source() {
+        let mut scopes = scopes(&["N"]);
+        scopes.current.private_module = Some(n("Main"));
+        // Importers know of another opened namespace than the file itself.
+        let env = Environment::new();
+        scopes.public_instances.activate(&env, &n("N")).unwrap();
+        let mut exported = 0;
+        for public_section in [false, true] {
+            scopes.current.public_declarations = public_section;
+            for source in [
+                "theorem t : True := trivial",
+                "public theorem t : True := trivial",
+                "private theorem t : True := trivial",
+                "@[expose] public def d := 1",
+                "/-- Text -/ protected theorem N.t : True := trivial",
+            ] {
+                let read = fln_parse::parse_source_command(source.as_bytes()).unwrap();
+                let scope = scopes.declaration_scope(read.syntax()).unwrap();
+                assert!(
+                    scope == scopes.command_scope(source.as_bytes()).unwrap(),
+                    "{source}"
+                );
+                let sees = if scope.exports_declaration() {
+                    exported += 1;
+                    &scopes.public_instances
+                } else {
+                    &scopes.current.instance_scopes
+                };
+                assert_eq!(&scope.instance_scopes, sees, "{source}");
+            }
+        }
+        assert_eq!(exported, 6);
+        assert_ne!(scopes.public_instances, scopes.current.instance_scopes);
     }
 
     #[test]

@@ -385,6 +385,43 @@ end WellFounded
 }
 
 #[test]
+fn what_is_shared_in_memory_does_not_change_what_an_interface_comparison_costs() {
+    let environment = Environment::new();
+    let arrow =
+        |label, domain, result| Expr::forall_e(name(label), domain, result, BinderInfo::Default);
+    let nat = || Expr::const_(name("Nat"), vec![]);
+    let domain = |label| arrow(label, nat(), nat());
+    let interface = |label, domains: [Expr; 2]| {
+        let [first, second] = domains;
+        arrow(label, first, arrow(label, second, nat()))
+    };
+    let together = |label| {
+        let shared = domain(label);
+        interface(label, [shared.clone(), shared])
+    };
+    let apart = |label| interface(label, [domain(label), domain(label)]);
+    let cost = |left: Expr, right: Expr| {
+        let mut preparation = Preparation::new(&environment, IngressLimits::default());
+        assert!(
+            preparation
+                .well_founded_interface_matches(&left, &right)
+                .unwrap()
+        );
+        preparation.visited
+    };
+    assert_eq!(
+        cost(together("original"), together("generated")),
+        cost(apart("original"), apart("generated"))
+    );
+    // Nor does it matter whether both sides are one term or two equal ones.
+    let one = together("original");
+    assert_eq!(
+        cost(one.clone(), one),
+        cost(together("original"), together("original"))
+    );
+}
+
+#[test]
 fn interface_comparison_ignores_labels_but_not_domains_or_binder_conventions() {
     let environment = Environment::new();
     let mut preparation = Preparation::new(&environment, IngressLimits::default());

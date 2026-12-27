@@ -521,6 +521,14 @@ impl Engine<'_> {
             let mut item = local.clone();
             let is_let = item.is_let();
             let telescope_decl = telescope.find(&local.id);
+            if telescope_decl.is_none()
+                && !arrow_formed_locals.contains(&item.index)
+                && !verified_mask.get(item.index).copied().unwrap_or(false)
+            {
+                // It has holes and was not asked about.
+                prefix_open = false;
+                continue;
+            }
             let mut deps = Vec::new();
             let mut seen_deps = HashSet::new();
             let mut item_closed = true;

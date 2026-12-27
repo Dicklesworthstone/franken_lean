@@ -10,15 +10,17 @@ use crate::constraint::unify::{UnificationBudget, UnificationError, UnificationT
 use crate::inductive::{ConstructorSpec, InductiveError, InductiveSpec};
 use crate::lctx::LocalDecl;
 use crate::records::{Builder, RecordBudget, RecordError, app, fv};
+use fln_core::diag::ResourceReason;
 use fln_core::expr::{BinderInfo, Expr, ExprNode, FVarId};
 use fln_core::level::Level;
 use fln_core::name::{LeafView, Name};
 use fln_core::options::KVMap;
+use fln_core::outcome::{InconclusiveCause, Outcome};
 use fln_env::constants::{
     ConstantInfo, ConstantVal, DefinitionSafety, DefinitionVal, ReducibilityHints,
 };
 use fln_env::environment::Environment;
-use fln_kernel::verdict::Budget;
+use fln_kernel::verdict::{Budget, Verdict};
 use fln_kernel::{Declaration, InductiveBlock};
 use std::collections::HashSet;
 
@@ -124,7 +126,11 @@ fn reduction_error(error: UnificationError) -> ComputedFieldError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ComputedField {
     pub name: Name,
+    /// The type as the getter declares it. The generated declarations use it.
     pub result_type: Expr,
+    /// The primitive type it stands for, which decides how the cache is stored:
+    /// `Lean.Level.Data` is a definition for `UInt64`.
+    pub representation: Expr,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,6 +151,9 @@ pub struct ComputedFamily {
     pub cases_on: Name,
     pub cases_on_override: Name,
     pub overrides: Vec<DefinitionVal>,
+    /// The replacements of the fields that have an `extern` attribute. The pin declares none for
+    /// them, as native code reads the cache; what it reads is what these say.
+    pub extern_getters: Vec<(Name, DefinitionVal)>,
     pub inline_fields: Vec<Name>,
 }
 
@@ -289,18 +298,49 @@ impl<'a> Build<'a> {
         result.map_err(reduction_error)
     }
 
-    fn equal(&mut self, left: &Expr, right: &Expr) -> Result<(), ComputedFieldError> {
-        self.work.tick()?;
-        let mut budget = UnificationBudget::new(self.kernel);
-        budget.transparency = UnificationTransparency::SafeDefinitions;
-        budget.max_steps = budget.max_steps.min(self.work.remaining as u64);
-        budget.max_visited_nodes = budget.max_visited_nodes.min(self.work.remaining);
-        let spent = self.txn.budget.heartbeats_consumed;
-        self.txn.budget.max_heartbeats = spent.saturating_add(self.work.remaining as u64);
-        let result = self.txn.unify(left, right, budget);
-        let used = self.txn.budget.heartbeats_consumed.saturating_sub(spent);
+    /// Whether two terms over `locals` are the same by conversion, which the kernel decides.
+    fn equal(
+        &mut self,
+        locals: &[LocalDecl],
+        left: Expr,
+        right: Expr,
+    ) -> Result<(), ComputedFieldError> {
+        let left = self.close(locals, left, true)?;
+        let right = self.close(locals, right, true)?;
+        let steps = self.kernel.steps.min(self.work.remaining as u64);
+        let outcome = fln_kernel::check_def_eq(
+            self.env,
+            &[],
+            &left,
+            &right,
+            self.kernel.narrowed(steps, self.kernel.depth),
+        );
+        let used = match &outcome {
+            Outcome::Complete(
+                Verdict::Accepted { consumption } | Verdict::Rejected { consumption, .. },
+            ) => consumption.steps_used,
+            Outcome::Inconclusive(stop) => match &stop.cause {
+                InconclusiveCause::ResourceExhausted { usage }
+                    if usage.reason == ResourceReason::ExecutionSteps =>
+                {
+                    return Err(ComputedFieldError::ResourceLimit);
+                }
+                _ => 0,
+            },
+            Outcome::InternalFault(_) => 0,
+        };
         self.charge(usize::try_from(used).map_err(|_| ComputedFieldError::ResourceLimit)?)?;
-        result.map(|_| ()).map_err(reduction_error)
+        match outcome {
+            Outcome::Complete(Verdict::Accepted { .. }) => Ok(()),
+            Outcome::Complete(Verdict::Rejected { .. }) => {
+                Err(ComputedFieldError::InvalidInventory)
+            }
+            outcome => Err(ComputedFieldError::Reduction(Box::new(
+                UnificationError::ConversionCheck {
+                    outcome: Box::new(outcome),
+                },
+            ))),
+        }
     }
 
     /// One logical delta step, leaving recursive calls in the chosen equation
@@ -424,8 +464,9 @@ impl<'a> Build<'a> {
         &mut self,
         field: &Name,
         ctor: &Name,
-        term: Expr,
+        parameters: &[LocalDecl],
     ) -> Result<Expr, ComputedFieldError> {
+        let term = app(constant(ctor), parameters.iter().map(fv));
         let applied = Expr::app(Expr::const_(field.clone(), vec![]), term.clone());
         let smart_name = Name::str(field.clone(), "_sunfold");
         let mut reduced = if let Some(ConstantInfo::Defn(smart)) = self.env.find(&smart_name) {
@@ -453,7 +494,7 @@ impl<'a> Build<'a> {
                 // A helper's spelling cannot license different equations. The
                 // instantiated constructor equation must actually convert to
                 // the admitted logical getter under the caller's work budget.
-                self.equal(&applied, &reduced)?;
+                self.equal(parameters, applied, reduced.clone())?;
                 return Ok(reduced);
             }
             let Some(next) = self.unfold_head(&reduced)? else {
@@ -565,16 +606,30 @@ fn profile(
             return Err(ComputedFieldError::InvalidField(name.clone()));
         }
         build.scan_closed(&definition.base.type_)?;
-        let (parameters, result) = build.telescope(&definition.base.type_)?;
-        if parameters.len() != 1
-            || build.whnf(&parameters[0].type_)? != family_type
+        let getter = build.whnf(&definition.base.type_)?;
+        let ExprNode::ForallE {
+            binder_name,
+            binder_type,
+            body,
+            binder_info,
+        } = getter.node()
+        else {
+            return Err(ComputedFieldError::InvalidField(name.clone()));
+        };
+        let major = build.local(binder_name.clone(), binder_type.clone(), *binder_info)?;
+        let result = body
+            .subst_loose(0, &[fv(&major)])
+            .map_err(|_| ComputedFieldError::ResourceLimit)?;
+        let representation = build.whnf(&result)?;
+        if matches!(representation.node(), ExprNode::ForallE { .. })
+            || build.whnf(&major.type_)? != family_type
             || result.has_fvar()
             || result.has_expr_mvar()
             || result.has_level_mvar()
         {
             return Err(ComputedFieldError::InvalidField(name.clone()));
         }
-        if !matches!(result.node(), ExprNode::Const { name, levels }
+        if !matches!(representation.node(), ExprNode::Const { name, levels }
             if levels.is_empty() && ["Nat", "String", "Bool", "UInt64"].iter().any(|s| name == &Name::from_components([*s])))
         {
             return Err(ComputedFieldError::Unsupported(
@@ -584,6 +639,7 @@ fn profile(
         computed.push(ComputedField {
             name: name.clone(),
             result_type: result,
+            representation,
         });
     }
     let mut constructors = Vec::new();
@@ -617,6 +673,7 @@ fn profile(
         cases_on_override: Name::str(cases_on.clone(), "_override"),
         cases_on,
         overrides: vec![],
+        extern_getters: vec![],
         inline_fields: vec![],
     })
 }
@@ -787,11 +844,10 @@ fn replacements_with_work(
             .find(&ctor.logical)
             .ok_or(ComputedFieldError::InvalidInventory)?;
         let (parameters, result) = build.telescope(&original.constant_val().type_)?;
-        let term = app(constant(&ctor.logical), parameters.iter().map(fv));
         let mut arguments = Vec::new();
         if ctor.cached {
             for field in &model.fields {
-                arguments.push(build.field_value(&field.name, &ctor.logical, term.clone())?);
+                arguments.push(build.field_value(&field.name, &ctor.logical, &parameters)?);
             }
         }
         arguments.extend(parameters.iter().map(fv));
@@ -850,11 +906,7 @@ fn replacements_with_work(
             let result = if ctor.cached {
                 fv(&caches[field_index])
             } else {
-                build.field_value(
-                    &field.name,
-                    &ctor.logical,
-                    app(constant(&ctor.logical), parameters.iter().map(fv)),
-                )?
+                build.field_value(&field.name, &ctor.logical, &parameters)?
             };
             caches.extend(parameters);
             arguments.push(build.close(&caches, result, true)?);
@@ -865,15 +917,15 @@ fn replacements_with_work(
         );
         let body = build.close(std::slice::from_ref(&major), body, true)?;
         let name = Name::str(field.name.clone(), "_override");
-        let original = env
-            .find(&field.name)
-            .ok_or(ComputedFieldError::InvalidInventory)?;
-        definitions.push(build.definition(
-            name.clone(),
-            vec![],
-            original.constant_val().type_.clone(),
-            body,
-        )?);
+        // `mkForallFVars (params ++ indices ++ #[val]) (← inferType cf)` at the pin
+        // (`Lean/Elab/ComputedFields.lean`, `overrideComputedFields`): the binder is the
+        // generator's `x`, not the one the getter was declared with.
+        let type_ = build.close(
+            std::slice::from_ref(&major),
+            field.result_type.clone(),
+            false,
+        )?;
+        definitions.push(build.definition(name.clone(), vec![], type_, body)?);
         edges.push((field.name.clone(), name));
     }
     Ok((
@@ -989,36 +1041,51 @@ fn validate_inventory_with_work(
     let (generated, used) = replacements_with_work(env, family, fields, kernel, work.budget())?;
     work.charge(used)?;
     work.with_build(&mut build, |build| {
+        // Both tables are the environment's, are read once for all who ask, and have limits of
+        // their own. How much else was imported is no part of the work on this family.
+        let externs = crate::externs::ExternTable::read(env).map_err(|error| match error {
+            crate::externs::ExternError::Limit => ComputedFieldError::ResourceLimit,
+            _ => ComputedFieldError::InvalidInventory,
+        })?;
+        let mut implemented_by = generated.implemented_by;
         for declaration in generated.declarations {
             let Declaration::Defn(definition) = declaration else {
                 return Err(ComputedFieldError::InvalidInventory);
             };
             build.scan_closed(&definition.base.type_)?;
             build.scan_closed(&definition.value)?;
+            let getter = model.fields.iter().find(|field| {
+                externs.get(&field.name).is_some()
+                    && definition.base.name == Name::str(field.name.clone(), "_override")
+            });
+            if let Some(getter) = getter {
+                if env.contains(&definition.base.name) {
+                    return Err(ComputedFieldError::InvalidInventory);
+                }
+                implemented_by.retain(|(_, target)| *target != definition.base.name);
+                model.extern_getters.push((getter.name.clone(), definition));
+                continue;
+            }
             if env.find(&definition.base.name) != Some(&ConstantInfo::Defn(definition.clone())) {
                 return Err(ComputedFieldError::InvalidInventory);
             }
             model.overrides.push(definition);
         }
-        let edges = crate::implemented_by::ImplementedByTable::read_metered(env, |amount| {
-            build.charge(amount)
-        })
-        .map_err(|error| match error {
-            crate::implemented_by::ImplementedByReadError::Budget(error) => error,
-            crate::implemented_by::ImplementedByReadError::Registry(
-                crate::implemented_by::ImplementedByError::Limit,
-            ) => ComputedFieldError::ResourceLimit,
-            _ => ComputedFieldError::InvalidInventory,
+        let edges = crate::implemented_by::ImplementedByTable::read(env).map_err(|error| {
+            if matches!(error, crate::implemented_by::ImplementedByError::Limit) {
+                ComputedFieldError::ResourceLimit
+            } else {
+                ComputedFieldError::InvalidInventory
+            }
         })?;
-        let externs = crate::externs::ExternTable::read_metered(env, |amount| build.charge(amount))
-            .map_err(|error| match error {
-                crate::externs::ExternReadError::Budget(error) => error,
-                crate::externs::ExternReadError::Registry(crate::externs::ExternError::Limit) => {
-                    ComputedFieldError::ResourceLimit
-                }
-                _ => ComputedFieldError::InvalidInventory,
-            })?;
-        for (logical, implementation) in &generated.implemented_by {
+        if model
+            .extern_getters
+            .iter()
+            .any(|(getter, _)| edges.get(getter).is_some())
+        {
+            return Err(ComputedFieldError::InvalidInventory);
+        }
+        for (logical, implementation) in &implemented_by {
             if edges.get(logical) != Some(implementation)
                 || edges.get(implementation).is_some()
                 || externs.get(logical).is_some()

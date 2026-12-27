@@ -514,6 +514,42 @@ fn a_helper_no_theorem_names_is_still_shared() {
     assert_eq!(helpers, BTreeSet::from(["match_1".to_owned()]));
 }
 
+/// A definition uses the matcher of an earlier one again if both match alike, though its text does
+/// not name it. A draft in which it got a matcher of its own would be of no use from there on.
+#[test]
+fn a_draft_goes_on_after_definitions_that_share_a_matcher() {
+    let _alone = alone();
+    let world = MATCHERS.strip_prefix("prelude\n").unwrap();
+    let mut file = format!("module\nprelude\npublic section\n{world}end\n");
+    let proof = (0..40).fold("h".to_owned(), |proof, _| {
+        format!("(fun k : p => k) ({proof})")
+    });
+    for index in 0..8 {
+        let (one, other) = [("true", "false"), ("false", "true")][index % 2];
+        writeln!(
+            file,
+            "def f{index} (b : Bool) : Bool := match b with | Bool.{one} => b | Bool.{other} => Bool.true
+theorem t{index} (p : Prop) (h : p) : p := {proof}"
+        )
+        .unwrap();
+    }
+    let shown = agree("matchers shared by definitions", &file);
+    assert!(shown.is_accepted(), "{shown:#?}");
+    // Both orders of the alternatives occur, so there are two matchers for eight definitions.
+    let result = shown.result.unwrap();
+    let is_matcher = |admission: &&String| {
+        let name = admission.split("level_params").next();
+        name.is_some_and(|name| name.contains("\"match_1\""))
+    };
+    assert_eq!(result.iter().filter(is_matcher).count(), 2, "{result:#?}");
+    let goes_on = (0..200).any(|_| {
+        let before = fln::look_ahead::used();
+        run(&file, 8);
+        fln::look_ahead::used() - before >= 12
+    });
+    assert!(goes_on, "every draft ended early");
+}
+
 /// The binders a notation writes are numbered through the file, and the numbers are part of what is
 /// declared. A theorem that uses one is prepared with the numbers it will have, also when only some
 /// of the theorems before it use one, or use several.

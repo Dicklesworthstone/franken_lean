@@ -11055,12 +11055,12 @@ fn collect_executable_constants(
     pending.push(source);
     while let Some(expression) = pending.pop() {
         charge_catalog_node(visited_nodes, limits)?;
-        // The borrowed root keeps every allocation alive for this walk. This
-        // set is local, has no ordering role, and never enters an artifact.
+        // This set is local, has no ordering role, and never enters an artifact.
         // Repeated pending edges still cost one inspection; only revisiting
-        // their already-discovered descendants is avoided.
-        let identity = expression.allocation_identity();
-        if visited.contains(&identity) {
+        // their already-discovered descendants is avoided. What counts is the
+        // term, not its address: the same declaration costs the same however
+        // much of it is shared in memory.
+        if visited.contains(expression) {
             continue;
         }
         visited
@@ -11069,7 +11069,7 @@ fn collect_executable_constants(
                 resource: IngressResource::ProgramTables,
                 requested: visited.len().saturating_add(1),
             })?;
-        visited.insert(identity);
+        visited.insert(expression);
         match expression.node() {
             ExprNode::Const { name, .. } => {
                 names.insert(name.clone());
@@ -11827,8 +11827,15 @@ fn guarded_elaboration_error(
                     proposition,
                     ..
                 })) => (tactic.to_display_string(), "evaluated", proposition),
-                Inference(Tactic(TacticError::KernelDecideFalse { proposition, .. })) => {
+                Inference(Tactic(TacticError::DecideFalse { proposition, .. })) => {
                     ("decide".to_owned(), "proved", proposition)
+                }
+                Inference(Tactic(TacticError::DecideFreeVariables {
+                    proposition,
+                    locals,
+                    ..
+                })) => {
+                    return free_variables_message(env, scope, notations, locals, proposition);
                 }
                 _ => return Some(error.to_string()),
             };
@@ -11851,6 +11858,24 @@ fn decision_false_message(
             .ok()?;
     Some(format!(
         "Tactic `{tactic}` {verb} that the proposition\n  {}\nis false",
+        proposition.replace('\n', "\n  ")
+    ))
+}
+
+/// The refusal of `preprocessPropToDecide` (`Lean/Elab/Tactic/Decide.lean`).
+fn free_variables_message(
+    env: &Environment,
+    scope: &fln_elab::source::scope::SourceScope,
+    notations: Option<&fln_parse::extensions::Notations>,
+    locals: &[fln_elab::lctx::LocalDecl],
+    proposition: &Expr,
+) -> Option<String> {
+    let proposition =
+        pretty::goals::term_in_locals_with_notations(env, scope, locals, proposition, notations)
+            .ok()?;
+    Some(format!(
+        "Expected type must not contain free variables\n  {}\n\nHint: Use the `+revert` option to \
+         automatically clean up and revert free variables",
         proposition.replace('\n', "\n  ")
     ))
 }
@@ -11956,7 +11981,7 @@ pub(crate) fn attach_lean_elaboration_diagnostics_with_notations(
         EngineExecutionError::Frontend(NatDefinitionFrontendError::Elaborate(
             fln_elab::NatDefinitionElabError::Inference(
                 fln_elab::source::SourceInferenceError::Tactic(
-                    fln_elab::source::TacticError::KernelDecideFalse {
+                    fln_elab::source::TacticError::DecideFalse {
                         proposition,
                         lean_message,
                         ..
@@ -11966,6 +11991,20 @@ pub(crate) fn attach_lean_elaboration_diagnostics_with_notations(
         )) if lean_message.is_none() => {
             *lean_message =
                 decision_false_message(env, scope, notations, "decide", "proved", proposition);
+        }
+        EngineExecutionError::Frontend(NatDefinitionFrontendError::Elaborate(
+            fln_elab::NatDefinitionElabError::Inference(
+                fln_elab::source::SourceInferenceError::Tactic(
+                    fln_elab::source::TacticError::DecideFreeVariables {
+                        proposition,
+                        locals,
+                        lean_message,
+                        ..
+                    },
+                ),
+            ),
+        )) if lean_message.is_none() => {
+            *lean_message = free_variables_message(env, scope, notations, locals, proposition);
         }
         EngineExecutionError::Frontend(NatDefinitionFrontendError::Elaborate(
             fln_elab::NatDefinitionElabError::Inference(
@@ -13760,7 +13799,8 @@ impl EngineExecutionError {
             Self::Frontend(NatDefinitionFrontendError::Elaborate(
                 fln_elab::NatDefinitionElabError::Inference(
                     fln_elab::source::SourceInferenceError::Tactic(
-                        fln_elab::source::TacticError::KernelDecideFalse { lean_message, .. }
+                        fln_elab::source::TacticError::DecideFalse { lean_message, .. }
+                        | fln_elab::source::TacticError::DecideFreeVariables { lean_message, .. }
                         | fln_elab::source::TacticError::NativeDecideFalse { lean_message, .. },
                     ),
                 ),

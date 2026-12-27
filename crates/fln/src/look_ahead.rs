@@ -48,12 +48,13 @@ use fln_parse::extensions::{ActiveGrammar, FileHistory, is_active_command_macro}
 use fln_parse::{BytePos, ParsedSourceCommand};
 use fln_syntax::tree::Syntax;
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 /// Elaboration recurses deeper than the kernel its budget is calibrated for. This is what the
 /// front doors give the command loop's own thread.
@@ -62,6 +63,14 @@ const WORKER_STACK_BYTES: usize = 64 * 1024 * 1024;
 /// Theorems prepared ahead for each worker. With fewer, workers run out of work whenever the loop
 /// is busy with one command; with more, a change of the environment throws more of them away.
 const PER_WORKER: usize = 4;
+
+/// The threads that a file gets at once. All of them share the machine's memory, and each has to
+/// read for itself some of what the others have read, so that more of them are only of use where
+/// the loop would wait for the work they do.
+const AT_FIRST: usize = 11;
+
+/// What waited longer than this for a worker could have been done sooner.
+const PATIENCE: Duration = Duration::from_millis(10);
 
 static USED: AtomicU64 = AtomicU64::new(0);
 
@@ -586,22 +595,37 @@ enum TaskState<W, R> {
 struct Task<W, R> {
     state: Mutex<TaskState<W, R>>,
     done: Condvar,
+    offered: Instant,
+    /// How long it then waited for a worker.
+    queued: OnceLock<Duration>,
 }
 
 impl<W, R> Task<W, R> {
+    fn new(state: TaskState<W, R>) -> Self {
+        Self {
+            state: Mutex::new(state),
+            done: Condvar::new(),
+            offered: Instant::now(),
+            queued: OnceLock::new(),
+        }
+    }
+
     /// Without `work` it is done, and there is no result.
     fn of(work: Option<Box<W>>) -> Self {
-        Self {
-            state: Mutex::new(work.map_or(TaskState::Done(None), TaskState::Waiting)),
-            done: Condvar::new(),
-        }
+        Self::new(work.map_or(TaskState::Done(None), TaskState::Waiting))
     }
 
     /// It is already done.
     fn finished(result: R) -> Self {
-        Self {
-            state: Mutex::new(TaskState::Done(Some(Box::new(result)))),
-            done: Condvar::new(),
+        Self::new(TaskState::Done(Some(Box::new(result))))
+    }
+
+    /// Whether it is not done, and might be with more workers.
+    fn is_late(&self) -> bool {
+        match &*lock(&self.state) {
+            TaskState::Waiting(_) => true,
+            TaskState::Running => self.queued.get().is_some_and(|queued| *queued > PATIENCE),
+            TaskState::Done(_) => false,
         }
     }
 
@@ -610,7 +634,10 @@ impl<W, R> Task<W, R> {
         let work = {
             let mut state = lock(&self.state);
             match std::mem::replace(&mut *state, TaskState::Running) {
-                TaskState::Waiting(work) => work,
+                TaskState::Waiting(work) => {
+                    let _ = self.queued.set(self.offered.elapsed());
+                    work
+                }
                 other => {
                     *state = other;
                     return;
@@ -734,6 +761,9 @@ impl Run for Job {
 
 #[derive(Default)]
 struct Queue {
+    /// What the draft needs before anybody needs a proof, by the command that it is about. The
+    /// draft comes to the first of them first.
+    needed: BTreeMap<usize, Arc<dyn Run>>,
     jobs: VecDeque<Arc<dyn Run>>,
     /// What the loop has no more use for. The next worker that takes a job frees it first.
     spent: Vec<Box<dyn Send>>,
@@ -747,6 +777,13 @@ struct Shared {
     ready: Condvar,
 }
 
+impl Queue {
+    fn next(&mut self) -> Option<Arc<dyn Run>> {
+        let needed = self.needed.pop_first().map(|(_, job)| job);
+        needed.or_else(|| self.jobs.pop_front())
+    }
+}
+
 impl Shared {
     fn free_later(&self, spent: impl Send + 'static) {
         lock(&self.queue).spent.push(Box::new(spent));
@@ -758,7 +795,7 @@ impl Shared {
             if queue.closed {
                 return;
             }
-            if let Some(job) = queue.jobs.pop_front() {
+            if let Some(job) = queue.next() {
                 let spent = std::mem::take(&mut queue.spent);
                 drop(queue);
                 drop(spent);
@@ -781,6 +818,8 @@ struct Pool {
     shared: Arc<Shared>,
     threads: Vec<JoinHandle<()>>,
     most: usize,
+    /// How many threads are enough, as far as the loop has [found](Self::needs).
+    enough: usize,
     /// What the command loop's thread had read when the first of them started.
     known: Option<Arc<(fln_elab::warm::Tables, FileHistory)>>,
 }
@@ -831,6 +870,7 @@ impl Pool {
             shared: Arc::default(),
             threads: Vec::new(),
             most,
+            enough: most.min(AT_FIRST),
             known: None,
         }
     }
@@ -840,41 +880,64 @@ impl Pool {
     }
 
     fn submit(&mut self, job: Arc<dyn Run>) {
-        self.add(|jobs| jobs.push_back(job));
+        self.add(|queue| queue.jobs.push_back(job));
     }
 
-    /// The same, but before everything that nobody has begun.
-    fn submit_first(&mut self, job: Arc<dyn Run>) {
-        self.add(|jobs| jobs.push_front(job));
+    /// The same for what the draft needs of `command`. One that it had handed out before for this
+    /// command is of no use any more.
+    fn submit_needed(&mut self, command: usize, job: Arc<dyn Run>) {
+        self.add(|queue| {
+            queue.needed.insert(command, job);
+        });
     }
 
-    fn add(&mut self, add: impl FnOnce(&mut VecDeque<Arc<dyn Run>>)) {
+    fn add(&mut self, add: impl FnOnce(&mut Queue)) {
         let waiting = {
             let mut queue = lock(&self.shared.queue);
-            add(&mut queue.jobs);
-            queue.jobs.len() > queue.idle
+            add(&mut queue);
+            queue.needed.len() + queue.jobs.len() > queue.idle
         };
         self.shared.ready.notify_one();
-        if waiting && self.threads.len() < self.most {
-            let shared = Arc::clone(&self.shared);
-            let known = Arc::clone(self.known.get_or_insert_with(|| {
-                Arc::new((
-                    fln_elab::warm::Tables::of_this_thread(),
-                    FileHistory::of_this_thread(),
-                ))
-            }));
-            // Without a thread the job waits for another one, or the loop takes it back.
-            if let Ok(thread) = std::thread::Builder::new()
-                .name("fln-ahead".to_owned())
-                .stack_size(WORKER_STACK_BYTES)
-                .spawn(move || {
-                    let (tables, history) = &*known;
-                    tables.install();
-                    history.enter(|| shared.work());
-                })
-            {
-                self.threads.push(thread);
-            }
+        if waiting && self.threads.len() < self.enough {
+            self.start();
+        }
+    }
+
+    /// The loop is about to ask for the result of `task`. If that is late because nobody was free
+    /// for it, there are too few threads.
+    fn needs<W, R>(&mut self, task: &Task<W, R>) {
+        if self.enough == self.most || !task.is_late() {
+            return;
+        }
+        self.enough = self.most.min(self.enough + self.enough.div_ceil(2));
+        let waiting = {
+            let queue = lock(&self.shared.queue);
+            (queue.needed.len() + queue.jobs.len()).saturating_sub(queue.idle)
+        };
+        for _ in 0..waiting.min(self.enough - self.threads.len()) {
+            self.start();
+        }
+    }
+
+    fn start(&mut self) {
+        let shared = Arc::clone(&self.shared);
+        let known = Arc::clone(self.known.get_or_insert_with(|| {
+            Arc::new((
+                fln_elab::warm::Tables::of_this_thread(),
+                FileHistory::of_this_thread(),
+            ))
+        }));
+        // Without a thread the job waits for another one, or the loop takes it back.
+        if let Ok(thread) = std::thread::Builder::new()
+            .name("fln-ahead".to_owned())
+            .stack_size(WORKER_STACK_BYTES)
+            .spawn(move || {
+                let (tables, history) = &*known;
+                tables.install();
+                history.enter(|| shared.work());
+            })
+        {
+            self.threads.push(thread);
         }
     }
 }
@@ -884,6 +947,7 @@ impl Drop for Pool {
         {
             let mut queue = lock(&self.shared.queue);
             queue.closed = true;
+            queue.needed.clear();
             queue.jobs.clear();
         }
         self.shared.ready.notify_all();
@@ -1163,6 +1227,7 @@ impl LookAhead {
             job.task.withdraw();
             return None;
         }
+        self.pool.needs(&job.task);
         let Prepared {
             read,
             elaborated,
@@ -1351,6 +1416,89 @@ mod tests {
         ] {
             assert_eq!(theorem_name(other), None, "{other}");
         }
+    }
+
+    /// The draft waits for the statement of the next theorem, and has no use yet for one that is
+    /// further on.
+    #[test]
+    fn workers_do_first_what_the_draft_needs_first() {
+        struct Note(usize, Arc<Mutex<Vec<usize>>>);
+        impl Run for Note {
+            fn run(&self) {
+                lock(&self.1).push(self.0);
+            }
+        }
+        let done = Arc::<Mutex<Vec<usize>>>::default();
+        let note = |number| Arc::new(Note(number, Arc::clone(&done)));
+        // Without a thread everything stays in the queue.
+        let mut pool = Pool::new(0);
+        pool.submit(note(100));
+        for command in [7, 5, 9] {
+            pool.submit_needed(command, note(command));
+        }
+        pool.submit(note(101));
+        pool.submit_needed(6, note(6));
+        // The draft has another idea of the command now.
+        pool.submit_needed(9, note(90));
+        while let Some(job) = lock(&pool.shared.queue).next() {
+            job.run();
+        }
+        assert_eq!(*lock(&done), [5, 6, 7, 90, 100, 101]);
+    }
+
+    #[test]
+    fn a_file_gets_more_threads_only_when_the_loop_asks_for_what_nobody_was_free_to_do() {
+        /// Not done before the gate is open.
+        struct Closed(Arc<(Mutex<bool>, Condvar)>);
+        impl Run for Closed {
+            fn run(&self) {
+                let mut open = lock(&self.0.0);
+                while !*open {
+                    open = self.0.1.wait(open).unwrap();
+                }
+            }
+        }
+        /// Opens it at the end, or else a pool would wait for its workers when this test fails.
+        struct Opening(Arc<(Mutex<bool>, Condvar)>);
+        impl Drop for Opening {
+            fn drop(&mut self) {
+                *lock(&self.0.0) = true;
+                self.0.1.notify_all();
+            }
+        }
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let mut pool = Pool::new(40);
+        let opening = Opening(Arc::clone(&gate));
+        for _ in 0..60 {
+            pool.submit(Arc::new(Closed(Arc::clone(&gate))));
+        }
+        assert_eq!(pool.threads.len(), AT_FIRST);
+
+        // Done, and at once with a worker, who is still at it.
+        pool.needs(&Task::<(), ()>::finished(()));
+        let begun = |queued| {
+            let task = Task::<(), ()>::new(TaskState::Running);
+            task.queued.set(queued).unwrap();
+            task
+        };
+        pool.needs(&begun(PATIENCE));
+        assert_eq!((pool.enough, pool.threads.len()), (AT_FIRST, AT_FIRST));
+
+        // Not begun, and begun late.
+        pool.needs(&Task::<(), ()>::of(Some(Box::new(()))));
+        assert_eq!((pool.enough, pool.threads.len()), (17, 17));
+        for most in [26, 39, 40, 40] {
+            pool.needs(&begun(PATIENCE * 2));
+            assert_eq!((pool.enough, pool.threads.len()), (most, most));
+        }
+        drop(opening);
+        drop(pool);
+
+        // Without work there is nothing for more threads to do, and never more than there may be.
+        let mut pool = Pool::new(12);
+        pool.needs(&begun(PATIENCE * 2));
+        assert_eq!((pool.enough, pool.threads.len()), (12, 0));
+        assert_eq!(Pool::new(4).enough, 4);
     }
 
     #[test]

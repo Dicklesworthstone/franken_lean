@@ -188,6 +188,7 @@ fn admitted_numeric_printers_preserve_logical_values_and_replay_native_printing(
 #eval let print := USize.repr; print (USize.ofNat 7)
 #eval let ofNat := USize.ofNat; USize.repr (ofNat 9)
 #eval USize.repr (USize.ofNat (USize.toNat (USize.ofNat 123)))
+#eval let word := USize.ofNat 321; Nat.repr (USize.toNat word + 1)
 #eval USize.repr (USize.ofNat System.Platform.numBits)
 #eval let width := System.Platform.getNumBits; USize.repr (USize.ofNat (width ()).val)
 #eval Nat.repr 0
@@ -207,6 +208,7 @@ fn admitted_numeric_printers_preserve_logical_values_and_replay_native_printing(
                 "7",
                 "9",
                 "123",
+                "322",
                 "64",
                 "64",
                 "0",

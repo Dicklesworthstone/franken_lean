@@ -1627,9 +1627,36 @@ impl Context {
             .known_type(&term.type_)?
             .ok_or_else(|| failure(SourceInferenceError::ExpectedType))?;
         let is_prop = matches!(self.whnf(&sort)?.node(), ExprNode::Sort { level } if level.normalize().is_zero());
-        let aux_name = match &state.private_decl_name {
-            Some(name) => name.clone(),
-            None => self.public_auxiliary_name("_proof", false)?,
+        // `mkAuxLemma`'s cache (vendored `Lean/Meta/Tactic/AuxLemma.lean:45-78`): a proof of a
+        // statement that this declaration has proved for its public world already is that theorem.
+        // The pin keeps its cache for the whole file.
+        let shared = (for_proof_tactic
+            && is_prop
+            && state.private_decl_name.is_none()
+            && !expr_has_sorry(&term.value))
+        .then(|| {
+            self.auxiliary_declarations
+                .iter()
+                .find_map(|decl| match decl {
+                    Declaration::Thm(theorem)
+                        if theorem.base.level_params == levels
+                            && self
+                                .auxiliary_visibility
+                                .private_bridge
+                                .contains(&theorem.base.name)
+                            && theorem.base.type_.is_alpha_equiv(&term.type_) =>
+                    {
+                        Some(theorem.base.name.clone())
+                    }
+                    _ => None,
+                })
+        })
+        .flatten();
+        let is_shared = shared.is_some();
+        let aux_name = match (&state.private_decl_name, shared) {
+            (Some(name), _) => name.clone(),
+            (None, Some(name)) => name,
+            (None, None) => self.public_auxiliary_name("_proof", false)?,
         };
         let base = ConstantVal {
             name: aux_name.clone(),
@@ -1686,11 +1713,13 @@ impl Context {
                     raw_priv_env = self.admit_auxiliary_into_env(&raw_priv_env, decl)?;
                 }
             }
-            raw_priv_env = self.admit_auxiliary_into_env(&raw_priv_env, full_decl.clone())?;
+            if !is_shared {
+                raw_priv_env = self.admit_auxiliary_into_env(&raw_priv_env, full_decl.clone())?;
+            }
             if let Some((stored_env, _)) = self.private_decl_world.as_mut() {
                 *stored_env = raw_priv_env;
             }
-        } else {
+        } else if !is_shared {
             let priv_checked_env = self.txn.env.clone();
             let _ = self.admit_auxiliary_into_env(&priv_checked_env, full_decl.clone())?;
         }
@@ -1708,12 +1737,14 @@ impl Context {
         self.native = state.saved_native;
         self.private_auxiliary_declarations = false;
         self.clear_world_caches();
-        let interface = Declaration::Axiom(AxiomVal {
-            base,
-            is_unsafe: false,
-        });
-        let public_env = self.txn.env.clone();
-        self.txn.env = self.admit_auxiliary_into_env(&public_env, interface)?;
+        if !is_shared {
+            let interface = Declaration::Axiom(AxiomVal {
+                base,
+                is_unsafe: false,
+            });
+            let public_env = self.txn.env.clone();
+            self.txn.env = self.admit_auxiliary_into_env(&public_env, interface)?;
+        }
         if let (Some(span), Declaration::Thm(thm)) = (state.syntax_span, &full_decl)
             && for_proof_tactic
             && is_prop
@@ -1738,7 +1769,9 @@ impl Context {
                 target_only: target_only_captures,
             });
         }
-        self.auxiliary_declarations.push(full_decl);
+        if !is_shared {
+            self.auxiliary_declarations.push(full_decl);
+        }
         self.auxiliary_visibility
             .private_bridge
             .insert(aux_name.clone());
@@ -2066,265 +2099,6 @@ impl Context {
             }
         }
         Ok((prepared, full_decls, public_interfaces))
-    }
-
-    /// Mirror Lean 4's `abstractNestedProofs` (`Lean/Meta/AbstractNestedProofs.lean`)
-    /// for `Prop`-valued `by ...` proofs embedded inside a non-`module` declaration
-    /// header (e.g. subtype witnesses `⟨x, by simpa ...⟩` in a theorem statement):
-    /// hoist closed proofs into a kernel-checked auxiliary theorem `<decl>._proof_k`
-    /// so later tactics and unification in the proof body do not repeatedly traverse
-    /// giant inlined proof terms. Falls back cleanly to `term` unchanged whenever
-    /// the proof is trivial or references open expression metavariables.
-    pub(in crate::source) fn try_abstract_header_proof(
-        &mut self,
-        saved_lctx: LocalContext,
-        term: Typed,
-    ) -> Result<Typed, NatDefinitionElabError> {
-        self.flush(false)?;
-        self.resolve_instances(false)?;
-        self.txn.lctx = saved_lctx.clone();
-        let orig_value = self.instantiate(&term.value)?;
-        let orig_type = self.instantiate(&term.type_)?;
-        let fallback = Typed {
-            value: orig_value.clone(),
-            type_: orig_type.clone(),
-        };
-        if matches!(
-            orig_value.node(),
-            ExprNode::FVar { .. }
-                | ExprNode::Const { .. }
-                | ExprNode::BVar { .. }
-                | ExprNode::Sort { .. }
-                | ExprNode::Lit { .. }
-        ) || orig_value.has_expr_mvar()
-            || orig_type.has_expr_mvar()
-            || orig_value.has_loose_bvars()
-            || orig_type.has_loose_bvars()
-            || self.aux_lemma_cache.0.len() >= MAX_AUXILIARY_LEMMAS
-        {
-            return Ok(fallback);
-        }
-        let mut sig_sources = Vec::new();
-        for source in decision::level_sources_in_order(&orig_type, || self.tick())? {
-            if !sig_sources.contains(&source) {
-                sig_sources.push(source);
-            }
-        }
-        let mut val_sources = Vec::new();
-        for source in decision::level_sources_in_order(&orig_value, || self.tick())? {
-            if !val_sources.contains(&source) {
-                val_sources.push(source);
-            }
-        }
-        let mut reads = self.elimination_reads(&orig_type)?;
-        reads.extend(self.elimination_reads(&orig_value)?);
-        let mut captures = Vec::new();
-        for local in saved_lctx.decls().iter().rev() {
-            self.tick()?;
-            if !reads.remove(&local.id) {
-                continue;
-            }
-            let mut local = local.clone();
-            local.type_ = self.instantiate(&local.type_)?;
-            if local.type_.has_expr_mvar() {
-                return Ok(fallback);
-            }
-            reads.extend(self.elimination_reads(&local.type_)?);
-            for source in decision::level_sources_in_order(&local.type_, || self.tick())? {
-                if !sig_sources.contains(&source) {
-                    sig_sources.push(source);
-                }
-            }
-            if let Some(val) = local.value.as_mut() {
-                *val = self.instantiate(val)?;
-                if val.has_expr_mvar() {
-                    return Ok(fallback);
-                }
-                reads.extend(self.elimination_reads(val)?);
-                for source in decision::level_sources_in_order(val, || self.tick())? {
-                    if !sig_sources.contains(&source) {
-                        sig_sources.push(source);
-                    }
-                }
-            }
-            captures.push(local);
-        }
-        if !reads.is_empty() {
-            return Ok(fallback);
-        }
-        let arguments: Vec<_> = captures
-            .iter()
-            .rev()
-            .filter(|local| local.value.is_none())
-            .map(|local| Expr::fvar(local.id.clone()))
-            .collect();
-        let mut closed_value = orig_value;
-        let mut closed_type = orig_type.clone();
-        for local in captures {
-            self.tick()?;
-            if let Some(val) = local.value {
-                closed_value = Expr::let_e(
-                    local.user_name.clone(),
-                    local.type_.clone(),
-                    val.clone(),
-                    closed_value
-                        .abstract_fvar(&local.id, 0)
-                        .map_err(|_| failure(SourceInferenceError::Scope))?,
-                    false,
-                );
-                let abs_ty = closed_type
-                    .abstract_fvar(&local.id, 0)
-                    .map_err(|_| failure(SourceInferenceError::Scope))?;
-                if abs_ty.has_loose_bvar(0) {
-                    closed_type = Expr::let_e(local.user_name, local.type_, val, abs_ty, false);
-                }
-            } else {
-                closed_value = Expr::lam(
-                    local.user_name.clone(),
-                    local.type_.clone(),
-                    closed_value
-                        .abstract_fvar(&local.id, 0)
-                        .map_err(|_| failure(SourceInferenceError::Scope))?,
-                    local.binder_info,
-                );
-                closed_type = Expr::forall_e(
-                    local.user_name,
-                    local.type_,
-                    closed_type
-                        .abstract_fvar(&local.id, 0)
-                        .map_err(|_| failure(SourceInferenceError::Scope))?,
-                    local.binder_info,
-                );
-            }
-        }
-        if closed_value.has_fvar()
-            || closed_type.has_fvar()
-            || closed_value.has_loose_bvars()
-            || closed_type.has_loose_bvars()
-        {
-            return Ok(fallback);
-        }
-        let mut sources = sig_sources;
-        let mut proof_only_mvars = Vec::new();
-        for source in val_sources {
-            match &source {
-                decision::LevelSource::Param(_) => {
-                    if !sources.contains(&source) {
-                        sources.push(source);
-                    }
-                }
-                decision::LevelSource::MVar(id) => {
-                    if !sources.contains(&source) {
-                        proof_only_mvars.push(id.clone());
-                    }
-                }
-            }
-        }
-        let levels: Vec<_> = sources
-            .iter()
-            .enumerate()
-            .map(|(index, _)| Name::str(Name::anonymous(), format!("u_{}", index + 1)))
-            .collect();
-        let mut old_params = Vec::new();
-        let mut new_param_levels = Vec::new();
-        let mut uctx = crate::universe::UniverseStore::new();
-        for (source, level_name) in sources.iter().zip(levels.iter()) {
-            match source {
-                decision::LevelSource::Param(name) => {
-                    old_params.push(name.clone());
-                    new_param_levels.push(Level::param(level_name.clone()));
-                }
-                decision::LevelSource::MVar(id) => {
-                    uctx.assign(id.clone(), Level::param(level_name.clone()));
-                }
-            }
-        }
-        for id in proof_only_mvars {
-            uctx.assign(id, Level::zero());
-        }
-        if !old_params.is_empty() {
-            closed_type = self.instantiate_params(&closed_type, &old_params, &new_param_levels)?;
-            closed_value =
-                self.instantiate_params(&closed_value, &old_params, &new_param_levels)?;
-        }
-        if closed_type.has_level_mvar() {
-            closed_type = uctx
-                .instantiate_expr(&closed_type)
-                .map_err(|_| failure(SourceInferenceError::ResourceLimit))?;
-        }
-        if closed_value.has_level_mvar() {
-            closed_value = uctx
-                .instantiate_expr(&closed_value)
-                .map_err(|_| failure(SourceInferenceError::ResourceLimit))?;
-        }
-        let Some(sort) = self.known_type(&closed_type)? else {
-            return Ok(fallback);
-        };
-        if !matches!(self.whnf(&sort)?.node(), ExprNode::Sort { level } if level.normalize().is_zero())
-        {
-            return Ok(fallback);
-        }
-        let mut aux_name = None;
-        for index in 0..self.aux_lemma_cache.0.len() {
-            self.tick()?;
-            let entry = &self.aux_lemma_cache.0[index];
-            if !entry.private && entry.type_.is_alpha_equiv(&closed_type) && entry.levels == levels
-            {
-                aux_name = Some(entry.name.clone());
-                break;
-            }
-        }
-        let aux_name = match aux_name {
-            Some(name) => name,
-            None => {
-                let temporary_names = self.aux_names.is_none();
-                if temporary_names {
-                    let Some(owner) = self.diagnostic_declaration.clone() else {
-                        return Ok(fallback);
-                    };
-                    self.aux_names = Some(
-                        self.header_aux_names
-                            .take()
-                            .unwrap_or_else(|| tactics::AuxNames::new(owner, false)),
-                    );
-                }
-                let reserved = self.aux_decl_name(&Name::from_components(["_proof"]));
-                if temporary_names {
-                    self.header_aux_names = self.aux_names.take();
-                }
-                let name = reserved?;
-                self.expose_auxiliary_declaration(Declaration::Thm(TheoremVal {
-                    base: ConstantVal {
-                        name: name.clone(),
-                        level_params: levels.clone(),
-                        type_: closed_type.clone(),
-                    },
-                    value: closed_value,
-                    all: vec![name.clone()],
-                }))?;
-                self.aux_lemma_cache.0.push(CachedLemma {
-                    type_: closed_type,
-                    levels,
-                    name: name.clone(),
-                    private: false,
-                });
-                name
-            }
-        };
-        let call_levels = sources
-            .into_iter()
-            .map(|source| match source {
-                decision::LevelSource::Param(name) => Level::param(name),
-                decision::LevelSource::MVar(id) => Level::mvar(id),
-            })
-            .collect();
-        let value = arguments
-            .into_iter()
-            .fold(Expr::const_(aux_name, call_levels), Expr::app);
-        Ok(Typed {
-            value,
-            type_: orig_type,
-        })
     }
 
     /// Mirror Lean 4's `Meta.abstractNestedProofs` (`Lean/Meta/AbstractNestedProofs.lean`):

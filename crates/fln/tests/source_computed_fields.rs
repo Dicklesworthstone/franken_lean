@@ -19,7 +19,7 @@ use fln::{
 use fln_comp::flbc::{
     CallableResultOwnership, Function, FunctionId, Instruction, Program, Register, ValidatedProgram,
 };
-use fln_core::expr::{BinderInfo, Expr, ExprNode};
+use fln_core::expr::{BinderInfo, Expr, ExprNode, Literal, NatLit};
 use fln_elab::implemented_by::ImplementedByTable;
 use fln_env::constants::{ConstantInfo, DefinitionSafety};
 use std::path::{Path, PathBuf};
@@ -671,6 +671,101 @@ unsafe def injected : Cache := unsafeCast (Cache.add._impl 99 2 Cache.empty)
     });
 }
 
+/// A caller that allows too few steps is told so, wherever they ran out. The checks of a family
+/// have bounds of their own, which say something about the family and nothing about the caller.
+#[test]
+fn a_program_that_gets_too_few_steps_is_stopped_by_that_limit() {
+    with_fixture(|fixture| {
+        let engine = checked(&fixture.imported.engine, SINGLE);
+        let program = b"#eval (Cache.add 2 (Cache.add 3 .empty)).total\n";
+        let run = |max_nodes| {
+            let mut limits = limits();
+            limits.ingress.max_nodes = max_nodes;
+            engine.execute_source_definitions(&[program], &KVMap::new(), limits)
+        };
+        let mut allowed = 500;
+        let mut stopped = 0;
+        while let Err(error) = run(allowed) {
+            let error = format!("{error:?}");
+            let limit = format!("ResourceLimit {{ resource: Nodes, limit: {allowed}, ");
+            assert!(error.contains(&limit), "{allowed}: {error}");
+            allowed += allowed / 4;
+            stopped += 1;
+        }
+        assert!(stopped > 8 && allowed < limits().ingress.max_nodes);
+    });
+}
+
+/// The list of claimed families is read under a bound of its own, taken from the caller's. What it
+/// did not need of that is there for the program.
+#[test]
+fn reading_the_claims_takes_no_more_steps_than_it_needs() {
+    with_fixture(|fixture| {
+        let plain = &fixture.imported.engine;
+        let claimed = checked(plain, SINGLE);
+        let least = |engine: &fln::Engine, program: &[u8]| {
+            let suffices = |max_nodes| {
+                let mut limits = limits();
+                limits.ingress.max_nodes = max_nodes;
+                (engine.execute_source_definitions(&[program], &KVMap::new(), limits)).is_ok()
+            };
+            let (mut low, mut high) = (0, limits().ingress.max_nodes);
+            assert!(suffices(high));
+            while high - low > 1 {
+                let middle = low + (high - low) / 2;
+                if suffices(middle) {
+                    high = middle;
+                } else {
+                    low = middle;
+                }
+            }
+            high
+        };
+        // What it takes to read them does not depend on the program. Their bound is half of what
+        // is left then, so to keep it would take as many steps again as the program itself.
+        let programs: [&[u8]; 2] = [
+            b"#eval (Prod.mk 2 3).fst\n",
+            b"#eval (Prod.mk (Prod.mk (Prod.mk 2 3).snd 4).fst (Prod.mk 5 (Prod.mk 6 7).fst).snd).snd\n",
+        ];
+        let costs = programs.map(|program| {
+            let (without, with) = (least(plain, program), least(&claimed, program));
+            assert!(without < with, "nobody read the claims: {without}");
+            (without, with - without)
+        });
+        assert!(costs[0].0 < costs[1].0, "{costs:?}");
+        assert_eq!(costs[0].1, costs[1].1, "{costs:?}");
+    });
+}
+
+/// `expression` with `value` in the place of every call of `callee`.
+fn with_calls_as(expression: &Expr, callee: &Name, value: &Expr) -> Expr {
+    let again = |expression: &Expr| with_calls_as(expression, callee, value);
+    match expression.node() {
+        ExprNode::App { f, a } => {
+            let mut head = f;
+            while let ExprNode::App { f, .. } = head.node() {
+                head = f;
+            }
+            match head.node() {
+                ExprNode::Const { name, .. } if name == callee => value.clone(),
+                _ => Expr::app(again(f), again(a)),
+            }
+        }
+        ExprNode::Lam {
+            binder_name,
+            binder_type,
+            body,
+            binder_info,
+        } => Expr::lam(
+            binder_name.clone(),
+            again(binder_type),
+            again(body),
+            *binder_info,
+        ),
+        _ => expression.clone(),
+    }
+}
+
 #[test]
 fn generated_inventory_refuses_changed_override_and_constructor_layout() {
     with_fixture(|fixture| {
@@ -698,13 +793,44 @@ fn generated_inventory_refuses_changed_override_and_constructor_layout() {
             panic!("generated constructor layout");
         };
         altered_layout.num_fields -= 1;
-        for replacement in [
-            ConstantInfo::Defn(altered_body),
-            ConstantInfo::Ctor(altered_layout),
+        // The equations of a field are read off its helper. Here the helper says `7` for every
+        // value and the replacements agree with it. The field itself says something else.
+        let seven = Expr::lit(Literal::Nat(NatLit::from_u64(7)));
+        let said = |label: &str, change: &dyn Fn(&Expr) -> Expr| {
+            let Some(ConstantInfo::Defn(mut definition)) = original.find(&name(label)).cloned()
+            else {
+                panic!("{label}");
+            };
+            definition.value = change(&definition.value);
+            ConstantInfo::Defn(definition)
+        };
+        let other_equations = vec![
+            said("Cache.total._sunfold", &|_| {
+                Expr::lam(
+                    Name::anonymous(),
+                    Expr::const_(name("Cache"), vec![]),
+                    seven.clone(),
+                    BinderInfo::Default,
+                )
+            }),
+            said("Cache.add._override", &|value| {
+                with_calls_as(value, &name("Nat.add"), &seven)
+            }),
+            said("Cache.total._override", &|value| {
+                with_calls_as(value, &name("OfNat.ofNat"), &seven)
+            }),
+        ];
+        for changed in &other_equations {
+            assert_ne!(original.find(changed.name()), Some(changed));
+        }
+        for replacements in [
+            vec![ConstantInfo::Defn(altered_body)],
+            vec![ConstantInfo::Ctor(altered_layout)],
+            other_equations,
         ] {
             let mut altered = Environment::new();
             for (label, _) in original.constants() {
-                if label != replacement.name() {
+                if replacements.iter().all(|changed| label != changed.name()) {
                     altered = altered.with_entry(original.entry(label).unwrap()).unwrap();
                 }
             }
@@ -718,7 +844,9 @@ fn generated_inventory_refuses_changed_override_and_constructor_layout() {
                         .unwrap();
                 }
             }
-            altered = altered.add_decl(replacement).unwrap();
+            for changed in replacements {
+                altered = altered.add_decl(changed).unwrap();
+            }
             let error = fln_elab::computed_fields::validated_family(
                 &altered,
                 &name("Cache"),
@@ -795,8 +923,9 @@ fn pinned_name_import_keeps_a_consistent_native_representation() {
             limits().kernel,
             Default::default(),
         )
-        .expect("pin import either recovers an exact Name model or retains inert tags");
-        assert_eq!(model.is_some(), families.contains(&name("Lean.Name")));
+        .unwrap();
+        // The pin's own replacements are exactly what is generated here, so the family is known.
+        assert!(model.is_some() && families.contains(&name("Lean.Name")));
         let source = r#"
 def inspectImportedName (value : Lean.Name) : Nat := match value with
   | .anonymous => 0
@@ -817,10 +946,139 @@ def inspectImportedName (value : Lean.Name) : Nat := match value with
         );
         let engine = checked(&fixture.imported.engine, source);
         execute(&engine, evaluations, &["7", "11", "0"]);
-        if model.is_some() {
-            let hash = "#eval BitVec.toNat (UInt64.toBitVec Lean.Name.anonymous.hash)\n";
-            reference(&fixture.compiler, hash, Some("1723"));
-            execute(&engine, hash, &["1723"]);
+        let hash = "#eval BitVec.toNat (UInt64.toBitVec Lean.Name.anonymous.hash)\n";
+        reference(&fixture.compiler, hash, Some("1723"));
+        execute(&engine, hash, &["1723"]);
+    });
+}
+
+/// The pin generates no replacement for a field that has an `extern` attribute, as
+/// `Lean.Expr.data` has: its native code reads the word out of the object.
+#[test]
+fn a_cached_word_that_native_code_reads_needs_no_replacement() {
+    with_fixture(|fixture| {
+        let family = |symbol: &str| {
+            format!(
+                r#"
+inductive Lean.Expr where
+  | leaf (word : UInt64)
+  | node (left right : Lean.Expr)
+with
+  @[computed_field, extern "{symbol}"]
+  data : @& Lean.Expr → UInt64
+    | .leaf word => word
+    | .node left right => mixHash left.data right.data
+"#
+            )
+        };
+        let source = r#"
+def leaf3 : Lean.Expr := .leaf (UInt64.ofNatLT 3 (of_decide_eq_true rfl))
+def leaf4 : Lean.Expr := .leaf (UInt64.ofNatLT 4 (of_decide_eq_true rfl))
+def wordOf (read : Lean.Expr → UInt64) (value : Lean.Expr) : Nat :=
+  BitVec.toNat (UInt64.toBitVec (read value))
+"#;
+        let evaluations = r#"#eval BitVec.toNat (UInt64.toBitVec leaf3.data)
+#eval BitVec.toNat (UInt64.toBitVec (Lean.Expr.node leaf3 (.node leaf4 leaf3)).data)
+#eval wordOf Lean.Expr.data (.node leaf3 leaf4)
+"#;
+        let output = Command::new(&fixture.compiler)
+            .arg("-j1")
+            .arg("--stdin")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                use std::io::Write;
+                let text = format!("{}{source}{evaluations}", family("lean_expr_data"));
+                child.stdin.take().unwrap().write_all(text.as_bytes())?;
+                child.wait_with_output()
+            })
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        let expected: Vec<&str> = text.lines().collect();
+        assert_eq!((expected.len(), expected[0]), (3, "3"));
+
+        let taken = "axiom Lean.Expr.data._override : Nat\n";
+        for (symbol, more, known) in [
+            ("lean_expr_data", "", true),
+            ("another_symbol", "", false),
+            ("lean_expr_data", taken, false),
+        ] {
+            let directory = fln_core::scratch::ScratchRoot::suite("computed-extern").unwrap();
+            std::fs::write(
+                directory.join("Words.lean"),
+                format!("prelude\nimport Init.Prelude\n{}{more}", family(symbol)),
+            )
+            .unwrap();
+            let output = Command::new(&fixture.compiler)
+                .current_dir(directory.path())
+                .args(["-j1", "-o", "Words.olean", "Words.lean"])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let words = std::fs::read(directory.join("Words.olean")).unwrap();
+            let (prelude, module) = (name("Init.Prelude"), name("Words"));
+            let engine = Engine::builder()
+                .build_empty()
+                .import_olean_modules_for_source(
+                    &[
+                        OleanModuleInput {
+                            name: &prelude,
+                            artifact: &fixture.prelude[0],
+                            server_artifact: Some(&fixture.prelude[1]),
+                            private_artifact: Some(&fixture.prelude[2]),
+                        },
+                        OleanModuleInput {
+                            name: &module,
+                            artifact: &words,
+                            server_artifact: None,
+                            private_artifact: None,
+                        },
+                    ],
+                    std::slice::from_ref(&module),
+                    &KVMap::new(),
+                    SourceOleanImportLimits::new(OleanCheckLimits::new(
+                        IMPORT_STACK,
+                        Budget::for_stack_bytes(IMPORT_STACK),
+                    )),
+                )
+                .unwrap()
+                .into_complete()
+                .unwrap()
+                .engine;
+            let model = fln_elab::computed_fields::validated_family(
+                engine.environment(),
+                &name("Lean.Expr"),
+                limits().kernel,
+                Default::default(),
+            )
+            .unwrap();
+            // A declaration of that name is not the pin's, so the family is another one.
+            let replacement = name("Lean.Expr.data._override");
+            assert_eq!(
+                engine.environment().contains(&replacement),
+                !more.is_empty()
+            );
+            let Some(model) = model else {
+                assert!(
+                    !more.is_empty(),
+                    "a family needs no replacement for such a field"
+                );
+                continue;
+            };
+            assert!(more.is_empty());
+            assert_eq!(model.extern_getters.len(), 1);
+            assert_eq!(model.extern_getters[0].0, name("Lean.Expr.data"));
+            let engine = checked(&engine, source);
+            if known {
+                execute(&engine, evaluations, &expected);
+            } else {
+                // Only the function that the pin's own field names is known to read the word.
+                engine
+                    .execute_source_definitions(&[evaluations.as_bytes()], &KVMap::new(), limits())
+                    .expect_err("an unknown native function is not replaced by the logical body");
+            }
         }
     });
 }

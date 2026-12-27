@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 use super::*;
+use fln::source_check::modules::imported::SourceOleanImport;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -69,6 +70,33 @@ fn metadata(bytes: &[u8]) -> fln_olean::source_extensions::SourceExtensions {
     fln_olean::source_extensions::decode(&blocks, Default::default()).unwrap()
 }
 
+fn imported_prelude(library: &Path) -> SourceOleanImport {
+    let prelude = name("Init.Prelude");
+    let read = |file: &str| std::fs::read(library.join(file)).unwrap();
+    let public = read("Init/Prelude.olean");
+    let server = read("Init/Prelude.olean.server");
+    let private = read("Init/Prelude.olean.private");
+    Engine::builder()
+        .build_empty()
+        .import_olean_modules_for_source(
+            &[OleanModuleInput {
+                name: &prelude,
+                artifact: &public,
+                server_artifact: Some(&server),
+                private_artifact: Some(&private),
+            }],
+            std::slice::from_ref(&prelude),
+            &KVMap::new(),
+            SourceOleanImportLimits::new(OleanCheckLimits::new(
+                BYTES,
+                Budget::for_stack_bytes(PIN_STACK),
+            )),
+        )
+        .unwrap()
+        .into_complete()
+        .unwrap()
+}
+
 fn replacement_headers(bytes: &[u8]) -> Vec<fln_olean::ir::IrDecl> {
     let blocks = fln_olean::region::OleanView::parse(bytes)
         .unwrap()
@@ -118,6 +146,73 @@ fn run_reference(compiler: &Path, library: &Path, directory: &Path, file: &str, 
     );
 }
 
+/// The type of `data` is a definition for a word, as `Lean.Level.Data` is.
+const PACKET: &str = r#"def Packet.Data := UInt64
+inductive Packet where
+  | leaf (word : UInt64)
+  | node (left right : Packet)
+  | tag (flag : Bool) (rest : Packet)
+with
+  @[computed_field] data : Packet → Packet.Data
+    | .leaf word => word
+    | .node left right => mixHash left.data right.data
+    | .tag _ rest => rest.data
+  @[computed_field, inline] depth : Packet → Nat
+    | .leaf _ => 0
+    | .node left _ => Nat.succ left.depth
+    | .tag _ rest => rest.depth
+"#;
+
+#[test]
+fn every_generated_declaration_is_the_pins() {
+    let Some((compiler, library)) = reference() else {
+        return;
+    };
+    std::thread::Builder::new()
+        .stack_size(PIN_STACK)
+        .spawn(move || {
+            let workspace = fln_core::scratch::ScratchRoot::suite("computed-fields-pin").unwrap();
+            std::fs::write(
+                workspace.join("Packet.lean"),
+                format!("prelude\nimport Init.Prelude\n{PACKET}"),
+            )
+            .unwrap();
+            run_reference(
+                &compiler,
+                &library,
+                workspace.path(),
+                "Packet.lean",
+                &["-o", "Packet.olean"],
+            );
+            let bytes = std::fs::read(workspace.join("Packet.olean")).unwrap();
+            let pinned = decode_olean_artifact(&bytes, OleanDecodeLimits::new(BYTES)).unwrap();
+            let engine = checked(&imported_prelude(&library).engine, PACKET);
+            // Binder names and the declared `Packet.Data` included: an imported family is
+            // recognised by making these declarations again.
+            let mut compared = 0;
+            for expected in &pinned.constants {
+                let label = expected.name().to_display_string();
+                // `ctorIdx` has an `_impl` of its own, which every such type has.
+                if (label.contains("._impl") || label.contains("._override"))
+                    && !label.starts_with("Packet.ctorIdx")
+                {
+                    assert_eq!(
+                        engine.environment().find(expected.name()),
+                        Some(expected),
+                        "{label}"
+                    );
+                    compared += 1;
+                }
+            }
+            // The family with three constructors, `rec` and `casesOn`; then the replacements
+            // of the constructors, of `casesOn` and of both fields.
+            assert_eq!(compared, 6 + 6);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 #[test]
 fn actual_pin_reads_native_computed_field_tags_and_matches_cache_declarations() {
     let Some((compiler, library)) = reference() else {
@@ -142,27 +237,8 @@ fn actual_pin_reads_native_computed_field_tags_and_matches_cache_declarations() 
 
             // The native producer checks the actual Prelude and every new logical
             // declaration; neither the seed nor an assumed family substitutes for it.
-            let prelude = name("Init.Prelude");
-            let public = std::fs::read(library.join("Init/Prelude.olean")).unwrap();
-            let server = std::fs::read(library.join("Init/Prelude.olean.server")).unwrap();
-            let private = std::fs::read(library.join("Init/Prelude.olean.private")).unwrap();
             let admission = EngineAdmissionLimits::new(Budget::for_stack_bytes(PIN_STACK));
-            let base = Engine::builder()
-                .build_empty()
-                .import_olean_modules_for_source(
-                    &[OleanModuleInput {
-                        name: &prelude,
-                        artifact: &public,
-                        server_artifact: Some(&server),
-                        private_artifact: Some(&private),
-                    }],
-                    std::slice::from_ref(&prelude),
-                    &KVMap::new(),
-                    SourceOleanImportLimits::new(OleanCheckLimits::new(BYTES, admission.kernel)),
-                )
-                .unwrap()
-                .into_complete()
-                .unwrap();
+            let base = imported_prelude(&library);
             let initial = base.engine.logical_root(&KVMap::new());
             assert_recursive_computed_field_bundle(&base.engine);
             assert_mutual_computed_field_order(&base.engine);

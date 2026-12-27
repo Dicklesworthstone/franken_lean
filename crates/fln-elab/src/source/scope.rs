@@ -12,7 +12,7 @@ mod open;
 pub mod options;
 mod reserved;
 pub use reserved::is_reserved as is_reserved_name;
-pub(in crate::source) use reserved::structurally_recursive;
+pub(in crate::source) use reserved::{INDUCTION_PRINCIPLES, structurally_recursive};
 pub mod simp;
 pub mod symm;
 pub mod variables;
@@ -1513,6 +1513,36 @@ impl Context {
             })),
             None => Ok(()),
         }
+    }
+
+    /// `ensureFunIndReservedNamesAvailable` (Lean/Elab/PreDefinition/Main.lean:152), which the pin
+    /// runs for every `group` of functions that call one another, in its order, before it asks
+    /// whether they terminate. It has declared their `let rec` and `where` functions by then.
+    pub(super) fn ensure_induction_names_available(
+        &mut self,
+        group: &[Name],
+    ) -> Result<(), NatDefinitionElabError> {
+        let [of_each, of_all] = INDUCTION_PRINCIPLES;
+        let names = group.iter().map(|function| (function, of_each));
+        for (function, suffix) in names.chain(group.first().map(|first| (first, of_all))) {
+            self.tick()?;
+            let taken = Name::str(function.clone(), suffix);
+            if self.txn.env.contains(&taken) || self.local_function_lifting.declares(&taken) {
+                return Err(error(ScopeError::ReservedNameTaken {
+                    declaration: function.clone(),
+                    taken,
+                }));
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Self::ensure_induction_names_available`] for the definition whose body this is.
+    pub(super) fn ensure_own_induction_names_available(
+        &mut self,
+    ) -> Result<(), NatDefinitionElabError> {
+        let own = self.diagnostic_declaration.clone();
+        self.ensure_induction_names_available(own.as_slice())
     }
 }
 

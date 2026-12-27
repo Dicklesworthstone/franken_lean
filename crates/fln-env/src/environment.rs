@@ -1568,15 +1568,41 @@ impl PmapMerkleRootBuilder {
 /// sorted copy of the entire registry for every journal update.
 struct RegisteredExtension {
     state: ExtensionState,
+    /// Where the first rows were checked, if not where those of the other journals were
+    /// ([`Environment::with_journal_validated_in`]).
+    validation: Option<Arc<JournalValidation>>,
     root_entry: OnceLock<(Box<[u8]>, Digest)>,
+}
+
+struct JournalValidation {
+    /// The journal when it was bound to `world`.
+    rows: ExtensionState,
+    world: Environment,
 }
 
 impl RegisteredExtension {
     fn shared(state: ExtensionState) -> Arc<Self> {
+        Self::validated_in(None, state)
+    }
+
+    fn validated_in(
+        validation: Option<Arc<JournalValidation>>,
+        state: ExtensionState,
+    ) -> Arc<Self> {
         Arc::new(Self {
             state,
+            validation,
             root_entry: OnceLock::new(),
         })
+    }
+
+    /// Whether both are bound to the same world of their own, or neither to any.
+    fn has_same_validation(&self, other: &Self) -> bool {
+        match (&self.validation, &other.validation) {
+            (None, None) => true,
+            (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+            _ => false,
+        }
     }
 
     fn root_entry(&self, name: &Name) -> (&[u8], &Digest) {
@@ -1594,6 +1620,9 @@ impl RegisteredExtension {
 impl PartialEq for RegisteredExtension {
     fn eq(&self, other: &Self) -> bool {
         self.state == other.state
+            && (self.has_same_validation(other)
+                || matches!((&self.validation, &other.validation), (Some(left), Some(right))
+                    if left.rows == right.rows && left.world == right.world))
     }
 }
 
@@ -1621,6 +1650,9 @@ impl MetadataValidationPrefix {
             (None, None) => {}
             (Some(old), Some(new)) if Weak::ptr_eq(old, new) => {}
             _ => return 0,
+        }
+        if !self.extension.has_same_validation(&next.extension) {
+            return 0;
         }
         let old = &self.extension.state;
         let new = &next.extension.state;
@@ -2766,10 +2798,18 @@ impl Environment {
     /// the separately retained implementation cannot change logical lookup.
     #[must_use]
     pub fn with_imported_metadata_validation(&self, checked_complete: &Self) -> Self {
+        // This is for all journals, also for those that have been bound on their own.
+        let mut extensions = self.extensions.clone();
+        for (name, journal) in self.extensions.iter() {
+            if journal.validation.is_some() {
+                let journal = RegisteredExtension::shared(journal.state.clone());
+                extensions = extensions.insert(name.clone(), journal);
+            }
+        }
         let validation = Environment::of(EnvironmentState {
             constants: checked_complete.constants.clone(),
             digests: checked_complete.digests.clone(),
-            extensions: self.extensions.clone(),
+            extensions: extensions.clone(),
             metadata_validation: None,
             assumptions: checked_complete.assumptions.clone(),
             base_layer: checked_complete.base_layer.clone(),
@@ -2781,7 +2821,7 @@ impl Environment {
         Environment::of(EnvironmentState {
             constants: self.constants.clone(),
             digests: self.digests.clone(),
-            extensions: self.extensions.clone(),
+            extensions,
             metadata_validation: Some(Arc::new(validation)),
             assumptions: self.assumptions.clone(),
             base_layer: self.base_layer.clone(),
@@ -2789,6 +2829,44 @@ impl Environment {
             lineage: self.lineage.clone(),
             observer: self.observer.clone(),
         })
+    }
+
+    /// [`Self::with_imported_metadata_validation`] for the rows of one journal, where
+    /// `checked_complete` has been checked in the same way. The other journals stay with the world
+    /// their rows were validated in, so whatever was read from them still holds.
+    ///
+    /// This is for a journal whose rows are about single declarations, of which a later row says
+    /// that they are something the visible environment does not show. A table that goes on from
+    /// the first rows of an earlier journal must see that these were validated in the same world
+    /// ([`Self::validates_as`]).
+    #[must_use]
+    pub fn with_journal_validated_in(&self, journal: &Name, checked_complete: &Self) -> Self {
+        let Some(registered) = self.registered(journal) else {
+            return self.clone();
+        };
+        let mut world = checked_complete.clone();
+        // As in a world for all journals.
+        world.state_mut().observer = checked_complete.is_draft().then(Arc::default);
+        let state = registered.state.clone();
+        let validation = JournalValidation {
+            rows: state.clone(),
+            world,
+        };
+        let bound = RegisteredExtension::validated_in(Some(Arc::new(validation)), state);
+        let mut result = self.clone();
+        result.state_mut().extensions = self.extensions.insert(journal.clone(), bound);
+        result
+    }
+
+    /// Whether the rows of `journal` that were not validated where they were added were validated
+    /// in the same world here as in `other`. Conservative, like [`Self::has_same_snapshot`].
+    pub fn validates_as(&self, other: &Self, journal: &Name) -> bool {
+        self.has_same_metadata_validation(other)
+            && match (self.registered(journal), other.registered(journal)) {
+                (Some(here), Some(there)) => here.has_same_validation(there),
+                (Some(only), None) | (None, Some(only)) => only.validation.is_none(),
+                (None, None) => true,
+            }
     }
 
     /// Whether this environment carries a distinct imported metadata-validation
@@ -2805,17 +2883,15 @@ impl Environment {
         if let Some(observer) = &self.observer {
             observer.journal(name);
         }
-        if self.is_provisional()
-            || self
-                .metadata_validation
-                .as_deref()
-                .is_some_and(Self::is_provisional)
-        {
+        let extension = self.extensions.get(name)?;
+        let own = extension.validation.as_deref().map(|own| &own.world);
+        let worlds = [Some(self), self.metadata_validation.as_deref(), own];
+        if worlds.into_iter().flatten().any(Self::is_provisional) {
             return None;
         }
         Some(MetadataValidationPrefix {
             names: self.digests.entries.clone(),
-            extension: Arc::clone(self.extensions.get(name)?),
+            extension: Arc::clone(extension),
             validation: self.metadata_validation.as_ref().map(Arc::downgrade),
         })
     }
@@ -2831,11 +2907,18 @@ impl Environment {
         &self,
         name: &Name,
     ) -> impl Iterator<Item = (&ExtensionEntry, &Environment)> {
-        let current = self.extension(name);
-        let validation = self.metadata_validation.as_deref();
+        let current = self.registered(name);
         // Only the rows that are here as well tell the reader anything, and it has asked for those.
-        let baseline = validation.and_then(|env| env.extensions.get(name));
-        let baseline = baseline.map(|journal| &journal.state);
+        let (baseline, validation) = match current.and_then(|journal| journal.validation.as_deref())
+        {
+            Some(own) => (Some(&own.rows), Some(&own.world)),
+            None => {
+                let all = self.metadata_validation.as_deref();
+                let journal = all.and_then(|env| env.extensions.get(name));
+                (journal.map(|journal| &journal.state), all)
+            }
+        };
+        let current = current.map(|journal| &journal.state);
         let mut prefix = matches!((current, baseline), (Some(current), Some(baseline))
             if current.descriptor == baseline.descriptor);
         let mut prior = baseline.into_iter().flat_map(ExtensionState::entries);
@@ -3508,18 +3591,17 @@ impl Environment {
         extension: &Name,
         payload: impl Into<Arc<[u8]>>,
     ) -> Result<Environment, EnvError> {
-        let Some(state) = self.extension(extension) else {
+        let Some(journal) = self.registered(extension) else {
             return Err(EnvError::UnknownExtension {
                 name: extension.clone(),
             });
         };
-        let next = state.push_entry(payload);
+        let next = journal.state.push_entry(payload);
+        let next = RegisteredExtension::validated_in(journal.validation.clone(), next);
         Ok(Environment::of(EnvironmentState {
             constants: self.constants.clone(),
             digests: self.digests.clone(),
-            extensions: self
-                .extensions
-                .insert(extension.clone(), RegisteredExtension::shared(next)),
+            extensions: self.extensions.insert(extension.clone(), next),
             metadata_validation: self.metadata_validation.clone(),
             assumptions: self.assumptions.clone(),
             base_layer: self.base_layer.clone(),
@@ -3530,12 +3612,14 @@ impl Environment {
     }
 
     pub fn extension(&self, name: &Name) -> Option<&ExtensionState> {
+        self.registered(name).map(|registered| &registered.state)
+    }
+
+    fn registered(&self, name: &Name) -> Option<&RegisteredExtension> {
         if let Some(observer) = &self.observer {
             observer.journal(name);
         }
-        self.extensions
-            .get(name)
-            .map(|registered| &registered.state)
+        self.extensions.get(name).map(Arc::as_ref)
     }
 
     /// Replace one registered extension slot with the exact immutable state from
@@ -3627,9 +3711,10 @@ impl Environment {
         cancellation: Option<&dyn CancellationProbe>,
     ) -> Outcome<Result<Environment, EnvError>> {
         let name = &checkpoint.descriptor().name;
-        let Some(registered) = self.extension(name) else {
+        let Some(journal) = self.registered(name) else {
             return Outcome::complete(Err(EnvError::UnknownExtension { name: name.clone() }));
         };
+        let registered = &journal.state;
         if checkpoint.mode() == CheckpointSemantics::FullJournal
             && registered.descriptor != *checkpoint.descriptor()
         {
@@ -3654,12 +3739,12 @@ impl Environment {
             |restored| {
                 restored
                     .map(|state| {
+                        let validation = journal.validation.clone();
+                        let restored = RegisteredExtension::validated_in(validation, state);
                         Environment::of(EnvironmentState {
                             constants: self.constants.clone(),
                             digests: self.digests.clone(),
-                            extensions: self
-                                .extensions
-                                .insert(name.clone(), RegisteredExtension::shared(state)),
+                            extensions: self.extensions.insert(name.clone(), restored),
                             metadata_validation: self.metadata_validation.clone(),
                             assumptions: self.assumptions.clone(),
                             base_layer: self.base_layer.clone(),
@@ -4710,6 +4795,94 @@ mod tests {
             local.logical_root(&KVMap::new()),
             bound.logical_root(&KVMap::new())
         );
+    }
+
+    /// Which of `worlds` the rows of `journal` are validated in, `None` if in `env` itself.
+    fn validated_in(env: &Environment, journal: &str, marks: &[&str]) -> Vec<Option<usize>> {
+        env.metadata_validation_entries(&n(journal))
+            .map(|(_, world)| marks.iter().rposition(|mark| world.contains(&n(mark))))
+            .collect()
+    }
+
+    #[test]
+    fn a_journal_that_is_bound_alone_leaves_the_others_where_they_were() {
+        let row = |env: &Environment, journal: &str, row: u8| {
+            env.push_extension_entry(&n(journal), vec![row]).unwrap()
+        };
+        let add = |env: &Environment, name: &str| env.add_decl(axiom(name)).unwrap();
+        let mut start = add(&Environment::new(), "visible");
+        for journal in ["one", "two"] {
+            start = start.register_extension(descriptor(journal)).unwrap();
+            start = row(&start, journal, 1);
+        }
+        // Three worlds that each show more than the one before.
+        let marks = ["imported", "hidden", "second"];
+        let imported = add(&start, marks[0]);
+        let complete = add(&imported, marks[1]);
+        let later = add(&complete, marks[2]);
+        let public = start.with_imported_metadata_validation(&imported);
+        let of = |env: &Environment, journal| validated_in(env, journal, &marks);
+        assert_eq!([of(&public, "one"), of(&public, "two")], [[Some(0)]; 2]);
+
+        let before = row(&public, "one", 2);
+        assert_eq!(of(&before, "one"), [Some(0), None]);
+        let alone = before.with_journal_validated_in(&n("one"), &complete);
+        assert_eq!(of(&alone, "one"), [Some(1); 2]);
+        assert_eq!(of(&alone, "two"), [Some(0)]);
+        assert!(!alone.contains(&n("hidden")) && alone.has_same_declarations(&before));
+        let options = KVMap::new();
+        assert_eq!(alone.logical_root(&options), before.logical_root(&options));
+
+        // What was read from the other journal still holds, and nothing that depends on this one.
+        assert!(alone.has_same_metadata_validation(&before));
+        assert!(alone.preserves_extensions_from(&before, &[&n("two")]));
+        assert!(!alone.preserves_extensions_from(&before, &[&n("one")]));
+        assert!(alone.validates_as(&before, &n("two")));
+        assert!(!alone.validates_as(&before, &n("one")));
+        assert!(!before.validates_as(&alone, &n("one")));
+        assert!(!alone.has_same_snapshot(&before));
+        assert_ne!(alone, before);
+        assert_eq!(
+            alone,
+            before.with_journal_validated_in(&n("one"), &complete)
+        );
+        assert_eq!(
+            alone.verify_declaration_delta(&before, &[]),
+            Err(DeclarationDeltaError::ExtensionStateChanged)
+        );
+        let prefix = |env: &Environment| env.metadata_validation_prefix(&n("one")).unwrap();
+        assert_eq!(prefix(&before).preserved_len(&prefix(&alone)), 0);
+
+        // Rows that are added later are validated where they are added, and it stays bound.
+        let next = add(&row(&alone, "one", 3), "local");
+        assert_eq!(of(&next, "one"), [Some(1), Some(1), None]);
+        assert_eq!(of(&row(&next, "two", 2), "two"), [Some(0), None]);
+        assert!(next.validates_as(&alone, &n("one")));
+        assert_eq!(prefix(&alone).preserved_len(&prefix(&next)), 2);
+        // Another world takes the place of the first one, for all rows that are there.
+        let next = next.with_journal_validated_in(&n("one"), &later);
+        assert_eq!(of(&next, "one"), [Some(2); 3]);
+        assert_eq!(of(&next, "two"), [Some(0)]);
+        assert!(!next.validates_as(&alone, &n("one")));
+        // So does one for all journals.
+        let all = next.with_imported_metadata_validation(&complete);
+        assert_eq!(of(&all, "one"), [Some(1); 3]);
+        assert_eq!(of(&all, "two"), [Some(1)]);
+        assert!(all.validates_as(&all.clone(), &n("one")));
+        // A journal that is taken from elsewhere brings its world along.
+        let taken = before.reset_extension_from(&next, &n("one")).unwrap();
+        assert_eq!(of(&taken, "one"), [Some(2); 3]);
+        // Nothing is there to be bound.
+        let nothing = before.with_journal_validated_in(&n("three"), &complete);
+        assert!(nothing.has_same_snapshot(&before));
+        assert!(nothing.validates_as(&before, &n("three")));
+        // An assumption is not a checked declaration.
+        let assumed = ProvisionalEnvironment::from_admitted(start.clone())
+            .assume_constants(&[axiom("private")])
+            .unwrap();
+        let assumed = before.with_journal_validated_in(&n("one"), assumed.as_check_environment());
+        assert!(assumed.metadata_validation_prefix(&n("one")).is_none());
+        assert!(assumed.metadata_validation_prefix(&n("two")).is_some());
     }
 
     #[test]

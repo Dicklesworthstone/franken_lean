@@ -768,8 +768,11 @@ impl Context {
                                         }
                                     }
                                     None => self
-                                        .simp_first_rewrite(
+                                        .simp_first_rewrite_among(
                                             &rules,
+                                            post_index
+                                                .as_ref()
+                                                .and_then(|pi| pi.places(&rules, index.as_ref())),
                                             permute,
                                             Some(&target),
                                             |this, rule| {

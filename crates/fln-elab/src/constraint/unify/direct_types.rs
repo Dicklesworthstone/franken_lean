@@ -9,7 +9,8 @@
 //! to the kernel, and the finished declaration goes to it in any case.
 //!
 //! No type is built. A declared type stays as it is, with the universes and the arguments that it
-//! is used with beside it ([`Stated`]), and two such types are compared in step.
+//! is used with beside it ([`Stated`]), and two such types are compared in step. A universe that is
+//! not known yet is equal to itself only, so what fits does so whatever it becomes.
 use super::{Engine, UnificationError};
 use crate::lctx::{LocalContext, LocalDecl};
 use fln_core::expr::MVarId;
@@ -90,6 +91,8 @@ struct Reading<'e> {
     locals: &'e LocalContext,
     /// How many of `locals` are in scope.
     scope: usize,
+    /// The locals whose types have holes and are not apparently types.
+    unsettled: Vec<bool>,
     opaque: &'e BTreeSet<Name>,
     terms: u32,
 }
@@ -186,7 +189,7 @@ impl Reading<'_> {
                     .find(id)
                     .filter(|local| local.index < self.scope)?;
                 let type_ = &local.type_;
-                if type_.has_expr_mvar() || type_.has_level_mvar() {
+                if type_.has_expr_mvar() || self.unsettled[local.index] {
                     return None;
                 }
                 Stated::as_it_stands(type_)
@@ -343,8 +346,7 @@ impl Engine<'_> {
         expected: &Expr,
         locals: &LocalContext,
     ) -> Result<bool, UnificationError> {
-        let is_open =
-            |term: &Expr| term.has_expr_mvar() || term.has_level_mvar() || term.has_loose_bvars();
+        let is_open = |term: &Expr| term.has_expr_mvar() || term.has_loose_bvars();
         if is_open(value)
             || is_open(expected)
             || matches!(
@@ -356,19 +358,19 @@ impl Engine<'_> {
         }
         let (checked, seen) = self.checked_locals_mask(locals)?;
         let mut stated = LocalContext::new();
-        if checked < locals.len() {
+        let has_holes = |term: &Expr| term.has_expr_mvar() || term.has_level_mvar();
+        let is_restated =
+            checked < locals.len() || locals.decls().iter().any(|local| has_holes(&local.type_));
+        if is_restated {
             for local in locals.decls() {
-                if local.is_let() {
+                if local.is_let() && !seen[local.index] {
                     return Ok(false);
                 }
-                let type_ = if is_open(&local.type_) {
+                let type_ = if has_holes(&local.type_) {
                     self.instantiate(&local.type_)?
                 } else {
                     local.type_.clone()
                 };
-                if is_open(&type_) {
-                    return Ok(false);
-                }
                 stated.add_param(
                     local.id.clone(),
                     local.user_name.clone(),
@@ -381,12 +383,9 @@ impl Engine<'_> {
             crate::reducibility::table(&self.work.env).map_err(UnificationError::Reducibility)?;
         let mut reading = Reading {
             env: &self.work.env,
-            locals: if checked < locals.len() {
-                &stated
-            } else {
-                locals
-            },
+            locals: if is_restated { &stated } else { locals },
             scope: 0,
+            unsettled: vec![false; locals.len()],
             opaque: reducibility.opaque_definitions(),
             terms: 0,
         };
@@ -397,13 +396,19 @@ impl Engine<'_> {
             .filter(unseen)
             .try_for_each(|local| {
                 reading.scope = local.index;
-                reading.is_type(&local.type_, 0)
+                let is_type = reading.is_type(&local.type_, 0);
+                if is_type.is_none() && has_holes(&local.type_) {
+                    // It is asked about only if the value or its type mentions it.
+                    reading.unsettled[local.index] = true;
+                    return Some(());
+                }
+                is_type
             })
             .and_then(|()| {
                 reading.scope = locals.len();
                 reading.fits(value, Stated::as_it_stands(expected), 0)
             });
-        let terms = reading.terms;
+        let (terms, unsettled) = (reading.terms, reading.unsettled);
         for _ in 0..terms {
             self.meter.node()?;
         }
@@ -411,11 +416,16 @@ impl Engine<'_> {
             return Ok(false);
         }
         if checked < locals.len() {
-            // What a local depends on is looked up there.
+            let mut taken = LocalContext::new();
             for local in stated.decls().iter().filter(unseen) {
-                self.scan(&local.type_)?;
+                if !unsettled[local.index] {
+                    // What a local depends on is looked up there.
+                    self.scan(&local.type_)?;
+                    let (id, name) = (local.id.clone(), local.user_name.clone());
+                    taken.add_param(id, name, local.type_.clone(), local.binder_info);
+                }
             }
-            self.remember_checked_locals(target, checked, &seen, &HashSet::new(), &stated)?;
+            self.remember_checked_locals(target, checked, &seen, &HashSet::new(), &taken)?;
         }
         Ok(true)
     }
@@ -428,6 +438,7 @@ mod tests {
     use crate::mvar::MetavarKind;
     use crate::txn::ElabTxn;
     use fln_core::expr::{BinderInfo, FVarId, MVarId, NatLit};
+    use fln_core::level::LMVarId;
     use fln_core::options::KVMap;
     use fln_env::constants::{AxiomVal, ConstantVal, DefinitionVal, ReducibilityHints};
     use fln_kernel::verdict::Budget;
@@ -733,6 +744,117 @@ mod tests {
         let reduces = Expr::app(identity, c("A"));
         let (accepted, asked) = assign(&txn, &Expr::app(local("g"), local("h")), &reduces, true);
         assert!(accepted && asked > 0);
+    }
+
+    /// `{x : Option {a // p a}}` in a header: no choice of both universes for themselves makes the
+    /// type of `x` a type. It is one if `max 1 ?u` is `?v + 1`, which is not known yet.
+    #[test]
+    fn a_local_with_a_stuck_universe_refuses_only_what_mentions_it() {
+        let hole = |name: &str| Level::mvar(LMVarId(n(name)));
+        let subtype = ConstantVal {
+            name: n("Sub"),
+            level_params: vec![n("u")],
+            type_: pi(
+                [Expr::sort(u())],
+                Expr::sort(Level::max(Level::one(), u()).unwrap()),
+            ),
+        };
+        let some = ConstantVal {
+            name: n("Some"),
+            level_params: vec![n("u")],
+            type_: Expr::sort(u()),
+        };
+        let env = [subtype, some]
+            .into_iter()
+            .fold(world(var(0)), |env, base| {
+                let is_unsafe = false;
+                env.add_decl(ConstantInfo::Axiom(AxiomVal { base, is_unsafe }))
+                    .unwrap()
+            });
+        // It may mention another local, or none.
+        for part in [local("B"), at("Some", hole("u"))] {
+            refuses_only_what_mentions_it(&env, part);
+        }
+    }
+
+    fn refuses_only_what_mentions_it(env: &Environment, part: Expr) {
+        let hole = |name: &str| Level::mvar(LMVarId(n(name)));
+        let stuck = Expr::app(at("F", hole("v")), Expr::app(at("Sub", hole("u")), part));
+        let mut txn = ElabTxn::new(env.clone(), KVMap::new(), 19);
+        for (name, type_) in [
+            ("B", Expr::sort(hole("u"))),
+            ("x", stuck.clone()),
+            ("y", c("A")),
+        ] {
+            let id = FVarId(n(name));
+            txn.lctx
+                .add_param(id.clone(), id.0.clone(), type_, BinderInfo::Default);
+        }
+        assert_eq!(assign(&txn, &local("y"), &c("A"), true), (true, 0));
+        let (accepted, asked) = assign(&txn, &local("y"), &c("A"), false);
+        assert!(accepted && asked > 0);
+        for direct in [false, true] {
+            assert!(!assign(&txn, &local("x"), &stuck, direct).0);
+        }
+
+        // Nobody has seen it yet. What is known of the others says nothing about it.
+        for direct in [false, true] {
+            for (v, fits) in [(0, true), (2, false)] {
+                let mut later = txn.clone();
+                let id = MVarId(n("first"));
+                let locals = later.lctx.clone();
+                let kind = MetavarKind::Natural;
+                later
+                    .mvars
+                    .declare(id.clone(), id.0.clone(), c("A"), locals, kind, 0, None);
+                let mut budget = UnificationBudget::new(Budget::DEFAULT);
+                budget.direct_types = direct;
+                later.unify(&Expr::mvar(id), &local("y"), budget).unwrap();
+                // Whoever asks about it while nothing more is known is not told that it was checked.
+                for direct in [false, true] {
+                    assert!(!assign(&later, &local("x"), &stuck, direct).0);
+                }
+                let level = (0..v).fold(Level::zero(), |level, _| level.succ().unwrap());
+                later.universes.assign(LMVarId(n("u")), Level::one());
+                later.universes.assign(LMVarId(n("v")), level);
+                for direct in [false, true] {
+                    assert_eq!(assign(&later, &local("x"), &stuck, direct).0, fits, "{v}");
+                    assert_eq!(assign(&later, &local("y"), &c("A"), direct).0, fits, "{v}");
+                }
+            }
+        }
+    }
+
+    /// An open universe is equal to itself and to no other.
+    #[test]
+    fn what_fits_with_open_universes_does_so_whatever_they_become() {
+        let hole = |name: &str| Level::mvar(LMVarId(n(name)));
+        let f = |level: Level| Expr::app(at("F", level), local("T"));
+        let mut txn = ElabTxn::new(world(var(0)), KVMap::new(), 19);
+        for (name, type_) in [
+            ("T", Expr::sort(hole("u").succ().unwrap())),
+            ("t", local("T")),
+        ] {
+            let id = FVarId(n(name));
+            txn.lctx
+                .add_param(id.clone(), id.0.clone(), type_, BinderInfo::Default);
+        }
+        let mk = |level: Level| app(at("mk", level), [local("T"), local("t")]);
+        assert_eq!(assign(&txn, &local("t"), &local("T"), true), (true, 0));
+        // The two types are made equal first, which decides `?w` in the second.
+        for type_ in [f(hole("u")), f(hole("w"))] {
+            assert_eq!(assign(&txn, &mk(hole("u")), &type_, true), (true, 0));
+            assert!(assign(&txn, &mk(hole("u")), &type_, false).0);
+        }
+        for (value, type_) in [
+            (mk(hole("w")), f(hole("w"))),
+            (mk(Level::zero()), f(Level::zero())),
+        ] {
+            let (accepted, _) = assign(&txn, &value, &type_, false);
+            let (direct, asked) = assign(&txn, &value, &type_, true);
+            assert_eq!(direct, accepted, "{value:?} : {type_:?}");
+            assert!(asked > 0, "{value:?} : {type_:?}");
+        }
     }
 
     /// `semiOutParam` marks a type only where it returns it.

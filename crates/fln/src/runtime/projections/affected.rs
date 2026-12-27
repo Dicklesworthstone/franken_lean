@@ -4,9 +4,10 @@
 use super::*;
 use std::collections::HashMap;
 
+/// Keyed by syntax: how much of `input` is shared in memory says where its constants were read
+/// from, and must not decide how many steps a program costs.
 pub(super) struct Affected<'a> {
-    nodes: HashMap<usize, bool>,
-    _input: &'a Expr,
+    nodes: HashMap<&'a Expr, bool>,
 }
 
 impl<'a> Affected<'a> {
@@ -21,8 +22,7 @@ impl<'a> Affected<'a> {
                 continue;
             }
             preparation.tick()?;
-            let key = expression.allocation_identity();
-            if nodes.contains_key(&key) {
+            if nodes.contains_key(expression) {
                 continue;
             }
             if !finish {
@@ -54,7 +54,7 @@ impl<'a> Affected<'a> {
                     return Ok(false);
                 }
                 nodes
-                    .get(&child.allocation_identity())
+                    .get(child)
                     .copied()
                     .ok_or_else(|| unsupported("projection scan dependency"))
             };
@@ -79,23 +79,15 @@ impl<'a> Affected<'a> {
                     resource: IngressResource::Nodes,
                     requested: observed,
                 })?;
-            nodes.insert(key, present);
+            nodes.insert(expression, present);
         }
-        Ok(Self {
-            nodes,
-            _input: input,
-        })
+        Ok(Self { nodes })
     }
 
     pub(super) fn contains(&self, expression: &Expr) -> bool {
         // Unknown syntax must still be walked. In particular this object is
-        // never a permit to skip a newly constructed expression or a layout.
-        can_contain(expression)
-            && self
-                .nodes
-                .get(&expression.allocation_identity())
-                .copied()
-                .unwrap_or(true)
+        // never a permit to skip an expression the input does not contain, or a layout.
+        can_contain(expression) && self.nodes.get(expression).copied().unwrap_or(true)
     }
 }
 

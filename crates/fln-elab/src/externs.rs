@@ -260,10 +260,10 @@ pub fn register(
         .map_err(|_| ExternError::Malformed)
 }
 
-/// Explicit last-write metadata only. No missing-name or backend defaults.
+/// Explicit last-write metadata only. No missing-name or backend defaults. A copy shares the rows.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExternTable {
-    entries: HashMap<Name, Vec<ExternEntry>>,
+    entries: std::sync::Arc<HashMap<Name, Vec<ExternEntry>>>,
 }
 
 /// A table and what reading it is charged.
@@ -334,7 +334,7 @@ impl ExternTable {
             return Err(ExternError::Limit.into());
         }
         record_charge(extension.len())?;
-        let mut table = Self::default();
+        let mut rows = HashMap::new();
         for (entry, validation) in env.metadata_validation_entries(&ext_name) {
             if entry.payload.len() > MAX_ENTRY_BYTES {
                 return Err(ExternError::Limit.into());
@@ -344,21 +344,19 @@ impl ExternTable {
             if !validation.contains(&declaration) {
                 return Err(ExternError::UnknownDeclaration(declaration).into());
             }
-            table
-                .entries
-                .try_reserve(1)
-                .map_err(|_| ExternError::Limit)?;
-            table.entries.insert(declaration, entries);
+            rows.try_reserve(1).map_err(|_| ExternError::Limit)?;
+            rows.insert(declaration, entries);
         }
         let mut hidden_names = BTreeSet::new();
-        table.entries.retain(|name, _| {
+        rows.retain(|name, _| {
             let visible = env.contains(name);
             if !visible {
                 hidden_names.insert(name.clone());
             }
             visible
         });
-        Ok(keep(recorded_charges, table, hidden_names))
+        let entries = std::sync::Arc::new(rows);
+        Ok(keep(recorded_charges, Self { entries }, hidden_names))
     }
 
     pub fn get(&self, declaration: &Name) -> Option<&[ExternEntry]> {

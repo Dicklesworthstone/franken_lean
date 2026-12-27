@@ -4446,6 +4446,7 @@ impl Context {
             unkeyed,
             unfold_rules,
             unfold_rule_defs,
+            undeclared,
             premise_unfold_rules,
             procedure_rules,
             dsimprocs,
@@ -4607,7 +4608,10 @@ impl Context {
                             unfold_rules.push(idx);
                             continue;
                         }
-                        None if !self.txn.env.contains(&entry.declaration) => continue,
+                        None if !self.txn.env.contains(&entry.declaration) => {
+                            undeclared.push(idx);
+                            continue;
+                        }
                         _ => {}
                     }
                 }
@@ -5987,8 +5991,9 @@ impl Context {
                                 )?
                             }
                         }
-                        None => self.simp_first_rewrite(
+                        None => self.simp_first_rewrite_among(
                             rules,
+                            post_index.and_then(|pi| pi.places(rules, index.as_ref())),
                             permute,
                             Some(&target),
                             |this, rule| {
@@ -6670,8 +6675,9 @@ impl Context {
                         }
                     }
                     None => self
-                        .simp_first_rewrite(
+                        .simp_first_rewrite_among(
                             rules,
+                            post_index.and_then(|pi| pi.places(rules, index.as_ref())),
                             permute,
                             Some(&current),
                             |this, rule| {
@@ -6982,8 +6988,11 @@ impl Context {
                         )?
                     }
                 }
-                None => self.simp_first_rewrite(
+                None => self.simp_first_rewrite_among(
                     rules,
+                    post_index
+                        .as_ref()
+                        .and_then(|pi| pi.places(rules, index.as_ref())),
                     permute,
                     Some(&target),
                     |this, rule| {
@@ -8172,6 +8181,8 @@ pub(super) struct PostRuleIndex {
     unkeyed: Vec<(usize, usize, Option<RigidTypeHead>)>,
     unfold_rules: Vec<usize>,
     unfold_rule_defs: Arc<FastMap<usize, Name>>,
+    /// Registered rules whose declaration the environment lacks. No other list has them.
+    undeclared: Vec<usize>,
     premise_unfold_rules: Vec<usize>,
     procedure_rules: Vec<usize>,
     dsimprocs: simproc::NatSimprocs,
@@ -8275,6 +8286,7 @@ impl PostRuleIndex {
             unkeyed,
             unfold_rules,
             unfold_rule_defs,
+            undeclared,
             premise_unfold_rules,
             procedure_rules,
             dsimprocs,
@@ -8305,6 +8317,7 @@ impl PostRuleIndex {
             Arc::make_mut(&mut self.unfold_rule_defs)
                 .extend(Arc::unwrap_or_clone(unfold_rule_defs));
         }
+        ahead(&mut self.undeclared, undeclared);
         ahead(&mut self.premise_unfold_rules, premise_unfold_rules);
         ahead(&mut self.procedure_rules, procedure_rules);
         self.dsimprocs = self.dsimprocs.union(dsimprocs);
@@ -8358,6 +8371,38 @@ impl PostRuleIndex {
         rules_len: usize,
     ) -> Option<&conditional::Selections> {
         (self.groups.len() == rules_len).then_some(&*self.conditional_selections)
+    }
+}
+
+impl PostRuleIndex {
+    /// The places among `rules` of all the rules that [`Context::simp_rule_admitted`] admits for
+    /// rewriting in `target`, in order, and of a few others. `None` stands for every place.
+    pub(super) fn places(
+        &self,
+        rules: &[SimpRule<'_>],
+        target: Option<&SimpTargetIndex>,
+    ) -> Option<Vec<usize>> {
+        let target = target.filter(|_| self.groups.len() == rules.len())?;
+        let is_registered = |rule: &SimpRule<'_>| matches!(rule, SimpRule::Global(_));
+        let of_the_call = rules
+            .iter()
+            .enumerate()
+            .filter(|(_, rule)| !is_registered(rule));
+        let mut places: Vec<usize> = of_the_call.map(|(place, _)| place).collect();
+        for (head, applications) in target.head_applications() {
+            let found = |place, _: &SimpKey| places.push(place);
+            self.by_head.matching(head, applications, found);
+        }
+        places.extend(self.unkeyed.iter().map(|(place, _, _)| *place));
+        places.extend(self.by_fvar.values().flatten());
+        places.extend(&self.unfold_rules);
+        places.extend(&self.undeclared);
+        let may_match = |key: &Option<SimpKey>| key.as_ref().is_none_or(|key| target.admits(key));
+        let pre = self.pre_theorems.iter().filter(|(_, key)| may_match(key));
+        places.extend(pre.map(|(place, _)| *place));
+        places.sort_unstable();
+        places.dedup();
+        Some(places)
     }
 }
 
@@ -11038,6 +11083,7 @@ mod tests {
             unkeyed,
             unfold_rules,
             unfold_rule_defs,
+            undeclared,
             premise_unfold_rules,
             procedure_rules,
             dsimprocs,
@@ -11068,6 +11114,7 @@ mod tests {
         let has = [has_local_assumption, has_decide, has_auto_unfold];
         all.push(format!("{permute:?} {unkeyed:?} {unfold_rules:?} {defs:?}"));
         all.push(format!("{premise_unfold_rules:?} {procedure_rules:?}"));
+        all.push(format!("{undeclared:?}"));
         all.push(format!("{dsimprocs:?} {prove_rules:?} {pre_theorems:?}"));
         all.push(format!(
             "{conditionals:?} {conditional_rules:?} {selected:?}"
@@ -11117,6 +11164,48 @@ mod tests {
             set.has_pre_rewrites
         ));
         all
+    }
+
+    /// Require that a step that asks the index of the default set, with `before` rules of the call
+    /// ahead of it and an undeclared one behind it, looks at every rule that may rewrite in
+    /// `targets`. How many of them that were, and at how many it looked.
+    fn looked_at(
+        env: &Environment,
+        cache: &SimpKeyCache,
+        before: usize,
+        targets: &[Expr],
+    ) -> (usize, usize) {
+        let mut context = Context::new(env, Budget::DEFAULT);
+        context.simp_key_cache = cache.clone();
+        let none = Syntax::node(n("null"), Vec::new());
+        let store = SimpRuleStore::default();
+        let call = context.simp_rule_selection(false, false, &none, &none, &store);
+        let mut rules = vec![SimpRule::Decide; before];
+        rules.extend(call.unwrap().rules);
+        rules.push(SimpRule::registered(global("nowhere", 0)));
+        let index = context.build_post_rule_index(&rules).unwrap();
+        let (mut all, mut some) = (0, 0);
+        for target in targets {
+            for target in [
+                context.simp_target_index(target).unwrap().unwrap(),
+                context.simp_visited_target_index(target).unwrap().unwrap(),
+            ] {
+                let target = Some(&target);
+                let admitted = |place: &usize| {
+                    context.simp_rule_admitted(&rules[*place], target, SimpKeySide::Rewrite)
+                };
+                let places = index.places(&rules, target).unwrap();
+                assert!(places.is_sorted_by(|a, b| a < b));
+                let expected: Vec<_> = (0..rules.len()).filter(admitted).collect();
+                let found: Vec<_> = places.iter().copied().filter(admitted).collect();
+                assert_eq!(found, expected);
+                assert!(found.contains(&(rules.len() - 1)));
+                all += expected.len();
+                some += places.len();
+            }
+        }
+        assert!(index.places(&rules[1..], None).is_none());
+        (all, some)
     }
 
     /// The tables made from earlier ones are those a thread without any makes, after every step
@@ -11182,6 +11271,18 @@ mod tests {
         let cache = SimpKeyCache::default();
         let mut history = vec![(start, 60)];
         let (mut followed, mut registered) = (0, 0);
+        let (mut admitted, mut looked, mut rules) = (0, 0, 0);
+        let z = c("z");
+        let targets = [
+            same(f(z.clone()), z.clone()),
+            same(
+                g(z.clone(), f(Expr::app(c("Nat.succ"), z.clone()))),
+                z.clone(),
+            ),
+            Expr::app(c("Not"), same(z.clone(), g(z.clone(), z.clone()))),
+            for_two(same(g(bvar(0), z.clone()), f(bvar(1)))),
+            c("Nat"),
+        ];
         let mut last: Option<Arc<SharedRules>> = None;
         for step in 0..600 {
             let from = if random(8) == 0 {
@@ -11226,6 +11327,9 @@ mod tests {
                 assert_eq!(found, expected, "step {step}");
             }
             assert_eq!(found.len(), expected.len(), "step {step}");
+            let (all, some) = looked_at(&next, &cache, before, &targets);
+            (admitted, looked) = (admitted + all, looked + some);
+            rules += 2 * targets.len() * names;
             // A list under some head is the very same one if the index was made from the last.
             let memo = cache.lock();
             let index = &memo.default_indexes[0].value.index;
@@ -11243,6 +11347,11 @@ mod tests {
         }
         assert!(registered > 400, "{registered}");
         assert!(followed > 60, "{followed}");
+        // It looks at few more than those, and not at all rules.
+        assert!(
+            admitted <= looked && looked < rules * 3 / 4,
+            "{admitted} {looked} {rules}"
+        );
     }
 
     #[test]

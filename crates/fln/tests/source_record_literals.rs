@@ -248,11 +248,25 @@ fn resource_nonanswers_are_preserved_for_literal_declarations() {
     use fln_elab::source::SourceInferenceError;
 
     let base = check(&engine(), "structure Point where\n  x : Nat").engine;
-    // Alpha-equivalent types need no conversion query. The numeral now reaches
-    // K1 first during assignment. A field with a reducible alias still needs
-    // conversion. Preserve the exact nonanswer from each path at admission.
+    // Alpha-equivalent types need no conversion query, and neither does a value whose type is
+    // the one its hole asks for: the numeral reaches K1 at admission only.
     let literal = b"def p : Point := { x := 1 }";
-    check_literal_stop(&base, literal, |error| match error {
+    let mut limited = limits();
+    limited.kernel = limited.kernel.narrowed(0, limited.kernel.depth);
+    let parsed = fln_parse::parse_definition(literal).unwrap();
+    fln_elab::elaborate_definition_in_with_budget(
+        parsed.syntax(),
+        base.environment(),
+        limited.kernel,
+    )
+    .expect("the literal elaborates without a question to K1");
+    let result = base.admit_source_declaration(literal, &KVMap::new(), limited);
+    assert!(matches!(result, Ok(Outcome::Inconclusive(_))), "{result:?}");
+    // The universe of `ite` is still open when its value is assigned, so K1 is asked then. A
+    // field with a reducible alias needs conversion. Preserve the exact nonanswer from each
+    // path at admission.
+    let assigned = b"def choice : Point := { x := if 1 = 1 then 1 else 2 }";
+    check_literal_stop(&base, assigned, |error| match error {
         SourceInferenceError::Unification(error) => match *error {
             UnificationError::AssignmentCheck { outcome, .. } => *outcome,
             other => panic!("expected K1 assignment check: {other:?}"),

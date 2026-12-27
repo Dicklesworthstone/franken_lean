@@ -346,6 +346,20 @@ impl Context {
         rules: &[SimpRule<'_>],
         permute: bool,
         prefix_target: Option<&Expr>,
+        admitted: impl FnMut(&mut Self, &SimpRule<'_>) -> Result<bool, NatDefinitionElabError>,
+        try_rule: impl FnMut(&mut Self, &SimpRule<'_>) -> Result<SimpRewrite<T>, NatDefinitionElabError>,
+    ) -> Result<Option<(usize, T)>, NatDefinitionElabError> {
+        self.simp_first_rewrite_among(rules, None, permute, prefix_target, admitted, try_rule)
+    }
+
+    /// The same where the `admitted` rules are known to be at some of `places`, which are in
+    /// order and include every set boundary.
+    pub(super) fn simp_first_rewrite_among<T>(
+        &mut self,
+        rules: &[SimpRule<'_>],
+        places: Option<Vec<usize>>,
+        permute: bool,
+        prefix_target: Option<&Expr>,
         mut admitted: impl FnMut(&mut Self, &SimpRule<'_>) -> Result<bool, NatDefinitionElabError>,
         mut try_rule: impl FnMut(
             &mut Self,
@@ -362,17 +376,12 @@ impl Context {
         // A conditional may recursively simplify its condition. Find theorem
         // candidates first, so the reach bound can prevent even attempting a
         // conditional erased by an earlier or same-node pre theorem.
-        let candidates = rules
-            .iter()
-            .enumerate()
-            .filter(|(_, rule)| !matches!(rule, SimpRule::Conditional { .. }))
-            .chain(
-                rules
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, rule)| matches!(rule, SimpRule::Conditional { .. })),
-            );
-        for (index, rule) in candidates {
+        let places = places.unwrap_or_else(|| (0..rules.len()).collect());
+        let is_conditional = |place: &usize| matches!(rules[*place], SimpRule::Conditional { .. });
+        let theorems = places.iter().filter(|place| !is_conditional(place));
+        let candidates = theorems.chain(places.iter().filter(|place| is_conditional(place)));
+        for &index in candidates {
+            let rule = &rules[index];
             if matches!(rule, SimpRule::SetBoundary(_)) {
                 self.tick()?;
                 group += 1;

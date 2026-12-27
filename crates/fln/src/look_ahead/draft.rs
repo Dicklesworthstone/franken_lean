@@ -604,6 +604,7 @@ fn take(
         job.withdraw();
         return None;
     }
+    lock(&board.pool).needs(&job.whole);
     let found = job.whole.finish();
     let Found {
         elaborated,

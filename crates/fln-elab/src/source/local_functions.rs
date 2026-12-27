@@ -1124,6 +1124,9 @@ impl Context {
             && ((!build.partial && self.elimination_reads(&value.value)?.contains(marker))
                 || self.elimination_reads(&value.type_)?.contains(marker))
         {
+            if let Some(name) = &build.lift_name {
+                self.ensure_induction_names_available(std::slice::from_ref(name))?;
+            }
             return Err(failure(SourceInferenceError::Recursion(
                 recursion::RecursionError::NotDecreasing,
             )));

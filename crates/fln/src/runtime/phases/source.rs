@@ -3,9 +3,10 @@
 //! independent IR walk follows linked implementations and transitive imports.
 use super::*;
 use crate::source_check::modules;
+use fln_core::fast_map::FastMap;
 use fln_elab::source::scope::SourceScope;
 use fln_env::constants::ConstantVal;
-use std::collections::HashMap;
+use std::sync::LazyLock;
 
 /// How a `module` file imports the module of a declaration: what the pin's `getIRPhases` answers
 /// from `EffectiveImport.irPhases` (`src/Lean/Compiler/MetaAttr.lean:75-97`), and `isExported`.
@@ -22,48 +23,71 @@ pub(crate) struct ImportPhase {
 
 /// The imported declarations some code may not use. One free for every use is absent.
 #[derive(Debug, Default)]
-pub(crate) struct ImportPhases {
-    names: HashMap<Name, ImportPhase>,
-    comptime_only: bool,
+pub(crate) struct PhasedNames {
+    code: FastMap<Name, Arc<ImportPhase>>,
     /// Types and theorems importers of this file do not see: no code, so no phase.
-    hidden: HashMap<Name, Name>,
+    hidden: FastMap<Name, Arc<ImportPhase>>,
+}
+
+impl PhasedNames {
+    pub(crate) fn add(&mut self, declaration: Name, has_code: bool, import: &Arc<ImportPhase>) {
+        if has_code {
+            self.code.insert(declaration, Arc::clone(import));
+        } else if !import.exported {
+            self.hidden.insert(declaration, Arc::clone(import));
+        }
+    }
+}
+
+/// [`PhasedNames`], once somebody asks: code does, and a name that does not resolve. A file of
+/// theorems never does, and the names are all those of its imports.
+pub(crate) struct ImportPhases {
+    names: LazyLock<PhasedNames, Box<dyn FnOnce() -> PhasedNames + Send>>,
+    /// Whether a module is imported for `meta` code alone.
+    comptime_only: bool,
+}
+
+impl std::fmt::Debug for ImportPhases {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImportPhases")
+            .field("comptime_only", &self.comptime_only)
+            .finish_non_exhaustive()
+    }
 }
 
 impl ImportPhases {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.names.is_empty() && self.hidden.is_empty()
+    pub(crate) fn new(
+        comptime_only: bool,
+        names: impl FnOnce() -> PhasedNames + Send + 'static,
+    ) -> Self {
+        Self {
+            names: LazyLock::new(Box::new(names)),
+            comptime_only,
+        }
     }
 
-    pub(crate) fn restrict(&mut self, declaration: &Name, import: &ImportPhase) {
-        self.comptime_only |= !import.runtime;
-        self.names.insert(declaration.clone(), import.clone());
-    }
-
-    pub(crate) fn hide(&mut self, declaration: &Name, module: &Name) {
-        self.hidden.insert(declaration.clone(), module.clone());
+    fn of_code(&self, name: &Name) -> Option<&ImportPhase> {
+        self.names.code.get(name).map(Arc::as_ref)
     }
 
     /// The module of a declaration importers of this file do not see.
     pub(crate) fn hidden(&self, name: &Name) -> Option<&Name> {
-        self.names
-            .get(name)
+        self.of_code(name)
             .filter(|import| !import.exported)
+            .or_else(|| self.names.hidden.get(name).map(Arc::as_ref))
             .map(|import| &import.module)
-            .or_else(|| self.hidden.get(name))
     }
 
     /// The module of a declaration no `meta` code may use.
     fn runtime_only(&self, name: &Name) -> Option<&Name> {
-        self.names
-            .get(name)
+        self.of_code(name)
             .filter(|import| !import.comptime)
             .map(|import| &import.module)
     }
 
     /// The module of a declaration no ordinary code may use.
     pub(super) fn comptime_only(&self, name: &Name) -> Option<&Name> {
-        self.names
-            .get(name)
+        self.of_code(name)
             .filter(|import| !import.runtime)
             .map(|import| &import.module)
     }
@@ -461,7 +485,7 @@ impl Preparation<'_> {
             }
             let is_marked = marked.contains(&name);
             if file_base.contains(&name) {
-                if let Some(import) = phases.and_then(|phases| phases.names.get(&name)) {
+                if let Some(import) = phases.and_then(|phases| phases.of_code(&name)) {
                     let module = import.module.clone();
                     if public && !import.exported {
                         let marked = is_marked;

@@ -19,6 +19,11 @@ pub(super) fn erased_value() -> Expr {
     Expr::const_(name("Bool.false"), vec![])
 }
 
+/// Whether `expression` is the bound variable `slot`.
+pub(super) fn is_local(expression: &Expr, slot: usize) -> bool {
+    matches!(expression.node(), ExprNode::BVar { idx } if usize::try_from(*idx) == Ok(slot))
+}
+
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Expected {
     Unknown,
@@ -533,6 +538,97 @@ impl Preparation<'_> {
         Ok(Some(self.proposition_type(&cur, context)?))
     }
 
+    /// `fun x… => f y…` for a local `f`, where every `y` is the function's own `x` or a proof in
+    /// the place of a proof `x`, as in `fun i h => f i (… : i < n + 1)`, with which `Nat.fold`
+    /// calls itself. All proofs become the same inert value. The one that the function gets does
+    /// as well as any other, and then it is plain to see that all it does is to call `f`.
+    fn proof_forwarding(
+        &mut self,
+        function: &Expr,
+        context: &[Expr],
+    ) -> Result<Option<Expr>, IngressError> {
+        let mut parameters = Vec::new();
+        let mut body = function;
+        loop {
+            self.tick()?;
+            match body.node() {
+                ExprNode::MData { expr, .. } => body = expr,
+                ExprNode::Lam {
+                    binder_name,
+                    binder_type,
+                    body: inner,
+                    binder_info,
+                } => {
+                    reserve(&mut parameters, self.limits.max_context_depth)?;
+                    parameters.push((binder_name, binder_type, *binder_info));
+                    body = inner;
+                }
+                _ => break,
+            }
+        }
+        let count = parameters.len();
+        let (head, arguments) = self.spine(body)?;
+        if arguments.len() != count
+            || !matches!(head.node(), ExprNode::BVar { idx }
+                if usize::try_from(*idx).is_ok_and(|slot| slot >= count))
+        {
+            return Ok(None);
+        }
+        let mut locals = self.copy_proof_context(context)?;
+        let mut proofs = Vec::new();
+        for (_, type_, _) in &parameters {
+            reserve(&mut proofs, self.limits.max_context_depth)?;
+            proofs.push(self.proposition_type(type_, &locals)?);
+            self.push_proof_local(&mut locals, (*type_).clone())?;
+        }
+        if !proofs.contains(&true) {
+            return Ok(None);
+        }
+        let Some(mut type_) = self.projection_receiver_type(&head, &locals)? else {
+            return Ok(None);
+        };
+        let mut given = Vec::new();
+        for (index, argument) in arguments.iter().enumerate() {
+            self.tick()?;
+            if !matches!(type_.node(), ExprNode::ForallE { .. }) {
+                type_ = self.substitutions(&type_, &given)?;
+                given.clear();
+                type_ = self.type_head(&type_)?;
+            }
+            let ExprNode::ForallE {
+                binder_type, body, ..
+            } = type_.node()
+            else {
+                return Ok(None);
+            };
+            if !is_local(argument, count - index - 1) {
+                if !proofs[index] {
+                    return Ok(None);
+                }
+                let domain = self.substitutions(binder_type, &given)?;
+                if !self.proposition_type(&domain, &locals)? {
+                    return Ok(None);
+                }
+            }
+            reserve(&mut given, self.limits.max_application_args)?;
+            given.push(argument.clone());
+            type_ = body.clone();
+        }
+        let mut value = head;
+        for slot in (0..count).rev() {
+            let own = u32::try_from(slot)
+                .ok()
+                .and_then(|slot| Expr::bvar(slot).ok())
+                .ok_or_else(|| unsupported("proof forwarding scope"))?;
+            value = Expr::app(value, own);
+        }
+        for (index, (name, type_, info)) in parameters.into_iter().enumerate().rev() {
+            let domain = self.erase_type_in(type_, &locals[..context.len() + index])?;
+            value = Expr::lam(name.clone(), domain, value, info);
+        }
+        Ok(Some(value))
+    }
+
     pub(super) fn erase_proofs(
         &mut self,
         input: &Expr,
@@ -915,6 +1011,11 @@ impl Preparation<'_> {
                             body,
                             binder_info,
                         } => {
+                            if let Some(forwarding) = self.proof_forwarding(&expr, &context)? {
+                                reserve(&mut values, self.limits.max_nodes)?;
+                                values.push(forwarding);
+                                continue;
+                            }
                             let type_ = self.erase_type_in(binder_type, &context)?;
                             self.push_proof_local(&mut context, binder_type.clone())?;
                             reserve(&mut work, self.limits.max_nodes)?;

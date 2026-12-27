@@ -2078,7 +2078,7 @@ theorem dispatchLit_split (x : Nat) : dispatchLit x ≥ 10 := by
     let (code, stdout, stderr) = ours(&lib, &root, name);
     assert_eq!(code, 1, "{stdout}{stderr}");
     assert!(
-        stdout.contains("decision did not reduce to a proof of the goal"),
+        stdout.contains("Tactic `decide` proved that the proposition\n  3 ≥ 10\nis false"),
         "{stdout}{stderr}"
     );
 }

@@ -195,7 +195,8 @@ impl NatDefinitionFrontendError {
                     source::TacticError::NoGoals { offset }
                     | source::TacticError::NativeDecideFalse { offset, .. }
                     | source::TacticError::NativeDecideNoncomputable { offset, .. }
-                    | source::TacticError::KernelDecideFalse { offset, .. },
+                    | source::TacticError::DecideFreeVariables { offset, .. }
+                    | source::TacticError::DecideFalse { offset, .. },
                 ),
             )) => *offset,
             Self::Elaborate(NatDefinitionElabError::Inference(

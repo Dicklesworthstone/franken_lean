@@ -392,7 +392,7 @@ impl Context {
         let mut history = Vec::new();
         let mut steps = 0;
         let post_index = self.build_post_rule_index(rules)?;
-        let permute = self.simp_rules_permute(rules)?;
+        let permute = post_index.permute;
 
         let saved_lctx = goal.lctx.clone();
         let loop_result: Result<Expr, NatDefinitionElabError> = (|| {
@@ -547,7 +547,8 @@ impl Context {
                     }
                     if next_replacement.is_none() {
                         let extra_indices: Vec<usize> = if fallback_full {
-                            (0..rules.len()).collect()
+                            let places = post_index.places(rules, index.as_ref());
+                            places.unwrap_or_else(|| (0..rules.len()).collect())
                         } else {
                             let mut extra = Vec::new();
                             extra.extend_from_slice(&post_index.unfold_rules);
@@ -1040,7 +1041,7 @@ impl Context {
         self.add_proof_local(&mut goal, name.clone(), term, true, None)?;
         goal.no_implicit_lambda = true;
         let post_index = self.build_post_rule_index(rules)?;
-        let permute = self.simp_rules_permute(rules)?;
+        let permute = post_index.permute;
         let mut history = Vec::new();
         let mut steps = 0;
         loop {
@@ -1190,7 +1191,8 @@ impl Context {
             }
             if !changed {
                 let extra_indices: Vec<usize> = if fallback_full {
-                    (0..rules.len()).collect()
+                    let places = post_index.places(rules, index.as_ref());
+                    places.unwrap_or_else(|| (0..rules.len()).collect())
                 } else {
                     let mut extra = Vec::new();
                     extra.extend_from_slice(&post_index.unfold_rules);

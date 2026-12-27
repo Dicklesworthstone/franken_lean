@@ -7,36 +7,19 @@ use super::*;
 impl Preparation<'_> {
     pub(super) fn is_noncomputable_name(&mut self, name: &Name) -> Result<bool, IngressError> {
         if self.noncomputable.is_none() {
-            // Bound the metadata work before decoding. Failed or partial reads
-            // never populate the cache, which belongs to this immutable environment.
-            if let Some(state) = self
-                .environment
-                .extension(&fln_elab::noncomputable::journal_name())
-            {
-                for entry in state.entries() {
-                    let observed = self
-                        .visited
-                        .saturating_add(1)
-                        .saturating_add(entry.payload.len());
-                    if observed > self.limits.max_nodes {
-                        return Err(IngressError::ResourceLimit {
-                            resource: IngressResource::Nodes,
-                            limit: self.limits.max_nodes,
-                            observed,
-                        });
-                    }
-                    self.visited = observed;
-                }
-            }
+            // A failed read never populates the cache, which belongs to this immutable environment.
+            self.tick_table()?;
             let names =
-                fln_elab::noncomputable::read(self.environment).map_err(|error| match error {
-                    fln_elab::noncomputable::NoncomputableError::Limit => {
-                        IngressError::MetadataResourceExhausted {
-                            kind: "native noncomputable journal capacity",
+                fln_elab::noncomputable::read_arc(self.environment).map_err(
+                    |error| match error {
+                        fln_elab::noncomputable::NoncomputableError::Limit => {
+                            IngressError::MetadataResourceExhausted {
+                                kind: "native noncomputable journal capacity",
+                            }
                         }
-                    }
-                    _ => unsupported("malformed native noncomputable journal"),
-                })?;
+                        _ => unsupported("malformed native noncomputable journal"),
+                    },
+                )?;
             self.noncomputable = Some(names);
         }
         Ok(self

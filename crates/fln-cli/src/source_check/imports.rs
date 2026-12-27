@@ -28,7 +28,8 @@ pub(super) const MAX_MODULES: usize = 256;
 pub(super) const MAX_IMPORTS: usize = 4096;
 const MAX_NAME_DEPTH: usize = 128;
 const MAX_OLEAN_MODULES: usize = 4096;
-const MAX_OLEAN_BYTES: usize = 1 << 30;
+/// The closure of `import Lean` at the pin is 1.6 GiB.
+const MAX_OLEAN_BYTES: usize = 2 << 30;
 
 /// What the council admitted from `.olean` imports, for the report.
 pub(super) struct OleanBase {

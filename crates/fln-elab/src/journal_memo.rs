@@ -69,18 +69,38 @@ pub(crate) struct Prefix<T, const N: usize> {
     pub(crate) table: T,
 }
 
+impl<T> Default for JournalMemo<T> {
+    fn default() -> Self {
+        Self { kept: Vec::new() }
+    }
+}
+
 impl<T: Clone> JournalMemo<T> {
     pub(crate) const fn new() -> Self {
         Self { kept: Vec::new() }
     }
 
     pub(crate) fn get(&mut self, env: &Environment, journals: &[&Name]) -> Option<T> {
+        self.use_in(env, journals).map(|kept| kept.table.clone())
+    }
+
+    /// The table that holds in `env`, which is now the one used last, and there.
+    fn use_in(&mut self, env: &Environment, journals: &[&Name]) -> Option<&mut Kept<T>> {
         let holds = |kept: &Kept<T>| kept.before(env, journals).is_some();
         let at = self.kept.iter().rposition(holds)?;
         self.kept[at..].rotate_left(1);
         let kept = self.kept.last_mut()?;
         kept.last = env.clone();
-        Some(kept.table.clone())
+        Some(kept)
+    }
+
+    /// Keep `table`, which mentions no hidden name. A table that holds in `env` already gives it
+    /// its place: the new one says the same, and more that was found out since.
+    pub(crate) fn put(&mut self, env: &Environment, journals: &[&Name], table: T) {
+        match self.use_in(env, journals) {
+            Some(kept) => kept.table = table,
+            None => self.set(env, Arc::default(), table),
+        }
     }
 
     /// The table that holds the most rows of `env`'s `journals`, if its rows are the first ones
@@ -101,6 +121,7 @@ impl<T: Clone> JournalMemo<T> {
                 if old.descriptor != new.descriptor
                     || old.len() > new.len()
                     || !new.shares_structural_prefix(old)
+                    || !env.validates_as(earlier, journal)
                 {
                     return None;
                 }
@@ -436,6 +457,55 @@ mod tests {
             }
             assert!(refused > 10 && history.len() > 200);
         }
+    }
+
+    /// A definition whose body is hidden binds the journal of its hint alone. That spoils the
+    /// table of these hints, and no other.
+    #[test]
+    fn a_journal_that_is_bound_alone_spoils_its_own_table_only() {
+        use crate::macro_inline::{self, Kind};
+
+        let start = declare(&declare(&Environment::new(), &name(0)), &name(1));
+        let start = macro_inline::register_kind(&start, &name(0), Kind::Inline).unwrap();
+        let start = protected_names::register_module(&start, &[name(0)]).unwrap();
+        let journals = [Kind::Inline.journal_name(), protected_names::journal_name()];
+        let shown = exposed(&start, &journals, |_| true);
+        let public = shown
+            .add_decl(ConstantInfo::Axiom(fln_env::constants::AxiomVal {
+                base: ConstantVal {
+                    name: name(2),
+                    level_params: Vec::new(),
+                    type_: Expr::sort(Level::one()),
+                },
+                is_unsafe: false,
+            }))
+            .unwrap();
+        let complete = declare(&start, &name(2));
+        let mut memo = JournalMemo::new();
+        memo.set(&public, Arc::default(), ());
+        let tagged =
+            macro_inline::register_projected(&public, &complete, &name(2), Kind::Inline).unwrap();
+        let [inline, protected] = &journals;
+        // A memo belongs to one table: it goes on from where that table was found last.
+        assert_eq!(memo.clone().get(&tagged, &[protected]), Some(()));
+        assert_eq!(memo.clone().get(&tagged, &[inline]), None);
+        let rows = |journal| memo.prefix(&tagged, [journal]).map(|prefix| prefix.rows);
+        assert_eq!(rows(protected), Some([1]));
+        assert!(rows(inline).is_none());
+        let read = macro_inline::read_kind(&tagged, Kind::Inline).unwrap();
+        assert_eq!(read, BTreeSet::from([name(0), name(2)]));
+        // Without its world the row says something of a constant that is no definition.
+        let row = &tagged
+            .extension(inline)
+            .unwrap()
+            .entries()
+            .last()
+            .unwrap()
+            .payload;
+        let unbound = public
+            .push_extension_entry(inline, Arc::clone(row))
+            .unwrap();
+        assert!(anew(|| macro_inline::read_kind(&unbound, Kind::Inline)).is_err());
     }
 
     /// The commands of a `module` file ask by turns in worlds that do not come from each other.

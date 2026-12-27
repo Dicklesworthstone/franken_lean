@@ -389,6 +389,10 @@ pub(super) fn taken_equation_name(env: &Environment, declaration: &Name) -> Opti
         .find(|name| env.contains(name))
 }
 
+/// The names of the functional induction principles that the pin generates on demand: one for each
+/// function, and one of a whole group under its first.
+pub(in crate::source) const INDUCTION_PRINCIPLES: [&str; 2] = ["induct", "mutual_induct"];
+
 #[cfg(test)]
 mod tests {
     use super::{is_declared_auxiliary, is_nat, is_reserved};

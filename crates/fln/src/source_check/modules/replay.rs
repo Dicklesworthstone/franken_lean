@@ -285,9 +285,15 @@ impl Export {
             return Ok(Outcome::Complete(engine));
         }
         let mut admitted = engine.admitted();
+        let is_draft = crate::look_ahead::draft::is_draft();
         for declaration in &self.declarations {
             if let Some(reason) = declaration_checkpoint(meter, cancellation)? {
                 return Ok(Outcome::Inconclusive(reason));
+            }
+            // As for every other declaration of a draft ([`Engine::admit_declaration`]).
+            if is_draft && let Some(assumed) = admitted.assume(declaration, options) {
+                admitted = assumed.engine;
+                continue;
             }
             admitted = match admitted
                 .replay_declaration(declaration.clone(), options, meter.limits.source.admission)

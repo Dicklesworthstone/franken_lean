@@ -165,6 +165,66 @@ fn display(value: Obj, width: usize, limits: Limits) -> Result<String, Error> {
     )
 }
 
+/// The pin keeps the hash of a name, a level and a term in it. Whoever made the value may have made
+/// that word himself, so it has to be the one of what the value says.
+#[test]
+fn a_term_is_read_only_if_the_words_that_are_kept_in_it_are_its_own() {
+    let word = |word: u64| Obj::mk_ctor(0, vec![], &word.to_le_bytes());
+    let read = |value: &Obj| {
+        ExprReader {
+            limits: Limits::default(),
+            nodes: 0,
+            text_bytes: 0,
+            names: FastMap::default(),
+            exprs: FastMap::default(),
+            levels: FastMap::default(),
+        }
+        .read(value)
+    };
+    let foo = name("foo");
+    let level = Level::param(foo.clone()).succ().unwrap();
+    let term = Expr::app(
+        Expr::const_(foo.clone(), vec![level.clone()]),
+        Expr::lit(Literal::Nat(NatLit::from_u64(3))),
+    );
+    let ExprNode::App { f, a } = term.node() else {
+        unreachable!()
+    };
+    let param = Level::param(foo.clone());
+    // What is added to each of the words: of the name, both levels and the three terms.
+    let value = |added: [u64; 6]| {
+        let name = || {
+            let hash = word(foo.hash().wrapping_add(added[0]));
+            ctor(1, vec![hash, ctor(0, vec![]), Obj::mk_string("foo")])
+        };
+        let inner = word(param.data().0.wrapping_add(added[1]));
+        let outer = word(level.data().0.wrapping_add(added[2]));
+        let level = ctor(1, vec![outer, ctor(4, vec![inner, name()])]);
+        let levels = ctor(1, vec![level, ctor(0, vec![])]);
+        let f = word(f.data().0.wrapping_add(added[3]));
+        let a = word(a.data().0.wrapping_add(added[4]));
+        let literal = ctor(0, vec![Obj::mk_mpz(&[3], false)]);
+        let app = word(term.data().0.wrapping_add(added[5]));
+        ctor(
+            5,
+            vec![
+                app,
+                ctor(4, vec![f, name(), levels]),
+                ctor(9, vec![a, literal]),
+            ],
+        )
+    };
+    assert_eq!(read(&value([0; 6])).unwrap(), term);
+    for place in 0..6 {
+        let mut added = [0; 6];
+        added[place] = 1;
+        assert!(read(&value(added)).is_err(), "{place}");
+    }
+    // Without such a word there is nothing to compare.
+    let literal = ctor(9, vec![ctor(0, vec![Obj::mk_mpz(&[3], false)])]);
+    assert_eq!(read(&literal).unwrap(), *a);
+}
+
 #[test]
 fn logical_constructors_preserve_unicode_nul_groups_alignment_and_ignored_tags() {
     let formatted = || {

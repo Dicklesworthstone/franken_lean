@@ -5,7 +5,7 @@
 //! It is comparison data only: it installs no declaration and grants no
 //! admission authority. Public UInt records retain their logical layout.
 use super::*;
-use fln_elab::implemented_by::{ImplementedByError, ImplementedByReadError, ImplementedByTable};
+use fln_elab::implemented_by::{ImplementedByError, ImplementedByTable};
 
 // Keep the established inventory byte-identical; the comparison extension is
 // extracted from the same pin and checked by the same complete-model walk.
@@ -125,26 +125,12 @@ pub(crate) fn matches(
         return Ok(false);
     }
     if implementations.is_none() {
-        let table = ImplementedByTable::read_metered(environment, |amount| {
-            let observed = visited.saturating_add(amount);
-            if observed > limits.max_nodes {
-                return Err(IngressError::ResourceLimit {
-                    resource: IngressResource::Nodes,
-                    limit: limits.max_nodes,
-                    observed,
-                });
-            }
-            *visited = observed;
-            Ok(())
-        })
-        .map_err(|error| match error {
-            ImplementedByReadError::Budget(error) => error,
-            ImplementedByReadError::Registry(ImplementedByError::Limit) => {
-                IngressError::MetadataResourceExhausted {
-                    kind: "Float implemented_by journal capacity or validation",
-                }
-            }
-            ImplementedByReadError::Registry(_) => IngressError::UnsupportedNode {
+        charge_catalog_node(visited, limits)?;
+        let table = ImplementedByTable::read(environment).map_err(|error| match error {
+            ImplementedByError::Limit => IngressError::MetadataResourceExhausted {
+                kind: "Float implemented_by journal capacity or validation",
+            },
+            _ => IngressError::UnsupportedNode {
                 kind: "invalid Float implemented_by journal",
             },
         })?;

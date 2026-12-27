@@ -612,6 +612,11 @@ fn elaborate_with_meter(
         })?]
         .clone();
         if component.len() > 1 || edges[component[0]][component[0]] {
+            let component_names: Vec<Name> = component
+                .iter()
+                .map(|&index| names[index].clone())
+                .collect();
+            meter.ensure_induction_names_available(&component_names)?;
             if unchanged_argument_cycle(&mut meter, &component, &bodies, &hints)? {
                 return Err(failure(SourceInferenceError::Recursion(
                     recursion::RecursionError::UnchangedArgumentCycle,
@@ -673,10 +678,6 @@ fn elaborate_with_meter(
                 )?,
             };
             declarations.push(Declaration::Defn(mutual));
-            let component_names: Vec<Name> = component
-                .iter()
-                .map(|&index| names[index].clone())
-                .collect();
             let mut max_wrapper_height = 0u32;
             for definition in members_published {
                 if !is_structural {

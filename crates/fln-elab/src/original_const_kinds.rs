@@ -12,12 +12,13 @@
 //! What was erased may depend on axioms. The pin exports them beside the interface
 //! (`Lean.exportedAxiomsExt`), and the same rows keep them here for `#print axioms`.
 use crate::instances::{InstanceRegistryError, read_name, write_name};
+use fln_core::fast_map::FastMap;
 use fln_core::name::Name;
 use fln_env::environment::Environment;
 use fln_env::extensions::{
     CheckpointSemantics, ExtensionDescriptor, MergeSemantics, PayloadProvenance,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, hash_map::Entry};
 use std::sync::Arc;
 
 const MAGIC: &[u8] = b"FLNOCKD\x02";
@@ -210,11 +211,17 @@ pub fn register_module(
 }
 
 /// What an entry says of one declaration: see [`OriginalConstKindEntry`].
-type Row = (OriginalConstKind, Option<Arc<[Name]>>);
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Row {
+    kind: OriginalConstKind,
+    axioms: Option<Arc<[Name]>>,
+    /// The place of the last entry in the journal that has a row for it.
+    entry: usize,
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OriginalConstKinds {
-    kinds: BTreeMap<Name, Row>,
+    kinds: FastMap<Name, Row>,
 }
 
 fn read_u32(slice: &mut &[u8]) -> Result<usize, OriginalConstKindError> {
@@ -227,13 +234,13 @@ fn read_u32(slice: &mut &[u8]) -> Result<usize, OriginalConstKindError> {
 
 impl OriginalConstKinds {
     pub fn get(&self, name: &Name) -> Option<OriginalConstKind> {
-        self.kinds.get(name).map(|(kind, _)| *kind)
+        self.kinds.get(name).map(|row| row.kind)
     }
 
     /// What the erased part of `name` depends on, as its module says. It is sorted like the pin's
     /// table.
     pub fn axioms(&self, name: &Name) -> Option<&[Name]> {
-        self.kinds.get(name)?.1.as_deref()
+        self.kinds.get(name)?.axioms.as_deref()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -250,9 +257,9 @@ impl OriginalConstKinds {
         if state.len() > MAX_ROWS {
             return Err(OriginalConstKindError::Limit);
         }
-        let mut kinds = BTreeMap::new();
+        let mut kinds = FastMap::<Name, Row>::default();
         let mut total = 0usize;
-        for entry in state.entries() {
+        for (place, entry) in state.entries().enumerate() {
             if entry.payload.len() > MAX_ENTRY_BYTES {
                 return Err(OriginalConstKindError::Limit);
             }
@@ -276,7 +283,8 @@ impl OriginalConstKinds {
             if total > MAX_ENTRIES {
                 return Err(OriginalConstKindError::Limit);
             }
-            let mut batch_seen = BTreeSet::new();
+            // A row takes twelve bytes or more, whatever `count` says.
+            kinds.reserve(count.min(slice.len() / 12));
             for _ in 0..count {
                 let name = read_name(&mut slice).map_err(codec)?;
                 let Some((&tag, rest)) = slice.split_first() else {
@@ -300,20 +308,23 @@ impl OriginalConstKinds {
                 if !env.contains(&name) {
                     return Err(OriginalConstKindError::UnknownDeclaration(name));
                 }
-                if !batch_seen.insert(name.clone()) {
-                    return Err(OriginalConstKindError::Duplicate(name));
-                }
+                let row = Row {
+                    kind,
+                    axioms,
+                    entry: place,
+                };
                 match kinds.entry(name) {
-                    std::collections::btree_map::Entry::Vacant(place) => {
-                        place.insert((kind, axioms));
+                    Entry::Vacant(free) => {
+                        free.insert(row);
                     }
-                    std::collections::btree_map::Entry::Occupied(mut known) => {
-                        if known.get().0 != kind {
-                            return Err(OriginalConstKindError::ConflictingKind(
-                                known.key().clone(),
-                            ));
-                        }
-                        known.get_mut().1 = axioms;
+                    Entry::Occupied(known) if known.get().entry == place => {
+                        return Err(OriginalConstKindError::Duplicate(known.key().clone()));
+                    }
+                    Entry::Occupied(known) if known.get().kind != kind => {
+                        return Err(OriginalConstKindError::ConflictingKind(known.key().clone()));
+                    }
+                    Entry::Occupied(mut known) => {
+                        known.insert(row);
                     }
                 }
             }
@@ -458,8 +469,11 @@ mod tests {
         assert_eq!(kinds.axioms(&n("g")), None);
 
         // Neither part of a payload may be cut short, name a list that is not there, or go on.
-        let state = env.extension(&journal_name()).unwrap();
-        let payload = state.entries().next().unwrap().payload.to_vec();
+        let payload_of = |env: &Environment| {
+            let state = env.extension(&journal_name()).unwrap();
+            state.entries().next().unwrap().payload.to_vec()
+        };
+        let payload = payload_of(&env);
         let read = |payload: Vec<u8>| {
             let env = axiom_env(&["a", "b", "c", "d"])
                 .register_extension(descriptor())
@@ -479,6 +493,16 @@ mod tests {
         let last = elsewhere.len() - 4;
         elsewhere[last] = 3;
         assert_eq!(read(elsewhere), Err(OriginalConstKindError::Malformed));
+
+        // An entry has one row for a declaration. A later one replaces what an earlier one lists.
+        let mut twice = payload_of(&env);
+        let last = twice.iter().rposition(|byte| *byte == b'd').unwrap();
+        twice[last] = b'c';
+        assert_eq!(read(twice), Err(OriginalConstKindError::Duplicate(n("c"))));
+        let env = register_module(&env, &[row("a", Some(&["propext"]))]).unwrap();
+        let kinds = OriginalConstKinds::read(&env).unwrap();
+        assert_eq!(kinds.axioms(&n("a")), Some([n("propext")].as_slice()));
+        assert_eq!(kinds.kinds.len(), 6);
     }
 
     #[test]

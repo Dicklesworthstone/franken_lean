@@ -746,6 +746,23 @@ impl Engine<'_> {
         Ok(true)
     }
 
+    /// Whether a local's type or value still has holes. What they become can be settled by
+    /// an equation that is not solved yet: in `{x : Option {a // p a}}` the universe of `Option` is
+    /// one less than `max 1 ?u`, so no choice of both holes for themselves makes it a type. A term
+    /// that does not mention such a local does not depend on that, and the finished declaration
+    /// states the local again.
+    fn has_holes(&mut self, local: &LocalDecl) -> Result<bool, UnificationError> {
+        for field in std::iter::once(&local.type_).chain(&local.value) {
+            if field.has_expr_mvar() || field.has_level_mvar() {
+                let field = self.instantiate(field)?;
+                if field.has_expr_mvar() || field.has_level_mvar() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// Shared closure construction for assignments and queued HasType rows.
     /// No artificial metavariable is declared to check a term's type: only the
     /// private validation copy replaces existing residuals with bound locals.
@@ -781,7 +798,7 @@ impl Engine<'_> {
                     )?
                 {
                     arrow_formed_locals.insert(local.index);
-                } else {
+                } else if !self.has_holes(local)? {
                     roots.push(Binding::Local(local.id.clone()));
                 }
             }

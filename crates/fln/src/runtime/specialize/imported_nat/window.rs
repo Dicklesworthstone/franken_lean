@@ -14,7 +14,7 @@ impl Preparation<'_> {
         let mut seen = std::collections::HashSet::new();
         while let Some(expr) = pending.pop() {
             self.tick()?;
-            if !seen.insert(expr.allocation_identity()) {
+            if !seen.insert(expr) {
                 continue;
             }
             if let ExprNode::Proj {
@@ -67,7 +67,7 @@ impl Preparation<'_> {
         let mut seen = std::collections::HashSet::new();
         while let Some(expr) = pending.pop() {
             self.tick()?;
-            if !expr.has_fvar() || !seen.insert(expr.allocation_identity()) {
+            if !expr.has_fvar() || !seen.insert(expr) {
                 continue;
             }
             if matches!(expr.node(), ExprNode::FVar { id } if id == marker) {
@@ -400,6 +400,25 @@ mod tests {
             exhausted.history_window_width(&value),
             Err(IngressError::ResourceLimit { .. })
         ));
+    }
+
+    #[test]
+    fn what_is_shared_in_memory_does_not_change_what_a_scan_costs() {
+        let environment = Environment::new();
+        let pair = |a, b| Expr::app(Expr::app(constant("pair", vec![]), a), b);
+        let entry = projected_entry(4);
+        let costs = [
+            pair(entry.clone(), entry),
+            pair(projected_entry(4), projected_entry(4)),
+        ]
+        .map(|value| {
+            let mut preparation = Preparation::new(&environment, IngressLimits::default());
+            let width = preparation.history_window_width(&value).unwrap();
+            let marker = FVarId(named("older_tail"));
+            assert!(!preparation.history_uses_marker(&value, &marker).unwrap());
+            (width, preparation.visited)
+        });
+        assert_eq!(costs[0], costs[1]);
     }
 
     #[test]

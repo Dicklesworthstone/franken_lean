@@ -39,7 +39,24 @@ fn completed_native_bindings_preserve_full_contracts_and_both_work_counters() {
         Some(expected.clone())
     );
     let first = preparation.visited;
-    assert!(first > 100, "the complete Nat model was checked");
+    let model = 2 + fln_elab::seed::nat_add_support_seed_declarations()
+        .into_iter()
+        .count();
+    assert!(
+        first > model,
+        "{first} steps cannot have compared the {model} declarations of the Nat model"
+    );
+    assert!(matches!(
+        Preparation::new(
+            engine.environment(),
+            IngressLimits {
+                max_nodes: first - 1,
+                ..IngressLimits::default()
+            },
+        )
+        .native_intrinsic_binding(&target),
+        Err(IngressError::ResourceLimit { .. })
+    ));
     assert_eq!(
         preparation.native_intrinsic_binding(&target).unwrap(),
         Some(expected.clone())

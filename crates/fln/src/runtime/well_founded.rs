@@ -266,7 +266,7 @@ impl Preparation<'_> {
         let mut seen = HashSet::new();
         while let Some((a, b)) = work.pop() {
             self.tick()?;
-            if a.allocation_identity() == b.allocation_identity() {
+            if a == b {
                 continue;
             }
             seen.try_reserve(1)
@@ -274,7 +274,7 @@ impl Preparation<'_> {
                     resource: IngressResource::ProgramTables,
                     requested: seen.len().saturating_add(1),
                 })?;
-            if !seen.insert((a.allocation_identity(), b.allocation_identity())) {
+            if !seen.insert((a, b)) {
                 continue;
             }
             reserve(&mut work, self.limits.max_nodes)?;

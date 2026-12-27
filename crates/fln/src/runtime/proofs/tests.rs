@@ -235,6 +235,107 @@ fn captured_proposition_indices_remain_metadata_with_bounded_erasure() {
     assert_eq!(engine.logical_root(&KVMap::new()), original_root);
 }
 
+/// All proofs become the same value, so a function that gets one and hands on another hands on its
+/// own. Anything that a program can tell apart stays as it is.
+#[test]
+fn a_function_that_hands_on_another_proof_hands_on_its_own() {
+    let engine = engine();
+    let nat = Expr::const_(name("Nat"), vec![]);
+    let bool_ = Expr::const_(name("Bool"), vec![]);
+    let variable = |index| Expr::bvar(index).unwrap();
+    let same = |value: Expr| {
+        [nat.clone(), value.clone(), value]
+            .into_iter()
+            .fold(Expr::const_(name("Eq"), vec![Level::one()]), Expr::app)
+    };
+    let proof = |value: Expr| {
+        Expr::app(
+            Expr::app(
+                Expr::const_(name("Eq.refl"), vec![Level::one()]),
+                nat.clone(),
+            ),
+            value,
+        )
+    };
+    let arrow =
+        |domain: &Expr, body| Expr::forall_e(name("x"), domain.clone(), body, BinderInfo::Default);
+    let lambda =
+        |domain: &Expr, body| Expr::lam(name("x"), domain.clone(), body, BinderInfo::Default);
+    let call = |first, second| Expr::app(Expr::app(variable(2), first), second);
+    let of_proof = arrow(&nat, arrow(&same(variable(0)), nat.clone()));
+    let of_bool = arrow(&nat, arrow(&bool_, nat.clone()));
+    let false_ = erased_value();
+    for (function, parameter, body, expected) in [
+        // `fun f => fun i h => f i (rfl : i = i)`
+        (
+            &of_proof,
+            same(variable(0)),
+            call(variable(1), proof(variable(1))),
+            call(variable(1), variable(0)),
+        ),
+        (
+            &of_proof,
+            same(variable(0)),
+            call(variable(1), variable(0)),
+            call(variable(1), variable(0)),
+        ),
+        // Another number.
+        (
+            &of_proof,
+            same(variable(0)),
+            call(nat::literal(0), proof(nat::literal(0))),
+            call(nat::literal(0), false_.clone()),
+        ),
+        // What the function gets is no proof.
+        (
+            &of_proof,
+            bool_.clone(),
+            call(variable(1), proof(variable(1))),
+            call(variable(1), false_.clone()),
+        ),
+        // What it hands on is none.
+        (
+            &of_bool,
+            same(variable(0)),
+            call(variable(1), false_.clone()),
+            call(variable(1), false_.clone()),
+        ),
+        (
+            &of_bool,
+            bool_.clone(),
+            call(variable(1), false_.clone()),
+            call(variable(1), false_.clone()),
+        ),
+    ] {
+        let source = lambda(function, lambda(&nat, lambda(&parameter, body)));
+        let erased = lambda(&of_bool, lambda(&nat, lambda(&bool_, expected)));
+        let mut preparation = Preparation::new(&engine.environment, IngressLimits::default());
+        assert_eq!(
+            preparation.erase_proofs(&source, None).unwrap(),
+            erased,
+            "{source:?}"
+        );
+    }
+
+    // `fun f => fun (h : 0 = 0) (b : Bool) => f h rfl`: `b` is no proof, so it cannot stand for
+    // the one in its place. Both proofs become the inert value.
+    let zero = same(nat::literal(0));
+    let parameters =
+        |function: &Expr, first: &Expr, body| lambda(function, lambda(first, lambda(&bool_, body)));
+    let source = parameters(
+        &arrow(&zero, arrow(&zero, nat.clone())),
+        &zero,
+        call(variable(1), proof(nat::literal(0))),
+    );
+    let erased = parameters(
+        &arrow(&bool_, arrow(&bool_, nat.clone())),
+        &bool_,
+        call(false_.clone(), false_),
+    );
+    let mut preparation = Preparation::new(&engine.environment, IngressLimits::default());
+    assert_eq!(preparation.erase_proofs(&source, None).unwrap(), erased);
+}
+
 #[test]
 fn type_valued_arguments_still_erase_captured_proof_dependencies() {
     let engine = metadata_engine();

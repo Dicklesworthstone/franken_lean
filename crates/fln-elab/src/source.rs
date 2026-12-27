@@ -821,6 +821,9 @@ impl EquationPolicy {
 struct SourceEquation {
     sides: (Expr, Expr),
     policy: EquationPolicy,
+    /// A flush left this equation between two sorts over. Nothing but its universes decides it,
+    /// so there is no use in another attempt before one of them is assigned.
+    waits: bool,
 }
 
 /// What a non-final flush saw when it last stopped without progress. The
@@ -842,30 +845,35 @@ impl SourceEquation {
         Self {
             sides: (left, right),
             policy: EquationPolicy::FinalAdmission,
+            waits: false,
         }
     }
     fn selection(left: Expr, right: Expr) -> Self {
         Self {
             sides: (left, right),
             policy: EquationPolicy::BeforeSelection,
+            waits: false,
         }
     }
     fn rewrite_selection(left: Expr, right: Expr) -> Self {
         Self {
             sides: (left, right),
             policy: EquationPolicy::RewriteSelection,
+            waits: false,
         }
     }
     fn instance_result(left: Expr, right: Expr) -> Self {
         Self {
             sides: (left, right),
             policy: EquationPolicy::AfterSelection,
+            waits: false,
         }
     }
     fn default_instance(left: Expr, right: Expr) -> Self {
         Self {
             sides: (left, right),
             policy: EquationPolicy::DefaultInstance,
+            waits: false,
         }
     }
 }
@@ -1395,6 +1403,17 @@ fn failure(reason: SourceInferenceError) -> NatDefinitionElabError {
     NatDefinitionElabError::Inference(reason)
 }
 
+/// Both sides are sorts.
+fn relates_sorts(sides: &(Expr, Expr)) -> bool {
+    let is_sort = |mut term: &Expr| {
+        while let ExprNode::MData { expr, .. } = term.node() {
+            term = expr;
+        }
+        matches!(term.node(), ExprNode::Sort { .. })
+    };
+    is_sort(&sides.0) && is_sort(&sides.1)
+}
+
 /// The refusals after which a source batch gets its one safe-definition retry.
 fn retries_with_delta(result: &Result<UnificationReport, UnificationError>) -> bool {
     matches!(
@@ -1615,6 +1634,21 @@ impl Context {
             .budget
             .check_heartbeat()
             .map_err(|_| failure(SourceInferenceError::ResourceLimit))
+    }
+
+    /// The same limit has one name, whether [`Self::tick`] or the unifier met it: a stop with no
+    /// heartbeats left is one that the option maxHeartbeats decides about.
+    fn named_stop(&self, problem: NatDefinitionElabError) -> NatDefinitionElabError {
+        let budget = &self.txn.budget;
+        let spent = budget.max_heartbeats > 0 && budget.heartbeats_consumed > budget.max_heartbeats;
+        match problem {
+            NatDefinitionElabError::Inference(SourceInferenceError::ResourceLimit) if spent => {
+                failure(SourceInferenceError::Unification(Box::new(
+                    UnificationError::HeartbeatLimit,
+                )))
+            }
+            problem => problem,
+        }
     }
 
     fn alloc_matrix_id(&mut self) -> Result<u64, NatDefinitionElabError> {
@@ -2603,9 +2637,18 @@ impl Context {
             // the kernel's ordinary, unrestricted conversion policy.
             return Ok(());
         }
+        // One term on both sides says nothing about its holes.
+        if actual == expected {
+            return self.flush(false);
+        }
+        let sides = (actual, expected);
+        // Two sorts are equal where their universes are, and so are the sorts above them.
+        let relates_sorts = relates_sorts(&sides);
         self.equations
-            .push(SourceEquation::inference(actual.clone(), expected.clone()));
-        if let (Some(left), Some(right)) = (self.known_type(&actual)?, self.known_type(&expected)?)
+            .push(SourceEquation::inference(sides.0.clone(), sides.1.clone()));
+        if !relates_sorts
+            && let (Some(left), Some(right)) =
+                (self.known_type(&sides.0)?, self.known_type(&sides.1)?)
         {
             // A local's declared type may still be an expression hole already
             // assigned to `Sort ?u`. Expose that assignment before deciding
@@ -2617,7 +2660,7 @@ impl Context {
             // from aggregate result sorts (`Type (max ?u1 ?u2)`).
             let left = self.instantiate(&left)?;
             let right = self.instantiate(&right)?;
-            if left.has_level_mvar() || right.has_level_mvar() {
+            if (left.has_level_mvar() || right.has_level_mvar()) && left != right {
                 self.equations.push(SourceEquation::inference(left, right));
             }
         }
@@ -2727,6 +2770,7 @@ impl Context {
             budget.transparency = UnificationTransparency::Instances;
         } else {
             budget = self.ambient_budget(UnificationTransparency::Abbreviations);
+            budget.direct_types = true;
             budget.univ_approx = allow_univ_approx;
         }
         // Source annotations are erased at the pin, and pattern-matrix aliases
@@ -2762,12 +2806,18 @@ impl Context {
         }
         let mut result = self.unify_pending(pairs, budget)?;
         if allow_delta && !rewrite {
+            retry.direct_types = true;
             retry.univ_approx = allow_univ_approx;
         }
         if rewrite && let Some(config) = self.simp_reductions {
             config.configure(&mut retry);
         }
-        if allow_delta && retry.transparency != first && retries_with_delta(&result) {
+        // There is nothing to unfold in a sort.
+        if allow_delta
+            && retry.transparency != first
+            && retries_with_delta(&result)
+            && !pairs.iter().all(relates_sorts)
+        {
             result = self.unify_pending(pairs, retry)?;
         }
         Ok(result.map(|report| assert!(report.awakened.is_empty(), "private source queue")))
@@ -2870,6 +2920,38 @@ impl Context {
         Ok(())
     }
 
+    /// How many equations between sorts still wait. One whose universes have changed since waits
+    /// no longer. None waits where the approximations of a final pass are allowed, beside a
+    /// selection query, which is one batch, or while the holes of an enclosing scope are closed
+    /// to assignment: it could be decided once that scope is open again.
+    fn waiting_equations(&mut self, final_pass: bool) -> Result<usize, NatDefinitionElabError> {
+        if !self.equations.iter().any(|equation| equation.waits) {
+            return Ok(0);
+        }
+        let all_retried = final_pass
+            || self.txn.universes.restricts_assignments()
+            || self
+                .equations
+                .iter()
+                .any(|equation| equation.policy.selects());
+        let mut waiting = 0;
+        for index in 0..self.equations.len() {
+            if !self.equations[index].waits {
+                continue;
+            }
+            self.tick()?;
+            let sides = self.equations[index].sides.clone();
+            let now = (self.instantiate(&sides.0)?, self.instantiate(&sides.1)?);
+            if all_retried || now != sides {
+                self.equations[index].waits = false;
+                self.equations[index].sides = now;
+            } else {
+                waiting += 1;
+            }
+        }
+        Ok(waiting)
+    }
+
     fn flush(&mut self, final_pass: bool) -> Result<(), NatDefinitionElabError> {
         if !final_pass && self.flush_is_stalled() {
             return Ok(());
@@ -2884,6 +2966,33 @@ impl Context {
                 return Ok(());
             }
             self.tick()?;
+            let waiting = self.waiting_equations(final_pass)?;
+            if waiting == self.equations.len() {
+                return Ok(());
+            }
+            let mut sorts_alone_left = false;
+            if waiting != 0 {
+                let ready: Vec<_> = self
+                    .equations
+                    .iter()
+                    .filter(|equation| !equation.waits)
+                    .map(|equation| equation.sides.clone())
+                    .collect();
+                match self.unify_pending_batch_inner(&ready, true, false, final_pass)? {
+                    Ok(()) => {
+                        self.equations.retain(|equation| equation.waits);
+                        continue;
+                    }
+                    // What these assign may decide one that waits, and that in turn may decide
+                    // the rest of these: all of them together, as follows.
+                    Err(UnificationError::Deferred(_)) => {
+                        sorts_alone_left = !ready.iter().any(relates_sorts);
+                    }
+                    Err(error) => {
+                        return Err(failure(SourceInferenceError::Unification(Box::new(error))));
+                    }
+                }
+            }
             let mut pairs = Vec::with_capacity(self.equations.len());
             for index in 0..self.equations.len() {
                 self.tick()?;
@@ -2929,27 +3038,13 @@ impl Context {
             // interdependent expression equations into isolated 1-by-1 solving,
             // where an early hole can be restricted against a local before its
             // sibling constraint fixes it. Solve non-Sort equations jointly first.
-            let is_sort_pair = |(left, right): &(Expr, Expr)| {
-                let mut l = left;
-                while let ExprNode::MData { expr, .. } = l.node() {
-                    l = expr;
-                }
-                let mut r = right;
-                while let ExprNode::MData { expr, .. } = r.node() {
-                    r = expr;
-                }
-                matches!(
-                    (l.node(), r.node()),
-                    (ExprNode::Sort { .. }, ExprNode::Sort { .. })
-                )
-            };
-            let has_sort = self.equations.iter().any(|eq| is_sort_pair(&eq.sides));
-            let has_non_sort = self.equations.iter().any(|eq| !is_sort_pair(&eq.sides));
-            if has_sort && has_non_sort {
+            let has_sort = self.equations.iter().any(|eq| relates_sorts(&eq.sides));
+            let has_non_sort = self.equations.iter().any(|eq| !relates_sorts(&eq.sides));
+            if has_sort && has_non_sort && !sorts_alone_left {
                 let non_sort_pairs: Vec<(Expr, Expr)> = self
                     .equations
                     .iter()
-                    .filter(|eq| !is_sort_pair(&eq.sides))
+                    .filter(|eq| !relates_sorts(&eq.sides))
                     .map(|eq| eq.sides.clone())
                     .collect();
                 match self.unify_pending_batch_inner(
@@ -2959,7 +3054,7 @@ impl Context {
                     final_pass,
                 )? {
                     Ok(()) => {
-                        self.equations.retain(|eq| is_sort_pair(&eq.sides));
+                        self.equations.retain(|eq| relates_sorts(&eq.sides));
                         continue;
                     }
                     Err(UnificationError::Deferred(_)) => {}
@@ -2977,6 +3072,10 @@ impl Context {
             let pending = std::mem::take(&mut self.equations);
             for mut equation in pending {
                 self.tick()?;
+                if equation.waits {
+                    self.equations.push(equation);
+                    continue;
+                }
                 let left = self.instantiate(&equation.sides.0)?;
                 let right = self.instantiate(&equation.sides.1)?;
                 if equation.policy == EquationPolicy::FinalAdmission
@@ -3019,6 +3118,10 @@ impl Context {
                         deferred,
                     ))))
                 } else {
+                    for equation in &mut self.equations {
+                        equation.waits = equation.policy == EquationPolicy::FinalAdmission
+                            && relates_sorts(&equation.sides);
+                    }
                     self.stalled_flush = Some(StalledFlush {
                         mvar_assignments: self.txn.mvars.assignments().clone(),
                         universe_assignments: self.txn.universes.assignments().clone(),
@@ -3372,7 +3475,7 @@ impl Context {
                     && let Some(argument) = optional::default_value(binder_type)
                 {
                     let argument = argument.clone();
-                    term.type_ = self.substitute(body, &argument)?;
+                    term.type_ = self.instantiate_codomain(body, &argument)?;
                     term.value = Expr::app(term.value, argument);
                     continue;
                 }
@@ -3407,7 +3510,7 @@ impl Context {
                 hole
             };
             term.value = Expr::app(term.value, argument.clone());
-            term.type_ = self.substitute(&body, &argument)?;
+            term.type_ = self.instantiate_codomain(&body, &argument)?;
         }
         Ok(term)
     }
@@ -4005,7 +4108,6 @@ impl Context {
             LetBody(LocalContext, FVarId, Name, Typed, LetKind),
             MatrixAbstraction(Box<MatrixAbstraction>),
             PrivateDecl(Box<tactics::PrivateDeclState>),
-            AbstractProof(Box<LocalContext>),
             RewriteTerm(
                 tactics::ProofState<'a>,
                 tactics::ProofGoal,
@@ -4252,7 +4354,6 @@ impl Context {
                                         | Task::LetBody(..)
                                         | Task::MatrixAbstraction(..)
                                         | Task::PrivateDecl(..)
-                                        | Task::AbstractProof(..)
                                         | Task::LocalFunctionValue(..)
                                         | Task::LocalInferenceFinish(..)
                                         | Task::LocalCourseOriginal(..)
@@ -4366,7 +4467,6 @@ impl Context {
                                     | Task::LetBody(..)
                                     | Task::MatrixAbstraction(..)
                                     | Task::PrivateDecl(..)
-                                    | Task::AbstractProof(..)
                                     | Task::LocalFunctionValue(..)
                                     | Task::LocalInferenceFinish(..)
                                     | Task::LocalCourseOriginal(..)
@@ -5705,14 +5805,6 @@ impl Context {
                                                 || self.diagnostic_declaration.is_some())
                                             && !self.backward_proofs_in_public()
                                             && expected_is_prop;
-                                        let abstract_header_proof = !private_proof
-                                            && !self.private_auxiliary_declarations
-                                            && self.private_decl_world.is_none()
-                                            && self.allow_auxiliary_declarations
-                                            && self.aux_names.is_none()
-                                            && self.diagnostic_declaration.is_some()
-                                            && self.tactic_macro_terms == 0
-                                            && expected_is_prop;
                                         if private_proof {
                                             if let Some(reused) = self
                                                 .try_reuse_private_proof_tactic(
@@ -5730,10 +5822,6 @@ impl Context {
                                             let state =
                                                 self.enter_private_proof_tactic(Some(syntax))?;
                                             tasks.push(Task::PrivateDecl(Box::new(state)));
-                                        } else if abstract_header_proof {
-                                            tasks.push(Task::AbstractProof(Box::new(
-                                                self.txn.lctx.clone(),
-                                            )));
                                         }
                                         tasks
                                             .push(Task::RestoreMacroTerms(self.tactic_macro_terms));
@@ -7852,7 +7940,8 @@ impl Context {
                             Task::Argument(function, codomain, rest, expected, explicit) => {
                                 let argument =
                                     values.pop().expect("argument task follows its visit");
-                                let type_ = self.substitute(&codomain, &argument.value)?;
+                                let type_ =
+                                    self.instantiate_codomain(&codomain, &argument.value)?;
                                 tasks.push(Task::ApplyNext(
                                     Typed {
                                         value: Expr::app(function.value, argument.value),
@@ -8801,12 +8890,6 @@ impl Context {
                                 let term = values.pop().expect("private_decl% term visit");
                                 let bridged = self.finish_private_decl(*state, term)?;
                                 values.push(bridged);
-                            }
-                            Task::AbstractProof(saved_lctx) => {
-                                let term = values.pop().expect("abstract header proof visit");
-                                let abstracted =
-                                    self.try_abstract_header_proof(*saved_lctx, term)?;
-                                values.push(abstracted);
                             }
                             Task::LetBody(saved, id, name, value, binding_kind) => {
                                 if binding_kind.opaque() {
@@ -9886,7 +9969,8 @@ fn is_guarded_decision_error(problem: &NatDefinitionElabError) -> bool {
         NatDefinitionElabError::Inference(SourceInferenceError::Tactic(
             TacticError::NativeDecideFalse { .. }
                 | TacticError::NativeDecideNoncomputable { .. }
-                | TacticError::KernelDecideFalse { .. },
+                | TacticError::DecideFreeVariables { .. }
+                | TacticError::DecideFalse { .. },
         ))
     )
 }
@@ -11697,8 +11781,9 @@ fn definition_in_context_named(
     }
     let work = context.charge_equation_macro_work();
     context.equation_macro_work = None;
-    let declaration = declaration?;
-    work?;
+    let declaration = declaration
+        .and_then(|declaration| work.map(|()| declaration))
+        .map_err(|problem| context.named_stop(problem))?;
     context.publish_deprecated_uses()?;
     context.flush_simp_arg_lints();
     Ok(declaration)
