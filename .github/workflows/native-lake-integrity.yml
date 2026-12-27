@@ -35,12 +35,16 @@ permissions:
   contents: read
 jobs:
   integrity:
-    runs-on: ubuntu-22.04
-    timeout-minutes: 60
+    # The sealed census scripts ask for `sys.flags.safe_path`, which Python 3.10 does not have.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
+      # An unoptimized `lean` takes longer to import the whole of `Init` than this job may.
+      CARGO_PROFILE_DEV_OPT_LEVEL: '1'
+      CARGO_PROFILE_TEST_OPT_LEVEL: '1'
       CARGO_BUILD_JOBS: '2'
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262

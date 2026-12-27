@@ -21,8 +21,10 @@ permissions:
   contents: read
 jobs:
   mutual-indexed:
-    runs-on: ubuntu-22.04
-    timeout-minutes: 60
+    # The sealed census scripts ask for `sys.flags.safe_path`, which Python 3.10 does not have.
+    runs-on: ubuntu-24.04
+    # The library suite alone takes a quarter of an hour here, and the builds as long again.
+    timeout-minutes: 100
     env:
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: '0'
@@ -31,6 +33,7 @@ jobs:
       CARGO_PROFILE_DEV_OPT_LEVEL: '1'
       CARGO_PROFILE_TEST_OPT_LEVEL: '1'
       CARGO_BUILD_JOBS: '2'
+      FLN_REFERENCE_PARTITION: ${{ github.workspace }}/contracts/builtin_partition.tsv
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -43,7 +46,9 @@ jobs:
           test -n "$channel"
           rustup toolchain install "$channel" --profile minimal --component clippy,rustfmt
       - name: Install the pinned Reference, whose Init the command-line tests import
-        run: bash scripts/ci/install_reference.sh
+        run: |
+          bash scripts/ci/install_reference.sh
+          scripts/extract/census_materialize.sh
       - name: Check peer indices, strictness, layout guards and independent replay
         run: |
           set -euo pipefail
