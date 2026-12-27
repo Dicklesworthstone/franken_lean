@@ -285,6 +285,11 @@ enum Op {
         dst: Reg,
         index: u32,
     },
+    /// A new string with the text of this literal.
+    Literal {
+        dst: Reg,
+        index: u32,
+    },
     TestTag {
         dst: Reg,
         a: Reg,
@@ -613,6 +618,7 @@ pub(super) enum Exit {
 #[derive(Clone, Copy)]
 pub(super) struct Surroundings<'a> {
     pub(super) natives: &'a [NativeCall],
+    pub(super) literals: &'a [Box<str>],
     /// The value of each parameterless function that has run, by function id.
     pub(super) constants: &'a [Option<Obj>],
     pub(super) max_nat_magnitude_bytes: u64,
@@ -1204,6 +1210,10 @@ impl WordProgram {
                     Op::Constant { dst, index } => {
                         let value = surroundings.constants.get(index as usize);
                         part!(dst, value.and_then(|v| v.as_ref().map(Obj::clone_ref)));
+                    }
+                    Op::Literal { dst, index } => {
+                        object!(dst) = Obj::mk_string(&surroundings.literals[index as usize]);
+                        ip += 1;
                     }
                     Op::TestTag { dst, a, number } => {
                         let value = &object!(a);

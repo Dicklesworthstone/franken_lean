@@ -11,6 +11,7 @@
 
 use super::word_lane::{Fixed, Width};
 use super::*;
+use std::fmt::NumBuffer;
 
 /// One native instruction, resolved once for all its executions.
 pub(super) struct NativeCall {
@@ -35,6 +36,12 @@ pub(super) enum Direct {
     /// The array, an index below its size, and the new element.
     Set,
     Push,
+    /// The string that grows, and the one it grows by.
+    Append,
+    /// A `UInt64` or `USize` from a number.
+    Word,
+    /// The decimal digits of a `USize`.
+    Digits,
 }
 
 /// Why an operation has no value.
@@ -107,6 +114,17 @@ impl NativeCall {
             (IntrinsicImplementation::ArrayPush, ResultOwnership::RawObject, [true, true]) => {
                 Some(Direct::Push)
             }
+            (IntrinsicImplementation::StringAppend, ResultOwnership::Owned, [true, false]) => {
+                Some(Direct::Append)
+            }
+            (
+                IntrinsicImplementation::USizeOfNat | IntrinsicImplementation::UInt64OfNat,
+                ResultOwnership::Scalar,
+                [false],
+            ) => Some(Direct::Word),
+            (IntrinsicImplementation::USizeRepr, ResultOwnership::Owned, [false]) => {
+                Some(Direct::Digits)
+            }
             _ => None,
         };
         // Every contract lends the box of an integer, so none has to be dropped here.
@@ -121,6 +139,29 @@ impl NativeCall {
             direct,
             fixed,
         })
+    }
+
+    /// The place in `calls` of an operation whose operands each instruction names itself.
+    pub(super) fn shared(
+        calls: &mut Vec<Self>,
+        plan: IntrinsicPlan,
+        result: ResultOwnership,
+    ) -> u32 {
+        let known = calls
+            .iter()
+            .position(|call| call.plan == plan && call.result == result);
+        let site = known.unwrap_or_else(|| {
+            calls.push(Self {
+                plan,
+                result,
+                scalar: (result == ResultOwnership::Scalar).then(|| ScalarResult::of(plan.row)),
+                operands: Box::default(),
+                direct: None,
+                fixed: None,
+            });
+            calls.len() - 1
+        });
+        u32::try_from(site).expect("fewer operations than the table of native rows")
     }
 
     pub(super) fn direct(&self) -> Option<Direct> {
@@ -154,7 +195,7 @@ impl NativeCall {
         {
             return Ok(value);
         }
-        self.perform_in_general(registers, max_nat_magnitude_bytes)
+        self.perform_with(&self.operands, registers, max_nat_magnitude_bytes)
     }
 
     /// The ordinary case, or nothing at all.
@@ -191,23 +232,39 @@ impl NativeCall {
                 let value = registers[at(1)].take()?;
                 array.try_array_push(value).ok()
             }
+            Direct::Append => {
+                string_data(registers[at(0)].as_ref()?, "String.append", 0).ok()?;
+                string_bytes(registers[at(1)].as_ref()?, "String.append", 1).ok()?;
+                let string = registers[at(0)].take()?;
+                string.try_string_append(registers[at(1)].as_ref()?)
+            }
+            Direct::Word => {
+                let number = registers[at(0)].as_ref()?;
+                number
+                    .is_scalar()
+                    .then(|| uint64_result(number.unbox() as u64).into_object())
+            }
+            Direct::Digits => {
+                let word = usize_argument(registers[at(0)].as_ref()?, "USize.repr", 0).ok()?;
+                Some(Obj::mk_string(word.format_into(&mut NumBuffer::new())))
+            }
         }
     }
 
-    fn perform_in_general(
+    /// Perform the operation on these registers, each with whether it is moved out.
+    pub(super) fn perform_with(
         &self,
+        operands: &[(u16, bool)],
         registers: &mut [Option<Obj>],
         max_nat_magnitude_bytes: u64,
     ) -> Result<Obj, Unfinished> {
-        if self
-            .operands
+        if operands
             .iter()
             .any(|(register, _)| registers[usize::from(*register)].is_none())
         {
             return Err(Unfinished::Missing);
         }
-        let values = self
-            .operands
+        let values = operands
             .iter()
             .filter_map(|(register, moved)| {
                 let slot = &mut registers[usize::from(*register)];

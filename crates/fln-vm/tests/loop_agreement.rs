@@ -16,7 +16,9 @@ use fln_core::outcome::Outcome;
 use fln_rt::obj::{Obj, shadow};
 use fln_vm::extern_row::{ArgumentOwnership as CA, Ownership, ResultOwnership as CR};
 use fln_vm::extern_table_generated::EXTERN_ROWS;
-use fln_vm::interpreter::{CancellationProbe, ExecutionLimits, VmExit, execute};
+use fln_vm::interpreter::{
+    CancellationProbe, ExecutionLimits, ValueKind, VmExit, execute, value_kind,
+};
 use std::sync::{Mutex, PoisonError};
 
 /// Never cancels, but keeps a run in the general loop.
@@ -818,6 +820,10 @@ fn written(value: &Obj, room: &mut usize) -> String {
     if let Some((_, _, limbs)) = value.try_mpz_view() {
         return format!("large {limbs:?}");
     }
+    if value_kind(value) == ValueKind::String {
+        let (size, _, _, bytes) = value.string_view();
+        return format!("{:?}", String::from_utf8_lossy(&bytes[..size - 1]));
+    }
     if let Some((size, _)) = value.try_array_view() {
         let items: Vec<_> = (0..size.min(*room))
             .map(|index| written(&value.array_child(index), room))
@@ -1149,6 +1155,163 @@ fn unusual_programs_end_alike_in_every_loop() {
                     ..limits
                 };
                 agree(program, limits, name);
+            }
+        }
+    }
+}
+
+/// Every operation on two numbers of which one or both need a limb of their own, and on their
+/// neighbours: the answer has the form that the general loop gives it, under every limit on the
+/// size of a number.
+#[test]
+fn numbers_of_one_limb_end_alike_in_every_loop() {
+    const NAMES: [&str; 13] = [
+        "add", "sub", "mul", "div", "mod", "land", "lor", "xor", "beq", "ble", "decEq", "decLe",
+        "decLt",
+    ];
+    let numbers: [&[u64]; 9] = [
+        &[],
+        &[1],
+        &[3],
+        &[(1 << 63) - 1],
+        &[1 << 63],
+        &[(1 << 63) + 1],
+        &[u64::MAX],
+        &[0, 1],
+        &[u64::MAX, 7],
+    ];
+    let load = |dst, limbs: &[u64]| match limbs {
+        [] => I::Nat {
+            dst: r(dst),
+            value: 0,
+        },
+        [value] if *value < 1 << 63 => I::Nat {
+            dst: r(dst),
+            value: *value,
+        },
+        limbs => I::NatBig {
+            dst: r(dst),
+            limbs_le: limbs.to_vec(),
+        },
+    };
+    let mut large = 0;
+    for name in NAMES {
+        for left in numbers {
+            for right in numbers {
+                let code = vec![
+                    load(1, left),
+                    load(2, right),
+                    native(3, &format!("extern:Nat.{name}"), &[1, 2]),
+                    I::Return { src: r(3) },
+                ];
+                let program = by_hand(0, &[(1, 4, code)], C::OwnedOrScalar);
+                let program = flbc::validate(program).unwrap();
+                for max_nat_magnitude_bytes in [7, 8, 15, 16, 24, 1 << 20] {
+                    let limits = ExecutionLimits {
+                        max_nat_magnitude_bytes,
+                        ..ExecutionLimits::default()
+                    };
+                    let case = format!("Nat.{name} {left:?} {right:?}");
+                    let (answer, _) = agree(&program, limits, &case);
+                    large += usize::from(answer.starts_with("large"));
+                }
+            }
+        }
+    }
+    assert!(large > 100, "{large} answers need a limb of their own");
+}
+
+/// A loop that writes numbers into a string, as `s ++ toString n ++ ","` does.
+#[test]
+fn text_built_in_a_loop_ends_alike_in_every_loop() {
+    let turn = |args: [u16; 3], moved: bool| I::TailCall {
+        function: FunctionId::new(2),
+        args: args.map(r).to_vec(),
+        argument_ownership: vec![
+            A::Borrowed,
+            A::Borrowed,
+            if moved { A::Owned } else { A::Borrowed },
+        ],
+        result_ownership: C::Owned,
+    };
+    let text = |dst, value: &str| I::String {
+        dst: r(dst),
+        value: value.to_owned(),
+    };
+    for moved in [false, true] {
+        for (width, first) in [
+            ("USize", 0),
+            ("USize", 9),
+            ("USize", (1 << 63) - 1),
+            ("UInt64", 9),
+        ] {
+            let functions = [
+                (
+                    1,
+                    3,
+                    vec![text(1, "é:"), text(2, ""), turn([0, 0, 1], moved)],
+                ),
+                (
+                    3,
+                    11,
+                    vec![
+                        // The number above the second parameter by at most six.
+                        native(3, "extern:Nat.sub", &[0, 1]),
+                        I::Nat {
+                            dst: r(4),
+                            value: 6,
+                        },
+                        native(5, "extern:Nat.decLt", &[3, 4]),
+                        I::JumpIfZero {
+                            cond: r(5),
+                            zero: Pc::new(4),
+                            nonzero: Pc::new(6),
+                        },
+                        I::Copy {
+                            dst: r(10),
+                            src: r(2),
+                        },
+                        I::Return { src: r(10) },
+                        native(6, &format!("extern:{width}.ofNat"), &[0]),
+                        native(7, "extern:USize.repr", &[6]),
+                        I::Copy {
+                            dst: r(8),
+                            src: r(2),
+                        },
+                        native(8, "extern:String.append", &[8, 7]),
+                        text(9, ","),
+                        native(8, "extern:String.append", &[8, 9]),
+                        I::Nat {
+                            dst: r(4),
+                            value: 1,
+                        },
+                        native(3, "extern:Nat.add", &[0, 4]),
+                        turn([3, 1, 8], moved),
+                    ],
+                ),
+            ];
+            let mut program = by_hand(first, &functions, C::Owned);
+            for function in &mut program.functions {
+                function.result_ownership = C::Owned;
+            }
+            if moved {
+                program.functions[2].parameter_ownership[2] = A::Owned;
+            }
+            let name = format!("text of {width} from {first}, moved: {moved}");
+            let program = match flbc::validate(program.clone()) {
+                Ok(program) => program,
+                Err(error) => panic!("{name}: {error:?}"),
+            };
+            let limits = ExecutionLimits::default();
+            let (answer, usage) = agree(&program, limits, &name);
+            let expected: String = (0..6).map(|turn| format!("{},", first + turn)).collect();
+            assert_eq!(answer, format!("{:?}", format!("é:{expected}")), "{name}");
+            for max_steps in 0..usage.unwrap().0 {
+                let limits = ExecutionLimits {
+                    max_steps,
+                    ..limits
+                };
+                agree(&program, limits, &name);
             }
         }
     }

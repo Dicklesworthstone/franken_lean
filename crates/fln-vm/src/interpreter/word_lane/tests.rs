@@ -499,6 +499,7 @@ fn a_whole_run_stays_on_words_and_an_outgrown_number_hands_back_every_frame() {
         assert!(fast.words().begin(&mut machine, 1, &mut arguments));
         let surroundings = Surroundings {
             natives: &[],
+            literals: &[],
             constants: &[],
             max_nat_magnitude_bytes: limits.max_nat_magnitude_bytes,
         };
@@ -594,6 +595,7 @@ fn promising(
     }
     let surroundings = Surroundings {
         natives: &[],
+        literals: &[],
         constants: &[],
         max_nat_magnitude_bytes: limits.max_nat_magnitude_bytes,
     };

@@ -1121,6 +1121,12 @@ impl<'a> Builder<'a> {
                     self.emit(at, Op::Constant { dst: to, index });
                     self.forget(dst);
                 }
+                FastOp::Literal { dst, index } => {
+                    self.settle();
+                    let to = self.place(dst);
+                    self.emit(at, Op::Literal { dst: to, index });
+                    self.forget(dst);
+                }
                 FastOp::ScalarTagTest {
                     dst,
                     src,

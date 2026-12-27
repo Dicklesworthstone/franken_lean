@@ -96,6 +96,8 @@ pub(super) enum FastOp {
     NatBig { dst: u16, value: u64 },
     /// `dst = ` the value of the parameterless function with this id (Slow until it has run)
     Constant { dst: u16, index: u32 },
+    /// `dst =` a new string with the text of this literal.
+    Literal { dst: u16, index: u32 },
     /// `dst = clone(src)`
     Copy { dst: u16, src: u16 },
     /// `dst = move(src)` (no-op when `dst == src`)
@@ -212,6 +214,7 @@ pub(super) enum FastOp {
     },
     /// Tagged-scalar binary op; `consume_mask`: bit 0 consumes `a`, bit 1 consumes `b`;
     /// `drop_after_mask`: bit 0 fuses an immediate `Drop a`, bit 1 fuses an immediate `Drop b`.
+    /// `arithmetic[site]` answers where a number is no tagged scalar.
     NatBinOp {
         dst: u16,
         a: u16,
@@ -219,13 +222,15 @@ pub(super) enum FastOp {
         op: FastNatBinOp,
         consume_mask: u8,
         drop_after_mask: u8,
+        site: u32,
     },
-    /// Tagged-scalar unary op (`Nat.pred`, `Nat.log2`).
+    /// Tagged-scalar unary op (`Nat.pred`, `Nat.log2`), with `site` as in `NatBinOp`.
     NatUnOp {
         dst: u16,
         a: u16,
         op: FastNatUnOp,
         consume_a: bool,
+        site: u32,
     },
     /// Pre-validated direct call (`arity <= 4`, no consumed-register aliasing).
     CallSmall {
@@ -281,10 +286,14 @@ pub(super) struct FastFunction {
 pub(super) struct FastProgram {
     pub(super) functions: Vec<FastFunction>,
     natives: Vec<NativeCall>,
+    /// The operations behind `NatBinOp` and `NatUnOp`, each once.
+    arithmetic: Vec<NativeCall>,
     wide: Vec<WideCall>,
     makers: Vec<ClosureMaker>,
     closures: Vec<ClosureCall>,
     words: WordProgram,
+    /// The string literals, each once.
+    literals: Vec<Box<str>>,
     dense_ids: bool,
     sparse_map: HashMap<FunctionId, usize>,
 }
@@ -495,9 +504,12 @@ impl FastProgram {
         let mut functions = Vec::with_capacity(raw_funcs.len());
         let mut sources = Vec::with_capacity(raw_funcs.len());
         let mut natives = Vec::new();
+        let mut arithmetic = Vec::new();
         let mut wide = Vec::new();
         let mut makers = Vec::new();
         let mut closures = Vec::new();
+        let mut literals: Vec<Box<str>> = Vec::new();
+        let mut literal_places: HashMap<&str, usize> = HashMap::new();
         let word = std::mem::size_of::<usize>();
 
         for (caller_idx, func) in raw_funcs.iter().enumerate() {
@@ -526,6 +538,16 @@ impl FastProgram {
                         }
                         _ => FastOp::Slow,
                     },
+                    Instruction::String { dst, value } => {
+                        let place = *literal_places.entry(value).or_insert_with(|| {
+                            literals.push(value.as_str().into());
+                            literals.len() - 1
+                        });
+                        match (reg_ok(*dst), u32::try_from(place)) {
+                            (Some(dst), Ok(index)) => FastOp::Literal { dst, index },
+                            _ => FastOp::Slow,
+                        }
+                    }
                     Instruction::Copy { dst, src } => {
                         if let (Some(dst), Some(src)) = (reg_ok(*dst), reg_ok(*src)) {
                             FastOp::Copy { dst, src }
@@ -767,6 +789,11 @@ impl FastProgram {
                                     op: bin_op,
                                     consume_mask,
                                     drop_after_mask: 0,
+                                    site: NativeCall::shared(
+                                        &mut arithmetic,
+                                        plan,
+                                        *result_ownership,
+                                    ),
                                 }
                             }
                         } else if args.len() == 1
@@ -782,6 +809,7 @@ impl FastProgram {
                                 a,
                                 op: un_op,
                                 consume_a: argument_ownership[0].consumes(),
+                                site: NativeCall::shared(&mut arithmetic, plan, *result_ownership),
                             }
                         } else if let Some(dst) = reg_ok(*dst)
                             && let Ok(site) = u32::try_from(natives.len())
@@ -1050,10 +1078,12 @@ impl FastProgram {
         Self {
             functions,
             natives,
+            arithmetic,
             wide,
             makers,
             closures,
             words,
+            literals,
             dense_ids,
             sparse_map,
         }
@@ -1212,6 +1242,7 @@ fn apply_intra_block_fbip(raw: &[Instruction], code: &mut [FastOp], base_regs: u
                 }
                 FastOp::NatSmall { dst, .. }
                 | FastOp::NatBig { dst, .. }
+                | FastOp::Literal { dst, .. }
                 | FastOp::ScalarTagTest { dst, .. }
                 | FastOp::CtorTest { dst, .. }
                 | FastOp::CtorLayoutTest { dst, .. }
@@ -1479,6 +1510,7 @@ fn apply_superinstructions(raw: &[Instruction], code: &mut [FastOp]) {
                     op,
                     consume_mask,
                     drop_after_mask: 0,
+                    site,
                 },
                 FastOp::Drop { src: d0 },
             ) if d0 != dst => {
@@ -1514,6 +1546,7 @@ fn apply_superinstructions(raw: &[Instruction], code: &mut [FastOp]) {
                         op,
                         consume_mask,
                         drop_after_mask: mask,
+                        site,
                     };
                     pc += advance;
                 } else {
@@ -1566,6 +1599,40 @@ fn apply_superinstructions(raw: &[Instruction], code: &mut [FastOp]) {
                 pc += 1;
             }
         }
+    }
+}
+
+/// The value of a normal number of at most one limb.
+#[inline]
+fn one_limb(number: &Obj) -> Option<u64> {
+    if number.is_scalar() {
+        return Some(number.unbox() as u64);
+    }
+    if value_kind(number) != ValueKind::Mpz {
+        return None;
+    }
+    match number.try_mpz_view()? {
+        (_, 1, &[limb]) if limb > MAX_SMALL_NAT_USIZE as u64 => Some(limb),
+        _ => None,
+    }
+}
+
+/// `op` on two numbers of one limb, if it is one on `Nat` and its result has one limb too.
+#[inline]
+fn eval_one_limb(op: FastNatBinOp, a: u64, b: u64) -> Option<u64> {
+    match op {
+        FastNatBinOp::Add => a.checked_add(b),
+        FastNatBinOp::Sub => Some(a.saturating_sub(b)),
+        FastNatBinOp::Mul => a.checked_mul(b),
+        FastNatBinOp::Div => Some(a.checked_div(b).unwrap_or(0)),
+        FastNatBinOp::Mod => Some(a.checked_rem(b).unwrap_or(a)),
+        FastNatBinOp::Land => Some(a & b),
+        FastNatBinOp::Lor => Some(a | b),
+        FastNatBinOp::Xor => Some(a ^ b),
+        FastNatBinOp::Beq => Some(u64::from(a == b)),
+        FastNatBinOp::Ble => Some(u64::from(a <= b)),
+        FastNatBinOp::Lt => Some(u64::from(a < b)),
+        _ => None,
     }
 }
 
@@ -1760,6 +1827,7 @@ fn run_on_words(
     }
     let surroundings = word_lane::Surroundings {
         natives: &fast.natives,
+        literals: &fast.literals,
         constants,
         max_nat_magnitude_bytes,
     };
@@ -1978,6 +2046,24 @@ pub(super) fn run_fast_segment(
         }};
     }
 
+    // Arithmetic on this frame's registers where a number is no tagged scalar: the
+    // general loop's own operation, without handing every frame over to that loop.
+    macro_rules! in_place {
+        ($call:expr, $operands:expr, $observed_steps:expr, $dst:expr) => {{
+            let registers = &mut state.reg_stack[base..base + cur_fast_regs];
+            match $call.perform_with($operands, registers, limits.max_nat_magnitude_bytes) {
+                Ok(value) => registers[usize::from($dst)] = Some(value),
+                Err(Unfinished::Missing) => fallback!(),
+                Err(Unfinished::Failed(failure)) => {
+                    local_steps = $observed_steps;
+                    refused!(failure, cur_fn_idx, pc);
+                }
+            }
+            local_steps = $observed_steps;
+            pc += 1;
+        }};
+    }
+
     // A call has just been set up: most run faster in the word lane.
     macro_rules! on_words {
         () => {
@@ -2069,6 +2155,13 @@ pub(super) fn run_fast_segment(
                 };
                 let observed_steps = charge_step!();
                 state.reg_stack[base + usize::from(dst)] = Some(value);
+                local_steps = observed_steps;
+                pc += 1;
+            }
+            FastOp::Literal { dst, index } => {
+                let observed_steps = charge_step!();
+                let text = Obj::mk_string(&fast.literals[index as usize]);
+                state.reg_stack[base + usize::from(dst)] = Some(text);
                 local_steps = observed_steps;
                 pc += 1;
             }
@@ -2544,6 +2637,7 @@ pub(super) fn run_fast_segment(
                 op: bin_op,
                 consume_mask,
                 drop_after_mask,
+                site,
             } => {
                 let observed_steps = charge_step!();
                 let idx_a = base + usize::from(a);
@@ -2552,11 +2646,37 @@ pub(super) fn run_fast_segment(
                 else {
                     fallback!();
                 };
-                if !va.is_scalar() || !vb.is_scalar() {
-                    fallback!();
-                }
-                let Some(res) = eval_fast_nat_binop(bin_op, va.unbox(), vb.unbox()) else {
-                    fallback!();
+                let small = (va.is_scalar() && vb.is_scalar())
+                    .then(|| eval_fast_nat_binop(bin_op, va.unbox(), vb.unbox()))
+                    .flatten();
+                let Some(res) = small else {
+                    // Under a narrower limit the general implementation decides.
+                    let one = (limits.max_nat_magnitude_bytes >= 16)
+                        .then(|| eval_one_limb(bin_op, one_limb(va)?, one_limb(vb)?))
+                        .flatten();
+                    if let Some(value) = one {
+                        if consume_mask & 1 != 0 {
+                            state.reg_stack[idx_a] = None;
+                        }
+                        if consume_mask & 2 != 0 {
+                            state.reg_stack[idx_b] = None;
+                        }
+                        state.reg_stack[base + usize::from(dst)] = Some(nat_from_u64(value));
+                        local_steps = observed_steps;
+                        pc += 1;
+                        continue;
+                    }
+                    if a == b && consume_mask != 0 {
+                        fallback!();
+                    }
+                    let operands = [(a, consume_mask & 1 != 0), (b, consume_mask & 2 != 0)];
+                    in_place!(
+                        fast.arithmetic[site as usize],
+                        &operands,
+                        observed_steps,
+                        dst
+                    );
+                    continue;
                 };
                 let drop_count = drop_after_mask.count_ones() as u64;
                 let fuse_drops = drop_count != 0 && observed_steps + drop_count <= max_steps;
@@ -2581,6 +2701,7 @@ pub(super) fn run_fast_segment(
                 a,
                 op: un_op,
                 consume_a,
+                site,
             } => {
                 let observed_steps = charge_step!();
                 let idx_a = base + usize::from(a);
@@ -2588,7 +2709,14 @@ pub(super) fn run_fast_segment(
                     fallback!();
                 };
                 if !va.is_scalar() {
-                    fallback!();
+                    let operands = [(a, consume_a)];
+                    in_place!(
+                        fast.arithmetic[site as usize],
+                        &operands,
+                        observed_steps,
+                        dst
+                    );
+                    continue;
                 }
                 let res = eval_fast_nat_unop(un_op, va.unbox());
                 if consume_a {

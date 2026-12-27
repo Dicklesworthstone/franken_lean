@@ -180,7 +180,9 @@ impl Effect {
             // Written once it is a literal, which needs no register.
             FastOp::NatBig { dst, .. } if once(dst) => writes = Some((dst, Made::Number)),
             FastOp::NatBig { dst, .. } => writes = Some((dst, Made::Object)),
-            FastOp::Constant { dst, .. } | FastOp::CtorEmpty { dst, .. } => {
+            FastOp::Constant { dst, .. }
+            | FastOp::Literal { dst, .. }
+            | FastOp::CtorEmpty { dst, .. } => {
                 writes = Some((dst, Made::Object));
             }
             FastOp::Copy { dst, src } => {
@@ -241,7 +243,14 @@ impl Effect {
                 let index = match native.direct() {
                     Some(Direct::Get | Direct::Set) => Some(1),
                     Some(Direct::GetOrDefault) => Some(2),
-                    Some(Direct::Size | Direct::Push) | None => None,
+                    Some(
+                        Direct::Size
+                        | Direct::Push
+                        | Direct::Append
+                        | Direct::Word
+                        | Direct::Digits,
+                    )
+                    | None => None,
                 };
                 reads.extend(native.operands().iter().enumerate().map(
                     |(operand, (register, taken))| {
@@ -258,7 +267,9 @@ impl Effect {
                 let made = match native.direct() {
                     Some(Direct::Size) => Made::Number,
                     Some(Direct::Get | Direct::GetOrDefault) => Made::Part,
-                    Some(Direct::Set | Direct::Push) => Made::Object,
+                    Some(
+                        Direct::Set | Direct::Push | Direct::Append | Direct::Word | Direct::Digits,
+                    ) => Made::Object,
                     None if native.answers_a_small_number() => Made::Number,
                     None => Made::Object,
                 };

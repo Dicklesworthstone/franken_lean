@@ -17,6 +17,7 @@
 //! - a returned call followed only by unread work that runs no code moves
 //!   after that work, so it becomes a tail call;
 //! - a binding that only allocates and whose value nobody reads is dropped;
+//! - a fixed-width integer turned into a number and back is that integer;
 //! - repeated pure recursive calls on the same projected child share a result.
 //!
 //! Between rounds of these, the whole-program rewrites of [`loops`] take library loops apart: known
@@ -43,8 +44,9 @@
 
 use super::loops::{self, CallGraph};
 use super::{
-    Binding, Block, BlockId, ClosureTypeId, EffectClass, Function, FunctionId, Operation, Program,
-    Terminator, ValidatedProgram, ValidationError, ValidationLimits, ValueId, ValueType, validate,
+    Binding, Block, BlockId, ClosureTypeId, EffectClass, Function, FunctionId, IntrinsicDecl,
+    Operation, Program, Terminator, ValidatedProgram, ValidationError, ValidationLimits, ValueId,
+    ValueType, validate,
 };
 use crate::flbc::ArgumentOwnership;
 use std::collections::{BTreeMap, BTreeSet};
@@ -402,6 +404,7 @@ fn simplify_functions(
         for _ in 0..ROUNDS {
             let mut changed = direct_calls(work, &mut function);
             changed |= inline_calls(work, recursive, graph, &mut function);
+            changed |= join_conversions(work, &mut function);
             changed |= loops::forward_constructors(work, &mut function);
             changed |= loops::fold_branches(&mut function);
             changed |= expose_tail_calls(work, &mut function);
@@ -1447,9 +1450,83 @@ fn expose_tail_calls(program: &Program, function: &mut Function) -> bool {
     changed
 }
 
+/// One conversion between fixed-width integers and numbers: its row, the integer type it is
+/// about, and its operand.
+fn conversion<'a>(
+    program: &'a Program,
+    operation: &Operation,
+) -> Option<(&'a IntrinsicDecl, &'a str, &'a str, ValueId)> {
+    let Operation::Intrinsic { intrinsic, args } = operation else {
+        return None;
+    };
+    let ([operand], Some(declaration)) = (
+        args.as_slice(),
+        intrinsic
+            .index()
+            .and_then(|index| program.intrinsics.get(index)),
+    ) else {
+        return None;
+    };
+    let (family, member) = declaration.row.strip_prefix("extern:")?.split_once('.')?;
+    let known = matches!(family, "UInt8" | "UInt16" | "UInt32" | "UInt64" | "USize");
+    (known && declaration.effect == EffectClass::Pure).then_some((
+        declaration,
+        family,
+        member,
+        *operand,
+    ))
+}
+
+/// Whether `operation` reads the number of a fixed-width integer, which always has one.
+fn reads_a_word(program: &Program, operation: &Operation) -> bool {
+    conversion(program, operation).is_some_and(|(_, _, member, _)| member == "toNat")
+}
+
+/// The number of a fixed-width integer made into an integer of the same type is that integer.
+/// `toString` on a `Nat` ends in `USize.repr (USize.ofBitVec (USize.toNat n))`.
+fn join_conversions(program: &Program, function: &mut Function) -> bool {
+    let mut words: ValueMap<(&IntrinsicDecl, ValueId)> = ValueMap::new();
+    let mut changed = false;
+    for binding in function
+        .blocks
+        .iter_mut()
+        .flat_map(|block| &mut block.bindings)
+    {
+        if let Operation::Alias(source) = binding.operation {
+            if let Some(known) = words.get(source).copied() {
+                words.insert(binding.id, known);
+            }
+            continue;
+        }
+        let Some((declaration, family, member, operand)) = conversion(program, &binding.operation)
+        else {
+            continue;
+        };
+        match member {
+            "toNat" => words.insert(binding.id, (declaration, operand)),
+            "ofBitVec" | "ofNat" | "ofNatLT" => {
+                if let Some((reading, word)) = words.get(operand)
+                    && reading
+                        .row
+                        .strip_prefix("extern:")
+                        .and_then(|row| row.split_once('.'))
+                        == Some((family, "toNat"))
+                    && reading.arguments.as_slice() == [declaration.result]
+                {
+                    binding.operation = Operation::Alias(*word);
+                    changed = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    changed
+}
+
 /// Drop bindings that run no code, cannot fail, and are never read: literals,
 /// copies, aggregates and closures only allocate, and so does a partial
-/// application of a known closure. Every call, intrinsic, projection,
+/// application of a known closure; the number of a fixed-width integer is a copy
+/// in another form. Every call, other intrinsic, projection,
 /// checkpoint and any other `Apply` stays, even when unread: each is work the
 /// program as written performs, and the engine's evaluation-count tests hold
 /// it to performing it.
@@ -1489,7 +1566,7 @@ fn drop_dead(program: &Program, function: &mut Function) -> bool {
                 Operation::Apply { .. } => partial
                     .get_or_insert_with(|| known_callables(program, function))
                     .contains(binding.id),
-                _ => false,
+                operation => reads_a_word(program, operation),
             };
             if droppable {
                 dead[index] = true;
@@ -1804,6 +1881,117 @@ mod tests {
                     call(1, 5, second_acc)
                 }
             );
+        }
+    }
+
+    #[test]
+    fn a_word_whose_number_is_made_a_word_again_is_that_word() {
+        use ValueType::{Nat, UInt32, UInt64};
+        let intrinsic = |id, row: &str, argument, result, effect| IntrinsicDecl {
+            id: IntrinsicId::new(id),
+            row: format!("extern:{row}"),
+            arguments: vec![argument],
+            argument_ownership: vec![Borrowed],
+            result,
+            result_ownership: flbc::ResultOwnership::Owned,
+            effect,
+        };
+        let call = |id, operand| Operation::Intrinsic {
+            intrinsic: IntrinsicId::new(id),
+            args: vec![value(operand)],
+        };
+        let pure = EffectClass::Pure;
+        for (read, make, joined) in [
+            (
+                ("UInt64.toNat", UInt64, pure),
+                ("UInt64.ofBitVec", UInt64, pure),
+                true,
+            ),
+            (
+                ("UInt64.toNat", UInt64, pure),
+                ("UInt64.ofNat", UInt64, pure),
+                true,
+            ),
+            (
+                ("USize.toNat", UInt64, pure),
+                ("USize.ofNatLT", UInt64, pure),
+                true,
+            ),
+            // Another width: the number may not fit, or the word is another value.
+            (
+                ("UInt64.toNat", UInt64, pure),
+                ("UInt32.ofNat", UInt32, pure),
+                false,
+            ),
+            (
+                ("UInt32.toNat", UInt32, pure),
+                ("UInt64.ofNat", UInt64, pure),
+                false,
+            ),
+            (
+                ("USize.toNat", UInt64, pure),
+                ("UInt64.ofNat", UInt64, pure),
+                false,
+            ),
+            // Another reading of the word, another operation, or not a pure one.
+            (
+                ("UInt64.log2", UInt64, pure),
+                ("UInt64.ofNat", UInt64, pure),
+                false,
+            ),
+            (
+                ("UInt64.toNat", UInt64, pure),
+                ("UInt64.complement", UInt64, pure),
+                false,
+            ),
+            (
+                ("UInt64.toNat", UInt64, EffectClass::Io),
+                ("UInt64.ofNat", UInt64, pure),
+                false,
+            ),
+        ] {
+            for through_a_copy in [false, true] {
+                let mut bindings = vec![binding(1, Nat, call(0, 0))];
+                let mut number = 1;
+                if through_a_copy {
+                    bindings.push(binding(2, Nat, Operation::Alias(value(1))));
+                    number = 2;
+                }
+                bindings.push(binding(number + 1, make.1, call(1, number)));
+                let mut f = function(
+                    0,
+                    vec![read.1],
+                    vec![Borrowed],
+                    make.1,
+                    bindings,
+                    number + 1,
+                );
+                let program = Program::new(
+                    FunctionId::new(0),
+                    vec![],
+                    vec![],
+                    vec![
+                        intrinsic(0, read.0, read.1, Nat, read.2),
+                        intrinsic(1, make.0, Nat, make.1, make.2),
+                    ],
+                    vec![f.clone()],
+                );
+                let before = f.clone();
+                assert_eq!(
+                    join_conversions(&program, &mut f),
+                    joined,
+                    "{read:?} {make:?}"
+                );
+                if joined {
+                    let last = f.blocks[0].bindings.last().unwrap();
+                    assert_eq!(last.operation, Operation::Alias(value(0)));
+                    // Nothing reads the number any more, and reading it ran no code.
+                    assert!(drop_dead(&program, &mut f));
+                    assert_eq!(f.blocks[0].bindings.len(), 1);
+                } else {
+                    assert_eq!(f, before, "{read:?} {make:?}");
+                }
+            }
         }
     }
 
