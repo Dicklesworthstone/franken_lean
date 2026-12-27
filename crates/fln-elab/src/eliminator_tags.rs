@@ -290,7 +290,9 @@ fn read_types_with_hidden(
 
 #[derive(Clone)]
 struct CachedElimTags {
-    env: Environment,
+    /// Where the set was read, and where it was used last.
+    base: Environment,
+    last: Environment,
     hidden_names: BTreeSet<Name>,
     names: Arc<BTreeSet<Name>>,
 }
@@ -308,7 +310,7 @@ pub(crate) fn hand_over() -> crate::warm::Installer {
 }
 
 /// How many sets of a kind are kept.
-const KEPT: usize = 4;
+const KEPT: usize = crate::journal_memo::KEPT;
 
 /// Whether a constant of this name stops the type of an eliminator from unfolding as it did.
 pub fn is_smart_unfolding(name: &Name) -> bool {
@@ -324,12 +326,12 @@ pub fn read_arc(
         TagKind::SparseCasesOn => 1usize,
     };
     let tag_journal = journal_name(kind);
-    let holds = |entry: &CachedElimTags| {
-        if entry.env.has_same_snapshot(env) {
+    let holds_from = |earlier: &Environment, hidden_names: &BTreeSet<Name>| {
+        if earlier.has_same_snapshot(env) {
             return true;
         }
         let journals_preserved = match kind {
-            TagKind::SparseCasesOn => env.preserves_extensions_from(&entry.env, &[&tag_journal]),
+            TagKind::SparseCasesOn => env.preserves_extensions_from(earlier, &[&tag_journal]),
             TagKind::ElabAsElim => {
                 let red = crate::reducibility::extension_name();
                 let [inst, imp] = crate::instances::InstanceRegistry::journal_names();
@@ -340,25 +342,28 @@ pub fn read_arc(
                 // here. So a copy is asked, and whoever relies on the record watches for this
                 // one name (`fln::look_ahead`).
                 let (asked, _) = env.observed();
-                let (known, _) = entry.env.observed();
+                let (known, _) = earlier.observed();
                 let is_later = |name: Option<&Name>| name.is_some_and(|name| !known.contains(name));
                 // Nor does the status matter that every definition gives itself.
-                (env.preserves_extensions_from(&entry.env, &[&red])
+                (env.preserves_extensions_from(earlier, &[&red])
                     || crate::reducibility::only_new_declarations_since(env, &known, &red))
-                    && env.preserves_extensions_from(&entry.env, &[&tag_journal, &inst, &imp])
-                    && asked.constants_added_since(&entry.env).all(|(added, _)| {
+                    && env.preserves_extensions_from(earlier, &[&tag_journal, &inst, &imp])
+                    && asked.constants_added_since(earlier).all(|(added, _)| {
                         !is_smart_unfolding(added) || is_later(added.parent_ref())
                     })
             }
         };
-        journals_preserved && env.hidden_names_still_absent(&entry.env, &entry.hidden_names)
+        journals_preserved && env.hidden_names_still_absent(earlier, hidden_names)
+    };
+    let holds = |entry: &CachedElimTags| {
+        holds_from(&entry.last, &entry.hidden_names) || holds_from(&entry.base, &entry.hidden_names)
     };
     let hit = SHARED_ELIM_TAGS.with_borrow_mut(|kept| {
         let kept = &mut kept[slot];
         let at = kept.iter().rposition(holds)?;
         kept[at..].rotate_left(1);
         let entry = kept.last_mut()?;
-        entry.env = env.clone();
+        entry.last = env.clone();
         Some(Arc::clone(&entry.names))
     });
     if let Some(names) = hit {
@@ -369,10 +374,12 @@ pub fn read_arc(
     SHARED_ELIM_TAGS.with_borrow_mut(|kept| {
         let kept = &mut kept[slot];
         if kept.len() == KEPT {
-            kept.remove(0);
+            let given_up = crate::journal_memo::to_give_up(kept.iter().map(|kept| &kept.base));
+            kept.remove(given_up);
         }
         kept.push(CachedElimTags {
-            env: env.clone(),
+            base: env.clone(),
+            last: env.clone(),
             hidden_names,
             names: Arc::clone(&names),
         });

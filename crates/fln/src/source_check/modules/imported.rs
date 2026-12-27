@@ -38,6 +38,14 @@ mod structures;
 #[path = "imported/symm.rs"]
 mod symm;
 
+/// The reflexivity tags that a module carries. An earlier module may carry some of them too, and
+/// then they count for that one: these are what the module says by itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct ModuleTags {
+    pub(super) strict: Vec<Name>,
+    pub(super) backward: Vec<Name>,
+}
+
 #[derive(Default)]
 struct ReflexivityTags {
     names: BTreeSet<Name>,
@@ -45,6 +53,7 @@ struct ReflexivityTags {
 }
 
 impl ReflexivityTags {
+    /// How many of the tags in `entries` no earlier module had, and all of them.
     fn capture(
         &mut self,
         module: &Name,
@@ -52,9 +61,10 @@ impl ReflexivityTags {
         entries: Vec<Vec<u8>>,
         decoder: &mut metadata::Decoder,
         payloads: &mut BTreeMap<Vec<u8>, Name>,
-    ) -> Result<usize> {
+    ) -> Result<(usize, Vec<Name>)> {
         let before = self.declarations.len();
         let mut local = BTreeSet::new();
+        let mut carried = Vec::with_capacity(entries.len());
         for payload in entries {
             let declaration = if let Some(declaration) = payloads.get(&payload) {
                 declaration.clone()
@@ -89,10 +99,11 @@ impl ReflexivityTags {
                 });
             }
             if self.names.insert(declaration.clone()) {
-                self.declarations.push(declaration);
+                self.declarations.push(declaration.clone());
             }
+            carried.push(declaration);
         }
-        Ok(self.declarations.len() - before)
+        Ok((self.declarations.len() - before, carried))
     }
 }
 
@@ -309,6 +320,8 @@ pub struct SourceOleanImport {
     /// Per-module owned constant names retained lazily on sealed `fln.baseimg/1`
     /// snapshots so imported-macro owner classification needs no `DecodedOlean`.
     pub(super) base_image_module_owners: super::base_image_cache::LazyBaseImageOwners,
+    /// What every module says of reflexivity, unless this import came from an image.
+    pub(super) reflexivity: BTreeMap<Name, ModuleTags>,
 }
 
 impl SourceOleanImport {
@@ -335,6 +348,7 @@ impl SourceOleanImport {
             result_logical_root,
             modules,
             base_image_module_owners,
+            reflexivity: BTreeMap::new(),
         }
     }
 
@@ -1290,6 +1304,7 @@ struct PreparedMetadata {
     parser_journals: Vec<(Name, Vec<OpaqueExtensionBlock>)>,
     public: Option<Box<PreparedMetadata>>,
     exported: BTreeMap<Name, ExportedPart>,
+    reflexivity: BTreeMap<Name, ModuleTags>,
 }
 
 struct MetadataBudget {
@@ -1570,6 +1585,7 @@ fn prepare_source_metadata_view(
     } = budget;
     let mut defeq_tags = ReflexivityTags::default();
     let mut backward_defeq_tags = ReflexivityTags::default();
+    let mut reflexivity = BTreeMap::new();
     let mut original_const_kinds_decoded = Vec::new();
     // Keep only one wave of captures live. Uninterpreted entries are still
     // walked and charged exactly, but their bytes need not be copied just to
@@ -1656,6 +1672,7 @@ fn prepare_source_metadata_view(
         let mut macro_blocks = Vec::new();
         let mut parser_blocks = Vec::new();
         let mut exported_axioms = Vec::new();
+        let mut module_tags = ModuleTags::default();
         for block in captured {
             if !seen.insert(block.name.clone()) {
                 return Err(SourceOleanImportError::Metadata {
@@ -1709,7 +1726,7 @@ fn prepare_source_metadata_view(
                         (&mut backward_defeq_tags, &mut *backward_defeq_payloads)
                     };
                     let before = metadata_decoder.remaining_limits().max_entries;
-                    let count = tags.capture(
+                    let (count, carried) = tags.capture(
                         &module.name,
                         &block.name,
                         entries,
@@ -1721,8 +1738,10 @@ fn prepare_source_metadata_view(
                         .ok_or(SourceOleanImportError::Limit("metadata entries"))?;
                     if kind == 14 {
                         report.defeq = count;
+                        module_tags.strict = carried;
                     } else {
                         report.backward_defeq = count;
+                        module_tags.backward = carried;
                     }
                     continue;
                 }
@@ -1808,6 +1827,9 @@ fn prepare_source_metadata_view(
         behind_the_erased(&mut original_const_kinds_decoded[first..], exported_axioms);
         macro_journals.push((module.name.clone(), macro_blocks));
         parser_journals.push((module.name.clone(), parser_blocks));
+        if !public {
+            reflexivity.insert(module.name.clone(), module_tags);
+        }
         reports.push(report);
     }
     cancelled!("source-olean/before-metadata-decode");
@@ -1854,6 +1876,7 @@ fn prepare_source_metadata_view(
         parser_journals,
         public: None,
         exported: BTreeMap::new(),
+        reflexivity,
     }))
 }
 
@@ -1893,6 +1916,7 @@ impl Engine {
             parser_journals,
             public,
             exported,
+            reflexivity,
         } = prepared;
         let (checked, public_contexts) = if let Some(public) = public {
             // metaExt is a TagDeclarationExtension with uniform companion
@@ -3380,6 +3404,7 @@ impl Engine {
             modules: reports,
             contexts,
             base_image_module_owners: Default::default(),
+            reflexivity,
         }))
     }
 }
@@ -4567,7 +4592,7 @@ fn unbox_error(module: &Name, error: fln_elab::unbox::UnboxError) -> SourceOlean
 
 /// Import-order postorder, with each shared dependency replayed once. A caller
 /// cannot smuggle unrelated module metadata in through an oversized input set.
-fn replay_order<'a>(
+pub(super) fn replay_order<'a>(
     modules: impl Iterator<Item = (&'a Name, &'a [OleanModuleImport])>,
     roots: &[Name],
 ) -> Result<Vec<usize>> {
@@ -5867,7 +5892,7 @@ pub(super) mod tests {
                         &mut payloads
                     )
                     .unwrap(),
-                2
+                (2, vec![shared.clone(), private_only.clone()])
             );
             assert_eq!(decoder.remaining_limits().max_entries, 0);
             assert_eq!(decoder.remaining_limits().max_bytes, 0);
@@ -5884,7 +5909,20 @@ pub(super) mod tests {
                         &mut payloads
                     )
                     .unwrap(),
-                1
+                (1, vec![shared.clone()])
+            );
+            // A module says what it says, whether it is the first to say it or not.
+            assert_eq!(
+                private
+                    .capture(
+                        &n("Later"),
+                        &extension,
+                        vec![entries[0].clone()],
+                        &mut decoder,
+                        &mut payloads
+                    )
+                    .unwrap(),
+                (0, vec![shared.clone()])
             );
             assert_eq!(
                 public.declarations.as_slice(),

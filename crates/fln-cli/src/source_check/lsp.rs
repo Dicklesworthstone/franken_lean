@@ -10,6 +10,11 @@
 //! without acquiring publication authority, and serves the newer generation in a
 //! fresh child region.
 //!
+//! A document is run as `lean` runs a file, its `#eval`s included, and shows the same messages
+//! ([`crate::lean_messages`]). What each command found is kept
+//! ([`fln::source_check::modules::document`]), so that a check after an edit begins with the first
+//! command that is no longer what it was.
+//!
 //! A document whose imports include `.olean` modules is checked against that import
 //! world, resolved and obtained exactly as `fln check-source` obtains it, under the
 //! `reuse-verified` posture (bead `fln-uyuz`). The world's bytes are read again unless
@@ -19,6 +24,7 @@
 use super::imports::EditorWorld;
 use super::imports::editor::{self, Sources};
 use super::*;
+use crate::lean_messages::{self, Kind, Message};
 use crate::runtime_plane::{
     CxCancellationProbe, IncomingTransport, RegionCounters, RuntimeEvent, RuntimeEventSink,
     build_effect_runtime, cancel_reason, shutdown_runtime,
@@ -26,6 +32,8 @@ use crate::runtime_plane::{
 use asupersync::Cx;
 use asupersync::cx::ChildRegionSpec;
 use asupersync::runtime::Runtime;
+use fln::source_check::modules::document::Document;
+use fln::source_check::modules::execution::SourceProgramLimits;
 use fln::source_check::modules::imported::SourceOleanImport;
 use fln::source_check::modules::reuse::{ImportPosture, ImportPostureReport};
 use fln::source_check::modules::{
@@ -192,7 +200,7 @@ impl Checker {
         text: &str,
         documents: &[OpenDocumentSource<'_>],
     ) -> Vec<String> {
-        match self.check_cancellable_inner(uri, 0, text, documents, false) {
+        match self.check_cancellable_inner(uri, None, text, documents, false) {
             CheckOutcome::Complete(messages) => messages,
             CheckOutcome::Cancelled => Vec::new(),
         }
@@ -201,17 +209,19 @@ impl Checker {
     fn check_cancellable_inner(
         &mut self,
         uri: &str,
-        version: i64,
+        document_version: Option<i64>,
         text: &str,
         documents: &[OpenDocumentSource<'_>],
         allow_cancel: bool,
     ) -> CheckOutcome {
+        let version = document_version.unwrap_or(0);
         self.sync_incremental_document(uri, text);
         self.dependencies.begin(uri, documents);
         if text.len() > SOURCE_RUN_DEFAULT_MAX_BYTES {
             return CheckOutcome::Complete(project(
                 uri,
                 text,
+                document_version,
                 &nonanswer("resource", "editor source exceeds its byte limit"),
             ));
         }
@@ -226,6 +236,7 @@ impl Checker {
                 return CheckOutcome::Complete(project(
                     uri,
                     text,
+                    document_version,
                     &header_failure(uri, text.as_bytes(), &error),
                 ));
             }
@@ -234,7 +245,7 @@ impl Checker {
             Ok(sources) => sources,
             Err(error) => {
                 let snapshot = failure(uri, text.as_bytes(), 0, None, error.class, &error.detail);
-                return CheckOutcome::Complete(project(uri, text, &snapshot));
+                return CheckOutcome::Complete(project(uri, text, document_version, &snapshot));
             }
         };
         self.dependencies
@@ -243,7 +254,12 @@ impl Checker {
         let runtime = match self.ensure_runtime() {
             Ok(runtime) => runtime,
             Err(error) => {
-                return CheckOutcome::Complete(project(uri, text, &nonanswer("resource", &error)));
+                return CheckOutcome::Complete(project(
+                    uri,
+                    text,
+                    document_version,
+                    &nonanswer("resource", &error),
+                ));
             }
         };
 
@@ -263,6 +279,7 @@ impl Checker {
                     return Ok(CheckOutcome::Complete(project(
                         &uri_owned,
                         text,
+                        document_version,
                         &nonanswer(
                             "resource",
                             &format!("could not open proof-check region: {error:?}"),
@@ -375,6 +392,7 @@ impl Checker {
                 Ok(check_sources_with_cancel(
                     &mut guard,
                     &sources,
+                    document_version,
                     Some(&probe),
                 ))
             }) {
@@ -401,6 +419,7 @@ impl Checker {
                     return Ok(CheckOutcome::Complete(project(
                         &uri_owned,
                         text,
+                        document_version,
                         &nonanswer(
                             "resource",
                             &format!("could not spawn proof-check task: {error:?}"),
@@ -600,6 +619,7 @@ impl Checker {
                 CheckOutcome::Complete(project(
                     uri,
                     text,
+                    document_version,
                     &fault("lsp-proof-worker", "proof worker stopped without a result"),
                 ))
             }
@@ -607,10 +627,20 @@ impl Checker {
     }
 }
 
-fn project(uri: &str, text: &str, snapshot: &ProjectionSnapshot) -> Vec<String> {
+/// The notifications for one check of a document. A message has the text that `lean` prints. What is
+/// more is said beside it, in its `data`.
+fn project(
+    uri: &str,
+    text: &str,
+    version: Option<i64>,
+    snapshot: &ProjectionSnapshot,
+) -> Vec<String> {
     let request = ProjectionRequest {
         epoch: fln_core::diag::DiagnosticEpoch::V4_32_0,
-        mode: Mode::Sound,
+        mode: match snapshot {
+            ProjectionSnapshot::Complete { .. } => Mode::Faithful,
+            _ => Mode::Sound,
+        },
         frontend: DiagnosticFrontend::Lsp,
         format: DiagnosticFormat::Lsp,
         channel: DiagnosticChannel::Protocol,
@@ -618,7 +648,8 @@ fn project(uri: &str, text: &str, snapshot: &ProjectionSnapshot) -> Vec<String> 
         path: DiagnosticPathPolicy::Preserve,
         ordering: fln_core::diag::DiagnosticOrderPolicy::SourcePositionV1,
     };
-    fln_server::project_with_sources(request, snapshot, &[fln_server::LspSource::new(uri, text)])
+    let source = fln_server::LspSource::new(uri, text).at_version(version);
+    fln_server::project_with_sources(request, snapshot, &[source])
         .map(|projection| projection.messages)
         .unwrap_or_default()
 }
@@ -637,40 +668,58 @@ fn fault(invariant: &'static str, detail: &str) -> ProjectionSnapshot {
         evidence: None,
     })
 }
-fn diagnostic(
-    uri: &str,
-    source: &[u8],
-    offset: usize,
-    end_offset: Option<usize>,
-    message: &str,
-) -> ProjectionSnapshot {
-    let pos = source_position_at(source, offset)
-        .unwrap_or(fln_core::pos::Position { line: 1, column: 0 });
-    let end_pos = end_offset.and_then(|end| source_position_at(source, end));
-    ProjectionSnapshot::Complete {
-        diagnostics: vec![StructuredDiagnostic {
-            // Preserve the entire URI; re-encoding an already escaped path
-            // would disconnect this publication from its open document.
-            file_name: BoundedText::new(uri.to_owned()),
-            pos,
-            end_pos,
+/// What an editor shows at one place of a document.
+struct Shown {
+    at: usize,
+    end: Option<usize>,
+    severity: Severity,
+    /// The name that the pin gives an error.
+    name: Option<&'static str>,
+    cause: &'static str,
+    text: String,
+}
+
+impl Shown {
+    fn error(at: usize, end: Option<usize>, text: String) -> Self {
+        Self {
+            at,
+            end,
             severity: Severity::Error,
-            error_name: None,
-            caption: BoundedText::new(message.to_owned()),
-            body: BoundedText::new(String::new()),
-            cause_class: "engine-error",
-            related: Vec::new(),
-            evidence: Vec::new(),
-            omitted_related: 0,
-            omitted_evidence: 0,
-        }],
+            name: None,
+            cause: "engine-error",
+            text,
+        }
     }
 }
-fn engine_error_end_offset(error: &fln::EngineExecutionError) -> Option<fln_parse::BytePos> {
-    match error {
-        fln::EngineExecutionError::BatchCommand { error, .. } => engine_error_end_offset(error),
-        fln::EngineExecutionError::Frontend(frontend) => frontend.primary_end_offset(),
-        _ => None,
+
+fn diagnostics(uri: &str, source: &[u8], shown: Vec<Shown>) -> ProjectionSnapshot {
+    // Source bytes came from validated UTF-8 editor text.
+    let text = std::str::from_utf8(source).unwrap_or_default();
+    let file = fln_core::pos::FileMap::of_string(text);
+    let position = |at: usize| {
+        text.is_char_boundary(at)
+            .then(|| file.to_position(fln_core::pos::RawPos::new(at)))
+    };
+    ProjectionSnapshot::Complete {
+        diagnostics: shown
+            .into_iter()
+            .map(|shown| StructuredDiagnostic {
+                // Preserve the entire URI; re-encoding an already escaped path
+                // would disconnect this publication from its open document.
+                file_name: BoundedText::new(uri.to_owned()),
+                pos: position(shown.at).unwrap_or(fln_core::pos::Position { line: 1, column: 0 }),
+                end_pos: shown.end.and_then(position),
+                severity: shown.severity,
+                error_name: shown.name.map(str::to_owned),
+                caption: BoundedText::new(String::new()),
+                body: BoundedText::new(shown.text),
+                cause_class: shown.cause,
+                related: Vec::new(),
+                evidence: Vec::new(),
+                omitted_related: 0,
+                omitted_evidence: 0,
+            })
+            .collect(),
     }
 }
 
@@ -682,7 +731,9 @@ fn header_failure(
     let (class, _, _) = fln::source_check::classify_parse_error(error);
     let offset = error.primary_offset().map_or(0, |p| p.0);
     let end_offset = error.primary_end_offset().map(|p| p.0);
-    failure(uri, source, offset, end_offset, class, &error.to_string())
+    let text = fln::lean_parse_diagnostic(error)
+        .map_or_else(|| error.to_string(), |(_, _, message)| message);
+    failure(uri, source, offset, end_offset, class, &text)
 }
 
 fn failure(
@@ -703,7 +754,11 @@ fn failure(
             };
             nonanswer(class, &detail)
         }
-        _ => diagnostic(uri, source, offset, end_offset, detail),
+        _ => diagnostics(
+            uri,
+            source,
+            vec![Shown::error(offset, end_offset, detail.to_owned())],
+        ),
     }
 }
 
@@ -712,7 +767,7 @@ fn failure(
 /// producer-trusted serialized environments.
 #[derive(Default)]
 struct Sessions {
-    prelude: Option<SourceModuleSession>,
+    prelude: Option<Box<(SourceModuleSession, Documents)>>,
     worlds: VecDeque<World>,
     partition: imports::macros::PartitionCache,
 }
@@ -735,47 +790,73 @@ struct World {
     session: RetainedSession,
 }
 
+/// The documents that a world has run, the last one at the end. Each belongs to its session.
+#[derive(Default)]
+struct Documents(VecDeque<Opened>);
+
+struct Opened {
+    uri: String,
+    document: Document,
+    /// Of its commands, in their order.
+    messages: Vec<Message>,
+}
+
+impl Documents {
+    const MOST: usize = 8;
+
+    fn open(&mut self, uri: &str) -> &mut Opened {
+        let known = self.0.iter().position(|opened| opened.uri == uri);
+        let opened = known
+            .and_then(|index| self.0.remove(index))
+            .unwrap_or_else(|| Opened {
+                uri: uri.to_owned(),
+                document: Document::default(),
+                messages: Vec::new(),
+            });
+        if self.0.len() == Self::MOST {
+            self.0.pop_front();
+        }
+        self.0.push_back(opened);
+        self.0.back_mut().expect("just put there")
+    }
+}
+
 /// An ordinary session consumes the receipt's contexts and discards its
 /// journals. Keep the receipt itself when those journals drive elaboration.
 enum RetainedSession {
-    Ordinary(Box<SourceModuleSession>),
+    Ordinary(Box<(SourceModuleSession, Documents)>),
     Macros(Box<SourceOleanImport>),
 }
 
 enum Selected<'a> {
-    Ordinary(&'a mut SourceModuleSession),
+    Ordinary(&'a mut SourceModuleSession, &'a mut Documents),
     Macros(&'a SourceOleanImport, Box<SourceModuleDeferredMacroInputs>),
 }
 
-impl Selected<'_> {
-    fn check_with_cancel(
-        self,
-        inputs: &[fln::SourceModuleInput<'_>],
-        entry: &fln::Name,
-        cancellation: Option<&dyn fln::CancellationProbe>,
-    ) -> Result<fln::Outcome<SourceModuleSessionCheck>, SourceModuleCheckError> {
-        match self {
-            Self::Ordinary(session) => session.check_with_cancel(inputs, entry, cancellation),
-            Self::Macros(receipt, input) => {
-                let run = receipt.check_source_modules_with_deferred_imported_macros(
-                    inputs,
-                    entry,
-                    &fln::KVMap::new(),
-                    check_limits(),
-                    *input,
-                    Some(&|| cancellation.is_some_and(fln::CancellationProbe::is_cancelled)),
-                );
-                // No source result survives a change in companion code or policy.
-                imports::macros::result(run.outcome).map(|outcome| {
-                    outcome.map_complete(|checked| SourceModuleSessionCheck {
-                        elaborated_modules: checked.module_order.len(),
-                        reused_modules: 0,
-                        checked,
-                    })
-                })
-            }
-        }
-    }
+/// A document whose imports bring macros is checked as a whole each time, and not run.
+fn check_with_macros(
+    receipt: &SourceOleanImport,
+    input: SourceModuleDeferredMacroInputs,
+    inputs: &[fln::SourceModuleInput<'_>],
+    entry: &fln::Name,
+    cancellation: Option<&dyn fln::CancellationProbe>,
+) -> Result<fln::Outcome<SourceModuleSessionCheck>, SourceModuleCheckError> {
+    let run = receipt.check_source_modules_with_deferred_imported_macros(
+        inputs,
+        entry,
+        &fln::KVMap::new(),
+        check_limits(),
+        input,
+        Some(&|| cancellation.is_some_and(fln::CancellationProbe::is_cancelled)),
+    );
+    // No source result survives a change in companion code or policy.
+    imports::macros::result(run.outcome).map(|outcome| {
+        outcome.map_complete(|checked| SourceModuleSessionCheck {
+            elaborated_modules: checked.module_order.len(),
+            reused_modules: 0,
+            checked,
+        })
+    })
 }
 
 /// How a check's `.olean` world was obtained, for `$/frankenLean/sourceCheck`.
@@ -800,6 +881,27 @@ fn check_limits() -> SourceModuleCheckLimits {
     SourceModuleCheckLimits::new(limits)
 }
 
+/// The threads that an editor's check has, its own included.
+fn check_jobs() -> std::num::NonZeroUsize {
+    std::thread::available_parallelism()
+        .ok()
+        .and_then(|n| std::num::NonZeroUsize::new(n.get().min(8)))
+        .unwrap_or(std::num::NonZeroUsize::MIN)
+}
+
+/// The limits that `lean` has, but for the size of the text.
+fn program_limits() -> SourceProgramLimits {
+    let mut limits = SourceProgramLimits::new(fln::EngineExecutionLimits::for_user_program(
+        fln::Budget::for_stack_bytes(OLEAN_CHECK_KERNEL_STACK_BYTES),
+    ));
+    limits.execution.proof_workers = check_jobs().get() - 1;
+    limits.execution.kept_printers = true;
+    limits.modules.source.max_bytes = SOURCE_RUN_DEFAULT_MAX_BYTES;
+    // A command takes at least a byte.
+    limits.modules.source.max_commands = SOURCE_RUN_DEFAULT_MAX_BYTES;
+    limits
+}
+
 /// The session a document is checked in. Every lookup first reads and hashes
 /// the current complete artifact closure: by its unchanged files, or by the digest
 /// of their bytes. A changed artifact cannot select a cached world by its path,
@@ -811,15 +913,17 @@ fn select<'a>(
 ) -> Result<(Selected<'a>, Option<WorldUse>), Unavailable> {
     // Only a `prelude` closure imports nothing; every other document imports `Init`.
     if sources.olean_roots.is_empty() {
-        let session = sessions.prelude.get_or_insert_with(|| {
-            SourceModuleSession::new(
-                fln::Engine::builder().build_empty(),
-                fln::KVMap::new(),
+        let (session, documents) = &mut **sessions.prelude.get_or_insert_with(|| {
+            let options = fln::KVMap::new();
+            let session = SourceModuleSession::from_lean_imports(
+                SourceOleanImport::empty(&options),
+                options,
                 check_limits(),
                 SourceModuleCacheLimits::default(),
-            )
+            );
+            Box::new((session, Documents::default()))
         });
-        return Ok((Selected::Ordinary(session), None));
+        return Ok((Selected::Ordinary(session, documents), None));
     }
     // Between edits the import files normally stay as they are, and then the world admitted from
     // them is still the right one. A world with imported user macros resolves its code afresh.
@@ -843,8 +947,9 @@ fn select<'a>(
         let RetainedSession::Ordinary(session) = &mut kept.session else {
             unreachable!("retained world selection includes the session kind");
         };
+        let (session, documents) = &mut **session;
         return Ok((
-            Selected::Ordinary(session),
+            Selected::Ordinary(session, documents),
             Some(WorldUse {
                 imports: format!("{{{}}}", posture_json(&kept.report)),
                 retained: true,
@@ -890,22 +995,23 @@ fn select<'a>(
         {
             sessions.worlds.pop_front();
         }
-        let jobs = std::thread::available_parallelism()
-            .ok()
-            .and_then(|n| std::num::NonZeroUsize::new(n.get().min(8)))
-            .unwrap_or(std::num::NonZeroUsize::MIN);
         let (receipt, report) = world
-            .admit(jobs, ImportPosture::ReuseVerified, prepared.as_ref())
+            .admit(
+                check_jobs(),
+                ImportPosture::ReuseVerified,
+                prepared.as_ref(),
+            )
             .map_err(Unavailable::Failure)?;
         let session = if prepared.is_some() {
             RetainedSession::Macros(Box::new(receipt))
         } else {
-            RetainedSession::Ordinary(Box::new(SourceModuleSession::from_lean_imports(
+            let session = SourceModuleSession::from_lean_imports(
                 receipt,
                 fln::KVMap::new(),
                 check_limits(),
                 SourceModuleCacheLimits::default(),
-            )))
+            );
+            RetainedSession::Ordinary(Box::new((session, Documents::default())))
         };
         sessions.worlds.push_back(World {
             identity: world.identity,
@@ -919,7 +1025,10 @@ fn select<'a>(
     let kept = sessions.worlds.back_mut().expect("admitted world");
     let imports = format!("{{{}}}", posture_json(&kept.report));
     let session = match (&mut kept.session, prepared) {
-        (RetainedSession::Ordinary(session), None) => Selected::Ordinary(session),
+        (RetainedSession::Ordinary(session), None) => {
+            let (session, documents) = &mut **session;
+            Selected::Ordinary(session, documents)
+        }
         (RetainedSession::Macros(receipt), Some(prepared)) => {
             prepared
                 .enable_syntax(receipt)
@@ -934,9 +1043,219 @@ fn select<'a>(
     Ok((session, Some(WorldUse { imports, retained })))
 }
 
+/// That a document has no error and that nothing of it was left out.
+struct Receipt {
+    files: usize,
+    commands: usize,
+    theorems: usize,
+    reused_modules: usize,
+    elaborated_modules: usize,
+    replayed_declarations: usize,
+    executed: bool,
+}
+
+impl Receipt {
+    fn message(&self, uri: &str, world: &str) -> String {
+        format!(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"$/frankenLean/sourceCheck\",\"params\":{{\"uri\":{},\"files\":{},\"commands\":{},\"theorems\":{},\"reusedModules\":{},\"elaboratedModules\":{},\"replayedDeclarations\":{},\"executed\":{}{world}}}}}",
+            json_string(uri),
+            self.files,
+            self.commands,
+            self.theorems,
+            self.reused_modules,
+            self.elaborated_modules,
+            self.replayed_declarations,
+            self.executed,
+        )
+    }
+
+    fn is_cache_hit(&self) -> bool {
+        self.reused_modules > 0 && self.elaborated_modules == 0
+    }
+}
+
+/// An error of a whole check: its class, where it is in the document and its text.
+fn locate(
+    error: &SourceModuleCheckError,
+    entry: &fln::Name,
+    source: &str,
+) -> (&'static str, usize, Option<&'static str>, String) {
+    if let Some((at, fallback, tag, text)) =
+        imports::execution::lean_module_error(error, entry, source.as_bytes())
+    {
+        let at = if source.is_char_boundary(at) {
+            at
+        } else {
+            fallback
+        };
+        return ("elaboration", at, lean_messages::error_name(tag), text);
+    }
+    let at = match error {
+        SourceModuleCheckError::Header { module, error } if module == entry => {
+            error.primary_offset().map_or(0, |at| at.0)
+        }
+        SourceModuleCheckError::Source {
+            module,
+            error:
+                fln::SourceCheckError::Command { offset, .. }
+                | fln::SourceCheckError::Scope { offset, .. },
+        } if module == entry => *offset,
+        SourceModuleCheckError::NonModuleImport { module, at, .. } if module == entry => at.0,
+        _ => 0,
+    };
+    (error.disposition().0, at, None, error.to_string())
+}
+
+/// Run what is new of a document, and show everything that is known of it.
+fn run_document(
+    session: &SourceModuleSession,
+    documents: &mut Documents,
+    sources: &Sources,
+    version: Option<i64>,
+    world: &str,
+    cancellation: Option<&dyn fln::CancellationProbe>,
+) -> CheckRunOutcome {
+    let uri = &sources.uris[0];
+    let text = std::str::from_utf8(&sources.sources[0]).expect("editor source is UTF-8");
+    let opened = documents.open(uri);
+    let mut seen = Vec::new();
+    let run = session.execute_document(
+        &mut opened.document,
+        &inputs(sources),
+        &sources.names[0],
+        program_limits(),
+        cancellation,
+        &mut |commands| seen = lean_messages::of_commands(commands),
+    );
+    let still_hold = opened
+        .messages
+        .partition_point(|message| message.command < run.first_command);
+    opened.messages.truncate(still_hold);
+    opened.messages.append(&mut seen);
+
+    let mut shown = Vec::with_capacity(opened.messages.len() + 1);
+    // The first one is what the check as a whole says.
+    let mut non_answer = None;
+    for message in &opened.messages {
+        let at = message
+            .at
+            .or_else(|| opened.document.command_at(message.command))
+            .unwrap_or(0);
+        let (severity, name, cause) = match message.kind {
+            Kind::Information => (Severity::Information, None, "source-output"),
+            Kind::Warning => (Severity::Warning, None, "source-warning"),
+            Kind::Error(name) => (Severity::Error, name, "engine-error"),
+            Kind::NoAnswer(class) => (Severity::Warning, None, class),
+            Kind::Fault => (Severity::Warning, None, "internal-fault"),
+        };
+        let mut text = message.text.clone();
+        if let Kind::NoAnswer(_) | Kind::Fault = message.kind {
+            non_answer.get_or_insert((cause, at, text.clone()));
+            text.insert_str(0, "FrankenLean has no answer for this command: ");
+        }
+        shown.push(Shown {
+            at,
+            end: None,
+            severity,
+            name,
+            cause,
+            text,
+        });
+    }
+    let stopped = match &run.result {
+        Ok(fln::Outcome::Complete(())) => None,
+        Ok(fln::Outcome::Inconclusive(reason))
+            if matches!(
+                reason.cause,
+                fln_core::outcome::InconclusiveCause::Cancelled { .. }
+            ) =>
+        {
+            return CheckRunOutcome::Cancelled;
+        }
+        Ok(fln::Outcome::Inconclusive(reason)) => Some((
+            "inconclusive",
+            run.stopped_at.unwrap_or(0),
+            None,
+            format!("{reason:?}"),
+        )),
+        Ok(fln::Outcome::InternalFault(reason)) => Some((
+            "internal-fault",
+            run.stopped_at.unwrap_or(0),
+            None,
+            format!("{reason:?}"),
+        )),
+        Err(error) => Some(locate(error, &sources.names[0], text)),
+    };
+    if let Some((class, at, name, detail)) = stopped {
+        let is_answer = !matches!(
+            class,
+            "internal-fault" | "resource" | "inconclusive" | "cancelled" | "capability"
+        );
+        shown.push(if is_answer {
+            Shown {
+                name,
+                ..Shown::error(at, None, detail)
+            }
+        } else {
+            let text = format!("FrankenLean stopped here, and has not checked the rest: {detail}");
+            non_answer.get_or_insert((class, at, detail));
+            Shown {
+                severity: Severity::Warning,
+                cause: class,
+                ..Shown::error(at, None, text)
+            }
+        });
+    }
+    for shown in &mut shown {
+        shown.end = Some(lean_messages::end_of_token(text, shown.at));
+    }
+
+    let has_error = shown.iter().any(|shown| shown.severity == Severity::Error);
+    let receipt = Receipt {
+        files: run.files,
+        commands: run.commands,
+        theorems: run.theorems,
+        reused_modules: run.reused_modules,
+        elaborated_modules: run.elaborated_modules,
+        replayed_declarations: run.replayed_declarations,
+        executed: true,
+    };
+    let is_success = !has_error && non_answer.is_none();
+    let mut messages = Vec::new();
+    if is_success {
+        messages.push(receipt.message(uri, world));
+    }
+    messages.extend(project(
+        uri,
+        text,
+        version,
+        &diagnostics(uri, text.as_bytes(), shown),
+    ));
+    let authoritative = non_answer.is_none();
+    if let Some((class, at, detail)) = non_answer {
+        let snapshot = failure(uri, text.as_bytes(), at, None, class, &detail);
+        messages.extend(project(uri, text, version, &snapshot));
+    }
+    CheckRunOutcome::Completed {
+        messages,
+        cache_hit: is_success.then(|| receipt.is_cache_hit()),
+        authoritative,
+    }
+}
+
+fn inputs(sources: &Sources) -> Vec<fln::SourceModuleInput<'_>> {
+    sources
+        .names
+        .iter()
+        .zip(&sources.sources)
+        .map(|(name, source)| fln::SourceModuleInput { name, source })
+        .collect()
+}
+
 fn check_sources_with_cancel(
     sessions: &mut Sessions,
     sources: &Sources,
+    version: Option<i64>,
     cancellation: Option<&dyn fln::CancellationProbe>,
 ) -> CheckRunOutcome {
     if cancellation.is_some_and(fln::CancellationProbe::is_cancelled) {
@@ -949,7 +1268,7 @@ fn check_sources_with_cancel(
         Ok(selected) => selected,
         Err(Unavailable::Snapshot(snapshot)) => {
             return CheckRunOutcome::Completed {
-                messages: project(uri, text, &snapshot),
+                messages: project(uri, text, version, &snapshot),
                 cache_hit: None,
                 authoritative: false,
             };
@@ -959,6 +1278,7 @@ fn check_sources_with_cancel(
                 messages: project(
                     uri,
                     text,
+                    version,
                     &self::failure(
                         uri,
                         text.as_bytes(),
@@ -988,31 +1308,36 @@ fn check_sources_with_cancel(
         ),
         None => ",\"imports\":[]".to_owned(),
     };
-    let inputs: Vec<_> = sources
-        .names
-        .iter()
-        .zip(&sources.sources)
-        .map(|(name, source)| fln::SourceModuleInput { name, source })
-        .collect();
-    match session.check_with_cancel(&inputs, &sources.names[0], cancellation) {
+    let (receipt, input) = match session {
+        Selected::Ordinary(session, documents) => {
+            return run_document(session, documents, sources, version, &world, cancellation);
+        }
+        Selected::Macros(receipt, input) => (receipt, input),
+    };
+    let entry = &sources.names[0];
+    match check_with_macros(receipt, *input, &inputs(sources), entry, cancellation) {
         Ok(fln::Outcome::Complete(result)) => {
-            let cache_hit = Some(result.reused_modules > 0 && result.elaborated_modules == 0);
-            let mut messages = project(
+            let receipt = Receipt {
+                files: result.checked.checked.files,
+                commands: result.checked.checked.commands,
+                theorems: result.checked.checked.theorems,
+                reused_modules: result.reused_modules,
+                elaborated_modules: result.elaborated_modules,
+                replayed_declarations: result.checked.replayed_declarations,
+                executed: false,
+            };
+            let mut messages = vec![receipt.message(uri, &world)];
+            messages.extend(project(
                 uri,
                 text,
+                version,
                 &ProjectionSnapshot::Complete {
                     diagnostics: Vec::new(),
                 },
-            );
-            messages.insert(0, format!(
-                "{{\"jsonrpc\":\"2.0\",\"method\":\"$/frankenLean/sourceCheck\",\"params\":{{\"uri\":{},\"files\":{},\"commands\":{},\"theorems\":{},\"reusedModules\":{},\"elaboratedModules\":{},\"replayedDeclarations\":{},\"executed\":false{world}}}}}",
-                json_string(uri), result.checked.checked.files, result.checked.checked.commands,
-                result.checked.checked.theorems, result.reused_modules, result.elaborated_modules,
-                result.checked.replayed_declarations,
             ));
             CheckRunOutcome::Completed {
                 messages,
-                cache_hit,
+                cache_hit: Some(receipt.is_cache_hit()),
                 authoritative: true,
             }
         }
@@ -1028,67 +1353,31 @@ fn check_sources_with_cancel(
             messages: project(
                 uri,
                 text,
+                version,
                 &nonanswer("source-check", &format!("{reason:?}")),
             ),
             cache_hit: None,
             authoritative: false,
         },
         Ok(fln::Outcome::InternalFault(reason)) => CheckRunOutcome::Completed {
-            messages: project(uri, text, &fault("source-check", &format!("{reason:?}"))),
+            messages: project(
+                uri,
+                text,
+                version,
+                &fault("source-check", &format!("{reason:?}")),
+            ),
             cache_hit: None,
             authoritative: false,
         },
         Err(error) => {
-            let (offset, end_offset) = match &error {
-                SourceModuleCheckError::Header { module, error } if module == &sources.names[0] => {
-                    (
-                        error.primary_offset().map_or(0, |p| p.0),
-                        error.primary_end_offset().map(|p| p.0),
-                    )
-                }
-                SourceModuleCheckError::Source {
-                    module,
-                    error:
-                        fln::SourceCheckError::Command {
-                            offset,
-                            error: cause,
-                            ..
-                        },
-                } if module == &sources.names[0] => {
-                    let start = cause
-                        .lean_source_diagnostic(fln_parse::BytePos(*offset))
-                        .map_or(*offset, |(at, _, _)| at.0.max(*offset));
-                    let end = cause
-                        .primary_source_offset()
-                        .zip(engine_error_end_offset(cause))
-                        .and_then(|(raw_start, raw_end)| raw_end.0.checked_sub(raw_start.0))
-                        .and_then(|width| start.checked_add(width));
-                    (start, end)
-                }
-                SourceModuleCheckError::Source {
-                    module,
-                    error: fln::SourceCheckError::Scope { offset, .. },
-                } if module == &sources.names[0] => (*offset, None),
-                SourceModuleCheckError::NonModuleImport { module, at, .. }
-                    if module == &sources.names[0] =>
-                {
-                    (at.0, None)
-                }
-                _ => (0, None),
-            };
-            let (class, _, _) = error.disposition();
+            let (class, at, _, detail) = locate(&error, entry, text);
+            let end = lean_messages::end_of_token(text, at);
             CheckRunOutcome::Completed {
                 messages: project(
                     uri,
                     text,
-                    &failure(
-                        uri,
-                        &sources.sources[0],
-                        offset,
-                        end_offset,
-                        class,
-                        &error.to_string(),
-                    ),
+                    version,
+                    &failure(uri, text.as_bytes(), at, Some(end), class, &detail),
                 ),
                 cache_hit: None,
                 authoritative: !matches!(
@@ -1225,7 +1514,7 @@ impl fln_server::dispatch::WorkspaceChecker for Checker {
         documents: &[OpenDocumentSource<'_>],
         allow_cancel: bool,
     ) -> CheckOutcome {
-        self.check_cancellable_inner(uri, version, text, documents, allow_cancel)
+        self.check_cancellable_inner(uri, Some(version), text, documents, allow_cancel)
     }
 
     fn affected(
@@ -1244,7 +1533,7 @@ fn inspect_sources(
     kind: QueryKind,
 ) -> Result<QueryResponse, String> {
     let session = match select(sessions, sources) {
-        Ok((Selected::Ordinary(session), _)) => session,
+        Ok((Selected::Ordinary(session, _), _)) => session,
         Ok((Selected::Macros(..), _)) => {
             return Err("editor observations with imported macros are unsupported".to_owned());
         }
@@ -1253,12 +1542,7 @@ fn inspect_sources(
         }
         Err(Unavailable::Failure(failure)) => return Err(failure.detail),
     };
-    let inputs: Vec<_> = sources
-        .names
-        .iter()
-        .zip(&sources.sources)
-        .map(|(name, source)| fln::SourceModuleInput { name, source })
-        .collect();
+    let inputs = inputs(sources);
     let wanted = match kind {
         QueryKind::Goals | QueryKind::InteractiveGoals => ObservationKind::Goals,
         QueryKind::TermGoal | QueryKind::InteractiveTermGoal => ObservationKind::TermGoal,

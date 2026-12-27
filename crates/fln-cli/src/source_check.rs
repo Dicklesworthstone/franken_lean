@@ -5,7 +5,7 @@ use fln::source_check::modules::persisted::{
     ModuleDecision, ModuleProvenance, ModuleRecordLookup, PersistedModules, SourceModuleKey,
     SourceModuleStore,
 };
-use fln::source_check::modules::reuse::{ImportPosture, ImportPostureReport};
+use fln::source_check::modules::reuse::{ImportPosture, ImportPostureReport, SourceProgram};
 pub(crate) mod checked_module;
 pub(crate) mod imports;
 pub(super) mod lsp;
@@ -238,6 +238,9 @@ pub(super) struct BuildOptions<'a> {
     pub(super) header_warmup: Option<HeaderWarmup>,
     pub(super) macros: Option<&'a ImportedMacroConfig>,
     pub(super) session: Option<&'a mut BuildSession>,
+    /// Every source file that will be built in this context, and which of them were asked for.
+    /// `None` if others may come.
+    pub(super) program: Option<(&'a [fln::SourceModuleInput<'a>], &'a [fln::Name])>,
 }
 
 enum ModuleBuildKind {
@@ -367,6 +370,7 @@ impl ModuleBuildContext {
             header_warmup,
             macros,
             mut session,
+            program,
         } = options;
         let admission = fln::EngineAdmissionLimits::new(fln::Budget::for_stack_bytes(
             SOURCE_RUN_KERNEL_STACK_BYTES,
@@ -426,8 +430,14 @@ impl ModuleBuildContext {
                 ));
             }
         }
+        let program = program.map(|(modules, targets)| SourceProgram {
+            modules,
+            targets,
+            implicit_init: true,
+            limits,
+        });
         let base = captured
-            .admit(jobs, posture)
+            .admit(jobs, posture, program)
             .map_err(|error| (error.class, error.detail, error.authority))?;
         if commands {
             let (build, report) = imports::execution::CommandBuild::new(base, limits);

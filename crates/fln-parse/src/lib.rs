@@ -49,6 +49,7 @@ mod records;
 mod term_binders;
 mod term_do;
 mod term_locals;
+mod unfinished;
 mod verso;
 mod where_decls;
 
@@ -5330,17 +5331,31 @@ fn parse_source_command_in(
     })
 }
 
-/// If `source` begins with a complete valid top-level command followed by
-/// trailing lexable input, return the original byte offset where the trailing
-/// input starts (strictly within `0..source.len()`).
-pub fn split_leading_source_command(
-    source: &[u8],
-) -> Result<Option<BytePos>, DefinitionParseError> {
-    extensions::with_parse_errors(|| {
-        let original = SourceText::from_utf8(source).map_err(NatDefinitionParseError::Source)?;
-        let view = SourceView::of(&original);
-        extensions::split_active_leading_command(&view, source)
-    })
+/// A file as the pin's frontend reads it: from the end of one command to the end of the next,
+/// whatever comes after. [`command_scope::partition`] tells the commands of a file apart before
+/// any of them is parsed. Where one does not parse, this has the last word.
+#[derive(Debug, Clone)]
+pub struct CommandReader {
+    view: SourceView,
+}
+
+impl CommandReader {
+    pub fn of(source: &[u8]) -> Result<Self, DefinitionParseError> {
+        let source = SourceText::from_utf8(source).map_err(NatDefinitionParseError::Source)?;
+        Ok(Self {
+            view: SourceView::of(&source),
+        })
+    }
+
+    /// The command that begins at `from`, or what is wrong there and where the next one begins,
+    /// with the grammar in effect. `file` resolves the names that parsers are called by.
+    pub fn next(
+        &self,
+        from: BytePos,
+        file: Option<&extensions::FileGrammar>,
+    ) -> Result<builtin_interpreter::NextCommand, DefinitionParseError> {
+        extensions::with_parse_errors(|| extensions::next_active_command(&self.view, from, file))
+    }
 }
 
 /// `binderDefault := " := " term` or, for a proof, `binderTactic := " := " " by " tacticSeq`

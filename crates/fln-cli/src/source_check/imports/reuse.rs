@@ -143,19 +143,19 @@ impl ImportReuseStore for RecordDirectory {
 /// ([`ForeseenImage`]). A missing, damaged or outdated file costs that head start, nothing else.
 struct LastClosure {
     path: PathBuf,
-    /// The key of the closure, then those of the worlds that a `module` file made of it.
+    /// The key of the closure, then those of the worlds that `module` files made of it.
     keys: Vec<[u8; 32]>,
 }
 
-/// More worlds than a file has.
-const MAX_LAST_KEYS: usize = 8;
+/// More than a closure and the worlds that are kept for one program.
+const MAX_LAST_KEYS: usize = 32;
 
-/// What a source file imports.
+/// What source files import.
 #[derive(Clone, Copy)]
 pub(in crate::source_check) struct Imports<'a> {
     pub(in crate::source_check) roots: &'a [Name],
-    /// The text of the header, where it matters how the modules are imported.
-    pub(in crate::source_check) header: &'a [u8],
+    /// The files and the text of their headers, where it matters how modules are imported.
+    pub(in crate::source_check) headers: &'a [(&'a Name, &'a [u8])],
 }
 
 impl LastClosure {
@@ -170,9 +170,13 @@ impl LastClosure {
             hash.update(&(bytes.len() as u64).to_le_bytes());
             hash.update(bytes);
         };
-        field(b"fln.last-closure/2");
+        field(b"fln.last-closure/3");
         field(&checker.digest().0);
-        field(imports.header);
+        field(&(imports.headers.len() as u64).to_le_bytes());
+        for (name, header) in imports.headers {
+            field(&fln_hash::canon::Canonical::to_canonical_bytes(*name));
+            field(header);
+        }
         for root in imports.roots {
             field(&fln_hash::canon::Canonical::to_canonical_bytes(root));
         }
@@ -259,14 +263,16 @@ impl Foresight {
         self.image.take()?.join().ok()?
     }
 
-    /// Keep the keys for the next run, if there is an image under the first of them.
+    /// Keep the keys for the next run, if something is sealed under the first of them.
     pub(in crate::source_check) fn settle(
         &self,
         report: &ImportPostureReport,
         worlds: &[WorldKey],
     ) {
-        let sealed =
-            report.record == RecordLookup::Hit || report.record_write == RecordWrite::Stored;
+        let sealed = report.record == RecordLookup::Hit
+            || report.record_write == RecordWrite::Stored
+            // Put together from the modules of another import, which left a list of them.
+            || (report.council_modules == 0 && report.record_write == RecordWrite::NotAttempted);
         if let Some(key) = report.key.filter(|_| sealed) {
             self.last.remember(key, worlds);
         }

@@ -41,6 +41,8 @@ fn guards_are_reported_at_their_commands_and_the_command_still_runs() {
         completed.guards,
         [SourceGuard {
             command_index: 1,
+            // Where `#guard_msgs` stands, after the comment.
+            at: fln_parse::BytePos(23),
             expected: "info: 4".to_owned(),
             spec: Default::default(),
             diff: true,

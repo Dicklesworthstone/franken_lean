@@ -155,6 +155,14 @@ impl SourceModuleSession {
         session
     }
 
+    pub(super) fn contexts(&self) -> Option<&Arc<contexts::ImportContexts>> {
+        self.contexts.as_ref()
+    }
+
+    pub(super) fn options(&self) -> &KVMap {
+        &self.options
+    }
+
     pub(in crate::source_check) fn uses_implicit_init(&self) -> bool {
         self.implicit_init
     }
@@ -796,7 +804,7 @@ pub(super) fn run_collecting(
         } else {
             Vec::new()
         };
-        let before = (imports.work, imports.bytes);
+        let mut external = None;
         let (imported_base, complete_external_replayed, local_declarations) = match contexts {
             Some(contexts) => {
                 match contexts.finished_world(&steps, options, &mut imports, cancellation)? {
@@ -808,20 +816,25 @@ pub(super) fn run_collecting(
                         return Ok(Outcome::InternalFault(fault));
                     }
                     None => {
-                        match contexts.project_for_session(
-                            &steps,
-                            options,
-                            &mut imports,
-                            cancellation,
-                            &mut projection,
-                        )? {
-                            Outcome::Complete((engine, local)) => (engine, false, local),
-                            Outcome::Inconclusive(reason) => {
-                                return Ok(Outcome::Inconclusive(reason));
-                            }
-                            Outcome::InternalFault(fault) => {
-                                return Ok(Outcome::InternalFault(fault));
-                            }
+                        let part =
+                            contexts.external_part(&steps, options, &mut imports, cancellation)?;
+                        external = match part.non_answer_for() {
+                            Ok(stopped) => return Ok(stopped),
+                            Err(part) => part,
+                        };
+                        let projected = match &external {
+                            Some(part) => Outcome::Complete((part.engine.clone(), None)),
+                            None => contexts.project_for_session(
+                                &steps,
+                                options,
+                                &mut imports,
+                                cancellation,
+                                &mut projection,
+                            )?,
+                        };
+                        match projected.non_answer_for() {
+                            Ok(stopped) => return Ok(stopped),
+                            Err((engine, local)) => (engine, false, local),
                         }
                     }
                 }
@@ -1002,7 +1015,14 @@ pub(super) fn run_collecting(
                         Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
                     };
                 replayed_declarations += replayed;
-                if !complete_external_replayed {
+                if external.is_some() {
+                    let replayed =
+                        replay.metadata(imported, &steps, external.as_ref(), &mut imports)?;
+                    imported = match replayed.non_answer_for() {
+                        Ok(stopped) => return Ok(stopped),
+                        Err(engine) => engine,
+                    };
+                } else if !complete_external_replayed {
                     let mut remaining = steps.as_slice();
                     if let Some(contexts) = contexts {
                         match contexts.replay_image_prefix(
@@ -1026,38 +1046,12 @@ pub(super) fn run_collecting(
                                 "source-modules/before-import",
                             )));
                         }
-                        let replayed = match step {
-                            contexts::Step::Source(dependency, private) => replay
-                                .export(*dependency)
-                                .for_import(*private)
-                                .replay_metadata(
-                                    imported,
-                                    modules[*dependency].name,
-                                    &mut imports,
-                                    cancellation,
-                                )?,
-                            contexts::Step::External(name, private) => contexts
-                                .expect("external steps require import contexts")
-                                .replay_metadata(
-                                    name,
-                                    *private,
-                                    imported,
-                                    &mut imports,
-                                    cancellation,
-                                )?,
+                        let step = std::slice::from_ref(step);
+                        let replayed = replay.metadata(imported, step, None, &mut imports)?;
+                        imported = match replayed.non_answer_for() {
+                            Ok(stopped) => return Ok(stopped),
+                            Err(engine) => engine,
                         };
-                        imported = match replayed {
-                            Outcome::Complete(engine) => engine,
-                            Outcome::Inconclusive(reason) => {
-                                return Ok(Outcome::Inconclusive(reason));
-                            }
-                            Outcome::InternalFault(fault) => {
-                                return Ok(Outcome::InternalFault(fault));
-                            }
-                        };
-                    }
-                    if let Some(contexts) = contexts {
-                        contexts.keep_world(&steps, options, &imported, before, &imports);
                     }
                 }
                 imported = match contexts::finish_imports(

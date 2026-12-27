@@ -178,6 +178,8 @@ pub enum SourceInferenceError {
         offset: Option<BytePos>,
         note: Option<UnknownIdentifierNote>,
     },
+    /// `e.` with nothing after the dot, at the dot (`elabCompletion`).
+    DanglingDot(Option<BytePos>),
     /// Explicit quotation metadata cannot be replaced by lookup of its spelling.
     /// Unsupported metadata is a capability boundary, never an alternate resolution.
     PreresolvedReference {
@@ -633,6 +635,9 @@ impl std::fmt::Display for SourceInferenceError {
                          `C ...` where C is a constant.",
                     )
                 }
+            }
+            Self::DanglingDot(_) => {
+                f.write_str("Invalid field notation: Identifier or numeral expected")
             }
             Self::UnusableFieldParameter(name) => write!(
                 f,
@@ -2049,6 +2054,12 @@ impl Context {
             }
             if kind == &parser_kind(&["Term", "doubleQuotedName"]) {
                 return self.double_quoted_name(args);
+            }
+            if kind == &parser_kind(&["Term", "completion"])
+                || kind == &parser_kind(&["Term", "pipeCompletion"])
+            {
+                let dot = args.get(1).and_then(|dot| self.syntax_original_offset(dot));
+                return Err(failure(SourceInferenceError::DanglingDot(dot)));
             }
             if kind == &parser_kind(&["Term", "syntheticHole"]) {
                 let [question, label] = args.as_slice() else {

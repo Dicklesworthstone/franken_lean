@@ -113,11 +113,19 @@ def ignore (unused : Nat) : Nat := 0
     );
     let mismatch = lean_io(&workspace, &guarded, &lib);
     assert_eq!(mismatch.code, 1, "{mismatch:?}");
-    assert_eq!(mismatch.stdout, "42\n", "{mismatch:?}");
+    assert!(mismatch.stderr.is_empty(), "{mismatch:?}");
     assert!(
-        mismatch.stderr.starts_with("lean: guard-msgs:"),
+        mismatch.stdout.starts_with("42\n7\n") && mismatch.stdout.ends_with("\n99\n"),
         "{mismatch:?}"
     );
+    if oracle.is_file() {
+        let output = Command::new(&oracle)
+            .arg(&guarded)
+            .env("LEAN_PATH", &lib)
+            .output()
+            .unwrap();
+        assert_eq!(mismatch.stdout, String::from_utf8(output.stdout).unwrap());
+    }
 
     let raised = workspace.write(
         "RuntimeFailure.lean",
@@ -141,6 +149,45 @@ def ignore (unused : Nat) : Nat := 0
         "{exception:?}"
     );
     assert!(exception.stderr.is_empty(), "{exception:?}");
+}
+
+/// The pin evaluates with an empty standard input. That of the process is not a program's to read.
+#[test]
+fn an_evaluation_reads_an_empty_standard_input() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let Some(lib) = pinned_lib() else { return };
+    let workspace = Workspace::new("lean-door-empty-stdin");
+    let entry = workspace.write(
+        "Reads.lean",
+        format!(
+            r#"{DEFINITIONS}def reads : IO Unit := do
+  let stream ← IO.getStdin
+  let line ← stream.getLine
+  IO.println s!"[{{line}}]"
+#eval reads
+#eval reads
+"#
+        ),
+    );
+    let oracle = lib.parent().unwrap().parent().unwrap().join("bin/lean");
+    for lean in [&oracle, &PathBuf::from(env!("CARGO_BIN_EXE_lean"))] {
+        let mut child = Command::new(lean)
+            .arg(&entry)
+            .env("LEAN_PATH", &lib)
+            .env("FLN_IMPORT_REUSE_DIR", full_io_records(&workspace))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Nobody need read it.
+        let _ = child.stdin.take().unwrap().write_all(b"hello\nworld\n");
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        assert_eq!(output.stdout, b"[]\n[]\n", "{output:?}");
+    }
 }
 
 #[test]
@@ -427,5 +474,12 @@ info: printed record
     );
     let failed = lean_io(&workspace, &mismatch, &lib);
     assert_eq!(failed.code, 1, "{failed:?}");
-    assert!(failed.stderr.contains("info: actual"), "{failed:?}");
+    assert!(failed.stderr.is_empty(), "{failed:?}");
+    assert!(
+        failed.stdout.starts_with("actual\n")
+            && failed
+                .stdout
+                .ends_with("\n\n- info: expected\n+ info: actual\n"),
+        "{failed:?}"
+    );
 }

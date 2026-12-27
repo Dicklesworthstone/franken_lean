@@ -318,12 +318,13 @@ pub fn command_quot_hint_text(source: &[u8]) -> Result<Option<String>, Definitio
 type PartitionTokens = (Vec<LexedToken>, Vec<(&'static str, BytePos)>);
 
 fn partition_tokens(view: &SourceView) -> Result<PartitionTokens, DefinitionParseError> {
-    partition_tokens_with_heads(view, &PartitionCommandHeads::new())
+    partition_tokens_with_heads(view, &PartitionCommandHeads::new(), Broken::Refused)
 }
 
 fn partition_tokens_with_heads(
     view: &SourceView,
     heads: &PartitionCommandHeads,
+    broken: Broken,
 ) -> Result<PartitionTokens, DefinitionParseError> {
     // Partitioning precedes lexical scope transitions. A receipt-bound scoped
     // command must start its own slice even before `open scoped` is applied;
@@ -351,7 +352,7 @@ fn partition_tokens_with_heads(
             }),
         })
         .collect();
-    if !diagnostics.is_empty() {
+    if !diagnostics.is_empty() && broken == Broken::Refused {
         return Err(NatDefinitionParseError::Lexical { diagnostics });
     }
     let mut refused = Vec::new();
@@ -359,6 +360,8 @@ fn partition_tokens_with_heads(
     for event in run.events {
         match event {
             Event::Token(token) => tokens.push(token),
+            // It runs on to the end of the text, and so does the command that has it.
+            Event::Refused { error, .. } if !refusal_of_one_token(&error) => break,
             Event::Refused { error, .. } => refused.push((error.message(), error.at())),
             Event::Trivia(_) => {}
         }
@@ -693,43 +696,85 @@ fn doc_comment(token: &LexedToken) -> bool {
     matches!(&token.kind, TokenKind::Symbol(symbol) if symbol == "/--" || symbol == "/-!")
 }
 
-/// A declaration's doc comment whose reference-manual links the pin refuses. The pin attaches
-/// the docstring through `addMarkdownDocString`, whose `validateDocComment` runs
+/// The links to the reference manual in a declaration's doc comment that the pin refuses. It
+/// attaches the docstring through `addMarkdownDocString`, whose `validateDocComment` runs
 /// `rewriteManualLinksCore` (vendored `src/Lean/DocString/Links.lean`) and reports every link it
-/// cannot rewrite as an error. A module doc (`/-!`) is stored unvalidated. Out of line so its
-/// temporaries stay out of `partition`'s frame (parsers run on small host stacks).
-#[inline(never)]
-fn unvalidated_manual_link(
-    view: &SourceView,
-    token: &LexedToken,
-) -> Option<NatDefinitionParseError> {
-    let TokenKind::Symbol(symbol) = &token.kind else {
-        return None;
-    };
-    if symbol != "/--" {
-        return None;
+/// cannot rewrite as an error. A module doc (`/-!`) is stored unvalidated.
+fn refused_links_of(view: &SourceView, token: &LexedToken) -> Vec<(BytePos, String)> {
+    if !matches!(&token.kind, TokenKind::Symbol(symbol) if symbol == "/--") {
+        return Vec::new();
     }
-    let text = view
-        .normalized()
-        .as_str()
-        .get(token.extent.start().0..token.extent.end().0)?;
-    // `getDocStringText`: the comment body after the opener's trailing whitespace, without `-/`.
-    let body = text.get(3..)?.trim_start_matches([' ', '\n']);
+    let text = view.normalized().span_str(token.extent).unwrap_or("");
+    // `commentBodyFn`: the space after `/--` and before `-/` does not belong to the text.
+    let body = (text.get(3..).unwrap_or("")).trim_start_matches([' ', '\n']);
     let docstring = body.strip_suffix("-/").unwrap_or(body);
-    let (link, message) = refused_manual_link(docstring)?;
-    let start = token.extent.start().0 + (text.len() - body.len()) + link;
-    Some(NatDefinitionParseError::DocCommentLink {
-        at: view.to_original(BytePos(start)),
-        message,
-    })
+    let docstring = docstring.trim_end_matches([' ', '\n']);
+    let start = token.extent.start().0 + (text.len() - body.len());
+    refused_manual_links(docstring)
+        .into_iter()
+        .map(|(link, message)| (view.to_original(BytePos(start + link)), message))
+        .collect()
 }
 
-/// The first error `rewriteManualLinksCore` reports on `docstring`, scanning exactly as it does:
+/// The links to the manual that lead nowhere in the documentation of the command `source`: where
+/// each begins, and what is wrong with it. The pin reports them, in this order, for a command
+/// that has declared something, and the declaration stands.
+pub fn refused_documentation_links(source: &[u8]) -> Vec<(BytePos, String)> {
+    let scheme = MANUAL_SCHEME.as_bytes();
+    if !source.windows(scheme.len()).any(|text| text == scheme) {
+        return Vec::new();
+    }
+    let Ok(text) = SourceText::from_utf8(source) else {
+        return Vec::new();
+    };
+    let view = SourceView::of(&text);
+    let heads = PartitionCommandHeads::new();
+    let Ok((tokens, _)) = partition_tokens_with_heads(&view, &heads, Broken::Kept) else {
+        return Vec::new();
+    };
+    let spelling = |token: &LexedToken| view.normalized().span_str(token.extent);
+    let (mut links, mut own) = (Vec::new(), 0);
+    for (index, token) in tokens.iter().enumerate() {
+        // That of a guard is what it expects.
+        let next = tokens.get(index + 1).and_then(spelling);
+        if next != Some("#guard_msgs") {
+            links.extend(refused_links_of(&view, token));
+        }
+        if index == 0 {
+            own = links.len();
+        }
+    }
+    let mut depth = 0_usize;
+    let mut words = (tokens.iter().skip(1)).filter_map(|token| {
+        let word = spelling(token)?;
+        match bracket(word) {
+            Some(true) => depth += 1,
+            Some(false) => depth = depth.saturating_sub(1),
+            None if depth == 0 => return Some(word),
+            None => {}
+        }
+        None
+    });
+    match words.find(|word| !modifiers::is_modifier(word) && !matches!(*word, "scoped" | "local")) {
+        // The fields are documented before the type is.
+        Some("structure") => links.rotate_left(own),
+        Some("class") if words.next() != Some("inductive") => links.rotate_left(own),
+        // Two commands stand for it, and each has the comment.
+        Some("macro" | "elab" | "binder_predicate") => links.extend(links.clone()),
+        _ => {}
+    }
+    links
+}
+
+const MANUAL_SCHEME: &str = "lean-manual://";
+
+/// The errors `rewriteManualLinksCore` reports on `docstring`, scanning exactly as it does:
 /// at each `lean-manual://`, the URL runs over URL characters, and a URL character that ends the
 /// string ends the URL without being part of it; the path must be `section/<id>` or
 /// `errorExplanation/<name>`, one nonempty item after the kind. The offset is the link's own.
-fn refused_manual_link(docstring: &str) -> Option<(usize, String)> {
-    const SCHEME: &str = "lean-manual://";
+/// After an error it goes on with the next character, so a link in the path is one more.
+fn refused_manual_links(docstring: &str) -> Vec<(usize, String)> {
+    let mut errors = Vec::new();
     let url_char = |c: char| {
         c.is_ascii_alphanumeric()
             || matches!(
@@ -756,8 +801,8 @@ fn refused_manual_link(docstring: &str) -> Option<(usize, String)> {
             )
     };
     let mut at = 0;
-    while let Some(found) = docstring[at..].find(SCHEME) {
-        let start = at + found + SCHEME.len();
+    while let Some(found) = docstring[at..].find(MANUAL_SCHEME) {
+        let start = at + found + MANUAL_SCHEME.len();
         let rest = &docstring[start..];
         let mut chars = rest.char_indices().peekable();
         let mut path_end = None;
@@ -770,7 +815,9 @@ fn refused_manual_link(docstring: &str) -> Option<(usize, String)> {
         }
         // At the very end of the string there is no character to end the URL: no rewrite and
         // no error.
-        let path_end = path_end?;
+        let Some(path_end) = path_end else {
+            break;
+        };
         // `rw`
         let path = &rest[..path_end];
         let mut parts = path.split('/');
@@ -791,9 +838,10 @@ fn refused_manual_link(docstring: &str) -> Option<(usize, String)> {
                 "Unknown documentation type `{kind}`. Expected one of the following: `section`, `errorExplanation`"
             ),
         };
-        return Some((at + found, message));
+        errors.push((at + found, message));
+        at += found + 1;
     }
-    None
+    errors
 }
 
 /// Refuses the doc comment at `tokens[index]` unless it is a module doc (a command of its own) or
@@ -811,9 +859,6 @@ fn doc_comment_is_carried(
     source_len: usize,
 ) -> Result<(), NatDefinitionParseError> {
     let token = &tokens[index];
-    if let Some(refusal) = unvalidated_manual_link(view, token) {
-        return Err(refusal);
-    }
     if !matches!(&token.kind, TokenKind::Symbol(symbol) if symbol == "/--") {
         return Ok(());
     }
@@ -1015,9 +1060,6 @@ pub fn parse(source: &[u8]) -> Result<Option<ScopeCommand>, DefinitionParseError
     // A module doc, or a declaration's doc comment that `partition` split off after checking
     // what follows it, changes no environment and prints nothing.
     if tokens.len() == 1 && doc_comment(first) {
-        if let Some(refusal) = unvalidated_manual_link(&view, first) {
-            return Err(refusal);
-        }
         return Ok(Some(ScopeCommand::Trivia));
     }
     if view.normalized().span_str(first.extent) == Some("recommended_spelling")
@@ -1068,11 +1110,6 @@ pub fn parse(source: &[u8]) -> Result<Option<ScopeCommand>, DefinitionParseError
             } = decls
             && decls_kind == &Name::from_components(["null"])
         {
-            if !doc_args.is_empty()
-                && let Some(refusal) = unvalidated_manual_link(&view, first)
-            {
-                return Err(refusal);
-            }
             let mut names = Vec::new();
             let mut valid = !decl_items.is_empty();
             for (index, item) in decl_items.iter().enumerate() {
@@ -1119,11 +1156,6 @@ pub fn parse(source: &[u8]) -> Result<Option<ScopeCommand>, DefinitionParseError
             && doc.kind() == Some(&parser_kind(&["Command", "docComment"]))
             && keyword == "add_decl_doc"
         {
-            // `partition` checks this too; direct scope-parser callers retain
-            // the same invalid-reference-link refusal as ordinary docstrings.
-            if let Some(refusal) = unvalidated_manual_link(&view, first) {
-                return Err(refusal);
-            }
             return Ok(Some(ScopeCommand::AddDeclDoc(val.clone())));
         }
         return Ok(None);
@@ -1659,7 +1691,25 @@ fn guard_msgs_with_refusal(
 /// also leave its layout block; `end` is still a valid local name in a proof.
 /// A token the table lacks ends only the command holding it ([`partition_tokens`]).
 pub fn partition(source: &[u8]) -> Result<Vec<(BytePos, &[u8])>, DefinitionParseError> {
-    crate::extensions::partition_with_history(source, || partition_commands(source, &mut false))
+    crate::extensions::partition_with_history(source, || {
+        partition_commands(source, &mut false, Broken::Refused)
+    })
+}
+
+/// [`partition`], where a command that is not finished does not cost the others: it has what
+/// seems to belong to it, which can be too much or too little. [`crate::CommandReader`] tells
+/// where it ends once it did not parse.
+pub fn partition_broken(source: &[u8]) -> Result<Vec<(BytePos, &[u8])>, DefinitionParseError> {
+    partition(source).or_else(|_| partition_commands(source, &mut false, Broken::Kept))
+}
+
+/// What the partition does with a command that runs on past those after it: a comment or string
+/// with no end, a `mutual` block without its `end`, a doc comment with nothing to document.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Broken {
+    /// Refuse the whole text for it.
+    Refused,
+    Kept,
 }
 
 /// Whether the partitioner encountered a query or message guard, including
@@ -1670,22 +1720,27 @@ pub fn has_query(source: &[u8]) -> Result<bool, DefinitionParseError> {
         return Ok(false);
     }
     let mut found = false;
-    partition_commands(source, &mut found)?;
+    partition_commands(source, &mut found, Broken::Refused)?;
     Ok(found)
 }
 
 fn partition_commands<'a>(
     source: &'a [u8],
     has_query: &mut bool,
+    broken: Broken,
 ) -> Result<Vec<(BytePos, &'a [u8])>, DefinitionParseError> {
     let original = SourceText::from_utf8(source).map_err(NatDefinitionParseError::Source)?;
     let view = SourceView::of(&original);
-    let (initial_tokens, initial_refused) = partition_tokens(&view)?;
-    let source_heads = partition_source_command_heads(&view, &initial_tokens)?;
+    let (initial_tokens, initial_refused) =
+        partition_tokens_with_heads(&view, &PartitionCommandHeads::new(), broken)?;
+    let source_heads = match partition_source_command_heads(&view, &initial_tokens) {
+        Err(_) if broken == Broken::Kept => PartitionCommandHeads::new(),
+        heads => heads?,
+    };
     let (tokens, refused) = if source_heads.is_empty() {
         (initial_tokens, initial_refused)
     } else {
-        partition_tokens_with_heads(&view, &source_heads)?
+        partition_tokens_with_heads(&view, &source_heads, broken)?
     };
     let mut starts = Vec::new();
     let mut depth = 0_usize;
@@ -1755,7 +1810,10 @@ fn partition_commands<'a>(
                 }
                 open_in = false;
                 current_open = false;
-                mutual_until = mutual::block_end(&view, &tokens, index)? + 1;
+                match mutual::block_end(&view, &tokens, index) {
+                    Err(_) if broken == Broken::Kept => {}
+                    end => mutual_until = end? + 1,
+                }
                 declaration_column = None;
                 attribute_prefix = false;
                 continue;
@@ -1772,7 +1830,9 @@ fn partition_commands<'a>(
             // does, and only before what can carry it, as at the pin, which refuses
             // `/-- d -/ #eval e` at the `#eval`.
             if depth == 0 && command_line && !open_in && doc_comment(token) {
-                doc_comment_is_carried(&view, (&tokens, &refused), index, source.len())?;
+                if broken == Broken::Refused {
+                    doc_comment_is_carried(&view, (&tokens, &refused), index, source.len())?;
+                }
                 starts.push(view.to_original(token.extent.start()).0);
                 command_column = Some(column(token));
                 current_open = false;
@@ -1985,14 +2045,13 @@ mod tests {
     }
 
     #[test]
-    fn add_decl_doc_does_not_admit_malformed_commands_or_invalid_doc_links() {
+    fn add_decl_doc_does_not_admit_malformed_commands() {
         for source in [
             "add_decl_doc Quot",
             "/-- Doc. -/ add_decl_doc",
             "/-- Doc. -/ add_decl_doc Quot extra",
             "/-- Doc. -/ add_decl_doc Quot := Quot",
             "/-- Doc. -/ add_decl_doc _",
-            "/-- see [](lean-manual://f) -/ add_decl_doc Quot",
         ] {
             assert!(
                 !matches!(
@@ -3170,23 +3229,13 @@ def after : Nat := 3
         // (`Command.macro`).
         assert!(crate::parse_source_command(b"/-- d -/\nscoped syntax \"x\" : term").is_ok());
         assert!(crate::parse_source_command(b"/-- d -/\nmacro \"x\" : term => `(0)").is_ok());
-        // The pin validates a declaration doc's manual links ("Unknown documentation type `f`")
-        // and stores a module doc's unvalidated; both verdicts measured 2026-10-07.
-        let linked = "/-- see [](lean-manual://f) -/\ndef x := 44\n";
-        assert!(matches!(
-            partition(linked.as_bytes()),
-            Err(NatDefinitionParseError::DocCommentLink { at: BytePos(11), message })
-                if message
-                    == "Unknown documentation type `f`. Expected one of the following: `section`, `errorExplanation`"
-        ));
-        assert!(parse(b"/-- see [](lean-manual://f) -/").is_err());
-        // The links the pin rewrites pass, and the ones it reports refuse ("Expected one item
+        // The links the pin rewrites pass, and the ones it reports are found ("Expected one item
         // after `section`", "Empty section ID"); all four verdicts measured 2026-10-08.
-        assert!(
-            partition(
+        assert_eq!(
+            refused_documentation_links(
                 b"/-- [s](lean-manual://section/foo) [e](lean-manual://errorExplanation/lean.x) -/\ndef x := 44\n"
-            )
-            .is_ok()
+            ),
+            Vec::new()
         );
         for (bad, message) in [
             (
@@ -3202,15 +3251,89 @@ def after : Nat := 3
             ),
         ] {
             assert_eq!(
-                refused_manual_link(&format!("see [s](lean-manual://{bad}) ")),
-                Some((8, message.to_owned())),
+                refused_manual_links(&format!("see [s](lean-manual://{bad}) ")),
+                [(8, message.to_owned())],
                 "{bad}"
             );
         }
         // A link that reaches the end of the docstring has no character to end it: no error.
-        assert_eq!(refused_manual_link("trailing lean-manual://"), None);
-        let module = partition(b"/-! see [](lean-manual://f) -/\ndef x := 44\n").unwrap();
-        assert_eq!(parse(module[0].1).unwrap(), Some(ScopeCommand::Trivia));
+        assert_eq!(refused_manual_links("trailing lean-manual://"), Vec::new());
+    }
+
+    /// Where the pin (v4.36.0) reports the links of each command, and in which order.
+    #[test]
+    fn all_links_of_a_command_that_lead_nowhere_are_found() {
+        let missing = "Missing documentation type";
+        let unknown = |kind: &str| {
+            format!(
+                "Unknown documentation type `{kind}`. Expected one of the following: `section`, `errorExplanation`"
+            )
+        };
+        let (f, g) = (&*unknown("f"), &*unknown("g"));
+        for (command, links) in [
+            (
+                "/-- [](lean-manual://) [](lean-manual://f) [](lean-manual://section/a) -/ def x := 1",
+                vec![(7, missing), (26, f)],
+            ),
+            // One in the path of another.
+            (
+                "/-- lean-manual://f/lean-manual://g x -/ def x := 1",
+                vec![(4, f), (20, g)],
+            ),
+            // The last character of the text belongs to no path.
+            (
+                "/-- lean-manual://f -/ @[ext] structure S where\n  /-- lean-manual://g -/\n  a : Nat",
+                vec![(54, missing), (4, missing)],
+            ),
+            (
+                "/-- lean-manual://section/a\n\n -/ def x := 1",
+                vec![(4, "Empty section ID")],
+            ),
+            ("/-- lean-manual:// -/ def x := 1", Vec::new()),
+            ("/-- lean-manual://\t-/ def x := 1", vec![(4, missing)]),
+            (
+                "/-- lean-manual://f x -/ @[ext] structure S where\n  /-- lean-manual://g x -/\n  a : Nat",
+                vec![(56, g), (4, f)],
+            ),
+            (
+                "/-- lean-manual://f x -/ class S where\n  /-- lean-manual://g x -/\n  a : Nat",
+                vec![(45, g), (4, f)],
+            ),
+            (
+                "/-- lean-manual://f x -/ class inductive S where\n  /-- lean-manual://g x -/\n  | a",
+                vec![(4, f), (55, g)],
+            ),
+            (
+                "structure S where\n  /-- lean-manual://g x -/\n  a : Nat",
+                vec![(24, g)],
+            ),
+            (
+                "/-- lean-manual://f x -/ macro \"foo\" : term => `(1)",
+                vec![(4, f), (4, f)],
+            ),
+            (
+                "/-- lean-manual://f x -/ notation \"foo\" => 1",
+                vec![(4, f)],
+            ),
+            (
+                "/-- see [](lean-manual://f) -/ add_decl_doc owned",
+                vec![(11, f)],
+            ),
+            // What a guard expects is not documentation, but what it guards has its own.
+            (
+                "/-- lean-manual://f x -/ #guard_msgs in /-- lean-manual://g x -/ def x := 1",
+                vec![(44, g)],
+            ),
+            ("/-! lean-manual://f x -/", Vec::new()),
+            ("def x := \"lean-manual://f \"", Vec::new()),
+            ("/-- nothing -/ def x := 1", Vec::new()),
+        ] {
+            let found = refused_documentation_links(command.as_bytes());
+            let found: Vec<_> = (found.iter())
+                .map(|(at, message)| (at.0, message.as_str()))
+                .collect();
+            assert_eq!(found, links, "{command}");
+        }
     }
 
     #[test]
@@ -3250,7 +3373,18 @@ def after : Nat := 3
             "def c := /- open\ndef b := 2\n",
         ] {
             assert!(partition(bad.as_bytes()).is_err(), "{bad}");
+            // Unless the caller goes on after it.
+            let kept = partition_broken(bad.as_bytes()).unwrap();
+            assert!(
+                bad.starts_with(std::str::from_utf8(kept[0].1).unwrap()),
+                "{bad}"
+            );
+            let whole: usize = kept.iter().map(|(_, text)| text.len()).sum();
+            assert_eq!(whole, bad.len(), "{bad}");
         }
+        // A text without such a command is divided the same way by both.
+        let whole = b"def a := 1\n#eval a +\ntheorem b : a = 1 := rfl\n";
+        assert_eq!(partition_broken(whole).unwrap(), partition(whole).unwrap());
     }
 
     #[test]

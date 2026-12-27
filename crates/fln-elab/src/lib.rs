@@ -203,7 +203,8 @@ impl NatDefinitionFrontendError {
                 source::SourceInferenceError::InstanceSynthesisRequired(Some(failure)),
             )) => failure.offset,
             Self::Elaborate(NatDefinitionElabError::Inference(
-                source::SourceInferenceError::InvalidMainType { offset },
+                source::SourceInferenceError::InvalidMainType { offset }
+                | source::SourceInferenceError::DanglingDot(offset),
             )) => *offset,
             Self::Elaborate(NatDefinitionElabError::Inference(
                 source::SourceInferenceError::InvalidFieldType(refusal),

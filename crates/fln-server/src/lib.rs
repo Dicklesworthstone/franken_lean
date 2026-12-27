@@ -53,11 +53,62 @@ pub const LSP_POSITION_ENCODING: &str = "utf-16";
 pub struct LspSource<'a> {
     pub uri: &'a str,
     pub text: &'a str,
+    /// Of an open document. A complete list of diagnostics is published for this version of it,
+    /// also if the list is empty.
+    pub version: Option<i64>,
 }
 
 impl<'a> LspSource<'a> {
     pub const fn new(uri: &'a str, text: &'a str) -> Self {
-        Self { uri, text }
+        Self {
+            uri,
+            text,
+            version: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn at_version(self, version: Option<i64>) -> Self {
+        Self { version, ..self }
+    }
+}
+
+/// A source and where its lines begin.
+struct SourceLines<'a> {
+    source: LspSource<'a>,
+    uri: String,
+    starts: Vec<usize>,
+}
+
+impl<'a> SourceLines<'a> {
+    fn of(source: LspSource<'a>) -> Self {
+        Self {
+            source,
+            uri: uri(source.uri, DiagnosticPathPolicy::Preserve),
+            starts: std::iter::once(0)
+                .chain(source.text.match_indices('\n').map(|(at, _)| at + 1))
+                .collect(),
+        }
+    }
+
+    /// Convert one Lean position to a valid LSP UTF-16 coordinate against the exact
+    /// document snapshot. Out-of-range lines and columns are deterministically
+    /// clamped to the end of the last available line rather than emitting an invalid
+    /// protocol coordinate.
+    fn position(&self, position: Position) -> (usize, usize) {
+        let requested = position.line.saturating_sub(1);
+        let line = requested.min(self.starts.len() - 1);
+        let end = self
+            .starts
+            .get(line + 1)
+            .map_or(self.source.text.len(), |next| next - 1);
+        let column = if requested == line {
+            position.column
+        } else {
+            usize::MAX
+        };
+        let text = &self.source.text[self.starts[line]..end];
+        (line, utf16_column(text, column))
     }
 }
 
@@ -216,15 +267,14 @@ fn uri(path: &str, policy: DiagnosticPathPolicy) -> String {
     }
 }
 
-fn source_for_file<'a>(file_name: &str, sources: &[LspSource<'a>]) -> Option<&'a str> {
+fn source_for_file<'a, 'b>(
+    file_name: &str,
+    sources: &'b [SourceLines<'a>],
+) -> Option<&'b SourceLines<'a>> {
     let canonical_uri = uri(file_name, DiagnosticPathPolicy::Preserve);
     sources
         .iter()
-        .find(|source| {
-            source.uri == file_name
-                || uri(source.uri, DiagnosticPathPolicy::Preserve) == canonical_uri
-        })
-        .map(|source| source.text)
+        .find(|source| source.source.uri == file_name || source.uri == canonical_uri)
 }
 
 fn line_without_terminator(line: &str) -> &str {
@@ -239,53 +289,26 @@ fn utf16_column(line: &str, codepoint_column: usize) -> usize {
         .sum()
 }
 
-/// Convert one Lean position to a valid LSP UTF-16 coordinate against the exact
-/// document snapshot. Out-of-range lines and columns are deterministically
-/// clamped to the end of the last available line rather than emitting an invalid
-/// protocol coordinate.
-fn source_lsp_position(source: &str, position: Position) -> (usize, usize) {
-    let requested_line = position.line.saturating_sub(1);
-    let mut current_line = 0usize;
-    let mut start = 0usize;
-
-    for (index, character) in source.char_indices() {
-        if character != '\n' {
-            continue;
-        }
-        let line = &source[start..index];
-        if current_line == requested_line {
-            return (current_line, utf16_column(line, position.column));
-        }
-        current_line = current_line.saturating_add(1);
-        start = index.saturating_add(character.len_utf8());
-    }
-
-    let final_line = &source[start..];
-    if current_line == requested_line {
-        return (current_line, utf16_column(final_line, position.column));
-    }
-    (current_line, utf16_column(final_line, usize::MAX))
-}
-
-fn resolved_lsp_position(
-    file_name: &str,
-    position: Position,
-    sources: &[LspSource<'_>],
-) -> (usize, usize) {
-    source_for_file(file_name, sources).map_or_else(
-        || (position.line.saturating_sub(1), position.column),
-        |source| source_lsp_position(source, position),
-    )
-}
-
 fn lsp_position_json(position: (usize, usize)) -> String {
     let (line, character) = position;
     format!("{{\"line\":{line},\"character\":{character}}}")
 }
 
-fn lsp_range(file_name: &str, start: Position, end: Position, sources: &[LspSource<'_>]) -> String {
-    let start = resolved_lsp_position(file_name, start, sources);
-    let mut end = resolved_lsp_position(file_name, end, sources);
+fn lsp_range(
+    file_name: &str,
+    start: Position,
+    end: Position,
+    sources: &[SourceLines<'_>],
+) -> String {
+    let source = source_for_file(file_name, sources);
+    let resolved = |position: Position| {
+        source.map_or(
+            (position.line.saturating_sub(1), position.column),
+            |source| source.position(position),
+        )
+    };
+    let start = resolved(start);
+    let mut end = resolved(end);
     if end < start {
         end = start;
     }
@@ -299,7 +322,7 @@ fn lsp_range(file_name: &str, start: Position, end: Position, sources: &[LspSour
 fn related_json(
     span: &RelatedSpan,
     policy: DiagnosticPathPolicy,
-    sources: &[LspSource<'_>],
+    sources: &[SourceLines<'_>],
 ) -> String {
     format!(
         concat!(
@@ -352,7 +375,7 @@ fn diagnostic_message(diagnostic: &StructuredDiagnostic, mode: Mode) -> String {
 fn lsp_diagnostic(
     diagnostic: &StructuredDiagnostic,
     request: ProjectionRequest,
-    sources: &[LspSource<'_>],
+    sources: &[SourceLines<'_>],
 ) -> String {
     let end = diagnostic.end_pos.unwrap_or(diagnostic.pos);
     let behavior_note = if matches!(request.mode, Mode::Faithful) {
@@ -382,7 +405,12 @@ fn lsp_diagnostic(
         ),
         lsp_range(diagnostic.file_name.text(), diagnostic.pos, end, sources),
         severity_code(diagnostic.severity),
-        json_string(diagnostic.cause_class),
+        json_string(
+            diagnostic
+                .error_name
+                .as_deref()
+                .unwrap_or(diagnostic.cause_class)
+        ),
         json_string(&diagnostic_message(diagnostic, request.mode)),
         related,
         json_string(DIAGNOSTIC_PROJECTION_SCHEMA),
@@ -400,12 +428,19 @@ fn complete_messages(
     request: ProjectionRequest,
     sources: &[LspSource<'_>],
 ) -> Vec<String> {
-    let mut by_file: BTreeMap<String, Vec<&StructuredDiagnostic>> = BTreeMap::new();
+    let sources: Vec<_> = sources.iter().copied().map(SourceLines::of).collect();
+    let mut by_file: BTreeMap<String, Vec<&StructuredDiagnostic>> = sources
+        .iter()
+        .filter(|source| source.source.version.is_some())
+        .map(|source| (source.source.uri.to_owned(), Vec::new()))
+        .collect();
     for diagnostic in diagnostics {
-        by_file
-            .entry(projected_path(diagnostic.file_name.text(), request.path).to_string())
-            .or_default()
-            .push(diagnostic);
+        let file = projected_path(diagnostic.file_name.text(), request.path);
+        // An open document has one list, however a diagnostic spells its name.
+        let file = source_for_file(file, &sources)
+            .filter(|source| source.source.version.is_some())
+            .map_or_else(|| file.to_string(), |source| source.source.uri.to_owned());
+        by_file.entry(file).or_default().push(diagnostic);
     }
     if by_file.is_empty() {
         return vec![format!(
@@ -422,15 +457,19 @@ fn complete_messages(
         .map(|(file, diagnostics)| {
             let encoded = diagnostics
                 .into_iter()
-                .map(|diagnostic| lsp_diagnostic(diagnostic, request, sources))
+                .map(|diagnostic| lsp_diagnostic(diagnostic, request, &sources))
                 .collect::<Vec<_>>()
                 .join(",");
+            let version = source_for_file(&file, &sources)
+                .and_then(|source| source.source.version)
+                .map_or_else(|| "null".to_owned(), |version| version.to_string());
             format!(
                 concat!(
                     "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",",
-                    "\"params\":{{\"uri\":{},\"version\":null,\"diagnostics\":[{}]}}}}"
+                    "\"params\":{{\"uri\":{},\"version\":{},\"diagnostics\":[{}]}}}}"
                 ),
                 json_string(&uri(&file, DiagnosticPathPolicy::Preserve)),
+                version,
                 encoded
             )
         })
@@ -617,27 +656,43 @@ mod tests {
 
     #[test]
     fn source_positions_clamp_to_the_last_valid_utf16_coordinate() {
+        let position = |text, line, column| {
+            SourceLines::of(LspSource::new("file:///x", text)).position(Position { line, column })
+        };
+        assert_eq!(position("first\n🤖z", usize::MAX, usize::MAX), (1, 3));
+        assert_eq!(position("first\n🤖z", 1, 9), (0, 5));
+        assert_eq!(position("", 1, 0), (0, 0));
         assert_eq!(
-            source_lsp_position(
-                "first\n🤖z",
-                Position {
-                    line: usize::MAX,
-                    column: usize::MAX,
-                }
-            ),
-            (1, 3)
-        );
-        assert_eq!(
-            source_lsp_position(
-                "a\r\n",
-                Position {
-                    line: 1,
-                    column: 99
-                }
-            ),
+            position("a\r\n", 1, 99),
             (0, 1),
             "the CRLF terminator is not part of the LSP line character count"
         );
+    }
+
+    /// A client that knows the version can tell what is about an older text.
+    #[test]
+    fn an_open_document_has_its_version_and_its_empty_list() {
+        let source = LspSource::new("file:///tmp/Emoji.lean", "a😀b").at_version(Some(7));
+        let mut found = diagnostic();
+        found.error_name = Some("lean.unknownIdentifier".to_owned());
+        for (diagnostics, expected) in [
+            (vec![], "\"version\":7,\"diagnostics\":[]"),
+            (vec![found], "\"version\":7,\"diagnostics\":[{"),
+        ] {
+            let messages = project_with_sources(
+                request(),
+                &ProjectionSnapshot::Complete { diagnostics },
+                &[source],
+            )
+            .expect("the LSP projection tuple is supported")
+            .messages;
+            assert_eq!(messages.len(), 1, "{messages:?}");
+            assert!(messages[0].contains(expected), "{messages:?}");
+            assert_eq!(
+                messages[0].contains("\"code\":\"lean.unknownIdentifier\""),
+                expected.ends_with('{')
+            );
+        }
     }
 
     #[test]

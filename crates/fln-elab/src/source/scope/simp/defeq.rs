@@ -28,7 +28,8 @@ pub fn journal_name() -> Name {
     Name::from_components(["FrankenLean", "sourceDefEq", "v1"])
 }
 
-fn descriptor() -> ExtensionDescriptor {
+/// What the journal of [`journal_name`] is declared as.
+pub fn descriptor() -> ExtensionDescriptor {
     ExtensionDescriptor {
         name: journal_name(),
         merge: MergeSemantics::AppendOrdered,
@@ -254,7 +255,7 @@ pub fn register_imported(
     environment: &Environment,
     name: &Name,
 ) -> Result<Environment, NatDefinitionElabError> {
-    register_tag(environment, name, MAGIC)
+    register_tag(environment, name, true)
 }
 
 /// Record a backward-only tag after admission. Callers deduplicate registrations
@@ -264,22 +265,42 @@ pub fn register_backward(
     environment: &Environment,
     name: &Name,
 ) -> Result<Environment, NatDefinitionElabError> {
-    register_tag(environment, name, BACKWARD_MAGIC)
+    register_tag(environment, name, false)
 }
 
-fn register_tag(
-    environment: &Environment,
-    name: &Name,
-    magic: &[u8],
-) -> Result<Environment, NatDefinitionElabError> {
-    if !environment.find(name).is_some_and(taggable) {
-        return Ok(environment.clone());
-    }
+/// Whether [`register_imported`] and [`register_backward`] record a tag of `name` at all.
+pub fn keeps_tags(environment: &Environment, name: &Name) -> bool {
+    environment.find(name).is_some_and(taggable)
+}
+
+/// The row that records a tag of `name`: [`register_imported`]'s if it is `strict`, else that
+/// of [`register_backward`].
+pub fn row(name: &Name, strict: bool) -> Result<Vec<u8>, NatDefinitionElabError> {
+    let magic = if strict { MAGIC } else { BACKWARD_MAGIC };
     let mut payload = magic.to_vec();
     crate::instances::write_name(name, &mut payload).map_err(codec)?;
     if payload.len() > MAX_ENTRY_BYTES {
         return Err(limit());
     }
+    Ok(payload)
+}
+
+/// The name in a [`row`], as it is written there: the same for both kinds of tag, and
+/// different for different names.
+pub fn name_in_row(row: &[u8]) -> Option<&[u8]> {
+    row.strip_prefix(MAGIC)
+        .or_else(|| row.strip_prefix(BACKWARD_MAGIC))
+}
+
+fn register_tag(
+    environment: &Environment,
+    name: &Name,
+    strict: bool,
+) -> Result<Environment, NatDefinitionElabError> {
+    if !keeps_tags(environment, name) {
+        return Ok(environment.clone());
+    }
+    let payload = row(name, strict)?;
     let descriptor = descriptor();
     let environment = match environment.extension(&descriptor.name) {
         None => environment

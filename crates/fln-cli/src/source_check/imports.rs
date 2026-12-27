@@ -17,7 +17,7 @@ pub(super) mod metadata;
 mod oleans;
 pub(crate) mod reuse;
 use fln::source_check::modules::imported::SourceOleanImport;
-use fln::source_check::modules::reuse::{ImportPosture, ImportPostureReport};
+use fln::source_check::modules::reuse::{ImportPosture, ImportPostureReport, SourceProgram};
 use fln::source_check::modules::{SourceModuleCheckLimits, parse_source_header};
 use fln::{LeafView, Name, Outcome, SourceFileCheck, SourceModuleInput};
 use oleans::{Keep, OleanImport, load_olean_closure};
@@ -125,6 +125,8 @@ pub(super) struct Loaded {
     oleans: std::sync::OnceLock<Vec<OleanImport>>,
     olean_roots: Vec<Name>,
     consumer: Consumer,
+    /// Whether every source file imports `Init`, as `lean` and Lake have it.
+    implicit_init: bool,
     /// The import it was started for uses it. Some of its tables may be read for longer.
     foresight: std::sync::Mutex<Option<reuse::Foresight>>,
 }
@@ -136,9 +138,9 @@ pub(super) struct Loaded {
 pub(super) enum Consumer {
     /// Exactly one local source, and it is not a `module` file.
     OnePlainFile,
-    /// Exactly one local source, and it is a `module` file. It reads its imports module by
-    /// module, but which views that makes is known before, so they can be sealed as well.
-    OneModuleFile,
+    /// One `module` file, or several local sources of any kind. They read their imports module
+    /// by module, but which views that makes is known before, so they can be sealed as well.
+    Program,
     /// Lake established the same ordered external prefix for every plain file.
     CompleteLibrary,
     /// Partial views, imported macros or syntax (their parsers and expanders are read
@@ -149,19 +151,20 @@ pub(super) enum Consumer {
 impl Consumer {
     pub(super) fn of_sources(sources: &[Vec<u8>]) -> Self {
         match sources {
+            [] => Self::Modules,
             [only] => match parse_source_header(only) {
-                Ok(header) if header.module_system => Self::OneModuleFile,
+                Ok(header) if header.module_system => Self::Program,
                 Ok(_) => Self::OnePlainFile,
                 Err(_) => Self::Modules,
             },
-            _ => Self::Modules,
+            _ => Self::Program,
         }
     }
 
     /// A complete world may come from a sealed image. Never retain it for
     /// a later request that could select a different subset or ordering.
     pub(super) fn needs_module_views(self) -> bool {
-        matches!(self, Self::Modules | Self::OneModuleFile)
+        matches!(self, Self::Modules | Self::Program)
     }
 }
 
@@ -234,16 +237,23 @@ impl Loaded {
             return;
         }
         let (Inputs::Files(sources) | Inputs::Modules { sources, .. }) = &self.inputs;
+        // How a `module` file imports a module decides what it sees of it.
+        let headers: Vec<(&Name, &[u8])> = match &self.inputs {
+            Inputs::Modules { names, sources } if self.consumer == Consumer::Program => {
+                let header = |source: &'_ Vec<u8>| {
+                    parse_source_header(source).map_or(0, |header| header.body_start.0)
+                };
+                (names.iter().zip(sources))
+                    .map(|(name, source)| (name, &source[..header(source)]))
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
         let started = reuse::Foresight::start(
             posture,
             reuse::Imports {
                 roots: &self.olean_roots,
-                // How a `module` file imports a module decides what it sees of it.
-                header: match (self.consumer, sources.first()) {
-                    (Consumer::OneModuleFile, Some(source)) => parse_source_header(source)
-                        .map_or(&[], |header| &source[..header.body_start.0]),
-                    _ => &[],
-                },
+                headers: &headers,
             },
             olean_import_limits(jobs),
             limits.source.admission,
@@ -282,7 +292,23 @@ impl Loaded {
         } else {
             self.consumer
         };
-        self.base_engine_with_cancel(seed, jobs, posture, consumer, limits, None)
+        let mut inputs = Vec::new();
+        let program = match (&self.inputs, limits) {
+            (Inputs::Modules { names, sources }, Some(limits)) if consumer == Consumer::Program => {
+                inputs.extend(
+                    (names.iter().zip(sources))
+                        .map(|(name, source)| SourceModuleInput { name, source }),
+                );
+                Some(SourceProgram {
+                    modules: &inputs,
+                    targets: &names[..1],
+                    implicit_init: self.implicit_init,
+                    limits,
+                })
+            }
+            _ => None,
+        };
+        self.base_engine_with_cancel(seed, jobs, posture, consumer, program, None)
     }
 
     fn base_engine_with_cancel(
@@ -291,7 +317,7 @@ impl Loaded {
         jobs: std::num::NonZeroUsize,
         posture: ImportPosture,
         consumer: Consumer,
-        limits: Option<SourceModuleCheckLimits>,
+        program: Option<SourceProgram<'_>>,
         cancellation: Option<&dyn fln::CancellationProbe>,
     ) -> Result<(fln::Engine, Option<OleanBase>), Failure> {
         if cancellation.is_some_and(fln::CancellationProbe::is_cancelled) {
@@ -316,23 +342,13 @@ impl Loaded {
             return seed().map(|engine| (engine, None));
         }
         let modules: Vec<_> = oleans.iter().map(OleanImport::digests).collect();
-        let entry = match (&self.inputs, limits) {
-            (Inputs::Modules { names, sources }, Some(limits))
-                if consumer == Consumer::OneModuleFile =>
-            {
-                Some(fln::source_check::modules::reuse::SourceEntry {
-                    module: SourceModuleInput {
-                        name: &names[0],
-                        source: &sources[0],
-                    },
-                    limits,
-                })
-            }
-            _ => None,
-        };
+        let imports: Vec<_> = oleans
+            .iter()
+            .map(|olean| olean.imports.as_slice())
+            .collect();
         let resolved = reuse::Resolved::new_with_base_image(
             posture,
-            entry.is_some() || !consumer.needs_module_views(),
+            program.is_some() || !consumer.needs_module_views(),
         );
         let mut foresight = self
             .foresight
@@ -350,10 +366,11 @@ impl Loaded {
             empty.import_sealed_closure(
                 fln::source_check::modules::reuse::DigestedClosure {
                     modules: &modules,
+                    imports: &imports,
                     roots: &self.olean_roots,
                     options: &options,
                     limits,
-                    entry,
+                    program,
                 },
                 &resolved.request(),
                 foreseen,
@@ -370,7 +387,7 @@ impl Loaded {
                         roots: &self.olean_roots,
                         options: &options,
                         limits,
-                        entry,
+                        program,
                     },
                     resolved.request(),
                     None,
@@ -658,6 +675,7 @@ fn load_with_implicit_init(
             oleans: std::sync::OnceLock::from(Vec::new()),
             olean_roots: Vec::new(),
             consumer: Consumer::Modules,
+            implicit_init,
             foresight: std::sync::Mutex::default(),
         });
     }
@@ -771,6 +789,7 @@ fn load_with_implicit_init(
     require_olean_roots_present(&olean_roots, &root)?;
     Ok(Loaded {
         consumer: Consumer::of_sources(&sources),
+        implicit_init,
         inputs: Inputs::Modules { names, sources },
         total_bytes,
         source_root: root,
@@ -834,6 +853,7 @@ fn load_package(
     let olean_roots = metadata::ordered_roots(&source_imports, &names[..1]);
     Ok(Loaded {
         consumer: Consumer::of_sources(&sources),
+        implicit_init: true,
         inputs: Inputs::Modules { names, sources },
         total_bytes,
         source_root: root.to_path_buf(),
@@ -1152,6 +1172,7 @@ pub(super) fn load_build_base_with_cancel(
         oleans: std::sync::OnceLock::from(load_olean_closure(roots, source_root, Keep::Bytes)?),
         olean_roots: roots.to_vec(),
         consumer,
+        implicit_init: true,
         foresight: std::sync::Mutex::default(),
     };
     let closure_digest = loaded
@@ -1232,6 +1253,7 @@ pub(super) fn capture_module_build_base(
         oleans: std::sync::OnceLock::from(load_olean_closure(roots, source_root, Keep::Bytes)?),
         olean_roots: roots.to_vec(),
         consumer: Consumer::Modules,
+        implicit_init: true,
         foresight: std::sync::Mutex::default(),
     };
     // Capture code beside the selected artifacts before admission. No later
@@ -1282,19 +1304,27 @@ impl CapturedBuildBase {
         self.same_world && self.prepared.is_none()
     }
 
+    /// `program` are the sources that will be built over these imports, if no others will be.
     pub(super) fn admit(
         self,
         jobs: std::num::NonZeroUsize,
         posture: ImportPosture,
+        program: Option<SourceProgram<'_>>,
     ) -> Result<ModuleBuildBase, Failure> {
         if let Some(image) = self.image {
             return Ok(ModuleBuildBase::Ordinary(Some(image)));
         }
-        let (_, base) = self.loaded.base_engine(
+        let (consumer, program) = if self.prepared.is_some() {
+            (Consumer::Modules, None)
+        } else {
+            (self.loaded.consumer, program)
+        };
+        let (_, base) = self.loaded.base_engine_with_cancel(
             || Ok(fln::Engine::from_environment(fln::Environment::new())),
             jobs,
             posture,
-            self.prepared.as_ref(),
+            consumer,
+            program,
             None,
         )?;
         let Some(prepared) = self.prepared else {
@@ -1383,6 +1413,7 @@ impl EditorWorld {
                 oleans: std::sync::OnceLock::from(oleans),
                 olean_roots: roots.to_vec(),
                 consumer: Consumer::of_sources(sources),
+                implicit_init: true,
                 foresight: std::sync::Mutex::default(),
             },
         })

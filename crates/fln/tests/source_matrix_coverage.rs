@@ -187,11 +187,14 @@ fn recursive_literal_matrices_execute_after_checked_admission() {
         let fln::SourceCommandOutput::Evaluation {
             command_index,
             execution_index,
+            at,
         } = event
         else {
             panic!("every output must come from a written #eval");
         };
         assert_eq!(*command_index, index + 1);
+        let written = source.match_indices("#eval").nth(index).unwrap().0;
+        assert_eq!(at.0, written);
         let execution = &output.batch.executions[*execution_index];
         let VmExit::Returned(value) = &execution.exit else {
             panic!("recursive matrix execution must return");

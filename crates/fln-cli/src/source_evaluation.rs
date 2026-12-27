@@ -228,23 +228,24 @@ pub(super) fn raised<'a>(
     }
 }
 
-/// Whether this `#eval`'s exception is already an error message of its own command. The run
-/// then goes on, and its exit code comes from that message.
+/// Whether this `#eval`'s exception, or that a `#guard` is false, is already an error message of
+/// its own command. The run then goes on, and its exit code comes from that message.
 pub(super) fn exception_is_logged<'a>(
     command: usize,
     execution: impl Into<fln::SourceEvaluationObservation<'a>>,
     warnings: &[fln::SourceWarning],
 ) -> bool {
+    let execution = execution.into();
     warnings.iter().any(|warning| {
         warning.command_index == command
             && matches!(
                 warning.severity,
                 fln::SourceSeverity::CommandError(_) | fln::SourceSeverity::Error
             )
-    }) && matches!(
-        execution.into().io_evaluation_outcome(),
+    }) && (matches!(
+        execution.io_evaluation_outcome(),
         Ok(Some(fln::IoEvaluationOutcome::Raised { .. }))
-    )
+    ) || matches!(formatted(execution), Err(Error::GuardFalse)))
 }
 
 /// Validate every execution before rendering any output, including evaluations

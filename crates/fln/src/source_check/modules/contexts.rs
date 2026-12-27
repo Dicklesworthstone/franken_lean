@@ -1,9 +1,12 @@
 //! Per-module external worlds assembled only from retained council-checked entries.
 //! Native metadata is replayed in the same mixed source/artifact postorder as
 //! declarations. A sibling's imports are never an ambient source environment.
-use super::base_image_cache::worlds::{WorldSteps, Worlds, world_steps};
+use super::base_image_cache::worlds::{
+    JournalMarks, MAX_WORLDS, Marking, World, WorldSteps, Worlds, world_steps,
+};
 use super::*;
 use fln_env::environment::EnvironmentEntry;
+use fln_env::extensions::ExtensionState;
 use std::sync::{Arc, OnceLock};
 
 #[derive(Debug)]
@@ -85,7 +88,7 @@ struct ForeignPrivate<'s> {
 
 /// Lightweight module-graph descriptor serialized into Section 8 (`FLNMETA1`)
 /// of a sealed `fln.baseimg/1` base image (bead `fln-rc1218-bridge-program-gtxv.13`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct BaseImageModuleMeta {
     pub(super) name: Name,
     pub(super) is_module: bool,
@@ -107,15 +110,21 @@ pub(super) struct ImportContexts {
     declaration_order: Vec<Name>,
     complete_order: Vec<Name>,
     image_replay: Option<ImageReplay>,
+    /// The same of a closure that is not from an image, once somebody has asked for it.
+    measured_replay: OnceLock<ImageReplay>,
     check_limits: Option<OleanCheckLimits>,
-    /// Finished worlds of a `module` file, where a sealed image may hold them.
+    /// Finished worlds of `module` files, where a sealed image may hold them.
     pub(super) worlds: Option<Worlds>,
 }
 
-/// The only source file of a run, for which the worlds it asks for can be ready beforehand.
+/// The source files of a run, for which the worlds they ask for can be ready beforehand.
 #[derive(Clone, Copy)]
-pub struct SourceEntry<'a> {
-    pub module: SourceModuleInput<'a>,
+pub struct SourceProgram<'a> {
+    pub modules: &'a [SourceModuleInput<'a>],
+    /// Files from which all the others are reached.
+    pub targets: &'a [Name],
+    /// Whether a file outside the module system imports `Init` without saying so.
+    pub implicit_init: bool,
     pub limits: SourceModuleCheckLimits,
 }
 
@@ -124,18 +133,31 @@ pub struct SourceEntry<'a> {
 #[derive(Debug)]
 pub(super) struct ImageReplay {
     pub(super) costs: Vec<ImageReplayCost>,
-    pub(super) extensions: Vec<fln_env::extensions::ExtensionState>,
+    pub(super) extensions: Vec<ExtensionState>,
+    /// Which rows of `extensions` are whose.
+    pub(super) marks: Arc<JournalMarks>,
     pub(super) owners: super::base_image_cache::LazyBaseImageOwners,
 }
 
 /// One module's observations during the validated private journal replay.
 /// The enclosing traversal owns the separate before-import checkpoint.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ImageReplayCost {
     pub(super) work: usize,
     pub(super) bytes: usize,
     pub(super) extension_polls: usize,
     pub(super) declaration_polls: usize,
+}
+
+/// What the commands of a module begin with.
+pub(super) struct ModuleStart {
+    pub(super) steps: Vec<Step>,
+    pub(super) engine: Engine,
+    pub(super) import_all_modules: Vec<Name>,
+    pub(super) grammar: Option<super::grammar::SourceGrammar>,
+    /// What importers see of the imports, for a file of the module system.
+    pub(super) public: Option<Engine>,
+    pub(super) projection: Option<Arc<DeclarationProjection>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,6 +185,42 @@ pub(super) fn import_all_modules(
             _ => None,
         })
         .collect()
+}
+
+/// What the modules from outside contribute to a world that source files take part in. Making
+/// it from those modules is what takes long, and it is the same for all source files with the
+/// same imports.
+pub(super) struct ExternalPart {
+    /// Their declarations, and none of their metadata yet.
+    pub(super) engine: Engine,
+    /// Their journals as they are without any source file between them.
+    journals: BTreeMap<Name, ExtensionState>,
+    marks: Arc<JournalMarks>,
+    executable_opaques: Arc<BTreeSet<Name>>,
+    runtime_initializers: Arc<BTreeSet<Name>>,
+}
+
+impl ExternalPart {
+    /// Give `engine`, which has the declarations of a whole world, the metadata of the first
+    /// `modules` modules from outside. No source file comes before them.
+    fn begin(&self, mut engine: Engine, modules: usize) -> Option<Engine> {
+        let journals = self.marks.journals_after(modules, &self.journals)?;
+        engine.environment = engine.environment.with_extensions_bulk(journals).ok()?;
+        Arc::make_mut(&mut engine.executable_opaques)
+            .extend(self.executable_opaques.iter().cloned());
+        Arc::make_mut(&mut engine.runtime_initializers)
+            .extend(self.runtime_initializers.iter().cloned());
+        Some(engine)
+    }
+
+    /// Add the metadata of the module from outside at `position`.
+    fn add(&self, mut engine: Engine, position: usize) -> Option<Engine> {
+        for (journal, rows) in self.marks.rows_of(position) {
+            let journal = self.journals.get(journal)?;
+            engine.environment = engine.environment.with_rows_of(journal, rows).ok()?;
+        }
+        Some(engine)
+    }
 }
 
 /// The public pass still has to match the entire local plan.
@@ -859,6 +917,56 @@ impl<'a> ImportReplay<'a> {
         }
         Ok(Outcome::Complete((engine, replayed)))
     }
+
+    /// Give `engine`, which has the declarations of all `steps`, their metadata in that order.
+    /// Modules from outside replay their own unless `external` has it already.
+    pub(super) fn metadata(
+        &self,
+        mut engine: Engine,
+        steps: &[Step],
+        external: Option<&ExternalPart>,
+        meter: &mut Meter,
+    ) -> Result<Outcome<Engine>, SourceModuleCheckError> {
+        let damaged =
+            |name: &Name| unavailable(name, "the kept metadata of its imports is damaged");
+        let mut position = 0;
+        if let Some(part) = external {
+            position = steps
+                .iter()
+                .take_while(|step| matches!(step, Step::External(..)))
+                .count();
+            engine = part
+                .begin(engine, position)
+                .ok_or_else(|| damaged(self.modules[self.plan.entry].name))?;
+        }
+        for step in &steps[position..] {
+            let replayed = match (step, external) {
+                (Step::Source(dependency, private), _) => self
+                    .export(*dependency)
+                    .for_import(*private)
+                    .replay_metadata(
+                        engine,
+                        self.modules[*dependency].name,
+                        meter,
+                        self.cancellation,
+                    )?,
+                (Step::External(name, _), Some(part)) => {
+                    let added = part.add(engine, position);
+                    position += 1;
+                    Outcome::Complete(added.ok_or_else(|| damaged(name))?)
+                }
+                (Step::External(name, private), None) => self
+                    .contexts
+                    .expect("external import steps have retained contexts")
+                    .replay_metadata(name, *private, engine, meter, self.cancellation)?,
+            };
+            engine = match replayed.non_answer_for() {
+                Ok(stopped) => return Ok(stopped),
+                Err(engine) => engine,
+            };
+        }
+        Ok(Outcome::Complete(engine))
+    }
 }
 
 /// Retain the checked implementation and metadata-validation contexts after
@@ -888,22 +996,29 @@ pub(super) fn finish_imports(
     if steps.is_empty() {
         return Ok(Outcome::Complete(logical));
     }
-    let before = (meter.work, meter.bytes);
+    let (options, cancellation) = (request.options, request.cancellation);
+    let mut external = None;
     let (mut private, complete_external_replayed) = match request.contexts {
-        Some(contexts) => {
-            match contexts.finished_world(&steps, request.options, meter, request.cancellation)? {
-                Some(Outcome::Complete(engine)) => (engine, true),
-                Some(Outcome::Inconclusive(reason)) => return Ok(Outcome::Inconclusive(reason)),
-                Some(Outcome::InternalFault(fault)) => return Ok(Outcome::InternalFault(fault)),
-                None => {
-                    match contexts.project(&steps, request.options, meter, request.cancellation)? {
-                        Outcome::Complete(engine) => (engine, false),
-                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-                    }
+        Some(contexts) => match contexts.finished_world(&steps, options, meter, cancellation)? {
+            Some(Outcome::Complete(engine)) => (engine, true),
+            Some(Outcome::Inconclusive(reason)) => return Ok(Outcome::Inconclusive(reason)),
+            Some(Outcome::InternalFault(fault)) => return Ok(Outcome::InternalFault(fault)),
+            None => {
+                let part = contexts.external_part(&steps, options, meter, cancellation)?;
+                external = match part.non_answer_for() {
+                    Ok(stopped) => return Ok(stopped),
+                    Err(part) => part,
+                };
+                let projected = match &external {
+                    Some(part) => Outcome::Complete(part.engine.clone()),
+                    None => contexts.project(&steps, options, meter, cancellation)?,
+                };
+                match projected.non_answer_for() {
+                    Ok(stopped) => return Ok(stopped),
+                    Err(engine) => (engine, false),
                 }
             }
-        }
+        },
         None => (request.base.clone(), false),
     };
     if !complete_external_replayed {
@@ -912,31 +1027,12 @@ pub(super) fn finish_imports(
             Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
         };
-        for step in &steps {
-            let replayed = match step {
-                Step::Source(dependency, _) => request
-                    .export(*dependency)
-                    .for_import(true)
-                    .replay_metadata(
-                        private,
-                        request.modules[*dependency].name,
-                        meter,
-                        request.cancellation,
-                    )?,
-                Step::External(name, _) => request
-                    .contexts
-                    .expect("external runtime imports have checked provenance")
-                    .replay_metadata(name, true, private, meter, request.cancellation)?,
-            };
-            private = match replayed {
-                Outcome::Complete(engine) => engine,
-                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-            };
-        }
-        if let Some(contexts) = request.contexts {
-            contexts.keep_world(&steps, request.options, &private, before, meter);
-        }
+        // Every step of this projection takes the private part of its module.
+        let replayed = request.metadata(private, &steps, external.as_ref(), meter)?;
+        private = match replayed.non_answer_for() {
+            Ok(stopped) => return Ok(stopped),
+            Err(engine) => engine,
+        };
     }
     logical.environment = request
         .contexts
@@ -1393,6 +1489,7 @@ impl ImportContexts {
                 .map(|&index| checked.modules[index].name.clone())
                 .collect(),
             image_replay: None,
+            measured_replay: OnceLock::new(),
             check_limits: None,
             worlds: None,
         }
@@ -1417,10 +1514,23 @@ impl ImportContexts {
         (self.complete_order.clone(), metas)
     }
 
+    /// The metadata of the complete closure module by module.
+    pub(super) fn complete_replay(
+        &self,
+        admission: EngineAdmissionLimits,
+    ) -> Result<&ImageReplay, String> {
+        let known = self.image_replay.as_ref();
+        if let Some(replay) = known.or_else(|| self.measured_replay.get()) {
+            return Ok(replay);
+        }
+        let measured = self.measure_image_replay(admission)?;
+        Ok(self.measured_replay.get_or_init(|| measured))
+    }
+
     /// A complete image omits the intermediate snapshots used for a mixed
     /// source graph. Run the ordinary replay once before discarding them.
     /// Only a byte-identical prefix can replace those journals on a hit.
-    pub(super) fn measure_image_replay(
+    fn measure_image_replay(
         &self,
         admission: EngineAdmissionLimits,
     ) -> Result<ImageReplay, String> {
@@ -1439,6 +1549,7 @@ impl ImportContexts {
             return Err("image declaration layer already contains metadata".into());
         }
         let mut costs = Vec::with_capacity(self.complete_order.len());
+        let mut marking = Marking::default();
         let limits = SourceModuleCheckLimits::new(SourceCheckLimits::new(admission));
         for name in &self.complete_order {
             let module = self
@@ -1452,6 +1563,7 @@ impl ImportContexts {
                 .map_err(|error| error.to_string())?
                 .into_complete()
                 .map_err(|_| "incomplete image metadata replay")?;
+            marking.module_done(&engine.environment);
             let declaration_polls = module.entries.len();
             let extension_polls = count
                 .0
@@ -1472,6 +1584,7 @@ impl ImportContexts {
         }
         Ok(ImageReplay {
             costs,
+            marks: marking.finish(),
             owners: Default::default(),
             extensions: engine
                 .environment
@@ -1587,6 +1700,7 @@ impl ImportContexts {
             declaration_order: complete_order.clone(),
             complete_order,
             image_replay: Some(image_replay),
+            measured_replay: OnceLock::new(),
             check_limits: None,
             worlds: None,
         }
@@ -2720,6 +2834,12 @@ impl ImportContexts {
         Ok(Outcome::Complete(Some(result)))
     }
 
+    /// Whether this import comes from a sealed image. It has the complete world and those that were
+    /// sealed with it, and nothing of a single module that another could be made of.
+    pub(super) fn is_sealed(&self) -> bool {
+        self.image_replay.is_some()
+    }
+
     /// Whether these are all modules of the closure in the order of their metadata, each with
     /// its private part if it has one.
     fn is_complete(&self, steps: &[Step]) -> bool {
@@ -2736,31 +2856,26 @@ impl ImportContexts {
                 })
     }
 
-    /// The worlds that the run of `entry` will ask for beside the complete one, its own first.
-    /// `None` if the run would not get that far.
-    pub(super) fn worlds_for(&self, entry: &SourceEntry<'_>) -> Option<Vec<WorldSteps>> {
-        let modules = [entry.module];
+    /// The worlds that the run of `program` will ask for beside the complete one, in the order
+    /// of its files. `None` if the run would not get that far, or if they are too many to keep.
+    pub(super) fn worlds_for(&self, program: &SourceProgram<'_>) -> Option<Vec<WorldSteps>> {
         let mut meter = Meter {
             work: 0,
             bytes: 0,
-            limits: entry.limits,
+            limits: program.limits,
         };
+        let modules = program.modules;
+        let (entry, others) = program.targets.split_first()?;
         let plan = graph::Plan::for_targets(
-            &modules,
-            entry.module.name,
-            &[],
+            modules,
+            entry,
+            others,
             self.complete.imported_modules(),
             &mut meter,
-            // A `module` file imports `Init` whatever this says.
-            false,
+            program.implicit_init,
         )
         .ok()?;
-        let mut worlds = Vec::new();
-        if !plan.headers.first()?.module_system {
-            return Some(worlds);
-        }
-        let mut imports = Meter::for_imports(entry.limits);
-        for projection in [
+        let projections = [
             Projection::Local,
             Projection::Exported,
             Projection::Runtime {
@@ -2769,20 +2884,84 @@ impl ImportContexts {
             Projection::Runtime {
                 exported_roots: true,
             },
-        ] {
-            let steps = order_in(Some(self), 0, &plan, &modules, &mut imports, projection).ok()?;
-            if steps.is_empty() || self.is_complete(&steps) {
-                continue;
-            }
-            let steps = world_steps(&steps)?;
-            if !worlds.contains(&steps) {
+        ];
+        let mut worlds = Vec::new();
+        let mut imports = Meter::for_imports(program.limits);
+        for (index, header) in plan.headers.iter().enumerate() {
+            // A file outside the module system has one view of its imports.
+            let views = if header.module_system {
+                &projections[..]
+            } else {
+                &projections[..1]
+            };
+            for &projection in views {
+                let mut steps =
+                    order_in(Some(self), index, &plan, modules, &mut imports, projection).ok()?;
+                steps.retain(|step| matches!(step, Step::External(..)));
+                if steps.is_empty() || self.is_complete(&steps) {
+                    continue;
+                }
+                let steps = world_steps(&steps)?;
+                if worlds.contains(&steps) {
+                    continue;
+                }
+                if worlds.len() == MAX_WORLDS {
+                    return None;
+                }
                 worlds.push(steps);
             }
         }
         Some(worlds)
     }
 
-    /// The finished world of `steps`, if it is ready. Costs what making it was charged.
+    /// The world of `steps`, all of them modules from outside: one that is ready, or else one
+    /// that is made now and kept. Either way it costs what making it is charged. `None` if a
+    /// source file takes part in it or this run keeps no worlds.
+    fn world(
+        &self,
+        steps: &[Step],
+        options: &KVMap,
+        meter: &mut Meter,
+        cancellation: Option<&dyn CancellationProbe>,
+    ) -> Result<Option<Outcome<World>>, SourceModuleCheckError> {
+        let Some(worlds) = self.worlds.as_ref().filter(|_| options.is_empty()) else {
+            return Ok(None);
+        };
+        let Some(modules) = world_steps(steps).filter(|modules| !modules.is_empty()) else {
+            return Ok(None);
+        };
+        let admission = meter.limits.source.admission;
+        if let Some(world) = worlds.find(&modules, admission) {
+            meter.work(world.work)?;
+            meter.bytes(world.bytes)?;
+            if cancellation.is_some_and(CancellationProbe::is_cancelled) {
+                return Ok(Some(Outcome::Inconclusive(Inconclusive::cancelled(
+                    "source-modules/project-import",
+                ))));
+            }
+            return Ok(Some(Outcome::Complete(world)));
+        }
+        let before = (meter.work, meter.bytes);
+        let projected = self.project(steps, options, meter, cancellation)?;
+        let mut engine = match projected.non_answer_for() {
+            Ok(stopped) => return Ok(Some(stopped)),
+            Err(engine) => engine,
+        };
+        let mut marking = Marking::default();
+        for (name, private) in &modules {
+            let replayed = self.replay_metadata(name, *private, engine, meter, cancellation)?;
+            engine = match replayed.non_answer_for() {
+                Ok(stopped) => return Ok(Some(stopped)),
+                Err(engine) => engine,
+            };
+            marking.module_done(&engine.environment);
+        }
+        let charged = (meter.work - before.0, meter.bytes - before.1);
+        let world = worlds.keep(modules, admission, charged, engine, marking.finish());
+        Ok(Some(Outcome::Complete(world)))
+    }
+
+    /// The engine of the [world](Self::world) of `steps`.
     pub(super) fn ready_world(
         &self,
         steps: &[Step],
@@ -2790,25 +2969,85 @@ impl ImportContexts {
         meter: &mut Meter,
         cancellation: Option<&dyn CancellationProbe>,
     ) -> Result<Option<Outcome<Engine>>, SourceModuleCheckError> {
-        let Some(worlds) = self.worlds.as_ref().filter(|_| options.is_empty()) else {
-            return Ok(None);
-        };
-        let admission = meter.limits.source.admission;
-        let Some(world) = world_steps(steps).and_then(|steps| worlds.find(&steps, admission))
-        else {
-            return Ok(None);
-        };
-        meter.work(world.work)?;
-        meter.bytes(world.bytes)?;
-        if cancellation.is_some_and(CancellationProbe::is_cancelled) {
-            return Ok(Some(Outcome::Inconclusive(Inconclusive::cancelled(
-                "source-modules/project-import",
-            ))));
-        }
-        Ok(Some(Outcome::Complete(world.engine)))
+        let world = self.world(steps, options, meter, cancellation)?;
+        Ok(world.map(|world| world.map_complete(|world| world.engine)))
     }
 
-    /// The complete world or one that is ready, if `steps` make up either.
+    /// What the modules from outside contribute to the world of `steps`, in which source files
+    /// take part. Costs what they are charged there. `None` if this run keeps no worlds.
+    pub(super) fn external_part(
+        &self,
+        steps: &[Step],
+        options: &KVMap,
+        meter: &mut Meter,
+        cancellation: Option<&dyn CancellationProbe>,
+    ) -> Result<Outcome<Option<ExternalPart>>, SourceModuleCheckError> {
+        let external: Vec<_> = steps
+            .iter()
+            .filter(|step| matches!(step, Step::External(..)))
+            .cloned()
+            .collect();
+        if self.worlds.is_none()
+            || !options.is_empty()
+            || external.is_empty()
+            || external.len() == steps.len()
+        {
+            return Ok(Outcome::Complete(None));
+        }
+        let named = |state: &ExtensionState| (state.descriptor.name.clone(), state.clone());
+        if self.is_complete(&external) {
+            let Ok(replay) = self.complete_replay(meter.limits.source.admission) else {
+                return Ok(Outcome::Complete(None));
+            };
+            meter.work(steps.len())?;
+            for cost in &replay.costs {
+                meter.work(cost.work)?;
+                meter.bytes(cost.bytes)?;
+            }
+            if cancellation.is_some_and(CancellationProbe::is_cancelled) {
+                return Ok(Outcome::Inconclusive(Inconclusive::cancelled(
+                    "source-modules/project-import",
+                )));
+            }
+            return Ok(Outcome::Complete(Some(ExternalPart {
+                engine: self.declarations.clone(),
+                journals: replay.extensions.iter().map(named).collect(),
+                marks: Arc::clone(&replay.marks),
+                executable_opaques: Arc::clone(&self.complete.executable_opaques),
+                runtime_initializers: Arc::clone(&self.complete.runtime_initializers),
+            })));
+        }
+        meter.work(steps.len() - external.len())?;
+        let Some(world) = self.world(&external, options, meter, cancellation)? else {
+            return Ok(Outcome::Complete(None));
+        };
+        let World { engine, marks, .. } = match world.non_answer_for() {
+            Ok(stopped) => return Ok(stopped),
+            Err(world) => world,
+        };
+        let declarations = engine.imported_environment.clone().ok_or_else(|| {
+            let entry = external_steps(&external).next().expect("not empty").0;
+            unavailable(entry, "a kept world has no declarations of its own")
+        })?;
+        Ok(Outcome::Complete(Some(ExternalPart {
+            journals: engine
+                .environment
+                .extensions()
+                .map(|(_, state)| named(state))
+                .collect(),
+            marks,
+            executable_opaques: Arc::clone(&engine.executable_opaques),
+            runtime_initializers: Arc::clone(&engine.runtime_initializers),
+            engine: Engine {
+                environment: declarations,
+                executable_opaques: Arc::clone(&self.origin.executable_opaques),
+                runtime_initializers: Arc::clone(&self.origin.runtime_initializers),
+                ..engine
+            },
+        })))
+    }
+
+    /// The complete world or another one of modules from outside, if `steps` make up either.
     pub(super) fn finished_world(
         &self,
         steps: &[Step],
@@ -2819,24 +3058,6 @@ impl ImportContexts {
         match self.project_complete(steps, meter, cancellation)? {
             Some(complete) => Ok(Some(complete)),
             None => self.ready_world(steps, options, meter, cancellation),
-        }
-    }
-
-    /// `engine` is the finished world of `steps`; making it began at the charge `before`.
-    pub(super) fn keep_world(
-        &self,
-        steps: &[Step],
-        options: &KVMap,
-        engine: &Engine,
-        before: (usize, usize),
-        meter: &Meter,
-    ) {
-        if let Some(worlds) = self.worlds.as_ref().filter(|_| options.is_empty())
-            && !steps.is_empty()
-            && let Some(steps) = world_steps(steps)
-        {
-            let charged = (meter.work - before.0, meter.bytes - before.1);
-            worlds.keep(steps, meter.limits.source.admission, charged, engine);
         }
     }
 
@@ -3001,6 +3222,14 @@ impl ImportContexts {
             }
             return Ok(Outcome::Complete(self.declarations.clone()));
         }
+        if self.is_sealed()
+            && let Some(name) = selected.keys().next()
+        {
+            return Err(unavailable(
+                name,
+                "a sealed import has no declarations of single modules",
+            ));
+        }
         let mut engine = self.origin.clone();
         let bound = engine.environment == Environment::new()
             || engine.imported_environment.as_ref() == Some(&engine.environment);
@@ -3142,6 +3371,12 @@ impl ImportContexts {
         meter: &mut Meter,
         cancellation: Option<&dyn CancellationProbe>,
     ) -> Result<Outcome<Engine>, SourceModuleCheckError> {
+        if self.is_sealed() {
+            return Err(unavailable(
+                name,
+                "a sealed import has no metadata of single modules",
+            ));
+        }
         let module = &self.modules[name];
         let (before, after) = if module.is_module && !private {
             let public = module.public.as_ref().ok_or_else(|| {
@@ -4177,6 +4412,7 @@ mod tests {
             declaration_order: vec![n("A"), n("B")],
             complete_order: vec![n("A"), n("B")],
             image_replay: None,
+            measured_replay: OnceLock::new(),
             check_limits: None,
             worlds: None,
         };
@@ -4308,6 +4544,17 @@ mod tests {
             );
             assert_eq!(m.work, 0);
         }
+
+        // What a sealed import does not hold it refuses. A world made of it would lack the metadata.
+        let mut m = Meter::for_imports(limits);
+        assert!(matches!(
+            sealed.project(&full_steps[..1], &KVMap::new(), &mut m, None),
+            Err(SourceModuleCheckError::ImportContext { .. })
+        ));
+        assert!(matches!(
+            sealed.replay_metadata(&n("A"), true, sealed.declarations.clone(), &mut m, None),
+            Err(SourceModuleCheckError::ImportContext { .. })
+        ));
 
         // Tight work budget (< steps.len()) and cancellation must still be enforced.
         let mut tiny = limits;

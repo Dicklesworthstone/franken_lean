@@ -24,8 +24,26 @@ pub(crate) fn only_subject(row: &ExtensionEntry, magic: &[u8]) -> Option<Name> {
 
 /// How many tables are kept. A command tries its registrations on a branch before it publishes
 /// them, so the table before the last one is asked for again, and the commands of a `module` file
-/// ask by turns in its private world and in the exported one.
-const KEPT: usize = 4;
+/// ask by turns in its private world and in the exported one: that makes four, beside the tables
+/// of what those two worlds import.
+pub(crate) const KEPT: usize = 6;
+
+/// Which of the tables that were read in `anchors`, the one used last at the end, makes room for
+/// another: the one used longest ago, except the table of imports that another one goes on from.
+/// What a file adds to its imports is read again soon, and the imports are not. So their table
+/// stays, and every version of a file that is being edited goes on from there. The table of
+/// imports that no file has any more makes room like any other.
+pub(crate) fn to_give_up<'a>(anchors: impl Iterator<Item = &'a Environment>) -> usize {
+    let anchors: Vec<_> = anchors.collect();
+    let goes_on = |later: &Environment, earlier: &Environment| {
+        later.is_declaration_extension_of(earlier) && !earlier.is_declaration_extension_of(later)
+    };
+    let makes_room = |anchor: &&Environment| {
+        anchors.iter().any(|other| goes_on(anchor, other))
+            || !anchors.iter().any(|other| goes_on(other, anchor))
+    };
+    anchors.iter().position(makes_room).unwrap_or(0)
+}
 
 /// The last tables decoded, each with the environment it was decoded in and the names its rows
 /// mention that were not visible there.
@@ -139,7 +157,8 @@ impl<T: Clone> JournalMemo<T> {
 
     pub(crate) fn set(&mut self, env: &Environment, hidden: Arc<BTreeSet<Name>>, table: T) {
         if self.kept.len() == KEPT {
-            self.kept.remove(0);
+            let given_up = to_give_up(self.kept.iter().map(|kept| &kept.anchor));
+            self.kept.remove(given_up);
         }
         self.kept.push(Kept {
             anchor: env.clone(),
@@ -260,6 +279,73 @@ mod tests {
 
     fn name(at: usize) -> Name {
         Name::from_components([format!("def{at}").as_str()])
+    }
+
+    /// A file that is being edited goes on from its imports in every version. Their table stays,
+    /// however long ago it was used.
+    #[test]
+    fn the_table_of_the_imports_makes_no_room_for_those_of_a_file() {
+        let imports = declare(&Environment::new(), &name(0));
+        let others = declare(&Environment::new(), &name(9));
+        let version = |at| declare(&imports, &name(at));
+        let (first, second, third) = (version(1), version(2), version(3));
+        for (anchors, given_up) in [
+            (vec![&imports, &first, &second, &third], 1),
+            (vec![&second, &imports, &third, &first], 0),
+            // Imports that no kept table goes on from.
+            (vec![&imports, &others, &second, &third], 1),
+            (vec![&others, &imports, &second, &third], 0),
+            // Where none goes on from another, the one used longest ago.
+            (vec![&imports, &others], 0),
+            (vec![&others, &imports], 0),
+            // The same environment twice does not go on from itself.
+            (vec![&imports, &imports, &others], 0),
+        ] {
+            assert_eq!(to_give_up(anchors.into_iter()), given_up);
+        }
+
+        let mut memo = JournalMemo::new();
+        let none = || Arc::new(BTreeSet::new());
+        memo.set(&imports, none(), 0);
+        let last = version(8);
+        for at in 1..=8 {
+            memo.set(&version(at), none(), at);
+        }
+        memo.set(&last, none(), 8);
+        assert_eq!(memo.get(&last, &[]), Some(8));
+        assert_eq!(memo.get(&imports, &[]), Some(0));
+    }
+
+    /// The tables of files with other imports, however many there were, take no room from the two
+    /// worlds of the file at hand: each has its imports and its last two tables. A table here
+    /// holds until the next declaration, so an answer is the table of that very world.
+    #[test]
+    fn earlier_imports_take_no_room_from_the_file_at_hand() {
+        let mut memo = JournalMemo::new();
+        let none = || Arc::new(BTreeSet::new());
+        for at in 100..110 {
+            let imports = declare(&Environment::new(), &name(at));
+            memo.set(&imports, none(), at);
+            memo.set(&declare(&imports, &name(1)), none(), at);
+        }
+        let mut worlds = [201, 202].map(|at| declare(&Environment::new(), &name(at)));
+        let until = |next| Arc::new(BTreeSet::from([name(next)]));
+        for (world, table) in worlds.iter().zip([0, 1000]) {
+            memo.set(world, until(1), table);
+        }
+        let imports = worlds.clone();
+        for at in 1..=8 {
+            for (world, table) in worlds.iter_mut().zip([0, 1000]) {
+                let before = world.clone();
+                *world = declare(world, &name(at));
+                memo.set(world, until(at + 1), table + at);
+                assert_eq!(memo.get(&before, &[]), Some(table + at - 1));
+                assert_eq!(memo.get(world, &[]), Some(table + at));
+            }
+        }
+        for (imports, table) in imports.iter().zip([0, 1000]) {
+            assert_eq!(memo.get(imports, &[]), Some(table));
+        }
     }
 
     /// A row about one declaration names it, whatever else it says; one about several, such as an

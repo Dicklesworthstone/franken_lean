@@ -20,7 +20,7 @@ use fln_syntax::literal::LiteralKind;
 use fln_syntax::source::{BytePos, ByteSpan, SourceInfo, SourceText};
 use fln_syntax::token::{TokenKind, TokenTable, lex_token};
 use fln_syntax::tree::Syntax;
-use fln_syntax::trivia::scan_trivia;
+use fln_syntax::trivia::{TriviaError, scan_trivia};
 use fln_syntax::view::SourceView;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -551,6 +551,40 @@ fn range_of_vm(stx: &VmNode) -> Option<(usize, usize)> {
     let start = get_head_info_vm(stx)?.pos(false)?;
     let stop = get_tail_info_vm(stx).end_pos(false)?;
     Some((start.0, stop.0))
+}
+
+/// What the pin's `parseCommand` (`Lean/Parser/Module.lean:135-178`) finds at some place of a file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NextCommand {
+    /// A command without an error. The blanks and comments after it are part of it.
+    Command { kind: Option<Name>, end: BytePos },
+    /// What is wrong there, in the order in which the pin says it.
+    Refused {
+        errors: Vec<CommandError>,
+        /// What it has read of a command. The pin elaborates that all the same.
+        partial: Option<Syntax>,
+        /// Where it goes on. It passes over what it can make nothing of without a word.
+        next: BytePos,
+    },
+}
+
+impl NextCommand {
+    /// Where the one after it begins.
+    pub fn next(&self) -> BytePos {
+        match self {
+            Self::Command { end, .. } => *end,
+            Self::Refused { next, .. } => *next,
+        }
+    }
+}
+
+/// What is wrong with a command, and where, in bytes of the file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandError {
+    pub at: BytePos,
+    /// The end of the token that was not expected.
+    pub end: Option<BytePos>,
+    pub message: String,
 }
 
 /// Result of parsing a complete Lean file (header + command sequence) via the builtin table.
@@ -1155,50 +1189,138 @@ impl BuiltinInterpreter {
         })
     }
 
-    /// If `view` starts with a complete valid top-level command followed by
-    /// trailing lexable input (e.g. a column-0 non-command token such as `2` or
-    /// `)` that the hand partitioner left attached to the preceding command),
-    /// return the split offset in original bytes so command-by-command
-    /// execution can elaborate the leading command and then parse the trailing
-    /// input as the next command.
-    pub fn split_leading_command(
+    /// Read `view` from `from` on as the pin's `parseCommand` does, and what comes after an error
+    /// up to where it has something to say again. Also the steps that this took.
+    pub(crate) fn next_command(
         &self,
         view: &SourceView,
-        original: &[u8],
+        from: BytePos,
         docs: crate::extensions::DocOptions,
         max_steps: usize,
-    ) -> Result<Option<(BytePos, usize)>, crate::NatDefinitionParseError> {
+        file: Option<&crate::extensions::FileGrammar>,
+    ) -> Result<(NextCommand, usize), crate::NatDefinitionParseError> {
         let source = view.normalized();
-        let st = self.exec_single_command(view, docs, max_steps, None)?;
-        if st.pos >= source.len_bytes() {
-            return Ok(None);
-        }
-        match fln_syntax::trivia::scan_trivia(source, BytePos(st.pos)) {
-            Ok(token_pos) if token_pos.0 < source.len_bytes() => {
-                if lex_token(source, &self.builtin_tokens, token_pos).is_err() {
-                    return Ok(None);
+        let command = ParserOp::WithPosition(Arc::new(ParserOp::CategoryParser {
+            cat: Name::from_components(["command"]),
+            prec: 0,
+        }));
+        let said = |error: InterpError| CommandError {
+            at: error.original_pos(view),
+            end: error.original_end_pos(view),
+            message: match error.lexical_message {
+                // `mkError "token"` says what it expected.
+                Some("token") => "expected token".to_owned(),
+                // `tokenFn` returns the error of the lexer as it is.
+                Some(message) => message.to_owned(),
+                None => crate::state::render_error_message(&error.unexpected, &error.expected),
+            },
+        };
+        // A command keeps its indentation, which says where what belongs to it stands.
+        let start_of = |pos: usize| {
+            let line = source
+                .line_start(source.line_of(BytePos(pos)))
+                .map_or(pos, |line| line.0);
+            let is_first = source.as_bytes()[line..pos]
+                .iter()
+                .all(|byte| matches!(byte, b' ' | b'\t'));
+            view.to_original(BytePos(if is_first && line > from.0 { line } else { pos }))
+        };
+        let mut pos = from.0;
+        let mut steps = 0usize;
+        // What an earlier attempt was refused for, and what it had read.
+        let mut refused: Option<(Vec<CommandError>, Option<Syntax>)> = None;
+        loop {
+            let left = max_steps.saturating_sub(steps);
+            if pos >= source.len_bytes() {
+                let (errors, partial) = refused.unwrap_or_default();
+                let next = view.to_original(BytePos(source.len_bytes()));
+                return Ok((
+                    NextCommand::Refused {
+                        errors,
+                        partial,
+                        next,
+                    },
+                    steps,
+                ));
+            }
+            let start = pos;
+            let mut st = RuntimeState::new(source, false, left);
+            st.pos = pos;
+            if let Some(file) = file {
+                st.open_context =
+                    Some((reference_builtin_interpreter(), file, file.scope_snapshot()));
+            }
+            st.ctx.verso_docs = docs.verso(false);
+            st.ctx.verso_module_docs = docs.verso(true);
+            st.skip_whitespace();
+            if !st.has_error() {
+                self.exec_op(&command, &mut st);
+            }
+            steps = steps.saturating_add(st.steps);
+            if left == 0 || st.depth_exhausted || st.budget_exhausted {
+                return Err(crate::NatDefinitionParseError::GeneratedParser {
+                    at: view.to_original(BytePos(st.pos)),
+                    error: ParserFailure::Resource(if st.depth_exhausted {
+                        ParserResourceLimit::Depth
+                    } else {
+                        ParserResourceLimit::Steps
+                    }),
+                });
+            }
+            let recovered: Vec<_> = st.recovered_errors.drain(..).map(said).collect();
+            pos = st.pos;
+            // The rest of a quotation that was not finished.
+            let is_remnant = refused.is_some() && st.back().is_some_and(is_antiquot_vm);
+            let is_nothing = st.back().is_none_or(|read| first_pos_of_vm(read).is_none());
+            if let Some((errors, _)) = &mut refused {
+                if is_remnant || st.has_error() && is_nothing {
+                    errors.extend(recovered);
+                    if pos == start {
+                        pos = self.consume_one_token(source, pos);
+                    }
+                    continue;
+                }
+                let next = start_of(start);
+                let (errors, partial) = refused.unwrap_or_default();
+                return Ok((
+                    NextCommand::Refused {
+                        errors,
+                        partial,
+                        next,
+                    },
+                    steps,
+                ));
+            }
+            let read = |st: &RuntimeState<'_>| st.back().map(VmNode::to_syntax);
+            match st.error.take() {
+                None if recovered.is_empty() => {
+                    let kind = st.back().and_then(|read| match &**read {
+                        VmSyntax::Node { kind, .. } => Some(kind.clone()),
+                        _ => None,
+                    });
+                    let end = start_of(pos);
+                    return Ok((NextCommand::Command { kind, end }, steps));
+                }
+                None => {
+                    return Ok((
+                        NextCommand::Refused {
+                            errors: recovered,
+                            partial: read(&st),
+                            next: start_of(pos),
+                        },
+                        steps,
+                    ));
+                }
+                Some(error) => {
+                    if pos == start {
+                        pos = self.consume_one_token(source, pos);
+                    }
+                    let mut errors = recovered;
+                    errors.push(said(st.reported(error)));
+                    let partial = if is_nothing { None } else { read(&st) };
+                    refused = Some((errors, partial));
                 }
             }
-            _ => return Ok(None),
-        }
-        let split = view.to_original(BytePos(st.pos)).0;
-        let line_start = original[..split]
-            .iter()
-            .rposition(|byte| matches!(byte, b'\n' | b'\r'))
-            .map_or(0, |newline| newline + 1);
-        let split = if line_start > 0
-            && original[line_start..split]
-                .iter()
-                .all(|byte| matches!(byte, b' ' | b'\t'))
-        {
-            line_start
-        } else {
-            split
-        };
-        if split > 0 && split < original.len() {
-            Ok(Some((BytePos(split), st.steps)))
-        } else {
-            Ok(None)
         }
     }
 
@@ -1922,8 +2044,7 @@ impl BuiltinInterpreter {
                 let ws_stop = match scan_trivia(st.source, stop_pos) {
                     Ok(ws) => ws,
                     Err(err) => {
-                        st.pos = err.at().0;
-                        st.mk_lexical_error(err.message(), Vec::new(), false);
+                        st.mk_trivia_error(err);
                         return;
                     }
                 };
@@ -2022,8 +2143,7 @@ impl BuiltinInterpreter {
                 let ws_stop = match scan_trivia(st.source, stop_pos) {
                     Ok(ws) => ws,
                     Err(err) => {
-                        st.pos = err.at().0;
-                        st.mk_lexical_error(err.message(), Vec::new(), false);
+                        st.mk_trivia_error(err);
                         return;
                     }
                 };
@@ -2172,8 +2292,7 @@ impl BuiltinInterpreter {
                 ws
             }
             Err(err) => {
-                st.pos = err.at().0;
-                st.mk_lexical_error(err.message(), Vec::new(), false);
+                st.mk_trivia_error(err);
                 return;
             }
         };
@@ -2239,8 +2358,7 @@ impl BuiltinInterpreter {
                 ws
             }
             Err(err) => {
-                st.pos = err.at().0;
-                st.mk_unexpected_error(err.message(), Vec::new(), false);
+                st.mk_trivia_error(err);
                 return;
             }
         };
@@ -2285,8 +2403,7 @@ impl BuiltinInterpreter {
                     ws
                 }
                 Err(err) => {
-                    st.pos = err.at().0;
-                    st.mk_lexical_error(err.message(), Vec::new(), false);
+                    st.mk_trivia_error(err);
                     return;
                 }
             }
@@ -2322,8 +2439,7 @@ impl BuiltinInterpreter {
                     ws
                 }
                 Err(err) => {
-                    st.pos = err.at().0;
-                    st.mk_lexical_error(err.message(), Vec::new(), false);
+                    st.mk_trivia_error(err);
                     return;
                 }
             }
@@ -2886,11 +3002,18 @@ impl<'a> RuntimeState<'a> {
     fn skip_whitespace(&mut self) {
         match scan_trivia(self.source, BytePos(self.pos)) {
             Ok(ws) => self.pos = ws.0,
-            Err(err) => {
-                self.pos = err.at().0;
-                self.mk_lexical_error(err.message(), Vec::new(), false);
-            }
+            Err(err) => self.mk_trivia_error(err),
         }
+    }
+
+    /// `whitespace` stopped at `error`, where the pin's does. `finishCommentBlock` has read to
+    /// the end of the text when it says that a comment has none.
+    fn mk_trivia_error(&mut self, error: TriviaError) {
+        self.pos = match error {
+            TriviaError::UnterminatedComment { .. } => self.source.len_bytes(),
+            TriviaError::Tab { at } | TriviaError::IsolatedCarriageReturn { at } => at.0,
+        };
+        self.mk_lexical_error(error.message(), Vec::new(), false);
     }
 
     #[inline]
@@ -5335,7 +5458,7 @@ mod tests {
             ),
             (
                 ") /-",
-                InterpError::lexical(2, "unterminated comment", vec![]),
+                InterpError::lexical(4, "unterminated comment", vec![]),
                 false,
             ),
         ] {
@@ -5353,6 +5476,69 @@ mod tests {
                 ));
             }
         }
+    }
+
+    /// Positions and texts are those of the pinned `lean` for these files, and the next command
+    /// begins where the pin reads on.
+    #[test]
+    fn a_refused_command_says_where_the_next_one_begins() {
+        for (text, wrong, rest) in [
+            (
+                "#check (one\n#eval 1\n",
+                &[(11, "unexpected token '#eval'; expected ')', ',' or ':'")][..],
+                "#eval 1\n",
+            ),
+            (
+                "@[simp] theorem\n#eval one + 1\ntheorem t : 1 = 1 := rfl\n",
+                &[
+                    (15, "unexpected token '#eval'; expected identifier"),
+                    (25, "unexpected token '+'; expected ':'"),
+                ],
+                "theorem t : 1 = 1 := rfl\n",
+            ),
+            (
+                "hello world\n#eval 1\n",
+                &[(0, "unexpected identifier; expected command")],
+                "#eval 1\n",
+            ),
+            (
+                ")\n#eval 1\n",
+                &[(0, "unexpected token ')'; expected command")],
+                "#eval 1\n",
+            ),
+            ("#eval \"abc\n", &[(6, "unterminated string literal")], ""),
+            ("/- never\n#eval 1\n", &[(17, "unterminated comment")], ""),
+            (
+                "def two : Nat := § 2\n#eval 1\n",
+                &[(17, "expected token")],
+                "#eval 1\n",
+            ),
+            // `sepBy` does not mind an element that takes no token.
+            (
+                "deriving instance Repr for\n#eval 1\n",
+                &[(26, "unexpected token '#eval'; expected term")],
+                "#eval 1\n",
+            ),
+        ] {
+            let reader = crate::CommandReader::of(text.as_bytes()).unwrap();
+            let NextCommand::Refused { errors, next, .. } = reader.next(BytePos(0), None).unwrap()
+            else {
+                panic!("{text} is a command");
+            };
+            let said: Vec<_> = errors
+                .iter()
+                .map(|error| (error.at.0, error.message.as_str()))
+                .collect();
+            assert_eq!(said, wrong, "{text}");
+            assert_eq!(&text[next.0..], rest, "{text}");
+        }
+        let text = "#eval 1\n  #eval 2\n";
+        let reader = crate::CommandReader::of(text.as_bytes()).unwrap();
+        let NextCommand::Command { end, .. } = reader.next(BytePos(0), None).unwrap() else {
+            panic!("a command");
+        };
+        // With its indentation.
+        assert_eq!(&text[end.0..], "  #eval 2\n");
     }
 
     #[test]

@@ -372,6 +372,44 @@ fn add_decl_doc_resolves_owned_quotient_primitives_and_aliases_without_changing_
     assert!(initial.environment().is_empty());
 }
 
+/// Wherever the comment stands. The commands before it do not make up for it.
+#[test]
+fn documentation_with_a_link_that_leads_nowhere_is_refused() {
+    let initial = Engine::builder().build_empty();
+    let check = |source: &str| {
+        initial.check_source_files(
+            &[source.as_bytes()],
+            &KVMap::new(),
+            SourceCheckLimits::new(admission()),
+        )
+    };
+    for (source, at) in [
+        (
+            "axiom p : Prop\n/-- a lean-manual://f b -/\naxiom q : Prop",
+            21,
+        ),
+        (
+            "structure S where\n  /-- a lean-manual://f b -/\n  p : Prop",
+            26,
+        ),
+        (
+            "mutual\n/-- a lean-manual://f b -/\ninductive T : Prop\nend",
+            13,
+        ),
+    ] {
+        let error = check(source).unwrap_err();
+        assert_eq!(error.disposition(), ("input", false, 1), "{source}");
+        let message = error.to_string();
+        assert!(
+            message.contains("Unknown documentation type `f`"),
+            "{message}"
+        );
+        assert!(message.contains(&format!("byte {at}")), "{message}");
+        let sound = source.replace("lean-manual://f", "lean-manual://section/f");
+        assert!(check(&sound).is_ok(), "{sound}");
+    }
+}
+
 #[test]
 fn add_decl_doc_refuses_missing_ambiguous_imported_and_malformed_targets_atomically() {
     let initial = Engine::builder().build_empty();

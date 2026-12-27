@@ -11,6 +11,7 @@ pub(crate) mod artifacts;
 mod base_image_cache;
 mod cache;
 mod contexts;
+pub mod document;
 pub mod execution;
 mod graph;
 pub mod imported;

@@ -44,7 +44,11 @@ impl Message<'_> {
                 };
                 budget
                     .append(&trace.message, stdout, target)
-                    .map_err(|error| error.failure(trace.command_index, SourcePresentation::Lean))
+                    .map_err(|error| {
+                        error.failure(trace.command_index, SourcePresentation::Lean)
+                    })?;
+                sink.settle(trace.command_index, trace.at, Some(&trace.message), stdout);
+                Ok(())
             }
             Self::Trace(trace) => {
                 let mut discarded = Vec::new();
@@ -65,7 +69,11 @@ impl Message<'_> {
                 });
                 budget
                     .append_trace(&trace.message, stdout, target)
-                    .map_err(|error| error.failure(trace.command_index, SourcePresentation::Lean))
+                    .map_err(|error| {
+                        error.failure(trace.command_index, SourcePresentation::Lean)
+                    })?;
+                sink.settle(trace.command_index, trace.at, Some(&trace.message), stdout);
+                Ok(())
             }
         }
     }

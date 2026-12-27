@@ -262,6 +262,13 @@ impl Engine {
         self
     }
 
+    /// The environment with the bodies of what this engine imports: its own, unless it sees only
+    /// their exported declarations.
+    pub(crate) fn compiled_in(&self) -> &Environment {
+        let imports = self.checked_runtime_imports.as_deref();
+        imports.map_or(&self.environment, |imports| &imports.private.environment)
+    }
+
     /// Overlay only subsequently checked local declarations and journal rows.
     /// Unchanged exported headers keep their checked private implementations;
     /// a local declaration colliding with a hidden import is never substituted.

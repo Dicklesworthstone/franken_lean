@@ -319,6 +319,7 @@ fn explain_report(
         &sources,
         &targets,
         true,
+        false,
         &mut SourceInputs::new(budget),
         None,
     )?;

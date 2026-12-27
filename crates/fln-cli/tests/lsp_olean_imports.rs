@@ -351,6 +351,151 @@ fn a_retained_import_reloads_macro_code_and_checks_the_expansion() {
     session.finish();
 }
 
+/// The text of the JSON string that `rest` begins with, after its first quotation mark.
+fn unquoted(rest: &str) -> String {
+    let mut text = String::new();
+    let mut rest = rest.chars();
+    while let Some(c) = rest.next().filter(|c| *c != '"') {
+        if c != '\\' {
+            text.push(c);
+            continue;
+        }
+        text.push(match rest.next().unwrap() {
+            'n' => '\n',
+            'r' => '\r',
+            't' => '\t',
+            'u' => {
+                let code: String = rest.by_ref().take(4).collect();
+                char::from_u32(u32::from_str_radix(&code, 16).unwrap()).unwrap()
+            }
+            other => other,
+        });
+    }
+    text
+}
+
+fn number(message: &str, before: &str) -> usize {
+    let digits = message.split(before).nth(1).unwrap();
+    let end = digits.find(|c: char| !c.is_ascii_digit()).unwrap();
+    digits[..end].parse().unwrap()
+}
+
+/// Where each message begins, how severe it is, and what it says.
+type Said = Vec<(usize, usize, usize, String)>;
+
+fn said_by_the_pin(json: &str) -> Said {
+    let mut said: Said = json
+        .lines()
+        .map(|message| {
+            let severity = ["error", "warning", "information"]
+                .iter()
+                .position(|name| message.contains(&format!("\"severity\":\"{name}\"")))
+                .unwrap();
+            let at = message.split("\"pos\":").nth(1).unwrap();
+            (
+                number(at, "\"line\":") - 1,
+                number(at, "\"column\":"),
+                severity + 1,
+                unquoted(message.split("\"data\":\"").nth(1).unwrap()),
+            )
+        })
+        .collect();
+    said.sort();
+    said
+}
+
+fn said_by_the_editor(publication: &str) -> Said {
+    let mut said: Said = publication
+        .split("{\"range\":")
+        .skip(1)
+        .map(|diagnostic| {
+            (
+                number(diagnostic, "\"line\":"),
+                number(diagnostic, "\"character\":"),
+                number(diagnostic, "\"severity\":"),
+                unquoted(diagnostic.split("\"message\":\"").nth(1).unwrap()),
+            )
+        })
+        .collect();
+    said.sort();
+    said
+}
+
+/// A file with something to run, to print, to prove and to complain about shows after each edit
+/// what the pinned `lean` prints of that text, however little of it is run again.
+#[test]
+fn an_open_file_shows_after_each_edit_what_the_pin_prints() {
+    let (Some(reference), Some(library)) = (
+        std::env::var_os("FLN_REFERENCE_LEAN"),
+        std::env::var_os("FLN_REFERENCE_LIB"),
+    ) else {
+        assert!(std::env::var_os("FLN_REQUIRE_REFERENCE").is_none());
+        eprintln!("SKIP the editor beside the pin, which is not here");
+        return;
+    };
+    let first = concat!(
+        "prelude\nimport Init.Data.Repr\nimport Init.Notation\n",
+        "def base := 20\n",
+        "#eval base + 1\n",
+        "#check base\n",
+        "theorem small : base < 21 := by decide\n",
+        "def second (x _y : Nat) : Nat := x + base\n",
+        "#eval second 1 2\n",
+        "example : base = 20 := by decide\n",
+        "def unused (x : Nat) : Nat := 3\n",
+        "#eval missing\n",
+        "#print axioms small\n",
+    );
+    // Every edit is of the text before it.
+    let edits = [
+        ("#eval missing", "#eval second 3 4"),
+        ("base := 20", "base := 21"),
+        ("def second (x _y", "def second (_x y"),
+        ("#eval base + 1", "#eval base + 1\n#eval \"λ → 𝔸\""),
+        ("base := 21", "base := 20"),
+        ("#print axioms small\n", ""),
+        ("#check base\n", ""),
+        ("prelude\n", "prelude\n\n"),
+    ];
+    let project = Project::new();
+    let mut command = project.server();
+    command.env("LEAN_PATH", &library);
+    let mut session = Session::start_server(&mut command);
+    let (uri, file) = (project.uri(), project.0.join("consumer/Use.lean"));
+    let mut text = first.to_owned();
+    let mut check = session.check(&open(&uri, &text));
+    let mut versions = Vec::new();
+    for (index, edit) in std::iter::once(None)
+        .chain(edits.iter().map(Some))
+        .enumerate()
+    {
+        if let Some((old, new)) = edit {
+            assert_eq!(text.matches(old).count(), 1, "{old}: {text}");
+            text = text.replacen(old, new, 1);
+            check = session.check(&change(&uri, index as i64 + 1, &text));
+        }
+        std::fs::write(&file, &text).unwrap();
+        let pin = Command::new(&reference)
+            .arg("--json")
+            .arg(&file)
+            .env("LEAN_PATH", &library)
+            .output()
+            .unwrap();
+        let pin = said_by_the_pin(std::str::from_utf8(&pin.stdout).unwrap());
+        let shown = said_by_the_editor(&check.diagnostics);
+        assert_eq!(shown, pin, "version {}: {text}", index + 1);
+        versions.push(pin);
+    }
+    // The pin has something to say each time, and an edit changes it.
+    assert!(versions.iter().all(|said| said.len() >= 4), "{versions:#?}");
+    assert!(versions.windows(2).all(|pair| pair[0] != pair[1]));
+    for severity in 1..=3 {
+        let has = |said: &Said| said.iter().any(|message| message.2 == severity);
+        assert!(versions.iter().any(has), "severity {severity}");
+    }
+    session.finish();
+}
+
 /// One editor session over a file importing an `.olean` and a local source: checked
 /// clean, hovered against the imported declaration, and refused when the body does
 /// not typecheck against it or names a module it did not import.
@@ -396,7 +541,7 @@ fn an_editor_session_checks_and_hovers_against_imported_oleans() {
     assert!(
         rejected
             .diagnostics
-            .contains("command 0, byte 34: frontend refused source: elaboration refused source"),
+            .contains("terms are not definitionally equal"),
         "{}",
         rejected.diagnostics
     );

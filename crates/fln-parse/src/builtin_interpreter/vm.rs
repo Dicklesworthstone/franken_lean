@@ -1353,13 +1353,6 @@ fn run_vm<'i, 's>(
                         }
                     } else if st.is_exhausted() {
                         st.mk_node(interp.null_kind.clone(), outer_ini_sz);
-                    } else if st.pos == pos {
-                        st.mk_unexpected_error(
-                            "invalid 'sepBy' parser combinator application, parser did not consume anything",
-                            Vec::new(),
-                            true,
-                        );
-                        st.mk_node(interp.null_kind.clone(), outer_ini_sz);
                     } else {
                         if st.stack_size() > sz + 1 {
                             st.mk_node(interp.null_kind.clone(), sz);

@@ -2428,14 +2428,25 @@ fn partition_commands(
     file: usize,
     count: usize,
 ) -> Result<Vec<(fln_parse::BytePos, &[u8])>, SourceCheckError> {
-    fln_parse::command_scope::partition(source).map_err(|error| SourceCheckError::Command {
+    let refused = |command, error: fln_parse::NatDefinitionParseError| SourceCheckError::Command {
         file,
-        command: count,
+        command,
         offset: error.primary_offset().map_or(0, |at| at.0),
         error: Box::new(EngineExecutionError::Frontend(
             DefinitionFrontendError::Parse(error),
         )),
-    })
+    };
+    let commands =
+        fln_parse::command_scope::partition(source).map_err(|error| refused(count, error))?;
+    for (index, (start, command)) in commands.iter().enumerate() {
+        let links = fln_parse::command_scope::refused_documentation_links(command);
+        if let Some((at, message)) = links.into_iter().next() {
+            let at = fln_parse::BytePos(start.0 + at.0);
+            let error = fln_parse::NatDefinitionParseError::DocCommentLink { at, message };
+            return Err(refused(count + index, error));
+        }
+    }
+    Ok(commands)
 }
 
 fn parse_control_command(

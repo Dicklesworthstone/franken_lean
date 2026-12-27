@@ -171,11 +171,11 @@ fn opening_init_repairs_a_failed_implicit_import_without_editing_the_module() {
     let messages = fln(&[
         open(
             &main,
-            "module\ndef use.{u} {A : Sort u} (x : A) : A := identity x",
+            "module\nnoncomputable def use.{u} {A : Sort u} (x : A) : A := identity x",
         ),
         open(
             &init,
-            "module\nprelude\n@[expose] public def identity.{u} {A : Sort u} (x : A) : A := x",
+            "module\nprelude\n@[expose] public noncomputable def identity.{u} {A : Sort u} (x : A) : A := x",
         ),
         wait(&main, 1, 173),
     ]);

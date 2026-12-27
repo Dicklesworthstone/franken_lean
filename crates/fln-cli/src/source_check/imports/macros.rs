@@ -592,14 +592,22 @@ impl Loaded {
             }
             let resolved = reuse::Resolved::new_with_base_image(library.posture, true);
             let modules: Vec<_> = oleans.iter().map(OleanImport::digests).collect();
+            let imports: Vec<_> = oleans
+                .iter()
+                .map(|olean| olean.imports.as_slice())
+                .collect();
             let (receipt, report, candidates) =
                 fln::source_check::modules::reuse::try_discover_complete_image(
-                    &modules,
-                    &self.olean_roots,
-                    &fln::KVMap::new(),
-                    SourceOleanImportLimits {
-                        max_roots: MAX_IMPORTS,
-                        ..limits
+                    fln::source_check::modules::reuse::DigestedClosure {
+                        modules: &modules,
+                        imports: &imports,
+                        roots: &self.olean_roots,
+                        options: &fln::KVMap::new(),
+                        limits: SourceOleanImportLimits {
+                            max_roots: MAX_IMPORTS,
+                            ..limits
+                        },
+                        program: None,
                     },
                     resolved.request(),
                 )?;

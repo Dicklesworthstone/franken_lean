@@ -95,20 +95,30 @@ separate module and source-byte bounds; these are not allocator RSS measurements
 Only the current successful closure is retained. Dependency identity stamps own
 no engine worlds, so eviction does not keep old environments alive transitively.
 
-This is process-local **module-level** incrementality. It is not declaration-level
-invalidation, a durable Ledger/CAS cache, or a performance-gate claim. Closing the
-server releases the worker and cache. The optional-to-consume FrankenLean-specific
-`$/frankenLean/sourceCheck` notification reports actual reused/elaborated module
-counts, actual declaration replays, and `executed:false`; it is not a Reference
-protocol method or a proof certificate.
+This is process-local. Imported files are kept by module. Of an open document the
+server also keeps what each command found when its turn came, for up to eight
+documents: a check after an edit begins with the first command that is no longer
+what it was, and what was shown of the commands before it still holds. The commands
+after an edit are checked again even where the edit does not concern them. There is
+no durable Ledger/CAS cache, and closing the server releases all of this. The
+optional-to-consume FrankenLean-specific `$/frankenLean/sourceCheck` notification
+reports actual reused/elaborated module counts, actual declaration replays, and
+whether the document was `executed`; it is not a Reference protocol method or a
+proof certificate.
 
 ## Execution and nonanswers
 
-The editor proof-checking path is admission-only: no user program is compiled or
-executed to obtain diagnostics. `#eval` and unsupported query forms are reported
-rather than run or silently ignored. Use `fln run` or the nonserver execution
-surface for supported evaluation commands. This differs from the earlier bounded
-server's execution-oriented checker and is not full Lean editor parity.
+An open document is run as `lean` runs a file, and the same messages are shown: the
+output of `#eval`, `#check` and `#print`, warnings, and errors, each at its command.
+An `#eval` runs on Golem with an empty standard input. A document whose imports
+declare macros that have to run is checked by the older path, which runs no `#eval`
+and says `executed:false`.
+
+A command that FrankenLean has no answer for gets a warning that says so, never an
+error, and the commands after it are checked all the same. Where the whole check
+stops, a warning at that place says that the rest has not been checked. The texts and
+positions of some errors, among them type mismatches and unsolved goals, are not
+the Reference's yet, and the end of a message's range is the end of the first token.
 
 The aggregate source limit is 1 MiB, with 256 modules and 4,096 import rows.
 Resource exhaustion, invalidated imported buffers and worker failures remain

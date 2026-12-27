@@ -86,30 +86,42 @@ fn a_matching_guard_is_silent_and_its_neighbours_still_print() {
 fn a_mismatch_is_the_pins_error() {
     let output = lean("/-- info: 5 -/\n#guard_msgs in\n#eval 2 + 2\n");
     assert_eq!(output.status.code(), Some(1), "{output:?}");
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.stderr.is_empty(), "{output:?}");
+    // The message that was not expected is shown, and then what the guard says of it.
+    let shown = stdout(&output);
+    let error = shown.strip_prefix("4\n").expect("the guarded message");
     assert!(
-        stderr.contains("Docstring on `#guard_msgs` does not match generated message"),
-        "{stderr}"
+        error.contains(
+            "Main.lean:2:0: error: ❌️ Docstring on `#guard_msgs` does not match generated \
+             message:\n\n- info: 5\n+ info: 4\n"
+        ),
+        "{shown}"
     );
-    assert!(stderr.contains("info: 4"), "{stderr}");
 }
 
 #[test]
 fn what_this_engine_cannot_reproduce_is_refused_never_judged() {
-    for (program, named) in [
+    for (program, named, shown) in [
+        // What the guard did not expect is shown all the same, as at the pin.
         (
             "/-- error: boom -/\n#guard_msgs in\n#eval 2 + 2\n",
             "expected error",
+            "4\n",
         ),
         (
             "/-- info: 4 -/\n#guard_msgs (drop error) in\n#eval 2 + 2\n",
             "dropping error",
+            "",
         ),
-        ("/-- info: 1 : Int -/\n#guard_msgs in\n#check 1\n", "#check"),
+        (
+            "/-- info: 1 : Int -/\n#guard_msgs in\n#check 1\n",
+            "#check",
+            "1 : Nat\n",
+        ),
     ] {
         let output = lean(program);
         assert_eq!(output.status.code(), Some(5), "{program}\n{output:?}");
-        assert_eq!(stdout(&output), "", "{program}");
+        assert_eq!(stdout(&output), shown, "{program}");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains(named), "{program}: {stderr}");
     }

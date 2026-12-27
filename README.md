@@ -50,7 +50,7 @@
 ```bash
 # 1.0 target: a drop-in, so your project, editor and lakefile stay unchanged. Today: see "Live today" below.
 cd my-mathlib-project        # lakefile.lean, lean-toolchain, everything as-is
-lake build                   # defaults unavailable; +Module:olean checks modules, +Module:ir adds supported native IR
+lake build                   # refuses modules it cannot generate C for; --fln-lean-only publishes the checked .olean files
 code .                       # vscode-lean4 connects to the daemon and cannot tell
 
 # Check the pinned toolchain, including executables with separate main declarations.

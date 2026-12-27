@@ -898,20 +898,23 @@ fn release_policy_decisions(
     Some(decisions)
 }
 
+/// `measured` are the measurements of the constants in their order ([`measure_closure`]).
 fn module_content_root(
     decoded: &DecodedOlean,
+    measured: &[Outcome<MeasuredDeclaration>],
     options: &KVMap,
     cancellation: Option<&dyn CancellationProbe>,
 ) -> Outcome<LogicalRoot> {
     let mut pairs = Vec::with_capacity(decoded.constants.len());
-    for info in &decoded.constants {
+    for (index, info) in decoded.constants.iter().enumerate() {
         if cancellation.is_some_and(CancellationProbe::is_cancelled) {
             return Outcome::Inconclusive(Inconclusive::cancelled("import-reuse/module-content"));
         }
-        pairs.push((
-            info.name().to_canonical_bytes(),
-            Environment::decl_content_digest(info),
-        ));
+        let digest = match measured.get(index) {
+            Some(Outcome::Complete(measured)) => measured.content_digest(),
+            _ => Environment::decl_content_digest(info),
+        };
+        pairs.push((info.name().to_canonical_bytes(), digest));
     }
     pairs.sort_unstable_by(|left, right| left.0.cmp(&right.0));
     Outcome::Complete(fln_hash::root::declaration_root(
@@ -1750,6 +1753,13 @@ impl Admitted {
             ));
             dependencies.push(imports);
         }
+        // As for an exact record: what a declaration measures does not depend on where it
+        // is published, so all of them are measured at once.
+        let mut measured = match measure_closure(&ordered, limits.read_jobs, cancellation) {
+            Outcome::Complete(measured) => measured,
+            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+        };
         let mut engines = FrontierEngines::new(
             (0..count)
                 .map(|index| {
@@ -1813,11 +1823,13 @@ impl Admitted {
                 };
                 let engine = self.frontier_closure_engine(&job)?;
                 let decoded = job.artifact;
-                let content_root = match module_content_root(&decoded, options, cancellation) {
-                    Outcome::Complete(root) => root,
-                    Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                    Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-                };
+                let measured = std::mem::take(&mut measured[index]);
+                let content_root =
+                    match module_content_root(&decoded, &measured, options, cancellation) {
+                        Outcome::Complete(root) => root,
+                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+                    };
                 let key = keys[index];
                 let record = if limits.check.admission.policy == VerificationPolicy::Release {
                     reuse
@@ -1838,6 +1850,7 @@ impl Admitted {
                     Some(record) => match engine.rebuild_recorded_module(
                         &names[index],
                         &decoded,
+                        measured,
                         key,
                         reuse.checker,
                         &record,
@@ -1997,6 +2010,7 @@ impl Admitted {
         &self,
         name: &Name,
         decoded: &DecodedOlean,
+        measured: Vec<Outcome<MeasuredDeclaration>>,
         key: ImportClosureKey,
         checker: CheckerIdentity,
         record: &ModuleReuseRecord,
@@ -2046,22 +2060,25 @@ impl Admitted {
         }
         let mut environment = self.environment.clone();
         let mut admitted_any = false;
+        let mut measured = measured.into_iter();
         for info in &decoded.constants {
             if cancellation.is_some_and(CancellationProbe::is_cancelled) {
                 return Outcome::Inconclusive(Inconclusive::cancelled(
                     "import-reuse/module-declaration",
                 ));
             }
+            let Some(measured) = measured.next() else {
+                return Outcome::InternalFault(InternalFault::new(
+                    "import reuse",
+                    "a decoded declaration has no measurement",
+                ));
+            };
             if environment.contains(info.name()) {
                 // Both the effective context root and this copy's complete content
                 // are bound above. The council keeps the already-present copy.
                 continue;
             }
-            let measured = match Environment::measure_declaration(
-                info.clone(),
-                DeclarationBudget::UNBOUNDED,
-                cancellation,
-            ) {
+            let measured = match measured {
                 Outcome::Complete(measured) => measured,
                 Outcome::Inconclusive(reason) => return Outcome::Inconclusive(reason),
                 Outcome::InternalFault(fault) => return Outcome::InternalFault(fault),

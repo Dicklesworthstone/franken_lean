@@ -15,6 +15,7 @@ pub mod numeric;
 pub mod scoped;
 pub mod slg_table;
 
+use crate::journal_memo::to_give_up;
 use crate::ordered::{OrdMap, OrdSet};
 use fln_core::expr::{BinderInfo, Expr, ExprNode};
 use fln_core::name::{LeafView, Name};
@@ -556,7 +557,8 @@ impl InstanceRegistry {
         let _ = SHARED_UNSCOPED.try_with(|cell| {
             let mut kept = cell.borrow_mut();
             if kept.len() >= MAX_SHARED_ENTRIES {
-                kept.remove(0);
+                let given_up = to_give_up(kept.iter().map(|kept| &kept.base_env));
+                kept.remove(given_up);
             }
             kept.push(SharedUnscopedEntry {
                 base_env: env.clone(),
@@ -1258,7 +1260,7 @@ const MAX_CACHE_SNAPSHOTS: usize = 8;
 /// Small bounded LRU over active scope sets so tactics that briefly activate a
 /// namespace (such as `by_cases` activating `Classical`) do not thrash the outer
 /// scope's warm `InstanceIndex` on every call.
-const MAX_SCOPED_CACHE_ENTRIES: usize = 4;
+const MAX_SCOPED_CACHE_ENTRIES: usize = crate::journal_memo::KEPT;
 
 struct CachedUnscopedEntry {
     snapshots: Vec<Environment>,
@@ -1326,7 +1328,7 @@ pub(crate) fn registry_identity(env: &Environment) -> (Option<[u8; 32]>, Option<
     )
 }
 
-const MAX_SHARED_ENTRIES: usize = 4;
+const MAX_SHARED_ENTRIES: usize = crate::journal_memo::KEPT;
 
 #[derive(Clone)]
 struct SharedUnsortedEntry {
@@ -1469,7 +1471,8 @@ fn record_shared_unsorted(env: &Environment, fold: &std::sync::Arc<Fold>, inst_e
             return;
         }
         if borrow.len() >= MAX_SHARED_ENTRIES {
-            borrow.remove(0);
+            let given_up = to_give_up(borrow.iter().map(|kept| &kept.base_env));
+            borrow.remove(given_up);
         }
         borrow.push(SharedUnsortedEntry {
             base_env: env.clone(),
@@ -1568,7 +1571,8 @@ impl RegistryCache {
         let defaults = std::sync::Arc::new(defaults::read_with_registry(env, &registry)?);
         SHARED_DEFAULTS.with_borrow_mut(|kept| {
             if kept.len() >= MAX_SHARED_ENTRIES {
-                kept.remove(0);
+                let given_up = to_give_up(kept.iter().map(|kept| &kept.base_env));
+                kept.remove(given_up);
             }
             kept.push(SharedDefaultsEntry {
                 base_env: env.clone(),
@@ -1719,7 +1723,8 @@ impl RegistryCache {
             }) {
                 guard.remove(pos);
             } else if guard.len() >= MAX_SCOPED_CACHE_ENTRIES {
-                guard.remove(0);
+                let given_up = to_give_up(guard.iter().map(|kept| &kept.base_env));
+                guard.remove(given_up);
             }
             guard.push(SharedScopedEntry {
                 base_env: env.clone(),

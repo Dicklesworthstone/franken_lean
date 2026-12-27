@@ -2,7 +2,8 @@
 //!
 //! Such a file imports `Init`, as at the pin. The real library is large and absent from most CI
 //! machines, and these tests are about the commands and the editor, not about `Init`. This one
-//! has `Nat` and its literals, `Bool`, `String`, `Eq` and `And`, and nothing else.
+//! has `Nat` and its literals, `Bool`, `String`, `Eq` and `And`, and `PUnit`, without which an
+//! inductive type gets no `casesOn`. The pinned `lean` accepts it, but for a linter's warning.
 #![forbid(unsafe_code)]
 
 use std::path::{Path, PathBuf};
@@ -11,8 +12,12 @@ use std::sync::OnceLock;
 
 const INIT: &str = r#"prelude
 universe u v
+set_option genCtorIdx false
 unsafe axiom lcErased : Type
 unsafe axiom lcAny : Type
+set_option bootstrap.inductiveCheckResultingUniverse false in
+inductive PUnit : Sort u where
+  | unit : PUnit
 inductive True : Prop where
   | intro : True
 inductive False : Prop

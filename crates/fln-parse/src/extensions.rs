@@ -1187,7 +1187,25 @@ impl FileReader {
 #[derive(Clone)]
 pub struct FileHistory(Option<Arc<FileTrees>>);
 
+impl Default for FileHistory {
+    /// The history of a file that nobody has read yet.
+    fn default() -> Self {
+        Self(Some(Arc::default()))
+    }
+}
+
 impl FileHistory {
+    /// Whether another command would be kept. What no version of the file has any more stays, so
+    /// that the history of a file that keeps changing fills up.
+    pub fn has_room(&self) -> bool {
+        self.0.as_ref().is_some_and(|trees| {
+            let most = HistoryLimits::FILE;
+            trees.commands.load(Ordering::Relaxed) < most.commands
+                && trees.bytes.load(Ordering::Relaxed) < most.bytes
+                && trees.nodes.load(Ordering::Relaxed) < most.nodes
+        })
+    }
+
     /// The history of the file that this thread reads. It is empty, and stays so, unless the
     /// thread is in [`with_file_history`].
     pub fn of_this_thread() -> Self {
@@ -1853,36 +1871,37 @@ pub(crate) fn parse_command_in(
     Ok((syntax, epilogue))
 }
 
-/// Split a complete leading command from trailing lexable input using the
-/// active unified registry interpreter.
-pub(crate) fn split_active_leading_command(
+/// [`BuiltinInterpreter::next_command`](crate::builtin_interpreter::BuiltinInterpreter) with the
+/// grammar in effect. `from` counts bytes of the original text.
+pub(crate) fn next_active_command(
     view: &SourceView,
-    original: &[u8],
-) -> Result<Option<BytePos>, crate::NatDefinitionParseError> {
+    from: BytePos,
+    file: Option<&FileGrammar>,
+) -> Result<crate::builtin_interpreter::NextCommand, crate::NatDefinitionParseError> {
+    // The first half of a line end that is one byte in the view is no place of the view.
+    let start = view
+        .from_original(from)
+        .or_else(|| view.from_original(BytePos(from.0 + 1)))
+        .unwrap_or(BytePos(view.normalized().len_bytes()));
     let max_steps = generated::remaining_steps();
-    let result = if let Some(grammar) = active() {
-        let interp = grammar
+    let (next, steps) = match active() {
+        Some(grammar) => grammar
             .generated_interpreter(crate::builtin_interpreter::reference_builtin_interpreter())
             .map_err(|error| crate::NatDefinitionParseError::GeneratedParser {
-                at: view.to_original(BytePos(0)),
+                at: from,
                 error: crate::builtin_interpreter::ParserFailure::Description(error),
-            })?;
-        interp.split_leading_command(view, original, grammar.docs, max_steps)
-    } else {
-        default_init_interpreter().split_leading_command(
+            })?
+            .next_command(view, start, grammar.docs, max_steps, file)?,
+        None => default_init_interpreter().next_command(
             view,
-            original,
+            start,
             DocOptions::default(),
             max_steps,
-        )
+            file,
+        )?,
     };
-    match result? {
-        Some((split, steps)) => {
-            generated::charge_steps(steps);
-            Ok(Some(split))
-        }
-        None => Ok(None),
-    }
+    generated::charge_steps(steps);
+    Ok(next)
 }
 
 /// The options that change how a doc comment parses (`Lean.Doc.Parser.ifVerso`,
@@ -3856,6 +3875,11 @@ impl FileGrammar {
         scope.checked_add(1).ok_or("macro scope limit")?;
         self.expansions.set(self.expansions.get().max(scope));
         Ok(())
+    }
+
+    /// Take the scopes after `last` again, as when a file is read once more from a command on.
+    pub fn return_to_macro_scope(&mut self, last: u64) {
+        self.expansions.set(last);
     }
 
     /// Replace the template of the rule for `kind`: the caller's pre-resolved copy, its

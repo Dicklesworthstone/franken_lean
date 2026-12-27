@@ -47,24 +47,39 @@ use super::contexts::{BaseImageModuleMeta, ImageReplay, ImageReplayCost, ImportC
 use super::imported::{SourceMetadataReport, SourceOleanImport, SourceOleanImportLimits};
 use crate::{Admitted, CheckedOleanSet, Engine};
 
+pub(super) mod bundles;
 pub(super) mod worlds;
 
 const META_MAGIC: [u8; 8] = *b"FLNMETA1";
 // Version 8 binds journal replay costs, permutations and omitted owner positions.
 // Version 9 binds the code that worked the metadata out.
-const META_VERSION: u32 = 9;
+// Version 10 says which rows of the replayed journals each module added.
+const META_VERSION: u32 = 10;
 
 /// Lazy, mmap-backed per-module owner table decoded from the cryptographically
 /// sealed `FLNMETA1` section on first demand instead of allocating 52K+ `Name`s
 /// on every warm CLI startup.
 #[derive(Clone, Default)]
 pub(super) struct LazyBaseImageOwners {
-    layer: Option<Arc<dyn EnvBaseLayer>>,
-    start: usize,
-    end: usize,
+    names: OwnedNames,
     total_decls: usize,
     order: Arc<[(Name, Vec<usize>)]>,
     decoded: Arc<std::sync::OnceLock<BTreeMap<Name, Vec<Name>>>>,
+}
+
+/// Where the names of a [`LazyBaseImageOwners`] are.
+#[derive(Clone, Default)]
+enum OwnedNames {
+    #[default]
+    Nowhere,
+    /// Written out in the metadata of an image.
+    Image {
+        layer: Arc<dyn EnvBaseLayer>,
+        start: usize,
+        end: usize,
+    },
+    /// Beside the declarations of each module.
+    Modules(Arc<[bundles::ModuleNames]>),
 }
 
 impl std::fmt::Debug for LazyBaseImageOwners {
@@ -78,7 +93,7 @@ impl std::fmt::Debug for LazyBaseImageOwners {
 
 impl LazyBaseImageOwners {
     pub(super) fn is_empty(&self) -> bool {
-        self.layer.is_none() || self.total_decls == 0
+        matches!(self.names, OwnedNames::Nowhere) || self.total_decls == 0
     }
 
     pub(super) fn total_decls(&self) -> usize {
@@ -101,13 +116,22 @@ impl LazyBaseImageOwners {
     }
 
     pub(super) fn get(&self, module: &Name) -> Option<&[Name]> {
-        let layer = self.layer.as_ref()?;
         let map = self.decoded.get_or_init(|| {
-            let (meta_bytes, _) = layer.base_aux_blobs();
-            let Some(slice) = meta_bytes.get(self.start..self.end) else {
-                return BTreeMap::new();
+            let names = match &self.names {
+                OwnedNames::Nowhere => return BTreeMap::new(),
+                OwnedNames::Image { layer, start, end } => {
+                    let (meta_bytes, _) = layer.base_aux_blobs();
+                    let slice = meta_bytes.get(*start..*end);
+                    slice
+                        .map(decode_owner_map)
+                        .transpose()
+                        .map(Option::unwrap_or_default)
+                }
+                OwnedNames::Modules(modules) => {
+                    modules.iter().map(bundles::ModuleNames::read).collect()
+                }
             };
-            decode_owner_map(slice).unwrap_or_default()
+            names.unwrap_or_default()
         });
         map.get(module).map(Vec::as_slice)
     }
@@ -520,6 +544,22 @@ fn decode_provenance(b: u8) -> Result<PayloadProvenance, String> {
     }
 }
 
+fn write_descriptor(out: &mut Vec<u8>, descriptor: &ExtensionDescriptor) {
+    write_name(out, &descriptor.name);
+    out.push(encode_merge(descriptor.merge));
+    out.push(encode_checkpoint(descriptor.checkpoint));
+    out.push(encode_provenance(descriptor.provenance));
+}
+
+fn read_descriptor(r: &mut Reader<'_>) -> Result<ExtensionDescriptor, String> {
+    Ok(ExtensionDescriptor {
+        name: r.read_name()?,
+        merge: decode_merge(r.read_u8()?)?,
+        checkpoint: decode_checkpoint(r.read_u8()?)?,
+        provenance: decode_provenance(r.read_u8()?)?,
+    })
+}
+
 fn write_replay_order(
     out: &mut Vec<u8>,
     state: &ExtensionState,
@@ -620,10 +660,7 @@ fn write_extensions(
         u32::try_from(extensions.len()).map_err(|_| "too many extensions")?,
     );
     for &(_, state) in extensions {
-        write_name(out, &state.descriptor.name);
-        out.push(encode_merge(state.descriptor.merge));
-        out.push(encode_checkpoint(state.descriptor.checkpoint));
-        out.push(encode_provenance(state.descriptor.provenance));
+        write_descriptor(out, &state.descriptor);
         let entries: Vec<&ExtensionEntry> = state.entries().collect();
         write_u32(
             out,
@@ -654,21 +691,16 @@ fn read_names(r: &mut Reader<'_>) -> Result<BTreeSet<Name>, String> {
     (0..r.read_u32()?).map(|_| r.read_name()).collect()
 }
 
-/// A journal as it lies in the image: `len` entries that are known to fill `entries`.
+/// A journal as it lies in sealed files: `len` entries that fill `pieces`, one after the other.
 struct RawJournal<'a> {
     descriptor: ExtensionDescriptor,
     len: usize,
-    entries: &'a [u8],
+    pieces: Vec<&'a [u8]>,
 }
 
 impl<'a> RawJournal<'a> {
     fn read(r: &mut Reader<'a>) -> Result<Self, String> {
-        let descriptor = ExtensionDescriptor {
-            name: r.read_name()?,
-            merge: decode_merge(r.read_u8()?)?,
-            checkpoint: decode_checkpoint(r.read_u8()?)?,
-            provenance: decode_provenance(r.read_u8()?)?,
-        };
+        let descriptor = read_descriptor(r)?;
         let len = r.read_u32()? as usize;
         let mut rest = Reader::new(&r.bytes[r.pos..]);
         for _ in 0..len {
@@ -678,23 +710,31 @@ impl<'a> RawJournal<'a> {
         Ok(Self {
             descriptor,
             len,
-            entries: r.read_slice(rest.pos)?,
+            pieces: vec![r.read_slice(rest.pos)?],
         })
+    }
+
+    fn bytes(&self) -> usize {
+        self.pieces.iter().map(|piece| piece.len()).sum()
     }
 
     /// The journal with its hash chain.
     fn decode(&self) -> Result<ExtensionState, String> {
-        let mut r = Reader::new(self.entries);
-        let entries: Result<Vec<_>, String> = (0..self.len)
-            .map(|_| {
+        let mut entries = Vec::with_capacity(self.len);
+        for piece in &self.pieces {
+            let mut r = Reader::new(piece);
+            while r.pos < piece.len() {
                 let len = r.read_u32()? as usize;
                 let payload = Arc::from(r.read_slice(len)?);
-                Ok(ExtensionEntry { payload })
-            })
-            .collect();
+                entries.push(ExtensionEntry { payload });
+            }
+        }
+        if entries.len() != self.len {
+            return Err("a journal of another length".into());
+        }
         Ok(ExtensionState::from_entries(
             self.descriptor.clone(),
-            entries?,
+            entries,
         ))
     }
 }
@@ -713,16 +753,19 @@ struct Journals<'a> {
 impl<'a> Journals<'a> {
     fn read(r: &mut Reader<'a>) -> Result<Self, String> {
         let raw: Result<Vec<_>, String> = (0..r.read_u32()?).map(|_| RawJournal::read(r)).collect();
-        let raw = raw?;
+        Ok(Self::of(raw?))
+    }
+
+    fn of(raw: Vec<RawJournal<'a>>) -> Self {
         let mut order: Vec<_> = (0..raw.len()).collect();
-        order.sort_by_key(|&index| std::cmp::Reverse(raw[index].entries.len()));
-        Ok(Self {
+        order.sort_by_key(|&index| std::cmp::Reverse(raw[index].bytes()));
+        Self {
             entries: raw.iter().map(|journal| journal.len).sum(),
             decoded: raw.iter().map(|_| OnceLock::new()).collect(),
             raw,
             order,
             next: AtomicUsize::new(0),
-        })
+        }
     }
 
     /// Decode journals until each has its thread.
@@ -793,6 +836,219 @@ fn read_import_sets(r: &mut Reader<'_>) -> Result<ImportSets, String> {
     })
 }
 
+/// What was found in a module, but for its name.
+fn write_report(out: &mut Vec<u8>, report: &SourceMetadataReport) -> Result<(), String> {
+    for &count in &[
+        report.classes,
+        report.instances,
+        report.defaults,
+        report.scoped_instances,
+        report.aliases,
+        report.namespaces,
+        report.protected,
+        report.aux_recursors,
+        report.original_const_kinds,
+        report.elab_as_elim,
+        report.sparse_cases_on,
+        report.noncomputable,
+        report.unbox,
+        report.never_extract,
+        report.coe_decls,
+        report.tagged_returns,
+        report.meta,
+        report.computed_fields,
+        report.match_patterns,
+        report.symms,
+        report.exts,
+        report.congrs,
+        report.custom_eliminators,
+        report.grind_entries,
+        report.grind_patterns,
+        report.deferred_grind,
+        report.defeq,
+        report.backward_defeq,
+        report.structures,
+        report.reducibility,
+        report.reducibility_extra,
+        report.externs,
+        report.implemented_by,
+        report.csimps,
+        report.inline,
+        report.regular_initializers,
+        report.builtin_initializers,
+        report.simps,
+        report.activated_simps,
+        report.pp_anonymous_constructor,
+        report.pp_nodot,
+        report.app_unexpanders,
+        report.coercions,
+        report.deprecations,
+        report.syntax_deprecations,
+        report.equation_options,
+        report.matcher_infos,
+        report.deferred_simps,
+        report.method_specs_simps,
+        report.norm_cast_up_simps,
+        report.norm_cast_down_simps,
+        report.norm_cast_squash_simps,
+        report.push_cast_simps,
+        report.bitvec_to_nat_simps,
+        report.bool_to_prop_simps,
+    ] {
+        write_u32(
+            out,
+            u32::try_from(count).map_err(|_| "metadata counter overflow")?,
+        );
+    }
+    write_u32(
+        out,
+        u32::try_from(report.uninterpreted.len()).map_err(|_| "too many uninterpreted exts")?,
+    );
+    for name in &report.uninterpreted {
+        write_name(out, name);
+    }
+    Ok(())
+}
+
+/// [`write_report`] of `module`.
+fn read_report(r: &mut Reader<'_>, module: Name) -> Result<SourceMetadataReport, String> {
+    let mut c = [0usize; 55];
+    for slot in &mut c {
+        *slot = r.read_u32()? as usize;
+    }
+    let ulen = r.read_u32()? as usize;
+    let mut uninterpreted = Vec::with_capacity(ulen);
+    for _ in 0..ulen {
+        uninterpreted.push(r.read_name()?);
+    }
+    Ok(SourceMetadataReport {
+        module,
+        classes: c[0],
+        instances: c[1],
+        defaults: c[2],
+        scoped_instances: c[3],
+        aliases: c[4],
+        namespaces: c[5],
+        protected: c[6],
+        aux_recursors: c[7],
+        original_const_kinds: c[8],
+        elab_as_elim: c[9],
+        sparse_cases_on: c[10],
+        noncomputable: c[11],
+        unbox: c[12],
+        never_extract: c[13],
+        coe_decls: c[14],
+        tagged_returns: c[15],
+        meta: c[16],
+        computed_fields: c[17],
+        match_patterns: c[18],
+        symms: c[19],
+        exts: c[20],
+        congrs: c[21],
+        custom_eliminators: c[22],
+        grind_entries: c[23],
+        grind_patterns: c[24],
+        deferred_grind: c[25],
+        defeq: c[26],
+        backward_defeq: c[27],
+        structures: c[28],
+        reducibility: c[29],
+        reducibility_extra: c[30],
+        externs: c[31],
+        implemented_by: c[32],
+        csimps: c[33],
+        inline: c[34],
+        regular_initializers: c[35],
+        builtin_initializers: c[36],
+        simps: c[37],
+        activated_simps: c[38],
+        pp_anonymous_constructor: c[39],
+        pp_nodot: c[40],
+        app_unexpanders: c[41],
+        coercions: c[42],
+        deprecations: c[43],
+        syntax_deprecations: c[44],
+        equation_options: c[45],
+        matcher_infos: c[46],
+        deferred_simps: c[47],
+        method_specs_simps: c[48],
+        norm_cast_up_simps: c[49],
+        norm_cast_down_simps: c[50],
+        norm_cast_squash_simps: c[51],
+        push_cast_simps: c[52],
+        bitvec_to_nat_simps: c[53],
+        bool_to_prop_simps: c[54],
+        uninterpreted,
+    })
+}
+
+fn write_imports(out: &mut Vec<u8>, imports: &[OleanModuleImport]) -> Result<(), String> {
+    write_u32(
+        out,
+        u32::try_from(imports.len()).map_err(|_| "too many specs")?,
+    );
+    for import in imports {
+        write_name(out, &import.module);
+        out.push(
+            u8::from(import.import_all)
+                | (u8::from(import.is_exported) << 1)
+                | (u8::from(import.is_meta) << 2),
+        );
+    }
+    Ok(())
+}
+
+fn read_imports(r: &mut Reader<'_>) -> Result<Vec<OleanModuleImport>, String> {
+    (0..r.read_u32()?)
+        .map(|_| {
+            let module = r.read_module()?;
+            let flags = r.read_u8()?;
+            Ok(OleanModuleImport {
+                module,
+                import_all: (flags & 1) != 0,
+                is_exported: (flags & 2) != 0,
+                is_meta: (flags & 4) != 0,
+            })
+        })
+        .collect()
+}
+
+fn write_blocks(out: &mut Vec<u8>, blocks: &[OpaqueExtensionBlock]) -> Result<(), String> {
+    write_u32(
+        out,
+        u32::try_from(blocks.len()).map_err(|_| "too many blocks")?,
+    );
+    for block in blocks {
+        write_name(out, &block.name);
+        write_u32(
+            out,
+            u32::try_from(block.entries.len()).map_err(|_| "too many block entries")?,
+        );
+        for entry in &block.entries {
+            write_bytes(out, entry);
+        }
+    }
+    Ok(())
+}
+
+fn read_blocks(r: &mut Reader<'_>) -> Result<Vec<OpaqueExtensionBlock>, String> {
+    (0..r.read_u32()?)
+        .map(|_| {
+            let name = r.read_name()?;
+            let entries: Result<_, String> = (0..r.read_u32()?)
+                .map(|_| {
+                    let len = r.read_u32()? as usize;
+                    Ok(r.read_slice(len)?.to_vec())
+                })
+                .collect();
+            Ok(OpaqueExtensionBlock {
+                name,
+                entries: entries?,
+            })
+        })
+        .collect()
+}
+
 fn encode_metadata_blob(
     import: &SourceOleanImport,
     decls_merkle_root: Digest,
@@ -816,9 +1072,7 @@ fn encode_metadata_blob(
 
     // Ordinarily both orders agree and a single tag suffices. A different
     // order must use exactly the same payloads, including their multiplicity.
-    let replay = import
-        .contexts
-        .measure_image_replay(limits.check.admission)?;
+    let replay = import.contexts.complete_replay(limits.check.admission)?;
     let mut replay_states: BTreeMap<_, _> = replay
         .extensions
         .iter()
@@ -854,7 +1108,7 @@ fn encode_metadata_blob(
     if replay.costs.len() != module_metas.len() {
         return Err("incomplete module replay inventory".into());
     }
-    for (meta, cost) in module_metas.iter().zip(replay.costs) {
+    for (meta, cost) in module_metas.iter().zip(&replay.costs) {
         write_name(&mut out, &meta.name);
         write_u64(&mut out, cost.work as u64);
         write_u64(&mut out, cost.bytes as u64);
@@ -868,18 +1122,9 @@ fn encode_metadata_blob(
         );
         out.push(u8::from(meta.is_module));
         out.push(u8::from(meta.companion_parts_loaded));
-        write_u32(
-            &mut out,
-            u32::try_from(meta.import_specs.len()).map_err(|_| "too many specs")?,
-        );
-        for spec in &meta.import_specs {
-            write_name(&mut out, &spec.module);
-            let flags = u8::from(spec.import_all)
-                | (u8::from(spec.is_exported) << 1)
-                | (u8::from(spec.is_meta) << 2);
-            out.push(flags);
-        }
+        write_imports(&mut out, &meta.import_specs)?;
     }
+    replay.marks.write_to(&mut out)?;
 
     // 4. Full SourceMetadataReport rows (bit-identical oleanMetadata reporting)
     write_u32(
@@ -888,75 +1133,7 @@ fn encode_metadata_blob(
     );
     for rep in &import.modules {
         write_name(&mut out, &rep.module);
-        for &count in &[
-            rep.classes,
-            rep.instances,
-            rep.defaults,
-            rep.scoped_instances,
-            rep.aliases,
-            rep.namespaces,
-            rep.protected,
-            rep.aux_recursors,
-            rep.original_const_kinds,
-            rep.elab_as_elim,
-            rep.sparse_cases_on,
-            rep.noncomputable,
-            rep.unbox,
-            rep.never_extract,
-            rep.coe_decls,
-            rep.tagged_returns,
-            rep.meta,
-            rep.computed_fields,
-            rep.match_patterns,
-            rep.symms,
-            rep.exts,
-            rep.congrs,
-            rep.custom_eliminators,
-            rep.grind_entries,
-            rep.grind_patterns,
-            rep.deferred_grind,
-            rep.defeq,
-            rep.backward_defeq,
-            rep.structures,
-            rep.reducibility,
-            rep.reducibility_extra,
-            rep.externs,
-            rep.implemented_by,
-            rep.csimps,
-            rep.inline,
-            rep.regular_initializers,
-            rep.builtin_initializers,
-            rep.simps,
-            rep.activated_simps,
-            rep.pp_anonymous_constructor,
-            rep.pp_nodot,
-            rep.app_unexpanders,
-            rep.coercions,
-            rep.deprecations,
-            rep.syntax_deprecations,
-            rep.equation_options,
-            rep.matcher_infos,
-            rep.deferred_simps,
-            rep.method_specs_simps,
-            rep.norm_cast_up_simps,
-            rep.norm_cast_down_simps,
-            rep.norm_cast_squash_simps,
-            rep.push_cast_simps,
-            rep.bitvec_to_nat_simps,
-            rep.bool_to_prop_simps,
-        ] {
-            write_u32(
-                &mut out,
-                u32::try_from(count).map_err(|_| "metadata counter overflow")?,
-            );
-        }
-        write_u32(
-            &mut out,
-            u32::try_from(rep.uninterpreted.len()).map_err(|_| "too many uninterpreted exts")?,
-        );
-        for name in &rep.uninterpreted {
-            write_name(&mut out, name);
-        }
+        write_report(&mut out, rep)?;
     }
 
     // 5. Macro & parser opaque extension journals (for imported-macro sessions)
@@ -968,20 +1145,7 @@ fn encode_metadata_blob(
             );
             for (mod_name, blocks) in journals {
                 write_name(out, mod_name);
-                write_u32(
-                    out,
-                    u32::try_from(blocks.len()).map_err(|_| "too many blocks")?,
-                );
-                for block in blocks {
-                    write_name(out, &block.name);
-                    write_u32(
-                        out,
-                        u32::try_from(block.entries.len()).map_err(|_| "too many block entries")?,
-                    );
-                    for entry in &block.entries {
-                        write_bytes(out, entry);
-                    }
-                }
+                write_blocks(out, blocks)?;
             }
             Ok(())
         };
@@ -1088,6 +1252,7 @@ struct ModuleSection {
     complete_order: Vec<Name>,
     module_metas: Vec<BaseImageModuleMeta>,
     image_replay: Vec<ImageReplayCost>,
+    marks: Arc<worlds::JournalMarks>,
     /// The declarations that no module's replay counts.
     declaration_budget: usize,
     reports: Vec<SourceMetadataReport>,
@@ -1099,7 +1264,7 @@ struct ModuleSection {
 impl ModuleSection {
     fn read<'a>(
         r: &mut Reader<'a>,
-        entries_of_journals: usize,
+        journals: &Journals<'_>,
         declarations: usize,
     ) -> Result<Self, String> {
         // 1. Decode Engine import sets & dependencies
@@ -1118,7 +1283,7 @@ impl ModuleSection {
         }
         let mut module_metas = Vec::with_capacity(meta_count);
         let mut image_replay = Vec::with_capacity(meta_count);
-        let mut journal_budget = entries_of_journals;
+        let mut journal_budget = journals.entries;
         let mut declaration_budget = declarations;
         for expected in &complete_order {
             let name = r.read_module()?;
@@ -1140,18 +1305,7 @@ impl ModuleSection {
             image_replay.push(cost);
             let is_module = r.read_u8()? != 0;
             let companion_parts_loaded = r.read_u8()? != 0;
-            let spec_count = r.read_u32()? as usize;
-            let mut import_specs = Vec::with_capacity(spec_count);
-            for _ in 0..spec_count {
-                let module = r.read_module()?;
-                let flags = r.read_u8()?;
-                import_specs.push(OleanModuleImport {
-                    module,
-                    import_all: (flags & 1) != 0,
-                    is_exported: (flags & 2) != 0,
-                    is_meta: (flags & 4) != 0,
-                });
-            }
+            let import_specs = read_imports(r)?;
             module_metas.push(BaseImageModuleMeta {
                 name,
                 is_module,
@@ -1159,6 +1313,10 @@ impl ModuleSection {
                 import_specs,
             });
         }
+        let lengths = (journals.raw.iter())
+            .map(|journal| (&journal.descriptor.name, journal.len))
+            .collect();
+        let marks = worlds::JournalMarks::read_from(r, meta_count, &lengths)?;
 
         let rep_count = r.read_u32()? as usize;
         if journal_budget != 0 || rep_count != complete_order.len() {
@@ -1170,74 +1328,7 @@ impl ModuleSection {
             if &module != expected {
                 return Err("image report order mismatch".into());
             }
-            let mut c = [0usize; 55];
-            for slot in &mut c {
-                *slot = r.read_u32()? as usize;
-            }
-            let ulen = r.read_u32()? as usize;
-            let mut uninterpreted = Vec::with_capacity(ulen);
-            for _ in 0..ulen {
-                uninterpreted.push(r.read_name()?);
-            }
-            reports.push(SourceMetadataReport {
-                module,
-                classes: c[0],
-                instances: c[1],
-                defaults: c[2],
-                scoped_instances: c[3],
-                aliases: c[4],
-                namespaces: c[5],
-                protected: c[6],
-                aux_recursors: c[7],
-                original_const_kinds: c[8],
-                elab_as_elim: c[9],
-                sparse_cases_on: c[10],
-                noncomputable: c[11],
-                unbox: c[12],
-                never_extract: c[13],
-                coe_decls: c[14],
-                tagged_returns: c[15],
-                meta: c[16],
-                computed_fields: c[17],
-                match_patterns: c[18],
-                symms: c[19],
-                exts: c[20],
-                congrs: c[21],
-                custom_eliminators: c[22],
-                grind_entries: c[23],
-                grind_patterns: c[24],
-                deferred_grind: c[25],
-                defeq: c[26],
-                backward_defeq: c[27],
-                structures: c[28],
-                reducibility: c[29],
-                reducibility_extra: c[30],
-                externs: c[31],
-                implemented_by: c[32],
-                csimps: c[33],
-                inline: c[34],
-                regular_initializers: c[35],
-                builtin_initializers: c[36],
-                simps: c[37],
-                activated_simps: c[38],
-                pp_anonymous_constructor: c[39],
-                pp_nodot: c[40],
-                app_unexpanders: c[41],
-                coercions: c[42],
-                deprecations: c[43],
-                syntax_deprecations: c[44],
-                equation_options: c[45],
-                matcher_infos: c[46],
-                deferred_simps: c[47],
-                method_specs_simps: c[48],
-                norm_cast_up_simps: c[49],
-                norm_cast_down_simps: c[50],
-                norm_cast_squash_simps: c[51],
-                push_cast_simps: c[52],
-                bitvec_to_nat_simps: c[53],
-                bool_to_prop_simps: c[54],
-                uninterpreted,
-            });
+            reports.push(read_report(r, module)?);
         }
 
         let read_journals =
@@ -1245,20 +1336,7 @@ impl ModuleSection {
                 let count = r.read_u32()? as usize;
                 let mut out = Vec::with_capacity(count);
                 for _ in 0..count {
-                    let mod_name = r.read_module()?;
-                    let bcount = r.read_u32()? as usize;
-                    let mut blocks = Vec::with_capacity(bcount);
-                    for _ in 0..bcount {
-                        let name = r.read_name()?;
-                        let ecount = r.read_u32()? as usize;
-                        let mut entries = Vec::with_capacity(ecount);
-                        for _ in 0..ecount {
-                            let len = r.read_u32()? as usize;
-                            entries.push(r.read_slice(len)?.to_vec());
-                        }
-                        blocks.push(OpaqueExtensionBlock { name, entries });
-                    }
-                    out.push((mod_name, blocks));
+                    out.push((r.read_module()?, read_blocks(r)?));
                 }
                 Ok(out)
             };
@@ -1272,6 +1350,7 @@ impl ModuleSection {
             complete_order,
             module_metas,
             image_replay,
+            marks,
             declaration_budget,
             reports,
             macro_journals,
@@ -1353,7 +1432,7 @@ pub(super) fn try_open_sealed_base_image(
             return Ok::<_, String>((None, None));
         };
         let record = scope.spawn(move || ImportReuseRecord::parse(&record));
-        let section = ModuleSection::read(&mut r, journals.entries, remaining_decls);
+        let section = ModuleSection::read(&mut r, &journals, remaining_decls);
         journals.take_part();
         let record = record
             .join()
@@ -1387,6 +1466,7 @@ pub(super) fn try_open_sealed_base_image(
         complete_order,
         module_metas,
         image_replay,
+        marks,
         mut declaration_budget,
         reports,
         macro_journals,
@@ -1457,79 +1537,131 @@ pub(super) fn try_open_sealed_base_image(
         return Err("trailing bytes in FLNMETA1 blob".to_owned());
     }
     let module_owners = LazyBaseImageOwners {
-        layer: Some(Arc::clone(&mapped_arc)),
-        start: owners_start,
-        end: r.pos,
+        names: OwnedNames::Image {
+            layer: Arc::clone(&mapped_arc),
+            start: owners_start,
+            end: r.pos,
+        },
         total_decls: total_owner_decls,
         order: order.into(),
         decoded: Arc::new(std::sync::OnceLock::new()),
     };
 
-    // 4. Construct sealed base-layered Environment (ZERO ConstantInfo decode, ZERO digests_blob copy!)
-    let decls_env = Environment::from_sealed_base_layer_mapped(mapped_arc, decls_merkle_root);
-    decls_env.set_base_sorry_dependents(Arc::new(sorry_dependents));
-    // Cryptographic self-check #1: declaration-only logical root MUST match record.declaration_root!
-    if decls_env.logical_root(options).0 != record.declaration_root {
-        return Err("sealed base-layer declaration_root mismatch".to_owned());
-    }
-    let full_env = decls_env
-        .with_extensions_bulk(ext_states)
-        .map_err(|e| format!("restore extensions: {e}"))?;
-    // Cryptographic self-check #2: post-extension logical root MUST match record.result_root!
-    if full_env.logical_root(options).0 != record.result_root {
-        return Err("sealed base-layer result_root mismatch".to_owned());
-    }
-
-    let imported_modules = Arc::new(sets.modules);
-    let imported_module_dependencies = Arc::new(sets.dependencies);
-    let admitted_decls = Admitted {
-        environment: decls_env.clone(),
-        checker_environment: None,
-        imported_modules: Arc::clone(&imported_modules),
-        imported_environment: Some(decls_env),
-        imported_module_dependencies: Arc::clone(&imported_module_dependencies),
-        executable_opaques: Arc::default(),
-        runtime_initializers: Arc::default(),
-        options: options.clone(),
-    };
-    let admitted_full = Admitted {
-        environment: full_env.clone(),
-        checker_environment: None,
-        imported_modules,
-        imported_environment: Some(full_env),
-        imported_module_dependencies,
-        executable_opaques: Arc::new(sets.executable_opaques),
-        runtime_initializers: Arc::new(sets.runtime_initializers),
-        options: options.clone(),
-    };
-    let decls_engine = engine.with_admitted(admitted_decls);
-    let complete_engine = engine.with_admitted(admitted_full);
-    let contexts = ImportContexts::from_base_image_complete(
-        engine,
-        &decls_engine,
-        &complete_engine,
+    // 4. Construct the import over the sealed base layer (ZERO ConstantInfo decode, ZERO
+    //    digests_blob copy!). It must have the roots of the record.
+    Restored {
+        layer: mapped_arc,
+        decls_merkle_root,
+        journals: ext_states,
+        sets,
         complete_order,
         module_metas,
-        ImageReplay {
+        replay: ImageReplay {
             costs: image_replay,
             extensions: replay_extensions,
-            owners: module_owners.clone(),
+            marks,
+            owners: module_owners,
         },
-    );
-    let checked = CheckedOleanSet {
-        engine: decls_engine,
-        base_logical_root,
-        result_logical_root: declaration_logical_root,
-        modules: Vec::new(),
-    };
-    Ok(Some(SourceOleanImport::from_base_image_snapshot(
-        contexts,
-        complete_engine,
-        checked,
-        result_logical_root,
         reports,
         macro_journals,
         parser_journals,
-        module_owners,
-    )))
+        sorry_dependents,
+    }
+    .into_import(
+        engine,
+        options,
+        Some([declaration_logical_root, result_logical_root]),
+    )
+    .map(Some)
+}
+
+/// An import as sealed files give it back.
+struct Restored {
+    layer: Arc<dyn EnvBaseLayer>,
+    decls_merkle_root: Digest,
+    journals: Vec<ExtensionState>,
+    sets: ImportSets,
+    complete_order: Vec<Name>,
+    module_metas: Vec<BaseImageModuleMeta>,
+    replay: ImageReplay,
+    reports: Vec<SourceMetadataReport>,
+    macro_journals: Vec<(Name, Vec<OpaqueExtensionBlock>)>,
+    parser_journals: Vec<(Name, Vec<OpaqueExtensionBlock>)>,
+    sorry_dependents: BTreeSet<Name>,
+}
+
+impl Restored {
+    /// The import. If `roots` are given, they are those that its declarations and then all of it
+    /// must have.
+    fn into_import(
+        self,
+        engine: &Engine,
+        options: &KVMap,
+        roots: Option<[LogicalRoot; 2]>,
+    ) -> Result<SourceOleanImport, String> {
+        let decls_env =
+            Environment::from_sealed_base_layer_mapped(self.layer, self.decls_merkle_root);
+        decls_env.set_base_sorry_dependents(Arc::new(self.sorry_dependents));
+        let declaration_root = decls_env.logical_root(options);
+        if roots.is_some_and(|[expected, _]| declaration_root != expected) {
+            return Err("sealed base-layer declaration_root mismatch".to_owned());
+        }
+        let full_env = decls_env
+            .with_extensions_bulk(self.journals)
+            .map_err(|e| format!("restore extensions: {e}"))?;
+        let result_logical_root = full_env.logical_root(options);
+        if roots.is_some_and(|[_, expected]| result_logical_root != expected) {
+            return Err("sealed base-layer result_root mismatch".to_owned());
+        }
+
+        let imported_modules = Arc::new(self.sets.modules);
+        let imported_module_dependencies = Arc::new(self.sets.dependencies);
+        let admitted_decls = Admitted {
+            environment: decls_env.clone(),
+            checker_environment: None,
+            imported_modules: Arc::clone(&imported_modules),
+            imported_environment: Some(decls_env),
+            imported_module_dependencies: Arc::clone(&imported_module_dependencies),
+            executable_opaques: Arc::default(),
+            runtime_initializers: Arc::default(),
+            options: options.clone(),
+        };
+        let admitted_full = Admitted {
+            environment: full_env.clone(),
+            checker_environment: None,
+            imported_modules,
+            imported_environment: Some(full_env),
+            imported_module_dependencies,
+            executable_opaques: Arc::new(self.sets.executable_opaques),
+            runtime_initializers: Arc::new(self.sets.runtime_initializers),
+            options: options.clone(),
+        };
+        let decls_engine = engine.with_admitted(admitted_decls);
+        let complete_engine = engine.with_admitted(admitted_full);
+        let module_owners = self.replay.owners.clone();
+        let contexts = ImportContexts::from_base_image_complete(
+            engine,
+            &decls_engine,
+            &complete_engine,
+            self.complete_order,
+            self.module_metas,
+            self.replay,
+        );
+        let checked = CheckedOleanSet {
+            engine: decls_engine,
+            base_logical_root: engine.logical_root(options),
+            result_logical_root: declaration_root,
+            modules: Vec::new(),
+        };
+        Ok(SourceOleanImport::from_base_image_snapshot(
+            contexts,
+            complete_engine,
+            checked,
+            result_logical_root,
+            self.reports,
+            self.macro_journals,
+            self.parser_journals,
+            module_owners,
+        ))
+    }
 }

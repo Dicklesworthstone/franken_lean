@@ -11,10 +11,41 @@ mod deriving;
 /// are checked against the exported predecessor. A private-named constructor
 /// may remain in an exported inductive's kernel family; its presence grants no
 /// source access and does not expose private projections or helper bodies.
+#[derive(Clone)]
 pub(crate) struct PublicWorldSnapshot {
     engine: Engine,
     scope: fln_elab::source::scope::SourceScope,
     declarations_len: usize,
+}
+
+/// Where a loop of its own over the commands that follow begins.
+pub(super) struct PublicWorldStart {
+    initial: Environment,
+    engine: Engine,
+    scope: fln_elab::source::scope::SourceScope,
+}
+
+impl PublicWorldStart {
+    pub(super) fn engine(&self) -> &Engine {
+        &self.engine
+    }
+
+    pub(super) fn open<'a>(
+        self,
+        module: &Name,
+        meter: &'a mut Meter,
+        cancellation: Option<&'a dyn CancellationProbe>,
+    ) -> PublicWorld<'a> {
+        PublicWorld {
+            module: module.clone(),
+            initial: self.initial,
+            engine: self.engine,
+            scope: self.scope,
+            declarations: Vec::new(),
+            meter,
+            cancellation,
+        }
+    }
 }
 
 pub(crate) struct PublicWorld<'a> {
@@ -71,6 +102,14 @@ impl<'a> PublicWorld<'a> {
 
     pub(crate) fn engine(&self) -> &Engine {
         &self.engine
+    }
+
+    pub(super) fn start(&self) -> PublicWorldStart {
+        PublicWorldStart {
+            initial: self.initial.clone(),
+            engine: self.engine.with_own_runtime_views(),
+            scope: self.scope.clone(),
+        }
     }
 
     pub(crate) fn file_base(&self) -> &Environment {
@@ -1720,7 +1759,6 @@ pub(super) fn imports(
         Some(contexts) => contexts.public_order(index, plan, modules, meter)?,
         None => contexts::source_order(index, plan, modules, meter, true)?,
     };
-    let before = (meter.work, meter.bytes);
     let ready = match contexts {
         Some(contexts) => contexts.ready_world(&steps, request.options, meter, cancellation)?,
         None => None,
@@ -1736,8 +1774,17 @@ pub(super) fn imports(
         Some(Outcome::InternalFault(fault)) => return Ok(Outcome::InternalFault(fault)),
         None => {}
     }
-    let base = match contexts {
-        Some(contexts) => match contexts.project_public(
+    let external = match contexts {
+        Some(contexts) => contexts.external_part(&steps, request.options, meter, cancellation)?,
+        None => Outcome::Complete(None),
+    };
+    let external = match external.non_answer_for() {
+        Ok(stopped) => return Ok(stopped),
+        Err(external) => external,
+    };
+    let base = match (&external, contexts) {
+        (Some(external), _) => external.engine.clone(),
+        (None, Some(contexts)) => match contexts.project_public(
             &steps,
             request.options,
             meter,
@@ -1748,7 +1795,7 @@ pub(super) fn imports(
             Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
         },
-        None => request.base.clone(),
+        (None, None) => request.base.clone(),
     };
     let (mut engine, replayed_declarations) =
         match request.declarations(base, &steps, false, meter)? {
@@ -1756,25 +1803,11 @@ pub(super) fn imports(
             Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
             Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
         };
-    for step in &steps {
-        let replayed =
-            match step {
-                contexts::Step::Source(dependency, _) => request
-                    .export(*dependency)
-                    .replay_metadata(engine, modules[*dependency].name, meter, cancellation)?,
-                contexts::Step::External(name, private) => contexts
-                    .expect("external import steps have retained contexts")
-                    .replay_metadata(name, *private, engine, meter, cancellation)?,
-            };
-        engine = match replayed {
-            Outcome::Complete(engine) => engine,
-            Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-            Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-        };
-    }
-    if let Some(contexts) = contexts {
-        contexts.keep_world(&steps, request.options, &engine, before, meter);
-    }
+    let replayed = request.metadata(engine, &steps, external.as_ref(), meter)?;
+    engine = match replayed.non_answer_for() {
+        Ok(stopped) => return Ok(stopped),
+        Err(engine) => engine,
+    };
     engine = match contexts::finish_imports(engine, request, index, true, meter)? {
         Outcome::Complete(engine) => engine,
         Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),

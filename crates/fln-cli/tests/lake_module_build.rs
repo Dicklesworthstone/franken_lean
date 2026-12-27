@@ -5605,6 +5605,74 @@ fn refuses_incomplete_facets_unhandled_settings_and_missing_implicit_init() {
     }
 }
 
+/// A module whose functions have no C code yet can be checked and published without it, if
+/// that is what was asked for. It is checked as in any other build.
+#[test]
+fn a_lean_only_build_publishes_checked_modules_without_c_code() {
+    const TOKENS: &str = "prelude\ninductive Token where\n  | atom\n  | more (tail : Token)\n\
+         def keep (x _y : Token) : Token := x\n";
+    let package = Package::new(CONFIG);
+    let base = "prelude\ninductive Token where\n  | atom\n  | more (tail : Token)\n\
+         def reduced (x _y : Token) : Token := Token.more x\n";
+    let top = "prelude\nimport Lib.Base\ntheorem kept (P : Prop) (h : P) : P := h\n";
+    package.write("Lib/Base.lean", base);
+    package.write("Lib.lean", top);
+    let error = unsupported_failure(&package.build(&["Library"]));
+    assert!(error.contains("native C lowering"), "{error}");
+    assert!(error.contains("`lake build --fln-lean-only`"), "{error}");
+    assert!(!package.0.join(".lake/build").exists());
+
+    let objects = [package.artifact("Lib"), package.artifact("Lib.Base")];
+    let ir = package.0.join(".lake/build/ir");
+    for targets in [
+        vec!["--fln-lean-only"],
+        vec!["Library", "--fln-lean-only"],
+        vec!["--fln-lean-only", "+Lib"],
+        vec!["--fln-lean-only", "+Lib:leanArts"],
+    ] {
+        let report = success(&package.build(&targets));
+        assert!(report.contains("\"facet\":\"olean\""), "{report}");
+        assert!(report.contains("\"modules_built\":2"), "{report}");
+        for object in &objects {
+            assert!(object.is_file());
+            assert!(!object.with_extension("ilean").exists());
+        }
+        assert!(!ir.exists());
+    }
+    // What was named with its facet is still made, or refused.
+    let error = unsupported_failure(&package.build(&["--fln-lean-only", "+Lib.Base:c"]));
+    assert!(error.contains("native C lowering"), "{error}");
+
+    // A wrong proof is a wrong proof.
+    let old = std::fs::read(&objects[0]).unwrap();
+    let wrong = format!("{top}theorem wrong (P : Prop) : P := P\n");
+    package.write("Lib.lean", wrong);
+    failure(&package.build(&["--fln-lean-only"]));
+    assert_eq!(std::fs::read(&objects[0]).unwrap(), old);
+
+    // No C file of a complete build stays beside modules that it does not belong to.
+    package.write("Lib.lean", top);
+    package.write("Lib/Base.lean", BASE);
+    success(&package.build(&["Library"]));
+    let c = ir.join("Lib/Base.c");
+    let old_c = std::fs::read(&c).unwrap();
+    package.write("Lib/Base.lean", TOKENS);
+    success(&package.build(&["--fln-lean-only"]));
+    assert_ne!(std::fs::read(&c).unwrap(), old_c);
+    let old = std::fs::read(&objects[1]).unwrap();
+    package.write("Lib/Base.lean", base);
+    let error = unsupported_failure(&package.build(&["--fln-lean-only"]));
+    assert!(error.contains("`lake clean`"), "{error}");
+    assert_eq!(std::fs::read(&objects[1]).unwrap(), old);
+
+    let other = package.build(&["--fln-lean-only", "--backend=c"]);
+    assert!(!other.status.success(), "{other:?}");
+    assert!(
+        String::from_utf8_lossy(&other.stderr).contains("--fln-lean-only"),
+        "{other:?}"
+    );
+}
+
 #[test]
 fn cycles_leaked_sibling_declarations_and_resource_overflow_never_publish() {
     let package = library();

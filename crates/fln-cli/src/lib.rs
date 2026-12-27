@@ -30,6 +30,7 @@ mod guard_spec_tests;
 mod imported_ir;
 mod lake_build;
 mod lean_deps;
+mod lean_messages;
 mod mcp_extensions;
 pub mod mcp_server;
 mod output;
@@ -15523,6 +15524,8 @@ pub(crate) enum WarningSink<'a> {
     /// A world without `Lean.Name` and `sorryAx`, where no warning can arise; one that does is
     /// an internal fault, never dropped.
     Unreachable,
+    /// Each message by itself, for an editor. Such a rendering is of one command.
+    Collect(&'a lean_messages::Messages),
 }
 
 /// Send one warning to its guard's messages or to `sink`.
@@ -15537,9 +15540,14 @@ fn emit_lean_warning(
         let judged = guarded
             .get_mut(&warning.command_index)
             .is_some_and(|guard| guard.error(&warning.message));
-        return match judged {
-            true => Ok(()),
-            false => Err(source_failure(
+        return match (judged, sink) {
+            (true, _) => Ok(()),
+            // An editor shows what a guard did not expect.
+            (false, WarningSink::Collect(messages)) => {
+                messages.add(warning);
+                Ok(())
+            }
+            (false, _) => Err(source_failure(
                 "internal-fault",
                 "a source error was logged outside a guard that checks errors",
                 false,
@@ -15579,6 +15587,10 @@ fn emit_lean_warning(
                 Ok(())
             }
             WarningSink::Discard => Ok(()),
+            WarningSink::Collect(messages) => {
+                messages.add(warning);
+                Ok(())
+            }
             WarningSink::Unreachable => Err(source_failure(
                 "internal-fault",
                 "a source command error arose where no diagnostic can",
@@ -15611,6 +15623,10 @@ fn emit_lean_warning(
             Ok(())
         }
         WarningSink::Discard => Ok(()),
+        WarningSink::Collect(messages) => {
+            messages.add(warning);
+            Ok(())
+        }
         WarningSink::Unreachable => Err(source_failure(
             "internal-fault",
             "a source warning arose where no warning can",
@@ -15625,7 +15641,21 @@ fn render_lean_source_commands(
     completed: &fln::SourceCommandBatchExecution,
     sink: WarningSink<'_>,
 ) -> MultiplexerOutput {
-    render_lean_source_observation(completed.observation(), sink)
+    render_lean_source_messages(completed.observation(), sink)
+}
+
+/// What `lean` prints of `completed`. A failure takes its place among the messages of a file.
+fn render_lean_source_messages(
+    completed: fln::SourceCommandObservation<'_>,
+    sink: WarningSink<'_>,
+) -> MultiplexerOutput {
+    let rendered = render_lean_source_observation(completed, sink);
+    match sink {
+        WarningSink::Print { file, source } if !rendered.stderr.is_empty() => {
+            lean_messages::printed(completed, file, source)
+        }
+        _ => rendered,
+    }
 }
 
 fn source_observation_failure(
@@ -15752,7 +15782,7 @@ fn render_lean_source_observation(
     let mut formatted_output = source_evaluation::FormattedOutputBudget::new(16 * 1024 * 1024);
     let mut previous_output_command = None;
     let mut evaluation_output_position = 0_usize;
-    let mut check_output_position = 0_usize;
+    let mut check_output_position = completed.first_check();
     // `#guard_msgs` (bead `fln-guard-msgs-lls1`): a guarded command's messages are collected
     // as the pin's `messageToString` renders them and judged below, never printed.
     // Each guard's messages, and whether a `#check` rendering is among them.
@@ -15837,11 +15867,7 @@ fn render_lean_source_observation(
                         4,
                     );
                 };
-                if completed
-                    .execution_command_indices
-                    .get(*execution_index)
-                    .copied()
-                    != Some(command_index)
+                if completed.execution_command(*execution_index) != Some(command_index)
                     || completed
                         .evaluation_indices
                         .get(evaluation_output_position)
@@ -15907,6 +15933,7 @@ fn render_lean_source_observation(
                     if let Err(error) = formatted_output.append(text, &mut stdout, messages) {
                         return error.failure(command_index, SourcePresentation::Lean);
                     }
+                    sink.settle(command_index, output.at(), Some(text), &mut stdout);
                 }
                 if source_evaluation::exception_is_logged(
                     command_index,
@@ -16017,7 +16044,7 @@ fn render_lean_source_observation(
                         4,
                     );
                 }
-                let Some(check) = completed.checks.get(*check_index) else {
+                let Some(check) = completed.check(*check_index) else {
                     return source_failure(
                         "internal-fault",
                         "mixed source check index escaped the check table",
@@ -16059,6 +16086,9 @@ fn render_lean_source_observation(
                 stdout.push_str(&line);
             }
         }
+    }
+    if let Some(output) = completed.outputs.last() {
+        sink.settle(output.command_index(), output.at(), None, &mut stdout);
     }
     for message in messages {
         if let Err(failure) = message.emit(sink, &mut guarded, &mut stdout, &mut formatted_output) {
@@ -16143,7 +16173,7 @@ fn render_lean_source_observation(
             4,
         );
     }
-    if check_output_position != completed.checks.len() {
+    if check_output_position != completed.first_check() + completed.checks.len() {
         return source_failure(
             "internal-fault",
             "mixed source check table had no output row",
@@ -18210,6 +18240,7 @@ pub fn run_lake_build_in_region(
             lake_build::BuildCommand::Build {
                 quiet: false,
                 allow_empty: false,
+                lean_only: false,
             },
             SourceBudget::default(),
         ),
@@ -19415,6 +19446,7 @@ const LAKE_USAGE: &str = concat!(
     "Supported TOML/Lean fields cover package paths, library roots and executable\n",
     "roots. Lean terms are checked against real Init and evaluated by Golem.\n",
     "Named and default libraries build legacy leanArts for supported C and editor output.\n",
+    "lake build --fln-lean-only checks and publishes them without that output.\n",
     "Native executable linking remains unavailable.\n",
     "lake exe runs configured roots and local Lean/TOML package libraries on Golem.\n",
     "lake test and lake lint run configured executable drivers with args after --.\n",
@@ -19442,6 +19474,8 @@ const LAKE_HELP_BUILD: &str = concat!(
     "See `lake help <command>` for more information on a specific command.\n",
     "\n+Module:lean checks the source path without compiling the module.\n",
     "With no target or default, --allow-empty suppresses the empty build warning.\n",
+    "--fln-lean-only builds the checked .olean files of a module or library alone,\n",
+    "for code whose C or editor output FrankenLean cannot generate yet.\n",
     "Use lake build --watch=stdin to build now and again on each blank input line.\n",
     "EOF returns the last status. With --json each result goes to stdout.\n",
     "--max-bytes N and --max-modules N bound local sources per build.\n",
@@ -19663,6 +19697,7 @@ fn run_lake_inner(
     let mut driver_arguments = Vec::new();
     let mut is_json = false;
     let mut allow_empty = false;
+    let mut lean_only = false;
     let mut watch_stdin = false;
     let mut native_backend: Option<lake_build::NativeBuildBackend> = None;
     let mut budget = SourceBudget::default();
@@ -19840,6 +19875,10 @@ fn run_lake_inner(
             allow_empty = true;
             continue;
         }
+        if s == "--fln-lean-only" {
+            lean_only = true;
+            continue;
+        }
         if s == "--watch=stdin" && command.as_deref() == Some("build") {
             if watch_stdin {
                 return lake_operation_failure(
@@ -19972,6 +20011,14 @@ fn run_lake_inner(
             is_json,
         );
     }
+    if lean_only && (cmd != "build" || native_backend.is_some()) {
+        return lake_operation_failure(
+            "fln.lake-build/2",
+            "--fln-lean-only requires lake build without --backend",
+            false,
+            is_json,
+        );
+    }
     if vm_options.supplied() && !matches!(cmd.as_str(), "exe" | "exec" | "lean" | "test" | "lint") {
         return lake_operation_failure(
             "fln.lake-exe/1",
@@ -20032,6 +20079,7 @@ fn run_lake_inner(
                         lake_build::BuildCommand::Build {
                             quiet: quiet.is_some(),
                             allow_empty,
+                            lean_only,
                         }
                     },
                     budget,
@@ -22897,15 +22945,15 @@ mod tests {
             [OsString::from("--stdin")],
             &mut std::io::Cursor::new(bytes),
         );
-        assert_eq!(refused.exit_code, crate::CAPABILITY_NOT_IMPLEMENTED_EXIT);
-        assert!(refused.stdout.is_empty());
+        // The pin's exit code, stream, place and words.
+        assert_eq!(refused.exit_code, 1, "{refused:?}");
+        assert!(refused.stderr.is_empty(), "{refused:?}");
         assert!(
-            refused.stderr.starts_with("lean: capability: "),
+            (refused.stdout).ends_with("<stdin>:5:22: error: expected token\n"),
             "{refused:?}"
         );
-        assert!(refused.stderr.contains("frontend refused source"));
-        assert!(!refused.stderr.contains(SOURCE_RUN_SCHEMA));
-        assert!(!refused.stderr.contains("native source batch"));
+        assert!(!refused.stdout.contains(SOURCE_RUN_SCHEMA));
+        assert!(!refused.stdout.contains("native source batch"));
     }
 
     #[test]

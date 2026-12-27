@@ -1394,14 +1394,19 @@ fn guard_msgs_exists_only_where_init_notation_is_imported() {
         "Unreached.lean",
         format!("prelude\nimport Init.Prelude\n{body}"),
     );
+    // `#guard_msgs` is no token there, and what follows it is a command.
     let refused = lean_door(&workspace, &unreached, &lib);
-    assert_eq!(refused.code, 5, "{refused:?}");
-    assert!(refused.stdout.is_empty(), "{refused:?}");
+    assert_eq!(refused.code, 1, "{refused:?}");
     assert!(
-        refused.stderr.starts_with("lean: capability: ")
-            && refused.stderr.contains("parse refused source")
-            && refused.stderr.contains("byte 69"),
+        refused
+            .stdout
+            .contains("Unreached.lean:4:0: error: expected token\n"),
         "{refused:?}"
+    );
+    let pinned = pinned_door(&workspace, &unreached, &lib);
+    assert_eq!(
+        (refused.code, refused.stdout, refused.stderr),
+        (pinned.code, pinned.stdout, pinned.stderr)
     );
 }
 
@@ -1496,7 +1501,16 @@ fn check_prints_names_the_way_they_resolve() {
 /// The drop-in `lean` on one file, with the search path and the record store
 /// both inside the workspace so a run neither reads nor leaves anything else.
 fn lean_door(workspace: &Workspace, entry: &Path, lib: &Path) -> Run {
-    let output = Command::new(env!("CARGO_BIN_EXE_lean"))
+    lean_at(Path::new(env!("CARGO_BIN_EXE_lean")), workspace, entry, lib)
+}
+
+/// What the pinned `lean` answers to the same command.
+fn pinned_door(workspace: &Workspace, entry: &Path, lib: &Path) -> Run {
+    lean_at(&lib.join("../../bin/lean"), workspace, entry, lib)
+}
+
+fn lean_at(lean: &Path, workspace: &Workspace, entry: &Path, lib: &Path) -> Run {
+    let output = Command::new(lean)
         .arg(entry)
         .env("LEAN_PATH", lib)
         .env("FLN_IMPORT_REUSE_DIR", workspace.0.join("records"))
@@ -1640,16 +1654,16 @@ instance : Repr Multiline where
     );
     let refused = lean_door(&workspace, &mismatch, &lib);
     assert_eq!(refused.code, 1, "{refused:?}");
-    assert_eq!(refused.stdout, "true\n", "{refused:?}");
     assert!(
         refused
-            .stderr
+            .stdout
             .contains("Docstring on `#guard_msgs` does not match generated message"),
         "{refused:?}"
     );
-    assert!(
-        refused.stderr.contains("info: \"already rendered λ\""),
-        "{refused:?}"
+    let pinned = pinned_door(&workspace, &mismatch, &lib);
+    assert_eq!(
+        (refused.code, refused.stdout, refused.stderr),
+        (pinned.code, pinned.stdout, pinned.stderr)
     );
 
     // The raw FlN door keeps the original Nat payload even in a world with

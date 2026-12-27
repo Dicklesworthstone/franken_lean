@@ -82,19 +82,28 @@ fn guards_pass_silently_and_a_false_guard_fails() {
         assert_eq!(code, 0, "{program}\n{stdout}\n{stderr}");
         assert!(stdout.is_empty(), "{program}\n{stdout}");
     }
-    for (name, program) in [
-        ("false", "#guard 1 + 1 == 3\n"),
+    for (name, program, refusal) in [
+        (
+            "false",
+            "#guard 1 + 1 == 3\n",
+            "3:0: error: Expression\n  1 + 1 == 3",
+        ),
         (
             "false_proposition",
             "def f (n : Nat) : Nat := n * 2\n#guard f 3 = 7\n",
+            "4:0: error: Expression\n  decide (f 3 = 7)",
         ),
     ] {
         let (code, stdout, stderr) = lean(&lib, &root, name, program);
         assert_eq!(code, 1, "{program}\n{stdout}\n{stderr}");
+        assert!(stderr.is_empty(), "{program}\n{stderr}");
         assert!(
-            stderr.contains("did not evaluate to `true`"),
-            "{program}\n{stderr}"
+            stdout.ends_with(&format!(
+                "{name}.lean:{refusal}\ndid not evaluate to `true`\n"
+            )),
+            "{program}\n{stdout}"
         );
+        assert_eq!(stdout.matches("error:").count(), 1, "{program}\n{stdout}");
     }
     // Not a `Bool` and not a proposition: the pin finds no `OfNat Bool 3`.
     let (code, stdout, stderr) = lean(&lib, &root, "number", "#guard 3\n");

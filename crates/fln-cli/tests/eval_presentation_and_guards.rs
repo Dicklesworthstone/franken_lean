@@ -134,15 +134,21 @@ fn run_oracle(oracle: &Path, path: &Path, lib: Option<&Path>) -> Output {
 }
 
 fn assert_parity_success(tag: &str, source: &str, expected_stdout: &str, lib: Option<&Path>) {
+    assert_parity(tag, source, 0, expected_stdout, lib);
+}
+
+/// Both print `expected_stdout`, where the file is called `Main.lean`, and nothing on the standard
+/// error, and both exit with `code`.
+fn assert_parity(tag: &str, source: &str, code: i32, expected_stdout: &str, lib: Option<&Path>) {
     let path = write_temp_lean(tag, source);
     let native = run_native(&path, lib);
     assert_eq!(
         native.status.code(),
-        Some(0),
+        Some(code),
         "{tag}\n{source}\nnative={native:?}"
     );
     assert_eq!(
-        String::from_utf8_lossy(&native.stdout),
+        String::from_utf8_lossy(&native.stdout).replace(path.to_str().unwrap(), "Main.lean"),
         expected_stdout,
         "{tag}\n{source}"
     );
@@ -614,103 +620,59 @@ fn acceptance_3_guard_msgs_match_mismatch_extra_diagnostic_diff_and_no_leak() {
         Some(&lib),
     );
 
+    // A guard that fails is an error at its own place, beside what the command printed.
+    const REFUSED: &str =
+        "error: ❌️ Docstring on `#guard_msgs` does not match generated message:\n\n";
     // 2. Deliberate mismatch with default `guard_msgs.diff = true` shows `-` / `+` line diff.
-    let diff_on_path = write_temp_lean(
+    assert_parity(
         "at3-diff-on",
         &format!("{HEADER}/-- info: 5 -/\n#guard_msgs in\n#eval 2 + 2\n"),
+        1,
+        &format!("4\nMain.lean:5:0: {REFUSED}- info: 5\n+ info: 4\n"),
+        Some(&lib),
     );
-    let diff_on = run_native(&diff_on_path, Some(&lib));
-    assert_eq!(diff_on.status.code(), Some(1), "{diff_on:?}");
-    let stderr_on = String::from_utf8_lossy(&diff_on.stderr);
-    assert!(
-        stderr_on.contains("Docstring on `#guard_msgs` does not match generated message"),
-        "{stderr_on}"
-    );
-    assert!(
-        stderr_on.contains("- info: 5\n+ info: 4"),
-        "expected unified line diff when guard_msgs.diff is true:\n{stderr_on}"
-    );
-    if let Some(oracle) = reference_lean() {
-        let reference = run_oracle(&oracle, &diff_on_path, Some(&lib));
-        assert_eq!(reference.status.code(), Some(1));
-        let ref_all = format!(
-            "{}{}",
-            String::from_utf8_lossy(&reference.stdout),
-            String::from_utf8_lossy(&reference.stderr)
-        );
-        assert!(ref_all.contains("- info: 5\n+ info: 4"), "{ref_all}");
-    }
 
     // 3. Deliberate mismatch with `set_option guard_msgs.diff false` shows raw produced text.
-    let diff_off_path = write_temp_lean(
+    assert_parity(
         "at3-diff-off",
         &format!(
             "{HEADER}set_option guard_msgs.diff false in\n/-- info: 5 -/\n#guard_msgs in\n#eval 2 + 2\n"
         ),
+        1,
+        &format!("4\nMain.lean:6:0: {REFUSED}info: 4\n"),
+        Some(&lib),
     );
-    let diff_off = run_native(&diff_off_path, Some(&lib));
-    assert_eq!(diff_off.status.code(), Some(1), "{diff_off:?}");
-    let stderr_off = String::from_utf8_lossy(&diff_off.stderr);
-    assert!(
-        stderr_off.contains("Docstring on `#guard_msgs` does not match generated message"),
-        "{stderr_off}"
-    );
-    assert!(stderr_off.contains("\n\ninfo: 4\n"), "{stderr_off}");
-    assert!(
-        !stderr_off.contains("- info: 5"),
-        "guard_msgs.diff false must suppress diff markers:\n{stderr_off}"
-    );
-    if let Some(oracle) = reference_lean() {
-        let reference = run_oracle(&oracle, &diff_off_path, Some(&lib));
-        assert_eq!(reference.status.code(), Some(1));
-        let ref_all = format!(
-            "{}{}",
-            String::from_utf8_lossy(&reference.stdout),
-            String::from_utf8_lossy(&reference.stderr)
-        );
-        assert!(ref_all.contains("\n\ninfo: 4\n"), "{ref_all}");
-        assert!(!ref_all.contains("- info: 5"), "{ref_all}");
-    }
 
-    // 4. Unexpected extra diagnostic: empty guard fails with `-\n+ info: 4` (and raw `info: 4` when diff=false).
-    let extra_path = write_temp_lean(
+    // 4. Unexpected extra diagnostic: an empty guard fails with `-\n+ info: 4`.
+    assert_parity(
         "at3-extra-on",
         &format!("{HEADER}#guard_msgs in\n#eval 2 + 2\n"),
-    );
-    let extra = run_native(&extra_path, Some(&lib));
-    assert_eq!(extra.status.code(), Some(1), "{extra:?}");
-    let stderr_extra = String::from_utf8_lossy(&extra.stderr);
-    assert!(
-        stderr_extra.contains("-\n+ info: 4"),
-        "expected empty-vs-extra diff:\n{stderr_extra}"
+        1,
+        &format!("4\nMain.lean:4:0: {REFUSED}-\n+ info: 4\n"),
+        Some(&lib),
     );
 
     // Unexpected extra sorry warning on a theorem guarded for empty output.
-    let extra_warn_path = write_temp_lean(
+    assert_parity(
         "at3-extra-warn",
         &format!("{HEADER}#guard_msgs in\ntheorem usesSorry : 1 = 1 := sorry\n"),
-    );
-    let extra_warn = run_native(&extra_warn_path, Some(&lib));
-    assert_eq!(extra_warn.status.code(), Some(1), "{extra_warn:?}");
-    let stderr_warn = String::from_utf8_lossy(&extra_warn.stderr);
-    assert!(
-        stderr_warn.contains("-\n+ warning: declaration uses `sorry`"),
-        "expected unexpected sorry warning in diff:\n{stderr_warn}"
+        1,
+        &format!(
+            "Main.lean:5:8: warning: declaration uses `sorry`\nMain.lean:4:0: {REFUSED}-\n+ warning: declaration uses `sorry`\n"
+        ),
+        Some(&lib),
     );
 
-    // 5. Failed guarded command must not leak declarations or confer proof acceptance.
-    let leak_path = write_temp_lean(
-        "at3-no-leak-mismatch",
+    // 5. The guard judges messages only: a definition that was accepted stays declared when its
+    // guard fails, and the file goes on. A proof that failed under a guard proves nothing.
+    assert_parity(
+        "at3-mismatch-goes-on",
         &format!(
-            "{HEADER}/-- info: expected-but-missing -/\n#guard_msgs in\ndef mustNotBeObservedAfterMismatch : Nat := 99\n#eval mustNotBeObservedAfterMismatch\n"
+            "{HEADER}/-- info: expected-but-missing -/\n#guard_msgs in\ndef declaredAllTheSame : Nat := 99\n#eval declaredAllTheSame\n"
         ),
-    );
-    let leak = run_native(&leak_path, Some(&lib));
-    assert_eq!(leak.status.code(), Some(1), "{leak:?}");
-    assert!(
-        leak.stdout.is_empty(),
-        "commands after a failed guard must not produce output: {:?}",
-        String::from_utf8_lossy(&leak.stdout)
+        1,
+        &format!("Main.lean:5:0: {REFUSED}- info: expected-but-missing\n+\n99\n"),
+        Some(&lib),
     );
 
     let bad_proof_path = write_temp_lean(

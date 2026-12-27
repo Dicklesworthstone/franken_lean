@@ -201,6 +201,7 @@ pub(in crate::source) fn recoverable(problem: &NatDefinitionElabError) -> bool {
             | SourceInferenceError::InvalidNamedArgument(_)
             | SourceInferenceError::DuplicateNamedArgument(_)
             | SourceInferenceError::InvalidFieldReceiver(_)
+            | SourceInferenceError::DanglingDot(_)
             | SourceInferenceError::UnusableFieldParameter(_)
             | SourceInferenceError::InvalidFieldType(_)
             | SourceInferenceError::RecordTerm(

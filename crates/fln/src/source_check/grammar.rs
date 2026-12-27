@@ -171,12 +171,16 @@ pub(crate) struct SourceGrammarSnapshot {
     complete_parser_data: bool,
 }
 
+#[derive(Clone)]
 enum PendingMacroThrowCheck {
     Environment(Environment),
     Engine(Box<Engine>),
 }
 
+#[derive(Clone)]
 pub(crate) struct SourceGrammar {
+    /// How often a command changed it.
+    edition: u64,
     syntax_deprecations: Vec<SyntaxDeprecation>,
     imported_deprecations: usize,
     /// The last entry above for each kind.
@@ -471,6 +475,7 @@ impl SourceGrammar {
     /// the census's parser registrations whose executable expansions are absent.
     pub(crate) fn implicit_init() -> SourceGrammar {
         SourceGrammar {
+            edition: 0,
             syntax_deprecations: Vec::new(),
             imported_deprecations: 0,
             deprecated_kinds: Arc::default(),
@@ -750,6 +755,7 @@ impl SourceGrammar {
             FileGrammar::new_with_census_imports(false, imports, Some(name))
         };
         Self {
+            edition: 0,
             file: file.own_syntax_only(),
             syntax_deprecations: Vec::new(),
             imported_deprecations: 0,
@@ -1391,7 +1397,19 @@ impl SourceGrammar {
 
     /// Advance past one scope command.
     pub(crate) fn observe(&mut self, scope: &ScopeCommand) {
+        self.edition += 1;
         self.file.apply(scope);
+    }
+
+    /// A number that differs between two states of the grammar of one run. The macro scopes that
+    /// a command takes are not part of it ([`Self::last_macro_scope`]).
+    pub(crate) fn edition(&self) -> u64 {
+        self.edition
+    }
+
+    /// Go on as if `last` were the last macro scope that the file has taken.
+    pub(crate) fn return_to_macro_scope(&mut self, last: u64) {
+        self.file.return_to_macro_scope(last);
     }
 
     /// Snapshot mutable grammar state before a command that may declare syntax,
@@ -1412,6 +1430,7 @@ impl SourceGrammar {
     /// Restore grammar state after a syntax-declaring command fails with an
     /// exit-1 diagnostic during multi-command continuation.
     pub(crate) fn restore(&mut self, snapshot: SourceGrammarSnapshot) {
+        self.edition += 1;
         if self.syntax_deprecations.len() != snapshot.syntax_deprecations_len {
             self.syntax_deprecations
                 .truncate(snapshot.syntax_deprecations_len);
@@ -1489,6 +1508,7 @@ impl SourceGrammar {
         resolve: impl Fn(&Name) -> Resolution,
         is_declared: impl Fn(&Name) -> bool,
     ) -> Result<bool, EngineExecutionError> {
+        self.edition += u64::from(may_declare(command));
         self.macro_warnings.clear();
         self.quotation_deprecations.clear();
         self.declared_command = None;

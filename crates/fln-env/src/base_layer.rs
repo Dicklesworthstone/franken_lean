@@ -17,7 +17,7 @@ use fln_hash::domain::Digest;
 use fln_hash::root::LogicalRoot;
 
 use crate::constants::{ConstantInfo, ConstantVal};
-use crate::environment::Environment;
+use crate::environment::{DeclarationMerkleAccumulator, Environment};
 
 const SLOT_CHUNK_SHIFT: u32 = 6;
 const SLOT_CHUNK_SIZE: usize = 1 << SLOT_CHUNK_SHIFT;
@@ -87,6 +87,24 @@ pub trait EnvBaseLayer: Send + Sync + fmt::Debug {
     /// Decode only the canonical `Name` at `slot` without touching its `Expr`s.
     fn base_slot_name(&self, slot: u32) -> Result<Name, String>;
 
+    /// Whether the constant at `slot` has exactly this name, without decoding its own
+    /// (`None`: this layer cannot tell).
+    fn base_slot_has_name(&self, _slot: u32, _name: &Name) -> Option<bool> {
+        None
+    }
+
+    /// The digest of the constant at `slot`, if this layer has it at hand. Otherwise it is
+    /// looked up in the tree of [`Self::base_aux_blobs`].
+    fn base_slot_digest(&self, _slot: u32) -> Option<Digest> {
+        None
+    }
+
+    /// The tree of the digests of all its constants, if this layer keeps it in memory.
+    /// Otherwise it is decoded from [`Self::base_aux_blobs`].
+    fn base_digest_tree(&self) -> Option<&DeclarationMerkleAccumulator> {
+        None
+    }
+
     /// Read the 1-byte constant kind tag at `slot` (`5 = Induct`, `6 = Ctor`, ...)
     /// without decoding `Name` or `Expr` payloads.
     fn base_slot_kind_tag(&self, slot: u32) -> Result<u8, String>;
@@ -96,6 +114,13 @@ pub trait EnvBaseLayer: Send + Sync + fmt::Debug {
     /// `Str` leaf, `Some(None)` for `Num`/`Anonymous`, `None` if unsupported
     /// or corrupt).
     fn base_slot_leaf_str(&self, _slot: u32) -> Option<Option<&str>> {
+        None
+    }
+
+    /// How many numbers end the name at `slot`, and whether `_hyg` stands before them
+    /// (`None`: this layer cannot tell). [`Self::base_scan_hygienic_names`] asks this of
+    /// every constant.
+    fn base_slot_numeric_suffix(&self, _slot: u32) -> Option<(usize, bool)> {
         None
     }
 

@@ -9,6 +9,7 @@
 //! environment already holds, and only changes what elaboration may unfold, never
 //! what the kernel accepts.
 use crate::instances::{InstanceRegistryError, read_name, write_name};
+use crate::journal_memo::to_give_up;
 use crate::ordered::OrdSet;
 use crate::shared_table::SharedTable;
 use fln_core::name::Name;
@@ -579,7 +580,7 @@ impl ReducibilityTable {
     }
 }
 
-const MAX_CACHED_TABLES: usize = 4;
+const MAX_CACHED_TABLES: usize = crate::journal_memo::KEPT;
 
 #[derive(Clone)]
 struct ValidatedEnv {
@@ -693,7 +694,8 @@ fn record_validated_env(env: &Environment) {
             return;
         }
         if borrow.len() >= MAX_CACHED_TABLES {
-            borrow.remove(0);
+            let given_up = to_give_up(borrow.iter().map(|kept| &kept.base_env));
+            borrow.remove(given_up);
         }
         borrow.push(ValidatedEnv {
             base_env: env.clone(),
@@ -794,7 +796,8 @@ fn keep_effective(
     let _ = LAST.try_with(|last| {
         let mut borrow = last.borrow_mut();
         if borrow.len() >= MAX_CACHED_TABLES {
-            borrow.remove(0);
+            let given_up = to_give_up(borrow.iter().map(|kept| &kept.base_env));
+            borrow.remove(given_up);
         }
         borrow.push(Cached {
             base_env: env.clone(),

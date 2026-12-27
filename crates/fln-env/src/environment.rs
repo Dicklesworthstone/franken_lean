@@ -196,6 +196,11 @@ impl MeasuredDeclaration {
     pub fn declaration(&self) -> &ConstantInfo {
         &self.info
     }
+
+    /// Its [`Environment::decl_content_digest`].
+    pub fn content_digest(&self) -> Digest {
+        self.provisional_digest
+    }
 }
 
 /// An immutable, non-authoritative declaration admission decided against one base.
@@ -1503,12 +1508,40 @@ impl DeclarationMerkleAccumulator {
         }
     }
 
+    /// In how many parts a tree can be made, each by itself.
+    pub const PARTS: usize = 32;
+
+    /// The part that this name belongs to.
+    pub fn part_of(name: &Name) -> usize {
+        name.hash() as usize % Self::PARTS
+    }
+
+    /// The tree that has the entries of all these. `None` if two of them have names of the same
+    /// part.
+    pub fn join(parts: impl IntoIterator<Item = Self>) -> Option<Self> {
+        PMap::join(parts.into_iter().map(|part| part.entries)).map(|entries| Self { entries })
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// The root of [`Self::to_blob`], for [`Environment::from_sealed_base_layer_mapped`].
+    pub fn merkle_root(&self) -> Digest {
+        self.entries.root_digest()
+    }
+
+    /// The tree as a sealed base layer carries it
+    /// ([`Environment::export_declaration_digests_blob`]).
+    pub fn to_blob(&self) -> Vec<u8> {
+        encode_declaration_digests_blob(&DeclarationDigests {
+            entries: self.entries.clone(),
+            prefix_v1: Arc::default(),
+        })
     }
 
     pub fn declaration_root(&self, options: Option<&KVMap>) -> LogicalRoot {
@@ -1683,8 +1716,7 @@ impl std::fmt::Debug for EnvironmentBase {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EnvironmentBase")
             .field("count", &self.overlay.count())
-            .field("digests_blob_bytes", &self.digests_blob().len())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -1698,7 +1730,13 @@ impl EnvironmentBase {
 
     fn hydrated_digests(&self) -> Result<&DeclarationDigests, String> {
         self.hydrated_digests
-            .get_or_init(|| decode_declaration_digests_blob(self.digests_blob()))
+            .get_or_init(|| match self.overlay.layer().base_digest_tree() {
+                Some(tree) => Ok(DeclarationDigests {
+                    entries: tree.entries.clone(),
+                    prefix_v1: Arc::default(),
+                }),
+                None => decode_declaration_digests_blob(self.digests_blob()),
+            })
             .as_ref()
             .map_err(Clone::clone)
     }
@@ -1707,6 +1745,15 @@ impl EnvironmentBase {
         self.hydrated_digests
             .get()
             .and_then(|res| res.as_ref().ok())
+    }
+
+    /// The tree without a detour: `None` if it is there only as a blob, in which a few digests
+    /// are found or replaced faster than the whole of it is decoded.
+    fn hydrated_digests_at_hand(&self) -> Option<&DeclarationDigests> {
+        if self.hydrated_digests.get().is_none() {
+            self.overlay.layer().base_digest_tree()?;
+        }
+        self.hydrated_digests().ok()
     }
 }
 
@@ -2953,6 +3000,9 @@ impl Environment {
         if let Some(cached) = base.overlay.cached_digest(slot) {
             return Some(cached);
         }
+        if let Some(digest) = base.overlay.layer().base_slot_digest(slot) {
+            return Some(digest);
+        }
         if let Some(hydrated) = base.hydrated_digests_if_loaded() {
             let digest = hydrated.entries.get(name)?.digest;
             return Some(base.overlay.cache_digest(slot, digest));
@@ -3611,6 +3661,45 @@ impl Environment {
         }))
     }
 
+    /// Append the `rows` of `journal` to the extension of that name, which is registered first if
+    /// it is not. The same as [`Self::register_extension`] and one [`Self::push_extension_entry`]
+    /// for each row.
+    pub fn with_rows_of(
+        &self,
+        journal: &ExtensionState,
+        rows: std::ops::Range<usize>,
+    ) -> Result<Environment, EnvError> {
+        let name = &journal.descriptor.name;
+        let registered = match self.registered(name) {
+            Some(known) if known.state.descriptor != journal.descriptor => {
+                return Err(EnvError::Checkpoint(CheckpointError::ContractMismatch {
+                    expected: known.state.descriptor.clone(),
+                    actual: journal.descriptor.clone(),
+                }));
+            }
+            known => known,
+        };
+        let (validation, mut state) = match registered {
+            Some(known) => (known.validation.clone(), known.state.clone()),
+            None => (None, ExtensionState::new(journal.descriptor.clone())),
+        };
+        for row in journal.entries_from(rows.start).take(rows.len()) {
+            state = state.push_entry(Arc::clone(&row.payload));
+        }
+        let next = RegisteredExtension::validated_in(validation, state);
+        Ok(Environment::of(EnvironmentState {
+            constants: self.constants.clone(),
+            digests: self.digests.clone(),
+            extensions: self.extensions.insert(name.clone(), next),
+            metadata_validation: self.metadata_validation.clone(),
+            assumptions: self.assumptions.clone(),
+            base_layer: self.base_layer.clone(),
+            base_merged_digests: self.base_merged_digests.clone(),
+            lineage: self.lineage.clone(),
+            observer: self.observer.clone(),
+        }))
+    }
+
     pub fn extension(&self, name: &Name) -> Option<&ExtensionState> {
         self.registered(name).map(|registered| &registered.state)
     }
@@ -3955,7 +4044,7 @@ impl Environment {
                 if let Some(merged) = &self.base_merged_digests {
                     (merged.len(), merged.merkle_root())
                 } else if self.digests.len() <= 128
-                    && base.hydrated_digests_if_loaded().is_none()
+                    && base.hydrated_digests_at_hand().is_none()
                     && let Ok((merged_len, merged_root)) =
                         merkle_root_merged_over_declaration_blob(base.digests_blob(), &self.digests)
                 {
@@ -5917,6 +6006,21 @@ mod tests {
                 env.logical_root_v1(&options),
                 recomputed_root_v1(env, &options)
             );
+            // From the names and digests alone, whatever their order.
+            let mut names: Vec<_> = env.constants().map(|(name, _)| name).collect();
+            for _ in 0..2 {
+                names.reverse();
+                let tree = names
+                    .iter()
+                    .fold(DeclarationMerkleAccumulator::new(), |tree, name| {
+                        let digest = env.decl_digest(name).expect("a declaration");
+                        tree.insert((*name).clone(), digest)
+                    });
+                assert_eq!(
+                    (tree.merkle_root(), tree.to_blob()),
+                    env.export_declaration_digests_blob()
+                );
+            }
         }
     }
 
@@ -7821,6 +7925,42 @@ mod tests {
             format!("{deferred:?}"),
             format!("{:?}", env.logical_root(&options))
         );
+    }
+
+    #[test]
+    fn a_digest_tree_made_in_parts_is_the_same_tree() {
+        type Tree = DeclarationMerkleAccumulator;
+        for len in [0_usize, 1, 2, 3, 40, 1_500] {
+            let entries: Vec<_> = (0..len)
+                .map(|i| {
+                    let name = Name::from_components([format!("decl{}", i / 3).as_str()]);
+                    (Name::num(name, i as u64 % 3), Digest([i as u8; 32]))
+                })
+                .collect();
+            let whole = (entries.iter()).fold(Tree::new(), |tree, (name, digest)| {
+                tree.insert(name.clone(), *digest)
+            });
+            let part = |part| {
+                (entries.iter())
+                    .filter(|(name, _)| Tree::part_of(name) == part)
+                    .fold(Tree::new(), |tree, (name, digest)| {
+                        tree.insert(name.clone(), *digest)
+                    })
+            };
+            let joined =
+                Tree::join((0..Tree::PARTS).map(part)).expect("parts without a name of another");
+            assert_eq!(joined.len(), len);
+            assert_eq!(joined.merkle_root(), whole.merkle_root(), "{len} entries");
+            assert_eq!(joined.to_blob(), whole.to_blob(), "{len} entries");
+            // More can be put in as before.
+            let more = |tree: &Tree| tree.insert(Name::from_components(["more"]), Digest([9; 32]));
+            assert_eq!(more(&joined).merkle_root(), more(&whole).merkle_root());
+            assert_eq!(more(&joined).to_blob(), more(&whole).to_blob());
+            // Two parts with names that belong together are no parts.
+            if len != 0 {
+                assert!(Tree::join([whole.clone(), whole]).is_none());
+            }
+        }
     }
 
     #[test]

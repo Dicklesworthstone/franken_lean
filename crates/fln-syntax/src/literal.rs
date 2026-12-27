@@ -109,7 +109,7 @@ pub enum LiteralError {
     AdditionalNewlineInStringGap {
         at: BytePos,
     },
-    /// `parseOptExp`'s `e`-with-no-digits refusal.
+    /// `parseOptExp`'s `e`-with-no-digits refusal, reported at the `e`.
     MissingExponentDigits {
         at: BytePos,
     },
@@ -363,6 +363,7 @@ fn lex_scientific(s: &str, from: BytePos, at: usize) -> Result<LexedLiteral, Lit
     }
     match bytes.get(at) {
         Some(b'e' | b'E') => {
+            let exponent = BytePos(at);
             at += 1;
             if matches!(bytes.get(at), Some(b'-' | b'+')) {
                 at += 1;
@@ -370,7 +371,7 @@ fn lex_scientific(s: &str, from: BytePos, at: usize) -> Result<LexedLiteral, Lit
             if bytes.get(at).is_some_and(u8::is_ascii_digit) {
                 at = take_digits(s, at, |c| c.is_ascii_digit(), "decimal number", false)?;
             } else {
-                return Err(LiteralError::MissingExponentDigits { at: BytePos(at) });
+                return Err(LiteralError::MissingExponentDigits { at: exponent });
             }
         }
         Some(_) if bare_dot => {
@@ -868,14 +869,16 @@ mod tests {
         assert_eq!(lex("1e+10"), "Scientific 5");
         assert_eq!(lex("1e-10"), "Scientific 5");
         assert_eq!(lex("1.5e-10"), "Scientific 7");
-        assert_eq!(
-            lex("1e"),
-            format!(
-                "error {:?}",
-                LiteralError::MissingExponentDigits { at: BytePos(2) }
-            )
-        );
-        assert!(lex("1e+").starts_with("error"), "sign but no digits");
+        for (literal, at) in [
+            ("1e", 1),
+            ("1e+", 1),
+            ("1.5e-", 3),
+            ("31.e", 3),
+            ("1e+x", 1),
+        ] {
+            let error = LiteralError::MissingExponentDigits { at: BytePos(at) };
+            assert_eq!(lex(literal), format!("error {error:?}"), "{literal}");
+        }
     }
 
     /// A bare decimal point followed by an identifier is a specific refusal, and it is

@@ -457,6 +457,15 @@ fn parse(source: &[u8]) -> Result<ParsedConfig, Failure> {
         command_scope::partition(&source[header.body_start.0..])
     })
     .map_err(|error| Failure::input(format!("lakefile.lean: {error}")))?;
+    let links = with_grammar(&grammar.grammar(), || {
+        command_scope::refused_documentation_links(&source[header.body_start.0..])
+    });
+    if let Some((at, message)) = links.first() {
+        let at = header.body_start.0 + at.0;
+        return Err(Failure::input(format!(
+            "lakefile.lean: byte {at}: {message}"
+        )));
+    }
     if commands.len() > MAX_CONFIG_COMMANDS {
         return Err(Failure::new(
             "resource",

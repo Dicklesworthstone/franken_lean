@@ -3420,6 +3420,7 @@ impl Engine {
             observe,
             true,
             false,
+            None,
         )
     }
 
@@ -3465,8 +3466,16 @@ impl Engine {
         mut observe: Option<&mut dyn FnMut(SourceCommandObservation<'_>)>,
         retain_evaluation_candidates: bool,
         continue_on_command_error: bool,
+        document: Option<source_check::modules::document::Course<'_>>,
     ) -> Result<Outcome<SourceCommandBatchExecution>, EngineExecutionError> {
         use imported_macros::source::ProgramCommandSyntax;
+        let source_check::modules::document::Course {
+            first: first_command,
+            start,
+            mut marks,
+            cancellation,
+        } = document.unwrap_or_default();
+        let last_command = first_command + commands.len();
         if let Some(reason) = macros.as_deref().and_then(|session| session.cancelled()) {
             return Ok(Outcome::Inconclusive(reason));
         }
@@ -3480,6 +3489,20 @@ impl Engine {
         }
 
         let mut command_count = commands.len();
+        // The commands that stand for some of those that did not parse: at most as many as the
+        // file seemed to have, and room for a text that was not divided right.
+        let completed_commands: Vec<std::cell::OnceCell<String>> = (0
+            ..if continue_on_command_error {
+                command_count.saturating_add(64)
+            } else {
+                0
+            })
+            .map(|_| std::cell::OnceCell::new())
+            .collect();
+        let mut unused_completions = completed_commands.iter();
+        // By the index of the command that did not parse, what else could stand for it. Nothing
+        // that such a command says is shown.
+        let mut completions: BTreeMap<usize, std::vec::IntoIter<String>> = BTreeMap::new();
         let sites = source_files
             .iter()
             .map(|(source, module)| source_check::source_site(source).map(|site| (site, *module)))
@@ -3525,7 +3548,7 @@ impl Engine {
         let mut command_errors: Vec<SourceWarning> = Vec::new();
         let mut recovered_instance_commands = BTreeSet::new();
         let mut trace_messages = Vec::new();
-        let mut trace_bytes = 0usize;
+        let mut trace_bytes = start.as_ref().map_or(0, |start| start.trace_bytes);
         // Where each declaration command would warn, and whether `warn.sorry` is on for it. A
         // command revisited as an `… in` body keeps the body's entry, which is the declaration's.
         let mut warning_sites: BTreeMap<usize, (fln_parse::BytePos, &[u8], bool)> = BTreeMap::new();
@@ -3549,7 +3572,7 @@ impl Engine {
         let mut deprecations: Vec<SourceWarning> = Vec::new();
         let mut elaborated_command: Option<(usize, fln_parse::BytePos, &[u8])> = None;
         let mut evaluation_indices = Vec::new();
-        let mut evaluation_output_bytes = 0usize;
+        let mut evaluation_output_bytes = start.as_ref().map_or(0, |start| start.output_bytes);
         evaluation_indices
             .try_reserve_exact(command_count)
             .map_err(|_| EngineExecutionError::AllocationFailure {
@@ -3565,7 +3588,9 @@ impl Engine {
                 requested: command_count,
             })?;
         let base_logical_root = self.deferred_root(options);
-        let mut engine = self.clone();
+        let mut engine = start
+            .as_ref()
+            .map_or_else(|| self.clone(), |start| start.engine.clone());
         // A real Lean module compiles ordinary declarations even when their
         // values are never evaluated. Raw command/seed APIs keep their existing
         // admission-and-evaluation contract; neither path runs a body here.
@@ -3723,7 +3748,10 @@ impl Engine {
                 }
             }
         }
-        let mut file_base = engine.environment.clone();
+        let mut file_base = start.as_ref().map_or_else(
+            || engine.environment.clone(),
+            |start| start.file_base.clone(),
+        );
         let mut file_starts = file_starts.iter().copied().peekable();
         let scopes_for_file = |engine: &Engine| {
             let mut scopes = source_check::scopes::Scopes::new(engine, options);
@@ -3739,7 +3767,11 @@ impl Engine {
             scopes.current.source_module = source_module.cloned();
             scopes
         };
-        let mut scopes = scopes_for_file(&engine);
+        let mut next_command_index = start.as_ref().map_or(0, |start| start.command_index);
+        let (mut scopes, kept_grammar) = match start {
+            Some(start) => (start.scopes, Some(start.grammar)),
+            None => (scopes_for_file(&engine), None),
+        };
         if let Some(session) = macros.as_deref() {
             scopes.set_imported_macros(session.registry());
         }
@@ -3783,27 +3815,32 @@ impl Engine {
                     )
                 }
             };
-        let mut grammar = grammar_for_file(
-            &engine,
-            source_files[source_file].0,
-            macros.as_deref().map(|session| session.parsers()),
-        )?;
-        if let Some(session) = macros.as_deref() {
-            grammar.bind_imported_macros(&session.registry());
-        }
-        grammar.extend_scopes(&mut scopes);
+        let mut grammar = match kept_grammar {
+            Some(grammar) => grammar,
+            None => {
+                let mut grammar = grammar_for_file(
+                    &engine,
+                    source_files[source_file].0,
+                    macros.as_deref().map(|session| session.parsers()),
+                )?;
+                if let Some(session) = macros.as_deref() {
+                    grammar.bind_imported_macros(&session.registry());
+                }
+                grammar.extend_scopes(&mut scopes);
+                grammar
+            }
+        };
         let mut queue: std::collections::VecDeque<Step<'_>> = commands
             .into_iter()
             .enumerate()
             .map(|(index, (offset, source))| Step::Command {
                 assigned_index: None,
-                raw_file_index: Some(index),
+                raw_file_index: Some(first_command + index),
                 offset,
                 source,
                 top_level: true,
             })
             .collect();
-        let mut next_command_index = 0usize;
         let scope_error = |index: usize, at: fln_parse::BytePos, message: String| {
             EngineExecutionError::BatchCommand {
                 index,
@@ -3827,7 +3864,7 @@ impl Engine {
         // boundary so a failing scoped or guarded command cannot leak rows.
         let mut prefix = observe.as_ref().map(|_| {
             (
-                0usize,
+                next_command_index,
                 engine.clone(),
                 scopes.current.clone(),
                 file_base.clone(),
@@ -3853,7 +3890,19 @@ impl Engine {
             warning_site: Option<(fln_parse::BytePos, &'s [u8], bool)>,
             lint_site_members: usize,
             command_stderr_capture: Option<(usize, bool)>,
+            guards_len: usize,
+            guarded_errors_len: usize,
+            command_errors_len: usize,
         }
+        /// The command of the file that the steps belong to, and what was so before it.
+        struct Running<'s> {
+            at: fln_parse::BytePos,
+            source: &'s [u8],
+            saved: Option<StepSnapshot<'s>>,
+        }
+        let mut running: Option<Running<'_>> = None;
+        // The text of a file as the parser goes through it, once a command of it did not parse.
+        let mut reader: Option<(usize, fln_parse::CommandReader)> = None;
         // Module files elaborate against two worlds, a macro session counts work across commands,
         // and a trace records work in the order it is done: all three stay with the loop.
         let mut look_ahead = (public.is_none() && macros.is_none() && self.trace_sink.is_none())
@@ -3861,7 +3910,37 @@ impl Engine {
             .flatten();
         let stream_result: Result<Outcome<()>, EngineExecutionError> = (|| {
             while let Some(step) = queue.pop_front() {
-                if let Some(reason) = macros.as_deref().and_then(|session| session.cancelled()) {
+                if let Some(marks) = marks.as_deref_mut()
+                    && let Step::Command {
+                        raw_file_index: Some(index),
+                        top_level: true,
+                        ..
+                    } = &step
+                {
+                    marks.keep(
+                        *index,
+                        source_check::modules::document::State {
+                            engine: &engine,
+                            scopes: &scopes,
+                            file_base: &file_base,
+                            public: public.as_deref(),
+                            command_index: next_command_index,
+                            trace_bytes,
+                            output_bytes: evaluation_output_bytes,
+                        },
+                        &grammar,
+                    );
+                }
+                let cancelled = || {
+                    cancellation
+                        .is_some_and(CancellationProbe::is_cancelled)
+                        .then(|| Inconclusive::cancelled("source-program/command"))
+                };
+                if let Some(reason) = macros
+                    .as_deref()
+                    .and_then(|session| session.cancelled())
+                    .or_else(cancelled)
+                {
                     // Cancellation first observed at the next top-level
                     // command must retain the command that just completed.
                     // A nested body or pending scope restoration still belongs
@@ -3898,15 +3977,13 @@ impl Engine {
                     return Ok(Outcome::Inconclusive(reason));
                 }
                 let step_offset = step.offset();
-                let step_command_meta = match &step {
+                let step_is_top_level = matches!(
+                    &step,
                     Step::Command {
-                        assigned_index,
-                        source,
-                        top_level,
+                        top_level: true,
                         ..
-                    } => Some((*assigned_index, *source, *top_level)),
-                    Step::Scope(..) => None,
-                };
+                    }
+                );
                 let step_allocates_index = matches!(
                     &step,
                     Step::Command {
@@ -3918,7 +3995,12 @@ impl Engine {
                     &step,
                     Step::Scope(_, _, fln_parse::command_scope::ScopeCommand::Section(None))
                 );
-                let step_snapshot = continue_on_command_error.then(|| {
+                let step_text = match &step {
+                    Step::Command { offset, source, .. } => Some((*offset, *source)),
+                    Step::Scope(..) => None,
+                };
+                let steps_left = queue.len();
+                let mut step_snapshot = continue_on_command_error.then(|| {
                     let step_grammar = match &step {
                         Step::Command { source, .. } => grammar.snapshot_if_declaring(source),
                         Step::Scope(..) => None,
@@ -3946,8 +4028,24 @@ impl Engine {
                             .range((step_command_index, 0)..=(step_command_index, usize::MAX))
                             .count(),
                         command_stderr_capture,
+                        guards_len: guards.len(),
+                        guarded_errors_len: guarded_errors.len(),
+                        command_errors_len: command_errors.len(),
                     }
                 });
+                if let Step::Command {
+                    offset,
+                    source,
+                    top_level: true,
+                    ..
+                } = &step
+                {
+                    running = Some(Running {
+                        at: *offset,
+                        source,
+                        saved: step_snapshot.take(),
+                    });
+                }
                 let step_result: Result<Outcome<()>, EngineExecutionError> = (|| {
                     let (command_index, raw_file_index, original_offset, command_source, top_level) =
                         match step {
@@ -3997,8 +4095,10 @@ impl Engine {
                             }
                         };
                     if top_level && observe.is_some() {
+                        // The command that a completed one stands for has been refused already.
+                        let is_completed = completions.contains_key(&command_index);
                         prefix = Some((
-                            command_index,
+                            command_index + usize::from(is_completed),
                             engine.clone(),
                             scopes.current.clone(),
                             file_base.clone(),
@@ -4413,8 +4513,13 @@ impl Engine {
                                         true,
                                     ),
                                 );
+                                let token = command_source[..body]
+                                    .windows(b"#guard_msgs".len())
+                                    .rposition(|window| window == b"#guard_msgs")
+                                    .unwrap_or_default();
                                 guards.push(SourceGuard {
                                     command_index,
+                                    at: fln_parse::BytePos(original_offset.0 + token),
                                     expected,
                                     spec,
                                     diff,
@@ -5416,6 +5521,14 @@ impl Engine {
                         Some(ahead) if is_foreseen => ahead.freed_later(parsed),
                         _ => look_ahead::FreedLater::from(parsed),
                     };
+                    // A command that was cut from the end of another keeps its indentation. What it
+                    // shows stands at its first token.
+                    let shown_at = if parsed.kind() == SourceCommandKind::Definition {
+                        original_offset
+                    } else {
+                        let first = linters::first_position(parsed.syntax()).unwrap_or(0);
+                        fln_parse::BytePos(original_offset.0 + first)
+                    };
                     // An inline `@[simp]` is registered (or, on an example, refused) only by the
                     // admission path `check_source_files` uses; the paths below would drop it.
                     let has_inline_simp = matches!(
@@ -5594,9 +5707,15 @@ impl Engine {
                         && scope.private_module.is_none()
                         && !scope.noncomputable_section
                         && fln_elab::source::is_guarded_recovery_definition(parsed.syntax());
+                    let has_refused_links = guarded_error
+                        && grammar.enter(|| {
+                            !fln_parse::command_scope::refused_documentation_links(command_source)
+                                .is_empty()
+                        });
                     if guarded_error
                         && guarded_compile_error.is_none()
                         && !guarded_recovery_definition
+                        && !has_refused_links
                         && !(matches!(
                             parsed.kind(),
                             SourceCommandKind::Check
@@ -5901,11 +6020,13 @@ impl Engine {
                             SourceCommandOutput::Example {
                                 command_index,
                                 check_index,
+                                at: shown_at,
                             }
                         } else {
                             SourceCommandOutput::Check {
                                 command_index,
                                 check_index,
+                                at: shown_at,
                             }
                         });
                         return Ok(Outcome::Complete(()));
@@ -6213,7 +6334,8 @@ impl Engine {
                                 at: original_offset,
                                 message,
                                 severity: SourceSeverity::Error,
-                                follows_output: false,
+                                // It has been added.
+                                follows_output: true,
                             });
                         }
                         return Ok(Outcome::Complete(()));
@@ -6451,7 +6573,7 @@ impl Engine {
                     .map(|outcome| outcome.map_complete(|declaration| (declaration, None, None, None)))
                     }
                     .map_err(|error| {
-                        let error = if guarded_recovery_definition
+                        let error = if (guarded_recovery_definition || has_refused_links)
                             && source_check::classify(&error).2 == 1
                         {
                             // A different elaboration error cannot stand in for the
@@ -7217,6 +7339,12 @@ impl Engine {
                         scoped_options.as_ref().unwrap_or(options),
                         limits,
                         entry,
+                        Surroundings {
+                            // `IO.FS.withIsolatedStreams` gives the command an empty input.
+                            input: (is_evaluation && presentation == EvaluationPresentation::Lean)
+                                .then_some(&[]),
+                            cancellation,
+                        },
                     );
                     let captured = capture.map(StdoutCapture::finish);
                     if let Some(error) = captured.as_ref().and_then(|captured| captured.error) {
@@ -7456,8 +7584,44 @@ impl Engine {
                         };
                         errors.push(SourceWarning {
                             command_index,
-                            at: original_offset,
+                            at: shown_at,
                             message,
+                            severity,
+                            follows_output: true,
+                        });
+                    }
+                    // So does a `#guard` that is false.
+                    if is_evaluation
+                        && (judged || (guard.is_none() && continue_on_command_error))
+                        && matches!(
+                            evaluation_presentation,
+                            Some(EvaluationResultPresentation::Guard)
+                        )
+                        && matches!(
+                            closed_vm_value(&execution.exit),
+                            Ok(Some(ClosedVmValue::Scalar(0)))
+                        )
+                        && let Declaration::Defn(guarded) = &execution.declaration
+                        && let Ok(expression) = pretty::goals::term_in_locals_with_notations(
+                            engine.environment(),
+                            &scope,
+                            &[],
+                            &guarded.value,
+                            Some(&grammar.notations()),
+                        )
+                    {
+                        let (errors, severity) = if judged {
+                            (&mut guarded_errors, SourceSeverity::Error)
+                        } else {
+                            (&mut command_errors, SourceSeverity::CommandError("error"))
+                        };
+                        errors.push(SourceWarning {
+                            command_index,
+                            at: shown_at,
+                            message: format!(
+                                "Expression\n  {}\ndid not evaluate to `true`",
+                                expression.replace('\n', "\n  ")
+                            ),
                             severity,
                             follows_output: true,
                         });
@@ -7491,6 +7655,7 @@ impl Engine {
                         outputs.push(SourceCommandOutput::Evaluation {
                             command_index,
                             execution_index,
+                            at: shown_at,
                         });
                     }
                     Ok(Outcome::Complete(()))
@@ -7500,6 +7665,55 @@ impl Engine {
                         if step_allocates_index {
                             next_command_index += 1;
                         }
+                        // One that others stand for now declares nothing itself.
+                        if queue.len() <= steps_left
+                            && let Some((start, source)) = step_text
+                        {
+                            let is_guarded = guards
+                                .last()
+                                .is_some_and(|guard| guard.command_index == step_command_index);
+                            for (at, message) in grammar.enter(|| {
+                                fln_parse::command_scope::refused_documentation_links(source)
+                            }) {
+                                let at = fln_parse::BytePos(start.0 + at.0);
+                                if !is_guarded && !continue_on_command_error {
+                                    let link = fln_parse::NatDefinitionParseError::DocCommentLink {
+                                        at,
+                                        message,
+                                    };
+                                    return Err(EngineExecutionError::BatchCommand {
+                                        index: step_command_index,
+                                        error: Box::new(EngineExecutionError::Frontend(
+                                            DefinitionFrontendError::Parse(link),
+                                        )),
+                                        at: Some(start),
+                                    });
+                                }
+                                let (errors, severity) = if is_guarded {
+                                    (&mut guarded_errors, SourceSeverity::Error)
+                                } else {
+                                    let severity = SourceSeverity::CommandError("error");
+                                    (&mut command_errors, severity)
+                                };
+                                errors.push(SourceWarning {
+                                    command_index: step_command_index,
+                                    at,
+                                    message,
+                                    severity,
+                                    follows_output: false,
+                                });
+                            }
+                        }
+                        if completions.contains_key(&step_command_index)
+                            && let Some(Running {
+                                saved: Some(saved), ..
+                            }) = &running
+                        {
+                            guards.truncate(saved.guards_len);
+                            guarded_errors.truncate(saved.guarded_errors_len);
+                            command_errors.truncate(saved.command_errors_len);
+                            trace_messages.truncate(saved.trace_messages_len);
+                        }
                     }
                     Ok(Outcome::Inconclusive(reason)) => return Ok(Outcome::Inconclusive(reason)),
                     Ok(Outcome::InternalFault(fault)) => return Ok(Outcome::InternalFault(fault)),
@@ -7507,37 +7721,47 @@ impl Engine {
                         let guarded_command = guards
                             .last()
                             .is_some_and(|guard| guard.command_index == step_command_index);
-                        if continue_on_command_error && !guarded_command {
-                            enum ContinuationAction<'s> {
-                                Split {
-                                    split_at: fln_parse::BytePos,
-                                    assigned_index: Option<usize>,
-                                    source: &'s [u8],
-                                    top_level: bool,
-                                },
-                                RecordError {
-                                    at: fln_parse::BytePos,
-                                    tag: &'static str,
-                                    message: String,
-                                },
-                            }
-                            // If a partitioned slice holds a complete leading command followed
-                            // by trailing lexable tokens (e.g. column-0 `2` or `)`), split it
-                            // at the leading command's exact boundary so the leading command
-                            // elaborates and the trailing input parses as the next command.
-                            let action = if is_unexpected_trailing_input_error(&error)
-                                && let Some((assigned_index, source, top_level)) = step_command_meta
-                                && let Ok(Some(split_at)) = grammar
-                                    .enter(|| fln_parse::split_leading_source_command(source))
-                                && split_at.0 > 0
-                                && split_at.0 < source.len()
-                            {
-                                Some(ContinuationAction::Split {
-                                    split_at,
-                                    assigned_index,
-                                    source,
-                                    top_level,
-                                })
+                        enum ContinuationAction {
+                            /// Try the next command that could stand for this one, if any.
+                            Complete(Option<String>),
+                            ReadAgain(Rereading),
+                            RecordError {
+                                at: fln_parse::BytePos,
+                                tag: &'static str,
+                                message: String,
+                            },
+                        }
+                        // The commands were told apart before any of them was parsed. Where that
+                        // was wrong the parser of the file has the last word. It reads the whole
+                        // command, of which this can be the operand, and a guard has no part in it.
+                        let completion = completions
+                            .get_mut(&step_command_index)
+                            .map(Iterator::next)
+                            // What this engine cannot do is not wrong.
+                            .filter(|next| next.is_some() || source_check::classify(&error).2 == 1);
+                        let reread = if continue_on_command_error
+                            && !completions.contains_key(&step_command_index)
+                            && let Some(command) = &running
+                        {
+                            read_again(
+                                &error,
+                                &mut reader,
+                                (source_file, source_files[source_file].0),
+                                (command.at, command.source),
+                                &grammar,
+                            )
+                        } else {
+                            None
+                        };
+                        if continue_on_command_error
+                            && (!guarded_command || reread.is_some() || completion.is_some())
+                        {
+                            let whole_command =
+                                reread.is_some() || completion.is_some() || step_is_top_level;
+                            let action = if completions.contains_key(&step_command_index) {
+                                completion.map(ContinuationAction::Complete)
+                            } else if let Some(reread) = reread {
+                                Some(ContinuationAction::ReadAgain(reread))
                             } else {
                                 attach_lean_elaboration_diagnostics_with_notations(
                                     &mut error,
@@ -7545,19 +7769,36 @@ impl Engine {
                                     &scopes.current,
                                     Some(&grammar.notations()),
                                 );
-                                error
-                                    .lean_command_diagnostic(
+                                theorem_type_diagnostic(
+                                    &error,
+                                    source_files[source_file].0,
+                                    engine.environment(),
+                                    &scopes.current,
+                                    limits.kernel,
+                                    &grammar,
+                                )
+                                .or_else(|| {
+                                    error.lean_command_diagnostic(
                                         source_files[source_file].0,
                                         step_offset,
                                     )
-                                    .map(|(at, tag, message)| ContinuationAction::RecordError {
-                                        at,
-                                        tag,
-                                        message,
-                                    })
+                                })
+                                .map(|(at, tag, message)| {
+                                    ContinuationAction::RecordError { at, tag, message }
+                                })
                             };
                             if let Some(action) = action {
-                                if let Some(saved) = step_snapshot {
+                                let saved = if whole_command {
+                                    running.as_mut().and_then(|command| command.saved.take())
+                                } else {
+                                    step_snapshot
+                                };
+                                if let Some(saved) = saved {
+                                    if !matches!(action, ContinuationAction::RecordError { .. }) {
+                                        guards.truncate(saved.guards_len);
+                                        guarded_errors.truncate(saved.guarded_errors_len);
+                                        command_errors.truncate(saved.command_errors_len);
+                                    }
                                     engine = saved.engine;
                                     scopes = saved.scopes;
                                     file_base = saved.file_base;
@@ -7612,49 +7853,123 @@ impl Engine {
                                 }
                                 let _ = deprecation_sink.take();
                                 elaborated_command = None;
+                                let mut complete =
+                                    |queue: &mut std::collections::VecDeque<_>,
+                                     at,
+                                     text: String| {
+                                        let Some(kept) = unused_completions.next() else {
+                                            return;
+                                        };
+                                        queue.push_front(Step::Command {
+                                            assigned_index: Some(step_command_index),
+                                            raw_file_index: None,
+                                            offset: at,
+                                            source: kept.get_or_init(|| text).as_bytes(),
+                                            top_level: true,
+                                        });
+                                    };
                                 match action {
-                                    ContinuationAction::Split {
-                                        split_at,
-                                        assigned_index,
-                                        source,
-                                        top_level,
-                                    } => {
-                                        let mut insert_at = 0usize;
-                                        if !top_level {
-                                            while queue.get(insert_at).is_some_and(|next| {
-                                                matches!(
-                                                    next,
-                                                    Step::Scope(
-                                                        idx,
-                                                        _,
-                                                        fln_parse::command_scope::ScopeCommand::End(
-                                                            None,
-                                                        ),
-                                                    ) if *idx == step_command_index
-                                                )
-                                            }) {
-                                                insert_at += 1;
+                                    ContinuationAction::Complete(next) => {
+                                        while queue.front().is_some_and(|step| {
+                                            !matches!(
+                                                step,
+                                                Step::Command {
+                                                    top_level: true,
+                                                    ..
+                                                }
+                                            )
+                                        }) {
+                                            queue.pop_front();
+                                        }
+                                        if let (Some(text), Some(command)) = (next, &running) {
+                                            complete(&mut queue, command.at, text);
+                                        }
+                                        continue;
+                                    }
+                                    ContinuationAction::ReadAgain(reread) => {
+                                        let command =
+                                            running.as_ref().expect("read again from its start");
+                                        let text = source_files[source_file].0;
+                                        let next = reread.next();
+                                        // What is left of the command, and the commands whose text
+                                        // it has.
+                                        let mut divided = command.at.0 + command.source.len();
+                                        while let Some(step) = queue.front() {
+                                            match step {
+                                                Step::Command {
+                                                    offset,
+                                                    source,
+                                                    top_level: true,
+                                                    ..
+                                                } if offset.0 >= next => break,
+                                                Step::Command {
+                                                    offset,
+                                                    source,
+                                                    top_level: true,
+                                                    ..
+                                                } => divided = offset.0 + source.len(),
+                                                _ => {}
+                                            }
+                                            queue.pop_front();
+                                        }
+                                        if next < divided {
+                                            let rest = grammar
+                                                .enter(|| {
+                                                    source_check::modules::execution::commands_from(
+                                                        text,
+                                                        fln_parse::BytePos(next),
+                                                        divided,
+                                                    )
+                                                })
+                                                .map_err(DefinitionFrontendError::Parse)
+                                                .map_err(EngineExecutionError::Frontend)?;
+                                            for (offset, source) in rest.into_iter().rev() {
+                                                queue.push_front(Step::Command {
+                                                    assigned_index: None,
+                                                    raw_file_index: None,
+                                                    offset,
+                                                    source,
+                                                    top_level: true,
+                                                });
                                             }
                                         }
-                                        queue.insert(
-                                            insert_at,
-                                            Step::Command {
-                                                assigned_index: None,
-                                                raw_file_index: None,
-                                                offset: fln_parse::BytePos(
-                                                    step_offset.0 + split_at.0,
-                                                ),
-                                                source: &source[split_at.0..],
-                                                top_level: true,
-                                            },
-                                        );
-                                        queue.push_front(Step::Command {
-                                            assigned_index,
-                                            raw_file_index: None,
-                                            offset: step_offset,
-                                            source: &source[..split_at.0],
-                                            top_level,
-                                        });
+                                        match reread {
+                                            Rereading::Command { end } => {
+                                                queue.push_front(Step::Command {
+                                                    assigned_index: (!step_allocates_index)
+                                                        .then_some(step_command_index),
+                                                    raw_file_index: None,
+                                                    offset: command.at,
+                                                    source: &text[command.at.0..end],
+                                                    top_level: true,
+                                                });
+                                            }
+                                            Rereading::Refused {
+                                                errors,
+                                                completions: others,
+                                                ..
+                                            } => {
+                                                let mut others = others.into_iter();
+                                                if let Some(text) = others.next() {
+                                                    complete(&mut queue, command.at, text);
+                                                    completions.insert(step_command_index, others);
+                                                }
+                                                command_errors.extend(errors.into_iter().map(
+                                                    |(at, message)| SourceWarning {
+                                                        command_index: step_command_index,
+                                                        at,
+                                                        message,
+                                                        severity: SourceSeverity::CommandError(
+                                                            "error",
+                                                        ),
+                                                        follows_output: false,
+                                                    },
+                                                ));
+                                                if step_allocates_index {
+                                                    next_command_index += 1;
+                                                }
+                                            }
+                                        }
                                         continue;
                                     }
                                     ContinuationAction::RecordError { at, tag, message } => {
@@ -7714,6 +8029,21 @@ impl Engine {
                 return Ok(Outcome::Inconclusive(reason));
             }
             command_count = next_command_index;
+            if let Some(marks) = marks.as_deref_mut() {
+                marks.keep(
+                    last_command,
+                    source_check::modules::document::State {
+                        engine: &engine,
+                        scopes: &scopes,
+                        file_base: &file_base,
+                        public: public.as_deref(),
+                        command_index: next_command_index,
+                        trace_bytes,
+                        output_bytes: evaluation_output_bytes,
+                    },
+                    &grammar,
+                );
+            }
 
             if let Some((index, offset, source)) = elaborated_command.take() {
                 deprecations.extend(deprecation_warnings(
@@ -7798,7 +8128,13 @@ impl Engine {
             }
         };
         drop(deprecation_sink);
-        if terminal.is_none() && command_errors.is_empty() && source_module.is_some() {
+        if let Some(marks) = marks {
+            for error in &command_errors {
+                marks.note_error(error.command_index);
+            }
+            // Nothing imports what an editor shows, so its grammar is not published.
+            marks.keep_grammar(grammar);
+        } else if terminal.is_none() && command_errors.is_empty() && source_module.is_some() {
             if let Some(public) = public.as_deref_mut() {
                 match public.publish_grammar(&engine, &grammar)? {
                     Outcome::Complete(next) => engine = next,
@@ -7845,6 +8181,7 @@ impl Engine {
                         SourceCommandOutput::Example {
                             command_index,
                             check_index,
+                            ..
                         } => checks
                             .get(*check_index)
                             .map(|check| (*command_index, &check.declaration)),
@@ -8385,6 +8722,8 @@ impl Engine {
                 // A command's lint warnings follow its other warnings, in source order.
                 warnings.sort_by_key(|warning| warning.command_index);
             }
+            // Whatever stands for a command that did not parse says nothing.
+            warnings.retain(|warning| !completions.contains_key(&warning.command_index));
             // A guarded command's error follows its traces and precedes later commands' warnings.
             warnings.extend(
                 guarded_errors.into_iter().filter(|warning| {
@@ -8392,7 +8731,12 @@ impl Engine {
                 }),
             );
             warnings.extend(command_errors);
-            warnings.sort_by_key(|warning| warning.command_index);
+            // What is wrong in a declaration is said before it is added.
+            warnings.sort_by_key(|warning| {
+                let is_added = warning.severity == SourceSeverity::Warning
+                    && warning.message == "declaration uses `sorry`";
+                (warning.command_index, warning.follows_output || is_added)
+            });
             // The last command, so the order by command stays.
             warnings.extend(exit_warning);
             Ok(SourceCommandBatchExecution {
@@ -8843,6 +9187,7 @@ impl Engine {
                 None,
                 true,
                 false,
+                None,
             )? {
                 Outcome::Complete(completed) => completed,
                 Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
@@ -8979,6 +9324,7 @@ impl Engine {
                 options,
                 limits,
                 source_evaluation::Entry::Value,
+                Surroundings::default(),
             )? {
                 Outcome::Complete(mut execution) => {
                     source_records::apply_execution_effects(
@@ -9448,6 +9794,7 @@ impl Engine {
                 None,
                 true,
                 false,
+                None,
             )? {
                 Outcome::Complete(completed) => completed,
                 Outcome::Inconclusive(inconclusive) => {
@@ -9483,10 +9830,12 @@ impl Engine {
                 let (SourceCommandOutput::Check {
                     command_index,
                     check_index,
+                    ..
                 }
                 | SourceCommandOutput::Example {
                     command_index,
                     check_index,
+                    ..
                 }) = output
                 else {
                     continue;
@@ -9595,6 +9944,7 @@ impl Engine {
                 None,
                 true,
                 false,
+                None,
             )? {
                 // This door returns no per-command outputs, so nothing could judge a guard:
                 // refuse rather than run the guarded command unjudged.
@@ -9742,7 +10092,14 @@ impl Engine {
         limits: EngineExecutionLimits,
         entry: source_evaluation::Entry,
     ) -> Result<Outcome<DefinitionExecution>, EngineExecutionError> {
-        self.execute_definition_entry_with_helpers(declaration, &[], options, limits, entry)
+        self.execute_definition_entry_with_helpers(
+            declaration,
+            &[],
+            options,
+            limits,
+            entry,
+            Surroundings::default(),
+        )
     }
 
     fn execute_definition_entry_with_helpers(
@@ -9752,6 +10109,7 @@ impl Engine {
         options: &KVMap,
         limits: EngineExecutionLimits,
         entry: source_evaluation::Entry,
+        surroundings: Surroundings<'_>,
     ) -> Result<Outcome<DefinitionExecution>, EngineExecutionError> {
         let admission = match self.admit_definition_entry(declaration, helpers, options, limits)? {
             Outcome::Complete(admission) => admission,
@@ -9777,7 +10135,21 @@ impl Engine {
                 let prepared =
                     self.prepare_admitted_entry(&admission, helpers, options, limits, entry)?;
                 let (flbc_artifact, executable) = executable_program(&prepared.fir, limits)?;
-                let ran = execute_golem_with_options(&executable, options, limits.vm);
+                let cancelled = || {
+                    surroundings
+                        .cancellation
+                        .is_some_and(CancellationProbe::is_cancelled)
+                };
+                let ran = fln_vm::interpreter::execute_with_input(
+                    &executable,
+                    limits.vm,
+                    CommandExecutionContext::from_options(options),
+                    surroundings.input,
+                    surroundings
+                        .cancellation
+                        .is_some()
+                        .then_some(&cancelled as &dyn fln_vm::interpreter::CancellationProbe),
+                );
                 (
                     prepared.runtime_type,
                     prepared.io_result_types,
@@ -10165,6 +10537,15 @@ fn executable_program(
     let executable = fln_comp::flbc::decode_canonical(&artifact, limits.flbc_codec)
         .map_err(EngineExecutionError::Codec)?;
     Ok((artifact, executable))
+}
+
+/// What a program that a command runs finds around it.
+#[derive(Clone, Copy, Default)]
+struct Surroundings<'a> {
+    /// Its standard input, if it is not the host's.
+    input: Option<&'a [u8]>,
+    /// Who may ask it to stop.
+    cancellation: Option<&'a dyn CancellationProbe>,
 }
 
 /// Execute a validated FLBC program on the Golem VM with the given option map
@@ -11372,16 +11753,20 @@ pub enum SourceCommandOutput {
     Evaluation {
         command_index: usize,
         execution_index: usize,
+        /// Where the command begins that has the output. It can be the body of another one.
+        at: fln_parse::BytePos,
     },
     Check {
         command_index: usize,
         check_index: usize,
+        at: fln_parse::BytePos,
     },
     /// A checked example has no textual output, but its dependencies remain
     /// visible to the module-visibility validator until the batch is complete.
     Example {
         command_index: usize,
         check_index: usize,
+        at: fln_parse::BytePos,
     },
 }
 
@@ -11427,6 +11812,9 @@ pub struct SourceCommandObservation<'a> {
     pub warnings: &'a [SourceWarning],
     pub traces: &'a [SourceTraceMessage],
     executions: &'a [DefinitionExecution],
+    /// The indices of the first execution and of the first check that this view has.
+    first_execution: usize,
+    first_check: usize,
     engine: &'a Engine,
     complete: bool,
 }
@@ -11444,6 +11832,8 @@ impl SourceCommandBatchExecution {
             warnings: &self.warnings,
             traces: &self.traces,
             executions: &self.batch.executions,
+            first_execution: 0,
+            first_check: 0,
             engine: &self.batch.engine,
             complete: true,
         }
@@ -11503,8 +11893,24 @@ impl<'a> SourceCommandObservation<'a> {
 
     pub fn execution(&self, index: usize) -> Option<SourceEvaluationObservation<'a>> {
         self.executions
-            .get(index)
+            .get(index.checked_sub(self.first_execution)?)
             .map(SourceEvaluationObservation::from)
+    }
+
+    /// The command that the execution at `index` belongs to.
+    pub fn execution_command(&self, index: usize) -> Option<usize> {
+        self.execution_command_indices
+            .get(index.checked_sub(self.first_execution)?)
+            .copied()
+    }
+
+    pub fn check(&self, index: usize) -> Option<&'a SourceCheck> {
+        self.checks.get(index.checked_sub(self.first_check)?)
+    }
+
+    /// The index of the first of [`Self::checks`].
+    pub fn first_check(&self) -> usize {
+        self.first_check
     }
 
     /// Only explicit evaluation commands, in source order.
@@ -11539,43 +11945,82 @@ impl<'a> SourceCommandObservation<'a> {
     /// Restrict presentation to commands preceding a failed guard or VM exit.
     /// No execution or elaboration is repeated, and no successor is published.
     pub fn before_command(self, end: usize) -> Self {
-        let end = end.min(self.command_count);
-        let executions = self
-            .execution_command_indices
-            .partition_point(|index| *index < end);
-        let outputs = self
-            .outputs
-            .partition_point(|output| output.command_index() < end);
-        let checks = self.outputs[..outputs]
+        self.of_commands(0..end)
+    }
+
+    /// Restrict presentation to these commands. What they have keeps its indices.
+    pub fn of_commands(self, commands: std::ops::Range<usize>) -> Self {
+        let end = commands.end.min(self.command_count);
+        let start = commands.start.min(end);
+        fn within<T>(
+            table: &[T],
+            start: usize,
+            end: usize,
+            command: impl Fn(&T) -> usize,
+        ) -> std::ops::Range<usize> {
+            table.partition_point(|row| command(row) < start)
+                ..table.partition_point(|row| command(row) < end)
+        }
+        let is_check = |output: &&SourceCommandOutput| {
+            matches!(
+                output,
+                SourceCommandOutput::Check { .. } | SourceCommandOutput::Example { .. }
+            )
+        };
+        let executions = within(self.execution_command_indices, start, end, |index| *index);
+        let outputs = within(self.outputs, start, end, SourceCommandOutput::command_index);
+        let checks_before = self.outputs[..outputs.start]
             .iter()
-            .filter(|output| {
-                matches!(
-                    output,
-                    SourceCommandOutput::Check { .. } | SourceCommandOutput::Example { .. }
-                )
-            })
+            .filter(is_check)
             .count();
+        let checks = self.outputs[outputs.clone()]
+            .iter()
+            .filter(is_check)
+            .count();
+        let first_check = checks_before.min(self.checks.len());
+        let last_check = checks_before.saturating_add(checks).min(self.checks.len());
+        let first_execution = self.first_execution + executions.start;
+        let last_execution = self.first_execution + executions.end;
+        let evaluations = self
+            .evaluation_indices
+            .partition_point(|index| *index < first_execution)
+            ..self
+                .evaluation_indices
+                .partition_point(|index| *index < last_execution);
         Self {
             command_count: end,
-            execution_command_indices: &self.execution_command_indices[..executions],
-            evaluation_indices: &self.evaluation_indices[..self
-                .evaluation_indices
-                .partition_point(|index| *index < executions)],
-            outputs: &self.outputs[..outputs],
-            checks: &self.checks[..checks.min(self.checks.len())],
-            guards: &self.guards[..self
-                .guards
-                .partition_point(|guard| guard.command_index < end)],
-            warnings: &self.warnings[..self
-                .warnings
-                .partition_point(|warning| warning.command_index < end)],
-            traces: &self.traces[..self
-                .traces
-                .partition_point(|trace| trace.command_index < end)],
-            executions: &self.executions[..executions.min(self.executions.len())],
+            evaluation_indices: &self.evaluation_indices[evaluations],
+            checks: &self.checks[first_check..last_check],
+            guards: &self.guards[within(self.guards, start, end, |guard| guard.command_index)],
+            warnings: &self.warnings
+                [within(self.warnings, start, end, |warning| warning.command_index)],
+            traces: &self.traces[within(self.traces, start, end, |trace| trace.command_index)],
+            executions: &self.executions[executions.start.min(self.executions.len())
+                ..executions.end.min(self.executions.len())],
+            execution_command_indices: &self.execution_command_indices[executions],
+            outputs: &self.outputs[outputs],
+            first_execution,
+            first_check: self.first_check + first_check,
             engine: self.engine,
             complete: self.complete && end == self.command_count,
         }
+    }
+
+    /// The same without its guards, as if their commands stood alone.
+    pub fn without_guards(self) -> Self {
+        Self {
+            guards: &[],
+            ..self
+        }
+    }
+
+    /// Whether there is nothing here to show.
+    pub fn is_silent(&self) -> bool {
+        self.execution_command_indices.is_empty()
+            && self.outputs.is_empty()
+            && self.guards.is_empty()
+            && self.warnings.is_empty()
+            && self.traces.is_empty()
     }
 }
 
@@ -11585,6 +12030,13 @@ impl SourceCommandOutput {
             Self::Evaluation { command_index, .. }
             | Self::Check { command_index, .. }
             | Self::Example { command_index, .. } => *command_index,
+        }
+    }
+
+    /// Where the command begins that has it.
+    pub fn at(&self) -> fln_parse::BytePos {
+        match self {
+            Self::Evaluation { at, .. } | Self::Check { at, .. } | Self::Example { at, .. } => *at,
         }
     }
 }
@@ -11860,6 +12312,74 @@ fn decision_false_message(
         "Tactic `{tactic}` {verb} that the proposition\n  {}\nis false",
         proposition.replace('\n', "\n  ")
     ))
+}
+
+/// The pin's words for a theorem whose type the kernel did not take for a proposition, at its
+/// keyword (`pushMain`, `Lean/Elab/MutualDef.lean:1052`).
+fn theorem_type_diagnostic(
+    error: &EngineExecutionError,
+    text: &[u8],
+    env: &Environment,
+    scope: &fln_elab::source::scope::SourceScope,
+    kernel: Budget,
+    grammar: &source_check::grammar::SourceGrammar,
+) -> Option<(fln_parse::BytePos, &'static str, String)> {
+    let mut start = None;
+    let mut current = error;
+    while let EngineExecutionError::BatchCommand { error, at, .. } = current {
+        start = at.or(start);
+        current = error;
+    }
+    if !matches!(
+        current,
+        EngineExecutionError::KernelRejected {
+            class: RejectClass::TheoremNotProp,
+            ..
+        }
+    ) {
+        return None;
+    }
+    let start = start?;
+    grammar.enter(|| {
+        // It was read before from no more than this, and reads the same again.
+        let fln_parse::builtin_interpreter::NextCommand::Command { end, .. } =
+            fln_parse::CommandReader::of(text)
+                .ok()?
+                .next(start, Some(grammar.file()))
+                .ok()?
+        else {
+            return None;
+        };
+        let parsed = fln_parse::parse_source_command(&text[start.0..end.0]).ok()?;
+        let parsed = source_check::grammar::SourceGrammar::expand_command(
+            parsed,
+            source_check::grammar::resolver(env, scope),
+        )
+        .ok()?;
+        let fln_syntax::tree::Syntax::Node { args, .. } = parsed.syntax() else {
+            return None;
+        };
+        let theorem = linters::first_position(args.get(1)?)?;
+        let statement =
+            fln_elab::source::theorem_statement(parsed.syntax(), env, kernel, scope).ok()?;
+        let type_ = pretty::goals::term_in_locals_with_notations(
+            env,
+            scope,
+            &[],
+            &statement.base.type_,
+            Some(&grammar.notations()),
+        )
+        .ok()?;
+        Some((
+            fln_parse::BytePos(start.0 + theorem),
+            "error",
+            format!(
+                "type of theorem `{}` is not a proposition\n  {}",
+                statement.base.name.to_display_string(),
+                type_.replace('\n', "\n  ")
+            ),
+        ))
+    })
 }
 
 /// The refusal of `preprocessPropToDecide` (`Lean/Elab/Tactic/Decide.lean`).
@@ -13005,6 +13525,8 @@ pub fn constant_uses_sorry(info: &ConstantInfo) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceGuard {
     pub command_index: usize,
+    /// Where its `#guard_msgs` stands, after the docstring.
+    pub at: fln_parse::BytePos,
     pub expected: String,
     /// Parsed comparison/filter policy, retained for the presentation that judges messages.
     pub spec: fln_parse::command_scope::guard_spec::GuardSpec,
@@ -13953,41 +14475,108 @@ impl EngineExecutionError {
     }
 }
 
-pub(crate) fn is_unexpected_trailing_input_parse_error(
-    error: &fln_parse::NatDefinitionParseError,
-) -> bool {
-    matches!(
-        error,
-        fln_parse::NatDefinitionParseError::GeneratedParser {
-            error: fln_parse::builtin_interpreter::ParserFailure::Syntax { unexpected, .. },
-            ..
-        } if unexpected == "unexpected trailing input"
-    )
+/// What the parser of a file finds where one of its commands did not parse.
+enum Rereading {
+    /// A command, which is not as long as it was taken to be.
+    Command { end: usize },
+    /// None. What the pin says about it, and where it goes on.
+    Refused {
+        errors: Vec<(fln_parse::BytePos, String)>,
+        /// What declares its names all the same, best first.
+        completions: Vec<String>,
+        next: usize,
+    },
 }
 
-pub(crate) fn is_splittable_trailing_parse_error(
-    error: &fln_parse::NatDefinitionParseError,
-) -> bool {
-    is_unexpected_trailing_input_parse_error(error)
-        || matches!(
-            error,
-            fln_parse::NatDefinitionParseError::OutsideSeedGrammar {
-                expected: fln_parse::NatDefinitionExpectation::EndOfCommand,
-                ..
-            }
-        )
+impl Rereading {
+    fn next(&self) -> usize {
+        match self {
+            Self::Command { end } => *end,
+            Self::Refused { next, .. } => *next,
+        }
+    }
 }
 
-fn is_unexpected_trailing_input_error(error: &EngineExecutionError) -> bool {
+/// The parse error that `error` is, unless the parser gave up: that is no answer.
+pub(crate) fn parse_refusal(
+    error: &EngineExecutionError,
+) -> Option<&fln_parse::NatDefinitionParseError> {
+    use fln_parse::builtin_interpreter::ParserFailure;
     let mut current = error;
     while let EngineExecutionError::BatchCommand { error, .. } = current {
         current = error;
     }
-    matches!(
-        current,
-        EngineExecutionError::Frontend(DefinitionFrontendError::Parse(parse_error))
-            if is_splittable_trailing_parse_error(parse_error)
-    )
+    match current {
+        EngineExecutionError::Frontend(DefinitionFrontendError::Parse(
+            fln_parse::NatDefinitionParseError::Source(_)
+            | fln_parse::NatDefinitionParseError::Build(_)
+            | fln_parse::NatDefinitionParseError::GeneratedParser {
+                error:
+                    ParserFailure::Resource(_) | ParserFailure::Boundary | ParserFailure::Description(_),
+                ..
+            },
+        )) => None,
+        EngineExecutionError::Frontend(DefinitionFrontendError::Parse(error)) => Some(error),
+        _ => None,
+    }
+}
+
+/// Read the command at `at` again if `error` says that it did not parse, whatever text it was
+/// given. None if that was the right text: then it is this reader that cannot read it.
+fn read_again(
+    error: &EngineExecutionError,
+    reader: &mut Option<(usize, fln_parse::CommandReader)>,
+    (file, text): (usize, &[u8]),
+    (at, source): (fln_parse::BytePos, &[u8]),
+    grammar: &source_check::grammar::SourceGrammar,
+) -> Option<Rereading> {
+    use fln_parse::builtin_interpreter::NextCommand;
+    parse_refusal(error)?;
+    if reader.as_ref().is_none_or(|(of, _)| *of != file) {
+        *reader = Some((file, fln_parse::CommandReader::of(text).ok()?));
+    }
+    let (_, reader) = reader.as_ref()?;
+    match grammar
+        .enter(|| reader.next(at, Some(grammar.file())))
+        .ok()?
+    {
+        NextCommand::Command { kind, end } => {
+            if kind
+                .is_some_and(|kind| kind == unused_variables::parser_kind(&["Command", "import"]))
+            {
+                let mut first = at.0;
+                lean_skip_trivia(text, &mut first);
+                return Some(Rereading::Refused {
+                    errors: vec![(
+                        fln_parse::BytePos(first),
+                        "invalid 'import' command, it must be used in the beginning of the file"
+                            .to_owned(),
+                    )],
+                    completions: Vec::new(),
+                    // The pin reads nothing after it.
+                    next: text.len(),
+                });
+            }
+            let taken = at.0 + source.len();
+            let between = text.get(end.0.min(taken)..end.0.max(taken))?;
+            let is_same = grammar.enter(|| source_check::modules::execution::is_trivia(between));
+            (!is_same).then_some(Rereading::Command { end: end.0 })
+        }
+        NextCommand::Refused {
+            errors,
+            partial,
+            next,
+        } => Some(Rereading::Refused {
+            errors: errors
+                .into_iter()
+                .map(|error| (error.at, error.message))
+                .collect(),
+            completions: partial.map_or(Vec::new(), |partial| {
+                grammar.enter(|| reader.completions(at, &partial, Some(grammar.file())))
+            }),
+            next: next.0,
+        }),
+    }
 }
 
 /// Authoritative parse rejections that Lean prints as positioned `error:` lines
@@ -14014,7 +14603,11 @@ pub fn lean_parse_diagnostic(
             Some((*at, "error", message.clone()))
         }
         fln_parse::NatDefinitionParseError::Lexical { diagnostics }
-            if !diagnostics.is_empty() && diagnostics.iter().all(|d| d.message != "token") =>
+            // Where the pin says that a comment does not end depends on the whole text.
+            if !diagnostics.is_empty()
+                && diagnostics
+                    .iter()
+                    .all(|d| !matches!(d.message, "token" | "unterminated comment")) =>
         {
             diagnostics
                 .first()

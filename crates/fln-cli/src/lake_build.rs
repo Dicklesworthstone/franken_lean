@@ -81,6 +81,18 @@ impl Failure {
     fn io(path: &Path, error: std::io::Error) -> Self {
         Self::new("io", format!("{}: {error}", path.display()))
     }
+    /// What stopped is an output beside the `.olean` of a module that was checked. A lean-only
+    /// build makes such outputs where a complete build left some: they follow their module.
+    fn beside_olean(mut self, lean_only: bool) -> Self {
+        if !self.authority && matches!(self.class, "unsupported" | "capability") {
+            self.detail.push_str(if lean_only {
+                "\nThe module itself was checked. A complete build is installed, whose other files cannot be made from it; `lake clean` removes them."
+            } else {
+                "\nThe module itself was checked. `lake build --fln-lean-only` publishes the .olean files alone."
+            });
+        }
+        self
+    }
     fn render(self, json: bool) -> MultiplexerOutput {
         self.render_as(json, "fln.lake-build/2", "lake build")
     }
@@ -438,6 +450,8 @@ struct BuildPlan<'a> {
     ir: BTreeSet<Name>,
     ilean: BTreeSet<Name>,
     libraries: BTreeSet<Name>,
+    /// Nothing but what a target names with its facet is made beside a checked `.olean`.
+    lean_only: bool,
     selectors: Vec<String>,
     /// Query results preserve request order and duplicates independently of
     /// the deduplicated compilation graph and its combined facet demands.
@@ -467,7 +481,7 @@ impl<'a> BuildPlan<'a> {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ModuleFacet {
     LeanArts,
     C,
@@ -515,7 +529,12 @@ impl ModuleFacet {
 
 #[derive(Clone, Copy)]
 pub(super) enum BuildCommand {
-    Build { quiet: bool, allow_empty: bool },
+    Build {
+        quiet: bool,
+        allow_empty: bool,
+        /// `leanArts`, named or implied, is the checked `.olean` files alone.
+        lean_only: bool,
+    },
     LibraryTest,
     Query,
 }
@@ -675,6 +694,7 @@ fn plan_modules<'a>(
     sources: &'a local_dependencies::Sources,
     targets: &[String],
     build_libraries: bool,
+    lean_only: bool,
     inputs: &mut SourceInputs,
     cancellation: Option<&dyn fln::CancellationProbe>,
 ) -> Result<BuildPlan<'a>, Failure> {
@@ -698,6 +718,7 @@ fn plan_modules<'a>(
         ir: BTreeSet::new(),
         ilean: BTreeSet::new(),
         libraries: BTreeSet::new(),
+        lean_only,
         selectors: Vec::new(),
         requests: Vec::new(),
     };
@@ -754,9 +775,17 @@ fn plan_modules<'a>(
                     )));
                 }
                 plan.select(&module, owner, inputs.budget)?;
-                plan.libraries.insert(module);
+                if lean_only {
+                    // As if each module had been named, which the snapshot then repeats.
+                    plan.selectors.push(olean_selector(owner, &module));
+                    plan.requests.push((module, ModuleFacet::Olean));
+                } else {
+                    plan.libraries.insert(module);
+                }
             }
-            plan.selectors.push(selector);
+            if !lean_only {
+                plan.selectors.push(selector);
+            }
             continue;
         }
         let Some((module, facet)) = (if aggregate {
@@ -773,7 +802,9 @@ fn plan_modules<'a>(
                 "facet `{facet}` is unavailable; supported module facets: +Module:olean, +Module:olean.server, +Module:olean.private, +Module:ir, +Module:ir.sig, +Module:ilean, +Module:c, +Module:leanArts"
             ))
         })?;
-        let by_path = selected_file.is_some() || source_facet(target).is_some();
+        let lean_only = lean_only && facet == ModuleFacet::LeanArts;
+        let facet = if lean_only { ModuleFacet::Olean } else { facet };
+        let by_path = lean_only || selected_file.is_some() || source_facet(target).is_some();
         let (module, owner) = match selected_file {
             Some(file) => file,
             None => module_target(sources, module)?,
@@ -804,6 +835,10 @@ fn plan_modules<'a>(
         }
     }
     Ok(plan)
+}
+
+fn olean_selector(owner: &local_dependencies::Package, module: &Name) -> String {
+    format!("@{}/+{}:olean", owner.identity, module.to_display_string())
 }
 
 /// Resolve build and query selectors against the outputs of this compilation
@@ -1400,6 +1435,7 @@ struct CompileFacets<'a> {
     executable: &'a BTreeSet<Name>,
     metadata: &'a BTreeSet<Name>,
     libraries: &'a BTreeMap<Name, library::Inputs>,
+    lean_only: bool,
     cancellation: Option<&'a dyn fln::CancellationProbe>,
     session: Option<&'a mut source_check::BuildSession>,
 }
@@ -1532,6 +1568,65 @@ impl TargetClosure {
     }
 }
 
+/// The sources of all targets with the same external imports, in the same order.
+struct Program<'a> {
+    external: Vec<Name>,
+    commands: bool,
+    modules: Vec<fln::SourceModuleInput<'a>>,
+    targets: Vec<Name>,
+}
+
+/// Every [`Program`] of a build.
+#[derive(Default)]
+struct Programs<'a>(Vec<Program<'a>>);
+
+impl<'a> Programs<'a> {
+    fn of(
+        entries: &[Name],
+        closures: &[TargetClosure],
+        modules: &'a BTreeMap<Name, Module>,
+    ) -> Self {
+        let mut programs = Vec::<(Program<'a>, BTreeMap<&'a Name, &'a Module>)>::new();
+        for (entry, closure) in entries.iter().zip(closures) {
+            let same = programs.iter().position(|(program, _)| {
+                program.external == closure.external && program.commands == closure.commands
+            });
+            let place = same.unwrap_or_else(|| {
+                let program = Program {
+                    external: closure.external.clone(),
+                    commands: closure.commands,
+                    modules: Vec::new(),
+                    targets: Vec::new(),
+                };
+                programs.push((program, BTreeMap::new()));
+                programs.len() - 1
+            });
+            programs[place].0.targets.push(entry.clone());
+            let local = closure.local.iter();
+            programs[place]
+                .1
+                .extend(local.filter_map(|name| modules.get_key_value(name)));
+        }
+        let programs = programs.into_iter().map(|(mut program, sources)| {
+            program.modules = sources
+                .into_iter()
+                .map(|(name, module)| fln::SourceModuleInput {
+                    name,
+                    source: &module.source,
+                })
+                .collect();
+            program
+        });
+        Self(programs.collect())
+    }
+
+    fn find(&self, external: &[Name], commands: bool) -> Option<&Program<'a>> {
+        self.0
+            .iter()
+            .find(|program| program.external == external && program.commands == commands)
+    }
+}
+
 fn compile(
     root: &Path,
     mut facets: CompileFacets<'_>,
@@ -1542,6 +1637,8 @@ fn compile(
     macro_config: Option<&source_check::ImportedMacroConfig>,
 ) -> Result<Compilation, Failure> {
     let cancellation = facets.cancellation;
+    let lean_only = facets.lean_only;
+    let beside_olean = |failure: Failure| failure.beside_olean(lean_only);
     let mut artifacts = BTreeMap::new();
     let mut compiled_inputs = BTreeMap::new();
     let mut logical_only = BTreeMap::new();
@@ -1559,11 +1656,18 @@ fn compile(
     // order is observable on failure and is not rearranged to manufacture hits.
     let mut active: Option<(Vec<Name>, bool, source_check::ModuleBuildContext)> = None;
     let mut artifact_bytes = 0usize;
-    let mut targets = facets
+    let targets: Vec<_> = facets
         .entries
         .iter()
         .map(|entry| TargetClosure::collect(entry, modules, &mut query_sources))
-        .peekable();
+        .collect();
+    // A context can serve all targets that import the same. Tell it which sources these are.
+    let programs = if facets.session.is_none() {
+        Programs::of(facets.entries, &targets, modules)
+    } else {
+        Programs::default()
+    };
+    let mut targets = targets.into_iter().peekable();
     let mut start = 0;
     while let Some(mut group) = targets.next() {
         if cancellation.is_some_and(fln::CancellationProbe::is_cancelled) {
@@ -1620,6 +1724,7 @@ fn compile(
             .as_ref()
             .is_none_or(|(roots, mode, _)| roots != &external || *mode != commands)
         {
+            let program = programs.find(&external, commands);
             let (context, report) = source_check::ModuleBuildContext::load(
                 &external,
                 root,
@@ -1636,6 +1741,7 @@ fn compile(
                     header_warmup: facets.header_warmup.take(),
                     macros: macro_config,
                     session: facets.session.as_deref_mut(),
+                    program: program.map(|program| (&program.modules[..], &program.targets[..])),
                 },
                 &inputs,
             )
@@ -1771,7 +1877,8 @@ fn compile(
                             request.overlap_ilean(|| compile(std::num::NonZeroUsize::MIN))
                         })
                         .unwrap_or_else(|| compile(if index == 0 { jobs } else { shared }));
-                    let (file, module) = compiled_ir(result, &artifact, "module")?;
+                    let (file, module) =
+                        compiled_ir(result, &artifact, "module").map_err(beside_olean)?;
                     native = Some((inputs, module));
                     Some(file.bytes)
                 } else {
@@ -1782,7 +1889,8 @@ fn compile(
                 // declarations whenever supported. The encoder replaces the
                 // logical artifact only after the whole module compiles.
                 if let Some(inputs) = facets.libraries.get(&artifact.name) {
-                    native = Some((inputs, embed_ir(&mut artifact)?));
+                    let module = embed_ir(&mut artifact).map_err(beside_olean)?;
+                    native = Some((inputs, module));
                 } else if artifact.companions.is_none()
                     && let Err(error) = embed_ir(&mut artifact)
                 {
@@ -1801,10 +1909,17 @@ fn compile(
                         jobs.get() > 1 && index + 1 < artifact_count,
                         cancellation,
                     )
-                    .map_err(|(class, detail, authority)| Failure {
-                        class,
-                        detail,
-                        authority,
+                    .map_err(|(class, detail, authority)| {
+                        let failure = Failure {
+                            class,
+                            detail,
+                            authority,
+                        };
+                        if facets.libraries.contains_key(&artifact.name) {
+                            beside_olean(failure)
+                        } else {
+                            failure
+                        }
                     })?;
                 match outcome {
                     Outcome::Complete(bytes) => Some(bytes),
@@ -1871,13 +1986,14 @@ fn compile(
                     .ok_or_else(|| {
                         Failure::new("internal-fault", "missing checked library provenance")
                     })?;
-                family.library = Some(inputs.emit(
+                let outputs = inputs.emit(
                     &compiled,
                     &family,
                     &modules[&artifact.name].source,
                     row.result_root,
                     facets.cancellation,
-                )?);
+                );
+                family.library = Some(outputs.map_err(beside_olean)?);
             }
             if let Some(previous) = artifacts.get(&artifact.name) {
                 if previous != &family {
@@ -2568,7 +2684,10 @@ fn build(
         if cancellation.is_some_and(fln::CancellationProbe::is_cancelled) {
             return Err(Failure::new("cancelled", "source request cancelled"));
         }
-        let BuildCommand::Build { quiet, allow_empty } = command else {
+        let BuildCommand::Build {
+            quiet, allow_empty, ..
+        } = command
+        else {
             return Ok(MultiplexerOutput::success(requests.render(&[], json)?));
         };
         let mut warnings = control
@@ -2605,6 +2724,13 @@ fn build(
         &sources,
         targets,
         !matches!(command, BuildCommand::Query),
+        matches!(
+            command,
+            BuildCommand::Build {
+                lean_only: true,
+                ..
+            }
+        ),
         &mut inputs,
         cancellation,
     )?;
@@ -2677,6 +2803,7 @@ fn build(
                 executable: &executable,
                 metadata: &metadata,
                 libraries: &libraries,
+                lean_only: plan.lean_only,
                 cancellation,
                 session: resident.as_mut(),
             },
@@ -2960,10 +3087,15 @@ fn build(
         } else {
             format!(" and {} C files with Lake build metadata", libraries.len())
         };
-        let legacy = logical_only
+        const REASONS: usize = 3;
+        let mut legacy = logical_only
             .values()
+            .take(REASONS)
             .map(|reason| format!(" Logical .olean only, no embedded IR: {reason}."))
             .collect::<String>();
+        if let Some(more @ 1..) = logical_only.len().checked_sub(REASONS) {
+            legacy.push_str(&format!(" So are {more} more modules."));
+        }
         let output: String = provenance
             .iter()
             .filter_map(|row| messages.get(&row.name).map(String::as_str))
@@ -3878,10 +4010,12 @@ mod publication_tests {
             BuildCommand::Build {
                 quiet: false,
                 allow_empty: false,
+                lean_only: false,
             },
             BuildCommand::Build {
                 quiet: true,
                 allow_empty: false,
+                lean_only: false,
             },
             BuildCommand::Query,
             BuildCommand::LibraryTest,

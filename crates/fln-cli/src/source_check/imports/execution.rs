@@ -377,6 +377,57 @@ fn failure_in_source(
     failure(error, presentation)
 }
 
+/// An error of the source file `entry` as `lean` reports it: its place, another place for the case
+/// that this is none in the file, its tag and its text. None for what is not such an error.
+pub(in crate::source_check) fn lean_module_error(
+    error: &fln::source_check::modules::SourceModuleCheckError,
+    entry: &Name,
+    source: &[u8],
+) -> Option<(usize, usize, &'static str, String)> {
+    let (_, _, exit) = error.disposition();
+    // Lean logs source diagnostics on stdout, using a one-based line and a
+    // zero-based Unicode codepoint column. Preserve the typed frontend until
+    // after locating it: flattening it first loses both the diagnostic name
+    // and its token position. Errors without a token location use the known
+    // command start; unsupported syntax and other nonanswers keep their
+    // distinct operational failure presentation.
+    match error {
+        fln::source_check::modules::SourceModuleCheckError::Header {
+            module,
+            error: parse_error,
+        } if module == entry && exit == 1 => fln::lean_parse_diagnostic(parse_error)
+            .map(|(at, tag, message)| (at.0, 0, tag, message)),
+        fln::source_check::modules::SourceModuleCheckError::NonModuleImport {
+            module, at, ..
+        } if module == entry => Some((at.0, 0, "error", error.to_string())),
+        fln::source_check::modules::SourceModuleCheckError::Source {
+            module,
+            error:
+                fln::SourceCheckError::Scope {
+                    offset: command_start,
+                    message,
+                    ..
+                },
+        } if module == entry && exit == 1 => {
+            let (at, tag, message) =
+                fln::lean_scope_diagnostic(source, fln_parse::BytePos(*command_start), message);
+            Some((at.0, *command_start, tag, message))
+        }
+        fln::source_check::modules::SourceModuleCheckError::Source {
+            module,
+            error:
+                fln::SourceCheckError::Command {
+                    offset: command_start,
+                    error: cause,
+                    ..
+                },
+        } if module == entry => cause
+            .lean_command_diagnostic(source, fln_parse::BytePos(*command_start))
+            .map(|(at, tag, message)| (at.0, *command_start, tag, message)),
+        _ => None,
+    }
+}
+
 fn module_failure(
     error: fln::source_check::modules::SourceModuleCheckError,
     presentation: Presentation,
@@ -385,91 +436,12 @@ fn module_failure(
     display: &str,
 ) -> MultiplexerOutput {
     let (class, authority, exit) = error.disposition();
-    // Lean logs source diagnostics on stdout, using a one-based line and a
-    // zero-based Unicode codepoint column. Preserve the typed frontend until
-    // after locating it: flattening it first loses both the diagnostic name
-    // and its token position. Errors without a token location use the known
-    // command start; unsupported syntax and other nonanswers keep their
-    // distinct operational failure presentation.
-    if matches!(presentation, Presentation::Lean) {
-        match &error {
-            fln::source_check::modules::SourceModuleCheckError::Header {
-                module,
-                error: parse_error,
-            } if module == entry && exit == 1 => {
-                if let Some((at, tag, message)) = fln::lean_parse_diagnostic(parse_error)
-                    && let Some(output) =
-                        render_lean_diagnostic(display, source, at.0, 0, tag, message, exit)
-                {
-                    return output;
-                }
-            }
-            fln::source_check::modules::SourceModuleCheckError::NonModuleImport {
-                module,
-                at,
-                ..
-            } if module == entry => {
-                if let Some(output) = render_lean_diagnostic(
-                    display,
-                    source,
-                    at.0,
-                    0,
-                    "error",
-                    error.to_string(),
-                    exit,
-                ) {
-                    return output;
-                }
-            }
-            fln::source_check::modules::SourceModuleCheckError::Source {
-                module,
-                error:
-                    fln::SourceCheckError::Scope {
-                        offset: command_start,
-                        message,
-                        ..
-                    },
-            } if module == entry && exit == 1 => {
-                let (at, tag, message) =
-                    fln::lean_scope_diagnostic(source, fln_parse::BytePos(*command_start), message);
-                if let Some(output) = render_lean_diagnostic(
-                    display,
-                    source,
-                    at.0,
-                    *command_start,
-                    tag,
-                    message,
-                    exit,
-                ) {
-                    return output;
-                }
-            }
-            fln::source_check::modules::SourceModuleCheckError::Source {
-                module,
-                error:
-                    fln::SourceCheckError::Command {
-                        offset: command_start,
-                        error: cause,
-                        ..
-                    },
-            } if module == entry => {
-                if let Some((at, tag, message)) =
-                    cause.lean_command_diagnostic(source, fln_parse::BytePos(*command_start))
-                    && let Some(output) = render_lean_diagnostic(
-                        display,
-                        source,
-                        at.0,
-                        *command_start,
-                        tag,
-                        message,
-                        exit,
-                    )
-                {
-                    return output;
-                }
-            }
-            _ => {}
-        }
+    if matches!(presentation, Presentation::Lean)
+        && let Some((at, fallback, tag, message)) = lean_module_error(&error, entry, source)
+        && let Some(output) =
+            render_lean_diagnostic(display, source, at, fallback, tag, message, exit)
+    {
+        return output;
     }
     failure(
         Failure::new(class, &error.to_string(), authority, exit),
@@ -504,13 +476,14 @@ fn with_observed_prefix(
     let Some(mut observed) = observed else {
         return failed;
     };
-    if observed.exit_code != 0 && !(observed.exit_code == 1 && observed.stderr.is_empty()) {
-        return observed;
-    }
-    if let Err(error) = append(&mut observed.stdout, &failed.stdout) {
+    if let Err(error) = append(&mut observed.stdout, &failed.stdout)
+        .and_then(|()| append(&mut observed.stderr, &failed.stderr))
+    {
         return failure(error, Presentation::Lean);
     }
     failed.stdout = observed.stdout;
+    failed.stderr = observed.stderr;
+    failed.exit_code = crate::lean_messages::worse(observed.exit_code, failed.exit_code);
     failed
 }
 
@@ -1171,7 +1144,7 @@ fn run_loaded(
             let mut observed_prefix = None;
             let mut observe = |module: &Name, observations: fln::SourceCommandObservation<'_>| {
                 if module == &names[0] && !observations.is_complete() {
-                    observed_prefix = Some(crate::render_lean_source_observation(observations, sink));
+                    observed_prefix = Some(crate::render_lean_source_messages(observations, sink));
                 }
             };
             let execution = if let Some(mut prepared) = macro_inputs {

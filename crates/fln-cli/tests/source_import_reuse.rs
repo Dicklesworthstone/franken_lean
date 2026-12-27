@@ -105,47 +105,50 @@ fn appended_copy(scratch: &Scratch, binary: &Path, relative: &str) -> PathBuf {
     copy
 }
 
-/// The store after one admission of `Init.Prelude`: the closure record, the sealed base image
-/// built from it (same key), the module record, and the key these imports stood for last.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The store after one admission of `Init.Prelude`: the record of the closure and that of the
+/// module, the bundle with the sealed module, the set of all modules of that import, the list of
+/// those of the closure (same key), and the key these imports stood for last.
 fn prelude_records(scratch: &Scratch, closure_key: &str) -> Vec<String> {
     let store = scratch.0.join("records");
     let records = scratch.files("records");
     let closure = format!("{closure_key}.record");
-    let image = format!("{closure_key}.baseimg");
-    let modules: Vec<&String> = records
-        .iter()
-        .filter(|name| **name != closure && **name != image)
-        .filter(|name| !name.ends_with(".last"))
-        .collect();
-    let last: Vec<&String> = records.iter().filter(|n| n.ends_with(".last")).collect();
-    let ([module], [last]) = (&modules[..], &last[..]) else {
-        panic!("one module record and one last key beside {closure} and {image}: {records:?}");
+    let list = format!("{closure_key}.list");
+    let of_kind = |kind| -> Vec<&String> {
+        let named = records.iter().filter(|name| name.ends_with(kind));
+        named.filter(|name| **name != closure).collect()
     };
-    let key: String = std::fs::read(store.join(last))
-        .unwrap()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    assert_eq!(key, closure_key);
+    let (modules, bundles, last) = (of_kind(".record"), of_kind(".baseimg"), of_kind(".last"));
+    let ([module], [bundle], [last]) = (&modules[..], &bundles[..], &last[..]) else {
+        panic!("one module record, one bundle and one last key beside {closure}: {records:?}");
+    };
+    assert_eq!(hex(&std::fs::read(store.join(last)).unwrap()), closure_key);
     let mut expected = vec![
         closure.clone(),
-        image.clone(),
+        list,
+        "sets".to_owned(),
         (*module).clone(),
+        (*bundle).clone(),
         (*last).clone(),
     ];
     expected.sort();
     assert_eq!(records, expected);
+    assert_eq!(scratch.files("records/sets").len(), 1);
     assert!(module.ends_with(".record"), "{records:?}");
     let bytes = std::fs::read(store.join(module)).unwrap();
     assert!(bytes.starts_with(b"fln.import-module-reuse-record/1\n"));
-    // The image opens only if its own seal verifies, and it is bound to this closure record.
+    // The bundle opens only if its own seal verifies. It has the name of its contents and is
+    // bound to the authority of the record, but to no import: others may use it too.
     let record = ImportReuseRecord::parse(&std::fs::read(store.join(&closure)).unwrap())
         .expect("the stored closure record");
-    let sealed = MappedBaseImage::open(&store.join(&image), None).expect("a sealed base image");
+    let sealed = MappedBaseImage::open(&store.join(bundle), None).expect("a sealed bundle");
     let seal = sealed.seal();
-    assert_eq!(seal.inputs_digest, record.key.0);
+    assert_eq!(format!("{}.baseimg", hex(&seal.inputs_digest)), **bundle);
     assert_eq!(seal.authority_digest, record.checker.0);
-    assert_eq!(seal.logical_root, record.result_root.0);
+    assert_eq!(seal.logical_root, [0; 32]);
     records
 }
 
@@ -276,7 +279,7 @@ fn check_source_reuses_its_recorded_prelude_closure_and_says_so() {
 }
 
 /// A `module` file sees what its imports export. The first run makes that world and seals it
-/// beside the image of the closure. Later runs answer the same, from both images or without.
+/// beside the modules of the closure. Later runs answer the same, from both images or without.
 #[test]
 fn a_module_file_seals_the_world_it_was_checked_in() {
     let Some(_) = pinned_lib() else {
@@ -292,33 +295,26 @@ fn a_module_file_seals_the_world_it_was_checked_in() {
     assert!(first_out.contains("\"theorems\":2"), "{first_out}");
     let key = member(&first_out, "closureKey").unwrap().to_owned();
 
+    // The next run is told of the closure and of the world.
     let records = scratch.files("records");
-    let closure = format!("{key}.baseimg");
-    let worlds: Vec<&String> = records
-        .iter()
-        .filter(|name| name.ends_with(".baseimg") && **name != closure)
-        .collect();
-    let [world] = worlds[..] else {
-        panic!("one world beside {closure}: {records:?}");
+    let last = records.iter().find(|name| name.ends_with(".last")).unwrap();
+    let last = hex(&std::fs::read(store.join(last)).unwrap());
+    let world = &format!("{}.baseimg", last.strip_prefix(&key).unwrap());
+    let images = records.iter().filter(|name| name.ends_with(".baseimg"));
+    let bundles: Vec<&String> = images.filter(|name| *name != world).collect();
+    let [bundle] = bundles[..] else {
+        panic!("one bundle beside {world}: {records:?}");
     };
-    assert!(records.contains(&closure), "{records:?}");
+    assert!(records.contains(world), "{records:?}");
     // It opens under its own key only, and for the authority that admitted the closure.
     let bytes = std::fs::read(store.join(format!("{key}.record"))).unwrap();
     let record = ImportReuseRecord::parse(&bytes).expect("the stored closure record");
     let sealed = MappedBaseImage::open(&store.join(world), None).expect("a sealed world");
-    let hex = |bytes: &[u8]| -> String { bytes.iter().map(|byte| format!("{byte:02x}")).collect() };
     assert_eq!(
         format!("{}.baseimg", hex(&sealed.seal().inputs_digest)),
         *world
     );
     assert_eq!(sealed.seal().authority_digest, record.checker.0);
-    // The next run is told of both.
-    let last = records.iter().find(|name| name.ends_with(".last")).unwrap();
-    let last = std::fs::read(store.join(last)).unwrap();
-    assert_eq!(
-        hex(&last),
-        format!("{key}{}", world.replace(".baseimg", ""))
-    );
 
     let second = check_source(&entry, &store, &[]);
     let second_out = second.stdout();
@@ -336,9 +332,9 @@ fn a_module_file_seals_the_world_it_was_checked_in() {
         first.seconds, second.seconds, plain.seconds
     );
 
-    // A world that is missing its end, or is the image of the closure, is made again.
+    // A world that is missing its end, or is the bundle, is made again.
     let right = std::fs::read(store.join(world)).unwrap();
-    let other = std::fs::read(store.join(&closure)).unwrap();
+    let other = std::fs::read(store.join(bundle)).unwrap();
     for wrong in [&right[..right.len() - 1], &other[..]] {
         std::fs::write(store.join(world), wrong).unwrap();
         let again = check_source(&entry, &store, &[]).stdout();
@@ -346,6 +342,49 @@ fn a_module_file_seals_the_world_it_was_checked_in() {
         assert!(std::fs::read(store.join(world)).unwrap() == right);
     }
     assert_eq!(scratch.files("records"), records);
+}
+
+/// Several plain files read a sealed closure as one does: what its modules registered is there for
+/// each of them, here the class `Inhabited`.
+#[test]
+fn a_file_imported_from_source_reads_what_a_sealed_closure_registered() {
+    let Some(lib) = pinned_lib() else {
+        eprintln!("SKIP: pinned Reference lib/lean absent or LEAN_PATH overrides it");
+        return;
+    };
+    let scratch = Scratch::new("plain-program");
+    scratch.write(
+        "src/Helper.lean",
+        "prelude\nimport Init.Prelude\ninstance made : Inhabited Nat := Inhabited.mk 3\n",
+    );
+    let entry = scratch.write(
+        "src/Main.lean",
+        "prelude\nimport Helper\ntheorem same : Eq (@Inhabited.default Nat _) 3 := rfl\n#check made\n",
+    );
+    let run = |without_images: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_lean"));
+        command
+            .arg(&entry)
+            .current_dir(entry.parent().unwrap())
+            .env("LEAN_PATH", &lib)
+            .env("FLN_IMPORT_REUSE_DIR", scratch.0.join("records"));
+        if without_images {
+            command.env("FLN_NO_BASE_IMAGE", "1");
+        }
+        let output = command.output().expect("run lean");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    // Admitted and sealed, read from what was sealed, and put together from the records.
+    for without_images in [false, false, true] {
+        assert_eq!(run(without_images), "made : Inhabited Nat\n");
+    }
+    let records = scratch.files("records");
+    assert!(
+        records.iter().any(|name| name.ends_with(".baseimg")),
+        "{records:?}"
+    );
 }
 
 /// The planted negatives at `check-source`, on a private copy of the real Prelude:

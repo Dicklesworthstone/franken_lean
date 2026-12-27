@@ -8,9 +8,10 @@
 //! council ([`super::imported`]), whose effect reaches a record only through the
 //! result root every reuse compares, and the record store, which is untrusted by
 //! design.
+use super::base_image_cache::bundles::Shelf;
 pub use super::base_image_cache::worlds::WorldKey;
 use super::base_image_cache::worlds::{Opened, Validated, World, WorldStore, Worlds};
-pub use super::contexts::SourceEntry;
+pub use super::contexts::SourceProgram;
 use super::imported::{
     SourceImportHost, SourceOleanImport, SourceOleanImportError, SourceOleanImportLimits,
 };
@@ -29,12 +30,16 @@ pub type ImportReuse = fln_admission::reuse::ImportReuse<SourceOleanImport>;
 
 type ImportResult<T> = std::result::Result<T, SourceOleanImportError>;
 
-fn image_report(key: ImportClosureKey, modules: usize) -> ImportPostureReport {
+fn image_report(
+    key: ImportClosureKey,
+    record: RecordLookup,
+    modules: usize,
+) -> ImportPostureReport {
     ImportPostureReport {
         posture: ImportPosture::ReuseVerified,
         admission: ImportAdmission::Reused,
         key: Some(key),
-        record: RecordLookup::Hit,
+        record,
         record_write: RecordWrite::NotAttempted,
         reused_modules: modules,
         council_modules: 0,
@@ -57,6 +62,7 @@ pub struct ForeseenImage {
     checker: CheckerIdentity,
     limits: SourceOleanImportLimits,
     import: SourceOleanImport,
+    record: RecordLookup,
     opened: Opened,
     tables: Tables,
 }
@@ -68,9 +74,9 @@ pub struct ImportClosure<'a> {
     pub roots: &'a [Name],
     pub options: &'a KVMap,
     pub limits: SourceOleanImportLimits,
-    /// The one file that this import is for, if there is just one. A sealed image can then serve
-    /// a `module` file too: it has the worlds that this file asks for, and no others.
-    pub entry: Option<SourceEntry<'a>>,
+    /// The files that this import is for, if they are known. A sealed image can then serve
+    /// `module` files too: it has the worlds that these files ask for, and no others.
+    pub program: Option<SourceProgram<'a>>,
 }
 
 /// An [`ImportClosure`] by what its parts hold, for a caller that digested the files and did not
@@ -78,17 +84,20 @@ pub struct ImportClosure<'a> {
 #[derive(Clone, Copy)]
 pub struct DigestedClosure<'a> {
     pub modules: &'a [ModuleDigests<'a>],
+    /// What each of the modules imports, in the order of its header. An import can be put
+    /// together from sealed modules only if these are right.
+    pub imports: &'a [&'a [Name]],
     pub roots: &'a [Name],
     pub options: &'a KVMap,
     pub limits: SourceOleanImportLimits,
-    pub entry: Option<SourceEntry<'a>>,
+    pub program: Option<SourceProgram<'a>>,
 }
 
 /// What a caller expects to import, before it knows.
 #[derive(Clone, Copy)]
 pub struct Expected<'a> {
     pub closure: ImportClosureKey,
-    /// The worlds of a `module` file, and the bounds that its declarations are held to.
+    /// The worlds of its `module` files, and the bounds that their declarations are held to.
     pub worlds: &'a [WorldKey],
     pub admission: EngineAdmissionLimits,
 }
@@ -119,22 +128,22 @@ impl ForeseenImage {
                 .iter()
                 .map(|world| scope.spawn(|| worlds.open(*world, expected.admission, &origin).ok()))
                 .collect();
-            let import = super::base_image_cache::try_open_sealed_base_image(
-                &origin,
-                &image_file(directory, key),
+            let import = Sealed {
+                path: &image_file(directory, key),
                 key,
-                reuse.checker,
-                &limits,
+                checker: reuse.checker,
+                store: reuse.store,
                 options,
-                || reuse.store.load(key),
-            );
+                limits,
+            }
+            .open(&origin);
             let worlds: Vec<World> = readers
                 .into_iter()
                 .filter_map(|reader| reader.join().ok()?)
                 .collect();
             (import, worlds)
         });
-        let import = import.ok()??;
+        let (import, record) = import?;
         let validated = Validated::of(&worlds, import.engine.environment());
         let views: Vec<_> = validated
             .iter()
@@ -149,6 +158,7 @@ impl ForeseenImage {
             checker: reuse.checker,
             limits,
             import,
+            record,
             opened: Opened { worlds, validated },
             tables,
         })
@@ -160,13 +170,13 @@ impl ForeseenImage {
         key: ImportClosureKey,
         checker: CheckerIdentity,
         limits: &SourceOleanImportLimits,
-    ) -> Option<(SourceOleanImport, Opened)> {
+    ) -> Option<(SourceOleanImport, RecordLookup, Opened)> {
         let same = self.key == key
             && self.checker == checker
             && super::base_image_cache::same_bounds(&self.limits, limits);
         same.then(|| {
             self.tables.install();
-            (self.import, self.opened)
+            (self.import, self.record, self.opened)
         })
     }
 }
@@ -186,45 +196,116 @@ fn world_store(
 }
 
 impl SourceOleanImport {
-    /// An import from an image can be used only with every world that `entry` asks for: it does
+    /// An import from an image can be used only with every world that `program` asks for: it does
     /// not hold what another would be made of. `opened` are worlds that are there already.
     fn with_worlds(
         mut self,
-        entry: Option<&SourceEntry<'_>>,
+        program: Option<&SourceProgram<'_>>,
         store: WorldStore,
         opened: &Opened,
     ) -> Option<Self> {
-        let Some(entry) = entry else {
+        let Some(program) = program else {
             return Some(self);
         };
-        let needed = self.contexts.worlds_for(entry)?;
-        let admission = entry.limits.source.admission;
+        let needed = self.contexts.worlds_for(program)?;
+        let admission = program.limits.source.admission;
         self.contexts.worlds = Some(Worlds::open(store, &needed, admission, opened)?);
         Some(self)
     }
 
-    /// The worlds that the file of this import asks for, for [`Expected`]. The next run finds
+    /// The worlds that the files of this import ask for, for [`Expected`]. The next run finds
     /// them sealed even if this one still has to make them.
     pub fn world_keys(&self) -> &[WorldKey] {
         self.contexts.worlds.as_ref().map_or(&[], Worlds::keys)
     }
 }
 
-/// The image of the closure with this key, if there is one, and what is asked of it.
-struct SealedImage<'a> {
+/// Where the closure with this key may lie sealed, and what is asked of it.
+#[derive(Clone, Copy)]
+struct Sealed<'a> {
+    /// Its own image.
     path: &'a std::path::Path,
     key: ImportClosureKey,
     checker: CheckerIdentity,
     store: &'a dyn ImportReuseStore,
     options: &'a KVMap,
     limits: SourceOleanImportLimits,
-    entry: Option<&'a SourceEntry<'a>>,
+}
+
+impl Sealed<'_> {
+    /// The sealed modules, which only a store with a directory has.
+    fn shelf(&self) -> Option<Shelf<'_>> {
+        Some(Shelf {
+            directory: self.store.base_image_directory()?,
+            checker: self.checker,
+            options: self.options,
+            limits: &self.limits,
+        })
+    }
+
+    /// The import from its own image, or from the modules it was put together from before.
+    fn open(&self, origin: &Engine) -> Option<(SourceOleanImport, RecordLookup)> {
+        if self.path.is_file() {
+            let import = super::base_image_cache::try_open_sealed_base_image(
+                origin,
+                self.path,
+                self.key,
+                self.checker,
+                &self.limits,
+                self.options,
+                || self.store.load(self.key),
+            );
+            if let Ok(Some(import)) = import {
+                return Some((import, RecordLookup::Hit));
+            }
+        }
+        self.with_record(self.shelf()?.open(self.key, origin).ok()?)
+    }
+
+    /// The import put together from these modules, which are all those of the closure.
+    fn compose(
+        &self,
+        origin: &Engine,
+        modules: &[ModuleDigests<'_>],
+        imports: &[&[Name]],
+        roots: &[Name],
+    ) -> Option<(SourceOleanImport, RecordLookup)> {
+        let import = (self.shelf()?).find(self.key, modules, imports, roots, origin);
+        self.with_record(import.ok()?)
+    }
+
+    /// An import that was put together does not need the record of its closure. If there is one,
+    /// they agree.
+    fn with_record(&self, import: SourceOleanImport) -> Option<(SourceOleanImport, RecordLookup)> {
+        let record = match self.store.load(self.key) {
+            Ok(Some(record)) => ImportReuseRecord::parse(&record).ok()?,
+            Ok(None) => return Some((import, RecordLookup::Absent)),
+            Err(reason) => return Some((import, RecordLookup::Unreadable(reason))),
+        };
+        let same = record.key == self.key.0
+            && record.checker == self.checker.digest()
+            && record.base_root == import.checked.base_logical_root.0
+            && record.declaration_root == import.checked.result_logical_root.0
+            && record.result_root == import.result_logical_root.0;
+        same.then_some((import, RecordLookup::Hit))
+    }
+}
+
+/// The modules of a closure and what each imports, for one who asks.
+type Parts<'a> = &'a dyn Fn(&mut dyn FnMut(&[ModuleDigests<'_>], &[&[Name]]));
+
+/// A [`Sealed`] closure, all that it is made of, and what it is for.
+struct SealedImage<'a> {
+    sealed: Sealed<'a>,
+    parts: Parts<'a>,
+    roots: &'a [Name],
+    program: Option<&'a SourceProgram<'a>>,
 }
 
 /// What a [`SealedImage`] turned out to be.
 enum Opening {
-    Import(Box<SourceOleanImport>),
-    /// It is sound, but the entry asks for a world that nobody has made yet.
+    Import(Box<SourceOleanImport>, RecordLookup),
+    /// It is sound, but the program asks for a world that nobody has made yet.
     LacksWorlds,
     Unusable,
 }
@@ -232,40 +313,36 @@ enum Opening {
 impl SealedImage<'_> {
     /// Open it for `origin`, or take it from `foreseen` if that is the same image.
     fn open(&self, origin: &Engine, foreseen: Option<Foreseen<'_>>) -> Opening {
+        let sealed = &self.sealed;
         // Only a store with a directory has worlds.
-        let directory = self.store.base_image_directory();
+        let directory = sealed.store.base_image_directory();
         let with_worlds = |import: SourceOleanImport, opened: &Opened| match directory {
             Some(directory) => {
-                let store = world_store(directory, self.key, self.checker, self.limits);
-                import.with_worlds(self.entry, store, opened)
+                let store = world_store(directory, sealed.key, sealed.checker, sealed.limits);
+                import.with_worlds(self.program, store, opened)
             }
-            None => self.entry.is_none().then_some(import),
+            None => self.program.is_none().then_some(import),
         };
         if directory.is_some()
             && let Some(image) = foreseen.and_then(|image| image())
-            && let Some((import, opened)) = image.confirm(self.key, self.checker, &self.limits)
+            && let Some((import, record, opened)) =
+                image.confirm(sealed.key, sealed.checker, &sealed.limits)
             && let Some(import) = with_worlds(import, &opened)
         {
-            return Opening::Import(Box::new(import));
+            return Opening::Import(Box::new(import), record);
         }
-        if !self.path.is_file() {
+        let mut import = sealed.open(origin);
+        if import.is_none() && directory.is_some() {
+            (self.parts)(&mut |modules, imports| {
+                import = sealed.compose(origin, modules, imports, self.roots);
+            });
+        }
+        let Some((import, record)) = import else {
             return Opening::Unusable;
-        }
-        let import = super::base_image_cache::try_open_sealed_base_image(
-            origin,
-            self.path,
-            self.key,
-            self.checker,
-            &self.limits,
-            self.options,
-            || self.store.load(self.key),
-        );
-        match import {
-            Ok(Some(import)) => match with_worlds(import, &Opened::default()) {
-                Some(import) => Opening::Import(Box::new(import)),
-                None => Opening::LacksWorlds,
-            },
-            _ => Opening::Unusable,
+        };
+        match with_worlds(import, &Opened::default()) {
+            Some(import) => Opening::Import(Box::new(import), record),
+            None => Opening::LacksWorlds,
         }
     }
 }
@@ -275,10 +352,7 @@ impl SealedImage<'_> {
 /// no admission decision. The caller must still verify every registration
 /// against the installed partition and recapture user code if selected.
 pub fn try_discover_complete_image(
-    modules: &[ModuleDigests<'_>],
-    roots: &[Name],
-    options: &KVMap,
-    limits: SourceOleanImportLimits,
+    closure: DigestedClosure<'_>,
     posture: ImportPostureRequest<'_>,
 ) -> Option<(
     SourceOleanImport,
@@ -288,6 +362,14 @@ pub fn try_discover_complete_image(
     let ImportPostureRequest::ReuseVerified(reuse) = posture else {
         return None;
     };
+    let DigestedClosure {
+        modules,
+        imports,
+        roots,
+        options,
+        limits,
+        program: _,
+    } = closure;
     if limits.check.admission.policy != VerificationPolicy::Release
         || modules.is_empty()
         || roots.is_empty()
@@ -297,22 +379,23 @@ pub fn try_discover_complete_image(
     }
     let directory = reuse.store.base_image_directory()?;
     let key = ImportClosureKey::of_digests(modules, roots, options, reuse.checker);
-    let path = image_file(directory, key);
-    let import = super::base_image_cache::try_open_sealed_base_image(
-        &Engine::from_environment(Environment::new()),
-        &path,
+    let origin = Engine::from_environment(Environment::new());
+    let sealed = Sealed {
+        path: &image_file(directory, key),
         key,
-        reuse.checker,
-        &limits,
+        checker: reuse.checker,
+        store: reuse.store,
         options,
-        || reuse.store.load(key),
-    )
-    .ok()??;
+        limits,
+    };
+    let (import, record) =
+        (sealed.open(&origin)).or_else(|| sealed.compose(&origin, modules, imports, roots))?;
     if import.modules.len() != modules.len() {
         return None;
     }
     let candidates = import.image_candidates(limits).ok()?;
-    Some((import, image_report(key, modules.len()), candidates))
+    let report = image_report(key, record, modules.len());
+    Some((import, report, candidates))
 }
 
 impl Engine {
@@ -338,7 +421,7 @@ impl Engine {
             roots,
             options,
             limits,
-            entry: None,
+            program: None,
         };
         self.import_olean_closure(closure, posture, None, cancellation)
     }
@@ -358,10 +441,11 @@ impl Engine {
         };
         let DigestedClosure {
             modules,
+            imports,
             roots,
             options,
             limits,
-            entry,
+            program,
         } = closure;
         let directory = reuse.store.base_image_directory()?;
         if !self.may_use_a_sealed_image(roots, &limits) {
@@ -369,16 +453,22 @@ impl Engine {
         }
         let key = ImportClosureKey::of_digests(modules, roots, options, reuse.checker);
         let image = SealedImage {
-            path: &image_file(directory, key),
-            key,
-            checker: reuse.checker,
-            store: reuse.store,
-            options,
-            limits,
-            entry: entry.as_ref(),
+            sealed: Sealed {
+                path: &image_file(directory, key),
+                key,
+                checker: reuse.checker,
+                store: reuse.store,
+                options,
+                limits,
+            },
+            parts: &|with| with(modules, imports),
+            roots,
+            program: program.as_ref(),
         };
         match image.open(self, foreseen) {
-            Opening::Import(import) => Some((*import, image_report(key, modules.len()))),
+            Opening::Import(import, record) => {
+                Some((*import, image_report(key, record, modules.len())))
+            }
             Opening::LacksWorlds | Opening::Unusable => None,
         }
     }
@@ -407,10 +497,11 @@ impl Engine {
             roots,
             options,
             limits,
-            entry,
+            program,
         } = closure;
         let prepare = || SourceImportHost::prepare(self, modules, roots, limits, cancellation);
         let mut prepared = None;
+        let mut digests = Vec::new();
         let base_image = match &posture {
             ImportPostureRequest::ReuseVerified(reuse)
                 if self.may_use_a_sealed_image(roots, &limits) =>
@@ -424,7 +515,8 @@ impl Engine {
                         Err(host) => host,
                     });
                 }
-                let key = ImportClosureKey::compute(modules, roots, options, reuse.checker);
+                digests = ModuleDigests::of(modules);
+                let key = ImportClosureKey::of_digests(&digests, roots, options, reuse.checker);
                 let path = match directory {
                     Some(dir) => Some(image_file(dir, key)),
                     None => reuse.store.base_image_path(key),
@@ -445,17 +537,32 @@ impl Engine {
             && let Some((path, key, checker, store)) = &base_image
         {
             let image = SealedImage {
-                path,
-                key: *key,
-                checker: *checker,
-                store: *store,
-                options,
-                limits,
-                entry: entry.as_ref(),
+                sealed: Sealed {
+                    path,
+                    key: *key,
+                    checker: *checker,
+                    store: *store,
+                    options,
+                    limits,
+                },
+                // Who imports what is read only if the closure as a whole is not sealed.
+                parts: &|with| {
+                    let decode = limits.check.decode;
+                    let imports: Result<Vec<_>, _> = modules
+                        .iter()
+                        .map(|module| olean_module_imports(module.artifact, decode))
+                        .collect();
+                    if let Ok(imports) = imports {
+                        let imports: Vec<_> = imports.iter().map(Vec::as_slice).collect();
+                        with(&digests, &imports);
+                    }
+                },
+                roots,
+                program: program.as_ref(),
             };
             match image.open(self, foreseen) {
-                Opening::Import(import) => {
-                    let report = image_report(*key, modules.len());
+                Opening::Import(import, record) => {
+                    let report = image_report(*key, record, modules.len());
                     return Ok(Outcome::Complete((*import, report)));
                 }
                 // The parts of its imports are needed to make the world, so everything else is
@@ -492,15 +599,27 @@ impl Engine {
             (&mut outcome, base_image)
             && (report.record == RecordLookup::Hit || report.record_write == RecordWrite::Stored)
         {
-            if !sealed {
+            // Module by module if that is possible. Other imports can then use them too.
+            let in_modules = || {
+                let shelf = Shelf {
+                    directory: store.base_image_directory()?,
+                    checker,
+                    options,
+                    limits: &limits,
+                };
+                (shelf.publish(key, store, modules, roots, import)).ok()
+            };
+            if !sealed && in_modules().is_none() {
                 let _ = super::base_image_cache::try_publish_sealed_base_image(
                     &path, key, checker, &limits, import,
                 );
             }
-            // The worlds of this file are made when it is run, and kept then.
+            // The worlds of these files are made when they are run, and kept then. If they are
+            // too many for that, each is still made only once in this run.
             if let Some(directory) = store.base_image_directory()
-                && let Some(needed) = entry.and_then(|entry| import.contexts.worlds_for(&entry))
+                && let Some(program) = &program
             {
+                let needed = import.contexts.worlds_for(program).unwrap_or_default();
                 let store = world_store(directory, key, checker, limits);
                 import.contexts.worlds = Some(Worlds::to_be_made(store, &needed));
             }
@@ -612,7 +731,7 @@ use std::collections::BTreeMap;
 mod composed_tests;
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::base_image_cache::{publish_image_of, worlds::HOST};
     use super::super::imported::tests::{closure, inputs, limits, n, on_import_stack, pinned_lib};
     use super::*;
@@ -634,11 +753,11 @@ mod tests {
         }
     }
 
-    pub(super) fn identity(name: &str) -> CheckerIdentity {
+    pub(in crate::source_check::modules) fn identity(name: &str) -> CheckerIdentity {
         CheckerIdentity::of_executable(name.as_bytes())
     }
 
-    pub(super) fn import_with(
+    pub(in crate::source_check::modules) fn import_with(
         modules: &[OleanModuleInput<'_>],
         roots: &[Name],
         posture: ImportPostureRequest<'_>,
@@ -657,7 +776,7 @@ mod tests {
             .expect("the pinned closure imports completely")
     }
 
-    pub(super) fn reuse<'a>(
+    pub(in crate::source_check::modules) fn reuse<'a>(
         checker: CheckerIdentity,
         store: &'a dyn ImportReuseStore,
     ) -> ImportPostureRequest<'a> {
@@ -963,6 +1082,65 @@ mod tests {
         built.artifacts[0].bytes.clone()
     }
 
+    /// The three parts of a `module` file that imports nothing.
+    fn built_module(name: &Name, source: &str) -> [Vec<u8>; 3] {
+        let built = Engine::builder()
+            .build_empty()
+            .compile_source_modules(
+                &[SourceModuleInput {
+                    name,
+                    source: source.as_bytes(),
+                }],
+                name,
+                &KVMap::new(),
+                source_bounds(),
+                OleanWriteBudget::default(),
+            )
+            .expect("the module builds")
+            .into_complete()
+            .expect("the module builds completely");
+        let artifact = &built.artifacts[0];
+        let companions = artifact.companions.as_ref().expect("three parts");
+        [
+            artifact.bytes.clone(),
+            companions.server.clone(),
+            companions.private.clone(),
+        ]
+    }
+
+    fn source_bounds() -> super::super::SourceModuleCheckLimits {
+        super::super::SourceModuleCheckLimits::new(SourceCheckLimits::new(
+            EngineAdmissionLimits::new(Budget::for_stack_bytes(2 * 1024 * 1024)),
+        ))
+    }
+
+    /// The images lie in one known directory.
+    pub(in crate::source_check::modules) struct Directory(Images);
+    impl Directory {
+        pub(in crate::source_check::modules) fn new() -> Self {
+            Self(Images::new())
+        }
+    }
+    impl ImportReuseStore for Directory {
+        fn base_image_directory(&self) -> Option<&std::path::Path> {
+            Some(self.0.dir.path())
+        }
+        fn load(&self, key: ImportClosureKey) -> Result<Option<Vec<u8>>, String> {
+            self.0.load(key)
+        }
+        fn save(&self, key: ImportClosureKey, bytes: &[u8]) -> Result<(), String> {
+            self.0.save(key, bytes)
+        }
+    }
+
+    /// Whether an import came from an image, and how many worlds it has.
+    fn sealed(import: &SourceOleanImport) -> (bool, usize) {
+        (
+            import.engine.environment().has_base_layer(),
+            import.contexts.worlds.as_ref().map_or(0, Worlds::ready),
+        )
+    }
+
     pub(super) struct Images {
         records: Memory,
         dir: fln_core::scratch::ScratchRoot,
@@ -1136,7 +1314,15 @@ mod tests {
 
             let digests = ModuleDigests::of(&modules);
             let discover = |bounds, posture| {
-                try_discover_complete_image(&digests, &roots, &KVMap::new(), bounds, posture)
+                let closure = DigestedClosure {
+                    modules: &digests,
+                    imports: &[&[]],
+                    roots: &roots,
+                    options: &KVMap::new(),
+                    limits: bounds,
+                    program: None,
+                };
+                try_discover_complete_image(closure, posture)
             };
             let image = discover(limits(1), reuse(checker, &store));
             assert_eq!(image.is_some(), fixed_directory);
@@ -1257,7 +1443,7 @@ mod tests {
                     roots: &roots,
                     options: &options,
                     limits: bounds,
-                    entry: None,
+                    program: None,
                 };
                 let result = engine
                     .import_olean_closure(closure, posture, Some(foreseen), None)
@@ -1342,10 +1528,11 @@ mod tests {
                 let before = store.1.get();
                 let closure = DigestedClosure {
                     modules: &modules,
+                    imports: &[&[]],
                     roots: &roots,
                     options: &options,
                     limits: bounds,
-                    entry: None,
+                    program: None,
                 };
                 let found = engine.import_sealed_closure(closure, &posture, None);
                 (found, store.1.get() - before)
@@ -1377,20 +1564,7 @@ mod tests {
     /// them, and sees there exactly what it sees without. No other file passes for that world.
     #[test]
     fn a_module_file_finds_its_worlds_sealed() {
-        /// The images lie in one known directory.
-        struct Directory(Images);
-        impl ImportReuseStore for Directory {
-            fn base_image_directory(&self) -> Option<&std::path::Path> {
-                Some(self.0.dir.path())
-            }
-            fn load(&self, key: ImportClosureKey) -> Result<Option<Vec<u8>>, String> {
-                self.0.load(key)
-            }
-            fn save(&self, key: ImportClosureKey, bytes: &[u8]) -> Result<(), String> {
-                self.0.save(key, bytes)
-            }
-        }
-        const LIB: &[u8] = b"module\nprelude\n\
+        const LIB: &str = "module\nprelude\n\
             @[expose] public noncomputable def Lib.shown (P : Prop) : Prop := P\n\
             public noncomputable def Lib.hidden (P : Prop) : Prop := P\n\
             public theorem Lib.fact (P : Prop) (h : P) : P := h\n\
@@ -1412,38 +1586,26 @@ mod tests {
             let store = Directory(Images::new());
             let checker = identity("worlds");
             let (lib, main, options) = ([n("Lib")], n("Main"), KVMap::new());
-            let bounds = super::super::SourceModuleCheckLimits::new(SourceCheckLimits::new(
-                EngineAdmissionLimits::new(Budget::for_stack_bytes(2 * 1024 * 1024)),
-            ));
+            let bounds = source_bounds();
             let input = |name, source| SourceModuleInput { name, source };
-            let built = Engine::builder()
-                .build_empty()
-                .compile_source_modules(
-                    &[input(&lib[0], LIB)],
-                    &lib[0],
-                    &options,
-                    bounds,
-                    OleanWriteBudget::default(),
-                )
-                .expect("Lib builds")
-                .into_complete()
-                .expect("Lib builds completely");
-            let artifact = &built.artifacts[0];
-            let companions = artifact.companions.as_ref().expect("three parts");
+            let [exported, server, private] = &built_module(&lib[0], LIB);
             let modules = [OleanModuleInput {
                 name: &lib[0],
-                artifact: &artifact.bytes,
-                server_artifact: Some(&companions.server),
-                private_artifact: Some(&companions.private),
+                artifact: exported,
+                server_artifact: Some(server),
+                private_artifact: Some(private),
             }];
             let import = |source, posture| {
+                let program = [input(&main, source)];
                 let closure = ImportClosure {
                     modules: &modules,
                     roots: &lib,
                     options: &options,
                     limits: limits(1),
-                    entry: Some(SourceEntry {
-                        module: input(&main, source),
+                    program: Some(SourceProgram {
+                        modules: &program,
+                        targets: std::slice::from_ref(&main),
+                        implicit_init: false,
                         limits: bounds,
                     }),
                 };
@@ -1451,12 +1613,6 @@ mod tests {
                     .import_olean_closure(closure, posture, None, None)
                     .expect("imports");
                 imported.into_complete().expect("a whole import").0
-            };
-            let sealed = |import: &SourceOleanImport| {
-                (
-                    import.engine.environment().has_base_layer(),
-                    import.contexts.worlds.as_ref().map_or(0, Worlds::ready),
-                )
             };
             // The root and the constants of the checked module, or why it is refused.
             let check = |import: &SourceOleanImport, source| {
@@ -1478,6 +1634,7 @@ mod tests {
             let images = || {
                 let files = std::fs::read_dir(store.0.dir.path()).unwrap();
                 let mut files: Vec<_> = files.map(|file| file.unwrap().path()).collect();
+                files.retain(|file| file.extension().is_some_and(|kind| kind == "baseimg"));
                 files.sort();
                 files
             };
@@ -1494,7 +1651,7 @@ mod tests {
             assert_eq!(check(&first, SHOWN), expected);
             assert_eq!(sealed(&first), (false, 1));
             let files = images();
-            assert_eq!(files.len(), 2, "the closure and one world");
+            assert_eq!(files.len(), 2, "the modules and one world");
             let second = import(SHOWN, reuse(checker, &store));
             assert_eq!(sealed(&second), (true, 1));
             assert_eq!(second.world_keys(), first.world_keys());
@@ -1577,6 +1734,170 @@ mod tests {
                 assert!(std::fs::read(file).unwrap() == *right, "sealed again");
             }
         });
+    }
+
+    /// The files of a program import modules from outside and each other, in any order. They are
+    /// checked and compiled over sealed worlds to the same results as without them, also where a
+    /// module from outside comes after a file of the program.
+    #[test]
+    fn a_program_finds_the_worlds_of_its_files_sealed() {
+        use super::super::{SourceModuleCacheLimits, SourceModuleSession};
+        let library = |name: &str| {
+            format!(
+                "module\nprelude\n\
+                 @[expose, reducible] public noncomputable def {name}.same (P : Prop) : Prop := P\n\
+                 public noncomputable def {name}.hidden (P : Prop) : Prop := P\n"
+            )
+        };
+        const PLAIN: [&str; 3] = [
+            "prelude\nimport First\n\
+             @[reducible] noncomputable def A.same (P : Prop) : Prop := First.same P\n\
+             theorem A.open (P : Prop) (h : P) : First.hidden P := h\n",
+            "prelude\nimport Second\n\
+             @[reducible] noncomputable def B.same (P : Prop) : Prop := Second.same P\n",
+            "prelude\nimport A\nimport B\n\
+             theorem t (P : Prop) (h : P) : A.same (B.same P) := h\n",
+        ];
+        const MODULES: [&str; 3] = [
+            "module\nprelude\npublic import First\n\
+             @[expose, reducible] public noncomputable def A.same (P : Prop) : Prop := First.same P\n\
+             public noncomputable def A.hidden (P : Prop) : Prop := P\n",
+            "module\nprelude\npublic import Second\n\
+             @[expose, reducible] public noncomputable def B.same (P : Prop) : Prop := Second.same P\n",
+            "module\nprelude\nimport A\nimport B\n\
+             theorem t (P : Prop) (h : P) : A.same (B.same P) := h\n",
+        ];
+        const REFUSED: &str = "module\nprelude\nimport A\nimport B\n\
+             theorem t (P : Prop) (h : P) : A.same (Second.hidden P) := h\n";
+        on_import_stack(|| {
+            let (options, bounds) = (KVMap::new(), source_bounds());
+            let roots = [n("First"), n("Second")];
+            let parts = [
+                built_module(&roots[0], &library("First")),
+                built_module(&roots[1], &library("Second")),
+            ];
+            let modules: Vec<_> = (roots.iter().zip(&parts))
+                .map(|(name, [exported, server, private])| OleanModuleInput {
+                    name,
+                    artifact: exported,
+                    server_artifact: Some(server),
+                    private_artifact: Some(private),
+                })
+                .collect();
+            let names = [n("A"), n("B"), n("Main")];
+            let stores = [(); 3].map(|()| Directory(Images::new()));
+            let import = |sources: &[&str; 3], targets: &[Name], posture| {
+                let program: Vec<_> = program(&names, sources);
+                let closure = ImportClosure {
+                    modules: &modules,
+                    roots: &roots,
+                    options: &options,
+                    limits: limits(1),
+                    program: Some(SourceProgram {
+                        modules: &program[..if targets.contains(&names[2]) { 3 } else { 2 }],
+                        targets,
+                        implicit_init: true,
+                        limits: bounds,
+                    }),
+                };
+                let imported = Engine::from_environment(Environment::new())
+                    .import_olean_closure(closure, posture, None, None)
+                    .expect("imports");
+                imported.into_complete().expect("a whole import").0
+            };
+            // Everything that checking the program gives, or why it is refused.
+            let check = |import: &SourceOleanImport, sources| {
+                import
+                    .check_source_modules(
+                        &program(&names, sources),
+                        &names[2],
+                        &options,
+                        bounds,
+                        None,
+                    )
+                    .map(|outcome| {
+                        let result = outcome.into_complete().expect("a whole check");
+                        (
+                            result.checked.engine.environment().clone(),
+                            result.checked.engine.logical_root(&options),
+                            result.entry_imported_logical_root,
+                            result.entry_exported_declarations,
+                        )
+                    })
+                    .map_err(|error| error.to_string())
+            };
+            // The files that a build of `targets`, one after the other, writes.
+            let build = |import: SourceOleanImport, sources, targets: &[Name]| {
+                let retention = SourceModuleCacheLimits::default();
+                let mut session = SourceModuleSession::from_lean_imports(
+                    import,
+                    options.clone(),
+                    bounds,
+                    retention,
+                );
+                let program = program(&names, sources);
+                let mut files = Vec::new();
+                for target in targets {
+                    // A target is given with what it imports, and with nothing else.
+                    let needed: Vec<_> = (program.iter().copied())
+                        .filter(|input| *target == names[2] || input.name == target)
+                        .collect();
+                    let built = session
+                        .compile(&needed, target, OleanWriteBudget::default())
+                        .expect("builds");
+                    let built = built.into_complete().expect("builds completely");
+                    files.extend(built.artifacts.into_iter().map(|artifact| {
+                        let parts = artifact
+                            .companions
+                            .map(|parts| (parts.server, parts.private));
+                        (artifact.name, artifact.bytes, parts)
+                    }));
+                }
+                files
+            };
+            let recheck = || ImportPostureRequest::Recheck;
+            let checker = identity("programs");
+            let programs = [(&PLAIN, 2, 2), (&MODULES, 5, 4)];
+            for ((sources, worlds, without_main), store) in programs.into_iter().zip(&stores) {
+                let main = &names[2..];
+                let expected = check(&import(sources, main, recheck()), sources);
+                let (environment, ..) = expected.as_ref().expect("a sound program");
+                assert!(environment.contains(&n("Second.same")));
+
+                let first = import(sources, main, reuse(checker, store));
+                assert_eq!(sealed(&first), (false, 0));
+                assert_eq!(first.world_keys().len(), worlds);
+                assert!(check(&first, sources) == expected);
+                let second = import(sources, main, reuse(checker, store));
+                assert_eq!(sealed(&second), (true, worlds));
+                assert!(check(&second, sources) == expected);
+
+                // The two files alone are other targets, and need no other worlds.
+                for (targets, worlds) in [(main, worlds), (&names[..2], without_main)] {
+                    let expected = build(import(sources, targets, recheck()), sources, targets);
+                    assert_eq!(expected.len(), if targets.len() == 1 { 3 } else { 2 });
+                    let import = import(sources, targets, reuse(checker, store));
+                    assert_eq!(sealed(&import), (true, worlds));
+                    assert!(build(import, sources, targets) == expected);
+                }
+            }
+
+            // What a module from outside does not export is as absent.
+            let refused = [MODULES[0], MODULES[1], REFUSED];
+            let expected = check(&import(&refused, &names[2..], recheck()), &refused);
+            assert!(expected.is_err());
+            for _ in 0..2 {
+                let import = import(&refused, &names[2..], reuse(checker, &stores[2]));
+                assert!(check(&import, &refused) == expected);
+            }
+        });
+        fn program<'a>(names: &'a [Name; 3], sources: &[&'a str; 3]) -> Vec<SourceModuleInput<'a>> {
+            let of = |(name, source): (&'a Name, &&'a str)| SourceModuleInput {
+                name,
+                source: source.as_bytes(),
+            };
+            names.iter().zip(sources).map(of).collect()
+        }
     }
 
     /// Tables read on other threads say what the elaborating thread would have read itself.

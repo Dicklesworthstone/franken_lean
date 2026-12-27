@@ -1071,6 +1071,23 @@ enum InternedConstantKind {
     },
 }
 
+/// Where [`build_base_image_bytes`] puts constants of these names, if it is given them in this
+/// order. What goes into the image beside them can then say which of them it means.
+pub fn constant_slots<'a>(
+    names: impl IntoIterator<Item = &'a Name>,
+) -> Result<Vec<u32>, BaseImageError> {
+    let digests: Vec<u64> = names.into_iter().map(canonical_name_digest).collect();
+    let mphf = BbHashMphf::build(&digests);
+    digests
+        .iter()
+        .map(|digest| {
+            mphf.lookup(*digest).ok_or(BaseImageError::CorruptPayload(
+                "bbhash failed to map inserted key",
+            ))
+        })
+        .collect()
+}
+
 /// Build a sealed `fln.baseimg/1` byte image in memory from an admitted slice
 /// of [`ConstantInfo`] declarations, a cryptographic [`BaseImageSeal`], and
 /// optional pre-compiled grammar / discrimination-tree sections.
@@ -1885,12 +1902,22 @@ impl fln_env::base_layer::EnvBaseLayer for MappedBaseImage {
         self.slot_name(slot).map_err(|e| e.to_string())
     }
 
+    fn base_slot_has_name(&self, slot: u32, name: &Name) -> Option<bool> {
+        let mut r = self.constant_reader_at_slot(slot).ok()?;
+        let _digest = r.read_u64().ok()?;
+        self.name_equals_node(r.read_u32().ok()?, name).ok()
+    }
+
     fn base_slot_kind_tag(&self, slot: u32) -> Result<u8, String> {
         self.slot_kind_tag(slot).map_err(|e| e.to_string())
     }
 
     fn base_slot_leaf_str(&self, slot: u32) -> Option<Option<&str>> {
         self.slot_leaf_str(slot)
+    }
+
+    fn base_slot_numeric_suffix(&self, slot: u32) -> Option<(usize, bool)> {
+        self.slot_numeric_suffix(slot)
     }
 
     fn base_aux_blobs(&self) -> (&[u8], &[u8]) {
@@ -2514,6 +2541,29 @@ impl MappedBaseImage {
         Err(BaseImageError::CorruptPayload("name depth exceeded limit"))
     }
 
+    /// How many numbers end the name at `slot`, and whether `_hyg` stands before them.
+    fn slot_numeric_suffix(&self, slot: u32) -> Option<(usize, bool)> {
+        let mut r = self.constant_reader_at_slot(slot).ok()?;
+        let _digest = r.read_u64().ok()?;
+        let mut node = r.read_u32().ok()?;
+        let names = self.sec_names.slice(self.mapping.as_slice());
+        for depth in 0..MAX_DECODE_DEPTH {
+            let at = usize::try_from(node)
+                .ok()?
+                .checked_mul(16)?
+                .checked_add(4)?;
+            let record = names.get(at..at.checked_add(16)?)?;
+            let word =
+                |at: usize| Some(u32::from_le_bytes(record.get(at..at + 4)?.try_into().ok()?));
+            match record[0] {
+                2 => node = word(4)?,
+                1 => return Some((depth, self.decode_str(word(8)?, word(12)?).ok()? == "_hyg")),
+                _ => return Some((depth, false)),
+            }
+        }
+        None
+    }
+
     /// O(1) BBHash MPHF slot lookup with exact name-digest and zero-allocation
     /// canonical-name verification.
     pub fn lookup_slot(&self, name: &Name) -> Result<Option<u32>, BaseImageError> {
@@ -3093,6 +3143,7 @@ pub fn digest_bytes(bytes: &[u8]) -> [u8; 32] {
 mod tests {
     use super::*;
     use fln_core::scratch::ScratchRoot;
+    use fln_env::base_layer::EnvBaseLayer as _;
     use std::sync::Arc;
 
     fn mk_name(parts: &[&str]) -> Name {
@@ -3323,6 +3374,20 @@ mod tests {
                 c.name().to_display_string()
             );
         }
+        // Where each of them lies is known before the image is built.
+        let slots = constant_slots(consts.iter().map(ConstantInfo::name)).unwrap();
+        assert_eq!(slots.len(), consts.len());
+        for (constant, slot) in consts.iter().zip(&slots) {
+            let name = constant.name();
+            assert_eq!(img_veb.lookup_slot(name).unwrap(), Some(*slot));
+            for other in &slots {
+                let has_name = img_veb.base_slot_has_name(*other, name);
+                assert_eq!(has_name, Some(other == slot));
+            }
+        }
+        let beyond = u32::try_from(consts.len()).unwrap();
+        assert_eq!(img_veb.base_slot_has_name(beyond, consts[0].name()), None);
+
         // Non-member lookup rejects cleanly in O(1).
         let absent = mk_name(&["Init", "DoesNotExist", "foo"]);
         assert!(!img_veb.contains_constant(&absent).unwrap());
@@ -3630,7 +3695,7 @@ mod tests {
             .scan_hygienic_names(1024, 64)
             .expect("scan supported")
             .expect("scan ok");
-        assert_eq!(scan.hygienic_names, vec![hyg_name]);
+        assert_eq!(scan.hygienic_names, [hyg_name]);
         // 8 ordinary constants (1 work each) + 1 hyg constant with 2 numeric suffixes (3 work).
         assert_eq!(scan.suffix_work, consts.len() + 2);
         // Tight depth limit triggers DepthLimit.
@@ -3652,6 +3717,13 @@ mod tests {
                 _ => None,
             };
             assert_eq!(mapped.slot_leaf_str(slot), Some(expected));
+            // What the scan asks of all of them, one at a time.
+            let is_hygienic = scan.hygienic_names.contains(&name);
+            let numbers = if is_hygienic { 2 } else { 0 };
+            assert_eq!(
+                mapped.base_slot_numeric_suffix(slot),
+                Some((numbers, is_hygienic))
+            );
         }
     }
 }

@@ -12,17 +12,25 @@
 //! are checked, and a file that fails any of that is as good as none. The image of the closure
 //! and a world never pass for each other: their contents begin differently, and each is sealed
 //! to its own key.
+//!
+//! A source file that imports other source files is checked in a world that has modules of both
+//! kinds. What the kept world of the external ones has for such a mixture are their declarations
+//! and [`JournalMarks`], which say where the rows of the others belong.
 
 use super::super::contexts::Step;
 use super::*;
 use crate::EngineAdmissionLimits;
 use fln_hash::domain::{Domain, DomainHasher};
 use std::collections::BTreeSet;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
 
 const WORLD_MAGIC: [u8; 8] = *b"FLNWRLD1";
-const WORLD_VERSION: u32 = 1;
+const WORLD_VERSION: u32 = 2;
+
+/// More worlds than are kept for one program. Each is a file of the size of its imports.
+pub(in crate::source_check::modules) const MAX_WORLDS: usize = 16;
 
 /// The code that makes a world out of admitted modules (`build.rs`).
 pub(in crate::source_check::modules) const HOST: &str = env!("FLN_IMPORT_HOST");
@@ -45,6 +53,155 @@ pub(in crate::source_check::modules) fn world_steps(steps: &[Step]) -> Option<Wo
         .collect()
 }
 
+/// Which rows of its journals each module of a world added.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(in crate::source_check::modules) struct JournalMarks {
+    journals: Vec<Name>,
+    /// For each module, in the order of the world: the journals (as positions in `journals`) that
+    /// it began or added to, and how long they were after it.
+    modules: Vec<Vec<(usize, usize)>>,
+}
+
+/// [`JournalMarks`] of a world that is being made.
+#[derive(Debug, Default)]
+pub(in crate::source_check::modules) struct Marking {
+    marks: JournalMarks,
+    /// Every journal so far: its position, and how long it is.
+    known: BTreeMap<Name, (usize, usize)>,
+}
+
+impl Marking {
+    /// `environment` has the metadata of one more module now.
+    pub(in crate::source_check::modules) fn module_done(&mut self, environment: &Environment) {
+        let mut touched = Vec::new();
+        for (name, state) in environment.extensions() {
+            let len = state.len();
+            match self.known.get_mut(name) {
+                Some((_, before)) if *before == len => {}
+                Some((journal, before)) => {
+                    *before = len;
+                    touched.push((*journal, len));
+                }
+                None => {
+                    let journal = self.marks.journals.len();
+                    self.marks.journals.push(name.clone());
+                    self.known.insert(name.clone(), (journal, len));
+                    touched.push((journal, len));
+                }
+            }
+        }
+        self.marks.modules.push(touched);
+    }
+
+    pub(in crate::source_check::modules) fn finish(self) -> Arc<JournalMarks> {
+        Arc::new(self.marks)
+    }
+}
+
+impl JournalMarks {
+    /// Marks of `modules`, which say of each of these `journals` how long it was after them.
+    pub(super) fn of(journals: Vec<Name>, modules: Vec<Vec<(usize, usize)>>) -> Arc<Self> {
+        Arc::new(Self { journals, modules })
+    }
+
+    /// `journals`, which are those of the whole world, as its first `modules` modules left them.
+    /// `None` if these are the marks of another world.
+    pub(in crate::source_check::modules) fn journals_after(
+        &self,
+        modules: usize,
+        journals: &BTreeMap<Name, ExtensionState>,
+    ) -> Option<Vec<ExtensionState>> {
+        let mut lengths = vec![None; self.journals.len()];
+        for &(journal, len) in self.modules.get(..modules)?.iter().flatten() {
+            *lengths.get_mut(journal)? = Some(len);
+        }
+        (self.journals.iter().zip(lengths))
+            .filter_map(|(name, len)| Some((name, len?)))
+            .map(|(name, len)| {
+                let whole = journals.get(name)?;
+                if whole.len() == len {
+                    Some(whole.clone())
+                } else {
+                    whole.prefix(len)
+                }
+            })
+            .collect()
+    }
+
+    /// The journals that the module at `position` began or added to, and its rows of them.
+    pub(in crate::source_check::modules) fn rows_of(
+        &self,
+        position: usize,
+    ) -> impl Iterator<Item = (&Name, Range<usize>)> {
+        let (before, module) = self.modules.split_at(position.min(self.modules.len()));
+        module.first().into_iter().flatten().map(|(journal, end)| {
+            let start = before
+                .iter()
+                .rev()
+                .find_map(|touched| touched.iter().find(|(other, _)| other == journal))
+                .map_or(0, |(_, len)| *len);
+            (&self.journals[*journal], start..*end)
+        })
+    }
+
+    pub(super) fn write_to(&self, out: &mut Vec<u8>) -> Result<(), String> {
+        let small = |number: usize| u32::try_from(number).map_err(|_| "too many journal marks");
+        write_names(out, self.journals.iter())?;
+        write_u32(out, small(self.modules.len())?);
+        for touched in &self.modules {
+            write_u32(out, small(touched.len())?);
+            for &(journal, len) in touched {
+                write_u32(out, small(journal)?);
+                write_u32(out, small(len)?);
+            }
+        }
+        Ok(())
+    }
+
+    /// Marks of a world of `modules` modules whose journals have these lengths.
+    pub(super) fn read_from(
+        r: &mut Reader<'_>,
+        modules: usize,
+        lengths: &BTreeMap<&Name, usize>,
+    ) -> Result<Arc<Self>, String> {
+        let journals: Result<Vec<_>, String> = (0..r.read_u32()?).map(|_| r.read_name()).collect();
+        let journals = journals?;
+        if r.read_u32()? as usize != modules {
+            return Err("marks of a world of other modules".into());
+        }
+        let mut reached = vec![None; journals.len()];
+        let mut marks = Vec::with_capacity(modules);
+        for _ in 0..modules {
+            let count = r.read_u32()? as usize;
+            if count > journals.len() {
+                return Err("too many journal marks".into());
+            }
+            let mut touched = Vec::with_capacity(count);
+            for _ in 0..count {
+                let journal = r.read_u32()? as usize;
+                let len = r.read_u32()? as usize;
+                let before = reached.get_mut(journal).ok_or("a mark of no journal")?;
+                if before.is_some_and(|before| before >= len) {
+                    return Err("journal marks out of order".into());
+                }
+                *before = Some(len);
+                touched.push((journal, len));
+            }
+            marks.push(touched);
+        }
+        let ends: BTreeMap<_, _> = (journals.iter().zip(reached))
+            .filter_map(|(name, len)| Some((name, len?)))
+            .collect();
+        if ends != *lengths || ends.len() != journals.len() {
+            return Err("journal marks do not end where the journals do".into());
+        }
+        Ok(Arc::new(Self {
+            journals,
+            modules: marks,
+        }))
+    }
+}
+
 /// A finished import world: its declarations, and the metadata of every module in it.
 #[derive(Debug, Clone)]
 pub(in crate::source_check::modules) struct World {
@@ -55,6 +212,7 @@ pub(in crate::source_check::modules) struct World {
     pub(in crate::source_check::modules) work: usize,
     pub(in crate::source_check::modules) bytes: usize,
     pub(in crate::source_check::modules) engine: Engine,
+    pub(in crate::source_check::modules) marks: Arc<JournalMarks>,
 }
 
 /// Where the worlds over one admitted closure are kept.
@@ -138,7 +296,7 @@ impl WorldStore {
             hash.update(&(bytes.len() as u64).to_le_bytes());
             hash.update(bytes);
         };
-        field(b"fln.import-world/1");
+        field(b"fln.import-world/2");
         field(&self.closure.0.0);
         field(HOST.as_bytes());
         for (name, private) in steps {
@@ -193,6 +351,7 @@ impl WorldStore {
             out.push(u8::from(*private));
         }
         write_extensions(&mut out, &sorted_extensions(environment))?;
+        world.marks.write_to(&mut out)?;
         write_import_sets(&mut out, &admitted)?;
         let sorry = crate::source_execution::compute_sorry_dependent_base_names(environment)
             .map_err(|error| format!("cannot index sorry dependencies: {error:?}"))?;
@@ -262,6 +421,11 @@ impl WorldStore {
         let journals = Journals::read(&mut r)?;
         journals.decode();
         let extensions = journals.finish()?;
+        let lengths = extensions
+            .iter()
+            .map(|state| (&state.descriptor.name, state.len()))
+            .collect();
+        let marks = JournalMarks::read_from(&mut r, steps.len(), &lengths)?;
         let sets = read_import_sets(&mut r)?;
         let sorry = read_names(&mut r)?;
         if r.pos != contents.len() {
@@ -297,6 +461,7 @@ impl WorldStore {
             work,
             bytes,
             engine,
+            marks,
         })
     }
 }
@@ -317,17 +482,26 @@ impl Worlds {
         opened: &Opened,
     ) -> Option<Self> {
         let origin = Engine::from_environment(Environment::new());
-        let known: Option<Vec<World>> = needed
-            .iter()
-            .map(|steps| {
-                opened
-                    .worlds
-                    .iter()
-                    .find(|world| world.is_for(steps, admission))
-                    .cloned()
-                    .or_else(|| store.open(store.key(steps), admission, &origin).ok())
-            })
-            .collect();
+        let known: Option<Vec<World>> = std::thread::scope(|scope| {
+            let worlds: Vec<_> = needed
+                .iter()
+                .map(|steps| {
+                    let there = opened.worlds.iter();
+                    let there = there.clone().find(|world| world.is_for(steps, admission));
+                    there.cloned().ok_or_else(|| {
+                        scope.spawn(|| store.open(store.key(steps), admission, &origin).ok())
+                    })
+                })
+                .collect();
+            worlds
+                .into_iter()
+                .map(|world| {
+                    world
+                        .or_else(|reader| reader.join().ok().flatten().ok_or(()))
+                        .ok()
+                })
+                .collect()
+        });
         Some(Self {
             known: Mutex::new(known?),
             validated: opened.validated.clone(),
@@ -362,46 +536,57 @@ impl Worlds {
         Some(known.result.clone())
     }
 
-    /// The world of `steps`, if it is there for these bounds.
+    /// The world of `steps`, if it is there for these bounds. A run that came to make its worlds
+    /// can find that an earlier one had made some of them.
     pub(in crate::source_check::modules) fn find(
         &self,
         steps: &[(Name, bool)],
         admission: EngineAdmissionLimits,
     ) -> Option<World> {
-        self.known
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .find(|world| world.is_for(steps, admission))
-            .cloned()
+        let known = |worlds: &[World]| {
+            let world = worlds.iter().find(|world| world.is_for(steps, admission));
+            world.cloned()
+        };
+        if let Some(world) = known(&self.known()) {
+            return Some(world);
+        }
+        let origin = Engine::from_environment(Environment::new());
+        let world = self.store.open(self.store.key(steps), admission, &origin);
+        let world = world.ok()?;
+        self.known().push(world.clone());
+        Some(world)
     }
 
-    /// Keep a world that was just made, here and for later runs, if it is one of those needed.
-    /// That it cannot be written costs those runs their head start and this one nothing.
+    fn known(&self) -> std::sync::MutexGuard<'_, Vec<World>> {
+        self.known.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Keep a world that was just made for the rest of this run, and for later ones too if it is
+    /// one of those needed. That it cannot be written costs them their head start and this run
+    /// nothing.
     pub(in crate::source_check::modules) fn keep(
         &self,
         steps: WorldSteps,
         admission: EngineAdmissionLimits,
         (work, bytes): (usize, usize),
-        engine: &Engine,
-    ) {
+        engine: Engine,
+        marks: Arc<JournalMarks>,
+    ) -> World {
         let key = self.store.key(&steps);
-        if !self.needed.contains(&key) || self.find(&steps, admission).is_some() {
-            return;
-        }
         let world = World {
             key,
             steps,
             admission,
             work,
             bytes,
-            engine: engine.clone(),
+            engine,
+            marks,
         };
-        let _ = self.store.publish(&world);
-        self.known
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(world);
+        if self.needed.contains(&key) {
+            let _ = self.store.publish(&world);
+        }
+        self.known().push(world.clone());
+        world
     }
 
     pub(in crate::source_check::modules) fn keys(&self) -> &[WorldKey] {
@@ -411,10 +596,7 @@ impl Worlds {
     /// How many of them are there.
     #[cfg(test)]
     pub(in crate::source_check::modules) fn ready(&self) -> usize {
-        self.known
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .len()
+        self.known().len()
     }
 }
 

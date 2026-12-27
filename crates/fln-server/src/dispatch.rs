@@ -327,7 +327,8 @@ fn check_document(
         }
     }
     let (completion, published) = terminal.unwrap_or((DiagnosticCompletion::Failed, false));
-    if !published || completion == DiagnosticCompletion::Failed {
+    // What was published is about this version, also if the check of it stopped somewhere.
+    if !published {
         write_protocol_message(output, clear_diagnostics_notification(uri))?;
     }
     if terminal.is_err() {

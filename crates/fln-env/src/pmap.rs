@@ -1097,6 +1097,44 @@ impl<K: PKey, V: Clone, D: DigestPolicy<K, V>> PMap<K, V, D> {
         self.len == 0
     }
 
+    /// The map that has the entries of all these, whose hashes differ in the last five bits
+    /// from those of every other one (`None` if they do not). What they share with it, digests
+    /// among it, is not made again.
+    pub fn join(parts: impl IntoIterator<Item = Self>) -> Option<Self> {
+        let mut children: [Option<Arc<Node<K, V, D>>>; 32] = [const { None }; 32];
+        let mut len = 0;
+        for part in parts {
+            len += part.len;
+            let Some(root) = part.root else { continue };
+            let mut put = |chunk: u32, child: Arc<Node<K, V, D>>| {
+                children[chunk as usize].replace(child).is_none()
+            };
+            let alone = match &*root {
+                Node::Leaf { hash, .. } => put(chunk(*hash, 0), Arc::clone(&root)),
+                Node::Branch {
+                    bitmap, children, ..
+                } => (0..32)
+                    .filter(|chunk| bitmap & (1 << chunk) != 0)
+                    .zip(children)
+                    .all(|(chunk, child)| put(chunk, Arc::clone(child))),
+            };
+            if !alone {
+                return None;
+            }
+        }
+        let bitmap = (children.iter().zip(0..32))
+            .filter(|(child, _)| child.is_some())
+            .fold(0_u32, |bitmap, (_, chunk)| bitmap | 1 << chunk);
+        let mut children: Vec<_> = children.into_iter().flatten().collect();
+        let root = match &children[..] {
+            [] => None,
+            // One leaf is a map by itself, not below a branch.
+            [only] if matches!(**only, Node::Leaf { .. }) => children.pop(),
+            _ => Some(Node::branch(bitmap, children)),
+        };
+        Some(Self { root, len })
+    }
+
     /// Cached Merkle root digest maintained incrementally in $O(\log_{32} N)$ per
     /// persistent mutation and read here in $O(1)$.
     #[inline]

@@ -79,6 +79,8 @@ pub(in crate::source_check::modules::imported) struct NamedSimpRows {
 }
 
 impl Replay<'_> {
+    /// Register the rows of every named set. A module's own journal has them set by set, and so
+    /// has the union: module after module, as every other journal.
     pub(in crate::source_check::modules::imported) fn activate_named(
         &self,
         env: &Environment,
@@ -86,89 +88,90 @@ impl Replay<'_> {
         reports: &mut [SourceMetadataReport],
         journals: &mut BTreeMap<Name, (Environment, Environment)>,
     ) -> Result<Outcome<Environment>> {
-        let env = match self.activate_named_set(
-            env,
-            Name::from_components(["method_specs_simp"]),
-            extension_name(),
-            rows.method_specs_simps,
-            reports,
-            |report| report.method_specs_simps,
-            journals,
-        )? {
-            Outcome::Complete(env) => env,
-            other => return Ok(other),
-        };
-        let env = match self.activate_named_set(
-            &env,
-            Name::from_components([native::norm_cast::NORM_CAST_UP_SET]),
-            Name::from_components(metadata::NORM_CAST_UP_EXTENSION.split('.')),
-            rows.norm_cast_up_simps,
-            reports,
-            |report| report.norm_cast_up_simps,
-            journals,
-        )? {
-            Outcome::Complete(env) => env,
-            other => return Ok(other),
-        };
-        let env = match self.activate_named_set(
-            &env,
-            Name::from_components([native::norm_cast::NORM_CAST_DOWN_SET]),
-            Name::from_components(metadata::NORM_CAST_DOWN_EXTENSION.split('.')),
-            rows.norm_cast_down_simps,
-            reports,
-            |report| report.norm_cast_down_simps,
-            journals,
-        )? {
-            Outcome::Complete(env) => env,
-            other => return Ok(other),
-        };
-        let env = match self.activate_named_set(
-            &env,
-            Name::from_components([native::norm_cast::NORM_CAST_SQUASH_SET]),
-            Name::from_components(metadata::NORM_CAST_SQUASH_EXTENSION.split('.')),
-            rows.norm_cast_squash_simps,
-            reports,
-            |report| report.norm_cast_squash_simps,
-            journals,
-        )? {
-            Outcome::Complete(env) => env,
-            other => return Ok(other),
-        };
-        let env = match self.activate_named_set(
-            &env,
-            Name::from_components([native::norm_cast::PUSH_CAST_SET]),
-            Name::from_components(metadata::PUSH_CAST_EXTENSION.split('.')),
-            rows.push_cast_simps,
-            reports,
-            |report| report.push_cast_simps,
-            journals,
-        )? {
-            Outcome::Complete(env) => env,
-            other => return Ok(other),
-        };
-        let env = match self.activate_named_set(
-            &env,
-            Name::from_components(["bitvec_to_nat"]),
-            Name::from_components(metadata::BITVEC_TO_NAT_EXTENSION.split('.')),
-            rows.bitvec_to_nat_simps,
-            reports,
-            |report| report.bitvec_to_nat_simps,
-            journals,
-        )? {
-            Outcome::Complete(env) => env,
-            other => return Ok(other),
-        };
-        self.activate_named_set(
-            &env,
-            Name::from_components(["bool_to_prop"]),
-            Name::from_components(metadata::BOOL_TO_PROP_EXTENSION.split('.')),
-            rows.bool_to_prop_simps,
-            reports,
-            |report| report.bool_to_prop_simps,
-            journals,
-        )
+        type Count = fn(&SourceMetadataReport) -> usize;
+        let dotted = |name: &str| Name::from_components(name.split('.'));
+        let sets: [(&str, Name, Vec<metadata::SimpEntry>, Count); 7] = [
+            (
+                "method_specs_simp",
+                extension_name(),
+                rows.method_specs_simps,
+                |report| report.method_specs_simps,
+            ),
+            (
+                native::norm_cast::NORM_CAST_UP_SET,
+                dotted(metadata::NORM_CAST_UP_EXTENSION),
+                rows.norm_cast_up_simps,
+                |report| report.norm_cast_up_simps,
+            ),
+            (
+                native::norm_cast::NORM_CAST_DOWN_SET,
+                dotted(metadata::NORM_CAST_DOWN_EXTENSION),
+                rows.norm_cast_down_simps,
+                |report| report.norm_cast_down_simps,
+            ),
+            (
+                native::norm_cast::NORM_CAST_SQUASH_SET,
+                dotted(metadata::NORM_CAST_SQUASH_EXTENSION),
+                rows.norm_cast_squash_simps,
+                |report| report.norm_cast_squash_simps,
+            ),
+            (
+                native::norm_cast::PUSH_CAST_SET,
+                dotted(metadata::PUSH_CAST_EXTENSION),
+                rows.push_cast_simps,
+                |report| report.push_cast_simps,
+            ),
+            (
+                "bitvec_to_nat",
+                dotted(metadata::BITVEC_TO_NAT_EXTENSION),
+                rows.bitvec_to_nat_simps,
+                |report| report.bitvec_to_nat_simps,
+            ),
+            (
+                "bool_to_prop",
+                dotted(metadata::BOOL_TO_PROP_EXTENSION),
+                rows.bool_to_prop_simps,
+                |report| report.bool_to_prop_simps,
+            ),
+        ];
+        let mut operations = vec![Vec::new(); reports.len()];
+        for (set, extension, rows, count_of) in sets {
+            let set = Name::from_components([set]);
+            let registered = self.activate_named_set(
+                env,
+                set,
+                extension,
+                rows,
+                reports,
+                count_of,
+                journals,
+                &mut operations,
+            )?;
+            match registered {
+                Outcome::Complete(()) => {}
+                Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
+                Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
+            }
+        }
+        let operations = operations.concat();
+        if operations.is_empty() {
+            return Ok(Outcome::Complete(env.clone()));
+        }
+        let next = named::import_rules(env, &operations)
+            .map_err(|error| registry_error(&extension_name(), extension_name(), error))?;
+        if self
+            .cancellation
+            .is_some_and(CancellationProbe::is_cancelled)
+        {
+            return Ok(Outcome::Inconclusive(Inconclusive::cancelled(
+                "source-olean/named-simp",
+            )));
+        }
+        Ok(Outcome::Complete(next))
     }
 
+    /// Validate the rows of one set, add them to the journal of their module, and put them behind
+    /// what `operations` has for it.
     #[allow(clippy::too_many_arguments)]
     fn activate_named_set(
         &self,
@@ -177,9 +180,10 @@ impl Replay<'_> {
         extension: Name,
         rows: Vec<metadata::SimpEntry>,
         reports: &mut [SourceMetadataReport],
-        count_of: impl Fn(&SourceMetadataReport) -> usize,
+        count_of: fn(&SourceMetadataReport) -> usize,
         journals: &mut BTreeMap<Name, (Environment, Environment)>,
-    ) -> Result<Outcome<Environment>> {
+        operations: &mut [Vec<ImportedNamedSimpRule>],
+    ) -> Result<Outcome<()>> {
         macro_rules! cancelled {
             () => {
                 if self
@@ -203,15 +207,11 @@ impl Replay<'_> {
             ));
         }
         if expected == 0 {
-            return Ok(Outcome::Complete(env.clone()));
+            return Ok(Outcome::Complete(()));
         }
         let mut scopes = ScopeIndex::new(self.checked, &rows, self.limits.metadata.max_objects)?;
         let mut rows = rows.into_iter();
-        let mut operations = Vec::new();
-        operations
-            .try_reserve(expected)
-            .map_err(|_| SourceOleanImportError::Limit("named simp operation allocation"))?;
-        for (&index, report) in self.order.iter().zip(reports) {
+        for ((&index, report), operations) in self.order.iter().zip(reports).zip(operations) {
             cancelled!();
             let count = count_of(report);
             if count == 0 {
@@ -219,6 +219,9 @@ impl Replay<'_> {
             }
             let reachable = scopes.closure(index)?;
             let start = operations.len();
+            operations
+                .try_reserve(count)
+                .map_err(|_| SourceOleanImportError::Limit("named simp operation allocation"))?;
             for _ in 0..count {
                 cancelled!();
                 let row = rows.next().ok_or(SourceOleanImportError::Internal(
@@ -258,9 +261,6 @@ impl Replay<'_> {
             ));
         }
         cancelled!();
-        let next = named::import_rules(env, &operations)
-            .map_err(|error| registry_error(&extension, extension.clone(), error))?;
-        cancelled!();
-        Ok(Outcome::Complete(next))
+        Ok(Outcome::Complete(()))
     }
 }

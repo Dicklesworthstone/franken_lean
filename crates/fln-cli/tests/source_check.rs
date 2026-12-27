@@ -4076,21 +4076,24 @@ fn parser_stops_classify_as_capability_exit_5_while_pin_rules_stay_exit_1() {
         "check-source utf8 stderr: {check_utf8_err}"
     );
 
-    // 2. Seed-table lexical stop (`§`) classifies as capability exit 5, never exit 1.
+    // 2. A character that begins no token (`§`) is an error of the file, where the pin has it,
+    // and what stands before it is a command.
     let lex_stop = root.join("SeedLexStop.lean");
     std::fs::write(&lex_stop, "prelude\ndef broken : Prop := Prop § Prop\n").unwrap();
-    let lean_lex = Command::new(env!("CARGO_BIN_EXE_lean"))
-        .arg(&lex_stop)
-        .env("LEAN_PATH", &empty_lib)
-        .output()
-        .unwrap();
-    assert_eq!(lean_lex.status.code(), Some(5), "lean lex: {lean_lex:?}");
-    assert!(lean_lex.stdout.is_empty(), "lean lex: {lean_lex:?}");
-    assert!(
-        String::from_utf8_lossy(&lean_lex.stderr).starts_with("lean: capability:"),
-        "lean lex stderr: {}",
-        String::from_utf8_lossy(&lean_lex.stderr)
-    );
+    let [pin_lex, lean_lex] = [&pinned, &PathBuf::from(env!("CARGO_BIN_EXE_lean"))].map(|lean| {
+        let output = Command::new(lean)
+            .arg(&lex_stop)
+            .env("LEAN_PATH", &empty_lib)
+            .env("LEAN_BACKTRACE", "0")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{lean:?}: {output:?}");
+        assert!(output.stderr.is_empty(), "{lean:?}: {output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(stdout.matches(": error: ").count(), 2, "{lean:?}: {stdout}");
+        stdout.lines().last().unwrap().to_owned()
+    });
+    assert_eq!(lean_lex, pin_lex);
 
     // 3. Authoritative pin rules (`ModuleHeader` and `GeneratedParser` syntax)
     // remain exit-1 rejections positioned on stdout.
@@ -4297,6 +4300,128 @@ fn lean_door_init_world_recovers_failed_declaration_bodies_with_sorry_ax() {
     );
 }
 
+/// The pin declares what it could read of a declaration that breaks off, so what comes after it
+/// finds the name, and of the declaration itself it says only that it did not parse.
+#[test]
+fn a_half_written_declaration_still_declares_its_name() {
+    let lib = std::env::var_os("FLN_REFERENCE_LIB")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.join("Init/Core.olean").is_file());
+    assert!(
+        lib.is_some() || std::env::var_os("FLN_REQUIRE_REFERENCE").is_none(),
+        "set FLN_REFERENCE_LIB to the pinned Reference lib/lean"
+    );
+    let Some(lib) = lib else {
+        eprintln!("SKIP: pinned Reference lib/lean absent");
+        return;
+    };
+    let pinned = lib.join("../../bin/lean");
+    assert!(pinned.is_file(), "missing pinned oracle: {pinned:?}");
+    let anchor = file("prelude\n");
+    let root = anchor.parent().unwrap();
+    let records = root.join("records");
+    let run = |lean: &std::path::Path, path: &std::path::Path| {
+        let output = Command::new(lean)
+            .arg(path)
+            .env("LEAN_PATH", &lib)
+            .env("LEAN_BACKTRACE", "0")
+            .env("FLN_IMPORT_REUSE_DIR", &records)
+            .output()
+            .unwrap();
+        (
+            output.status.code(),
+            String::from_utf8(output.stdout).unwrap(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    };
+    let ours = PathBuf::from(env!("CARGO_BIN_EXE_lean"));
+
+    for (label, body) in [
+        ("missing", "def two : Nat := Nat.succ (\n#check two\n"),
+        // The value is wrong as well. Nobody is told so.
+        ("wrong", "def two : Nat := \"a\" (\n#check two\n"),
+        (
+            "proof",
+            "theorem two : 1 = 1 := by\n  exact (\n#check two\n",
+        ),
+        (
+            "field",
+            "structure Two where\n  x : Nat\n  y :\n#check Two.x\n",
+        ),
+        (
+            "constructor",
+            "inductive Two where\n  | a\n  | b (n :\n#check Two.a\n",
+        ),
+        (
+            "variable",
+            "variable (n : Nat) (m :\ndef two := n\n#check @two\n",
+        ),
+        ("opaque", "opaque two : Nat →\n#check two\n"),
+        ("open", "open Nat (succ\n#check succ\n"),
+        (
+            "deriving",
+            "structure Two where\n  x : Nat\nderiving DecidableEq,\n#check Two.x\n",
+        ),
+        (
+            "scope",
+            "namespace Foo\ndef two : Nat := (\nend Foo\n#check Foo.two\n",
+        ),
+        (
+            "used",
+            "def two : Nat := 1 +\n\n/-- text -/\ntheorem three : two = two := rfl\n#check three\n",
+        ),
+        // Nothing comes after it.
+        ("last", "def one : Nat := 1\n#check one\ndef two : Nat := ("),
+        ("nameless", "@[simp] theorem\n#check Nat\n"),
+        // A link in its documentation that leads nowhere is an error, and it is declared.
+        (
+            "links",
+            "/-- [](lean-manual://) [](lean-manual://f) -/\ndef two : Nat := 2\n#check two\n",
+        ),
+        (
+            "field_link",
+            "/-- lean-manual://f -/\nstructure Two where\n  /-- lean-manual://g -/\n  x : Nat\n#check Two.x\n",
+        ),
+        (
+            "wrong_link",
+            "/-- lean-manual://f -/\ndef two : Nat := foo\n#check two\n",
+        ),
+        (
+            "added_link",
+            "def two : Nat := 2\n/-- lean-manual://f lean-manual://g -/\nadd_decl_doc two\n#check two\n",
+        ),
+        (
+            "broken_link",
+            "/-- lean-manual://f -/\ndef two : Nat := (\n#check two\n",
+        ),
+    ] {
+        let path = root.join(format!("Half_{label}.lean"));
+        std::fs::write(&path, format!("prelude\nimport Init.Core\n{body}")).unwrap();
+        let theirs = run(&pinned, &path);
+        assert_eq!(theirs.0, Some(1), "{label}: {theirs:?}");
+        assert_eq!(run(&ours, &path), theirs, "{label}");
+    }
+
+    // That it has no answer for the declaration it says, and does not take it for a mistake.
+    let path = root.join("Half_capability.lean");
+    std::fs::write(
+        &path,
+        "prelude\nimport Init.Dynamic\nstructure Power where\n  k : Nat\nderiving TypeName,\n#check Power.k\n",
+    )
+    .unwrap();
+    assert_eq!(run(&pinned, &path).0, Some(1));
+    let (code, stdout, stderr) = run(&ours, &path);
+    assert_eq!(code, Some(5), "{stdout}{stderr}");
+    assert!(
+        stdout.ends_with(":5:18: error: unexpected token '#check'; expected term\n"),
+        "{stdout}"
+    );
+    assert!(
+        stderr.starts_with("lean: capability:") && stderr.contains("unsupported deriving handler"),
+        "{stderr}"
+    );
+}
+
 #[test]
 fn lean_door_elaborates_around_parse_errors_and_splits_trailing_commands() {
     let lib = std::env::var_os("FLN_REFERENCE_LIB")
@@ -4470,7 +4595,7 @@ fn lean_door_elaborates_around_parse_errors_and_splits_trailing_commands() {
     let cap_path = root.join("ParseCont_capability_not_demoted.lean");
     std::fs::write(
         &cap_path,
-        "prelude\nimport Init.Core\ndef bad :=\ndef broken : Prop := Prop § Prop\n",
+        "prelude\nimport Init.Core\ndef bad :=\ntheorem foo (f : Nat → False) : (False.elim (f 0) : Nat) = 1 := by contradiction\n",
     )
     .unwrap();
     let cap = Command::new(env!("CARGO_BIN_EXE_lean"))
@@ -4480,6 +4605,12 @@ fn lean_door_elaborates_around_parse_errors_and_splits_trailing_commands() {
         .output()
         .unwrap();
     assert_eq!(cap.status.code(), Some(5), "cap: {cap:?}");
+    assert!(
+        String::from_utf8_lossy(&cap.stdout)
+            .ends_with(":3:10: error: unexpected token 'theorem'; expected term\n"),
+        "cap stdout: {}",
+        String::from_utf8_lossy(&cap.stdout)
+    );
     assert!(
         String::from_utf8_lossy(&cap.stderr).contains("lean: capability:"),
         "cap stderr: {}",

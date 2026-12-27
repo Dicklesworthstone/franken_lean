@@ -2535,10 +2535,22 @@ pub fn execute_with_context(
     context: CommandExecutionContext,
     cancellation: Option<&dyn CancellationProbe>,
 ) -> Outcome<VmExit> {
+    execute_with_input(program, limits, context, None, cancellation)
+}
+
+/// [`execute_with_context`], with `input` in place of the host's standard input if it is given.
+/// The program then reads nothing of the host's.
+pub fn execute_with_input(
+    program: &ValidatedProgram,
+    limits: ExecutionLimits,
+    context: CommandExecutionContext,
+    input: Option<&[u8]>,
+    cancellation: Option<&dyn CancellationProbe>,
+) -> Outcome<VmExit> {
     finish_run(run(
         program,
         limits,
-        (context, None),
+        (context, input),
         cancellation,
         None,
         None,
@@ -5111,7 +5123,11 @@ fn execute_stdio_apply(
                 reason: "getLine requires exactly one world argument",
             });
         };
-        if context.captured_reference_output {
+        let is_of_input = stdin
+            .as_ref()
+            .and_then(|input| input.get_line.as_ref())
+            .is_some_and(|callback| callback.identity_token() == closure.identity_token());
+        if context.captured_reference_output || is_of_input {
             let input = stdin.ok_or(VmRefusal::NativeStdoutContract {
                 reason: "captured Reference input requires a transcript",
             })?;
@@ -5125,11 +5141,7 @@ fn execute_stdio_apply(
             }
             // Match the exact callback belonging to the current stdin stream.
             // A native getLine projected from stdout or stderr cannot consume it.
-            if !input
-                .get_line
-                .as_ref()
-                .is_some_and(|callback| callback.identity_token() == closure.identity_token())
-            {
+            if !is_of_input {
                 return Err(VmRefusal::NativeStdoutContract {
                     reason: "getLine callback does not belong to captured stdin",
                 });
@@ -5144,7 +5156,13 @@ fn execute_stdio_apply(
                 .map_err(|error| VmRefusal::NativeFileRead { error })?;
             input.remaining = rest;
             // Compiled IO.Result.ok has tag zero and one owned payload.
-            return Ok(Obj::mk_ctor(0, vec![value], &[]));
+            let mut fields = vec![value];
+            if !context.captured_reference_output {
+                // The rest of what `Obj::try_file_get_line` gives for a line.
+                fields.extend([1, 0, 0, 0].map(Obj::mk_nat));
+                fields.extend(["", ""].map(Obj::mk_string));
+            }
+            return Ok(Obj::mk_ctor(0, fields, &[]));
         }
         return closure
             .try_stdio_get_line(world, MAX_FILE_READ_INPUT_BYTES, MAX_FILE_READ_OUTPUT_BYTES)

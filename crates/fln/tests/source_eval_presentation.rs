@@ -605,11 +605,16 @@ fn acceptance_3_guard_msgs_diff_option_and_no_declaration_or_proof_leakage() {
         .unwrap();
 
     // Exact recorded guard metadata (including `guard_msgs.diff` toggle).
+    let guard_places: Vec<_> = source
+        .match_indices("#guard_msgs in")
+        .map(|(at, _)| fln_parse::BytePos(at))
+        .collect();
     assert_eq!(
         completed.guards,
         [
             SourceGuard {
                 command_index: 0,
+                at: guard_places[0],
                 expected: "error: Cannot evaluate, proofs are not computationally relevant"
                     .to_owned(),
                 spec: Default::default(),
@@ -617,6 +622,7 @@ fn acceptance_3_guard_msgs_diff_option_and_no_declaration_or_proof_leakage() {
             },
             SourceGuard {
                 command_index: 1,
+                at: guard_places[1],
                 expected: "error: Cannot evaluate, types are not computationally relevant"
                     .to_owned(),
                 spec: Default::default(),
@@ -624,6 +630,7 @@ fn acceptance_3_guard_msgs_diff_option_and_no_declaration_or_proof_leakage() {
             },
             SourceGuard {
                 command_index: 2,
+                at: guard_places[2],
                 expected: "error: Unknown identifier `phantomProof`".to_owned(),
                 spec: Default::default(),
                 diff: true,

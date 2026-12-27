@@ -664,6 +664,23 @@ To compile one module and its imports, use `lake build +Hello`,
 as `Hello.lean:c` also selects the module. All three facets build the
 complete family. The C facet selects the generated source for linking.
 
+Many ordinary modules cannot be built this way yet: C is generated only for modules
+without runtime declarations and with selected literal constants, and the editor
+data (`.ilean`) of some field notation is refused. The build then exits with 5 and
+publishes nothing. For the checked `.olean` files alone use
+
+```sh
+lake build --fln-lean-only Hello
+```
+
+Here `leanArts`, whether named or implied by a default target, means the `.olean`
+files of each module. FrankenLean and the pinned toolchain both import them, for
+statements, proofs, definitions and instances. They hold no compiled code, so in
+the pinned toolchain a file that imports them cannot run their definitions with
+`#eval` and cannot be compiled to C. FrankenLean compiles such definitions again.
+A module that declares a `notation` is still refused (exit 3): its syntax cannot
+be written to an `.olean` file yet. Any other facet you name keeps its meaning.
+
 Each module in the local closure has `.olean` and `.ilean` files under
 `lib/lean` and `.c` and `.setup.json` files under `ir`, relative to the
 owning package's build directory. Files beginning with `module` also have

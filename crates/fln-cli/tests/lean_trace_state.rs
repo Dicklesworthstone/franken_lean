@@ -66,8 +66,13 @@ fn guard_captures_traces_from_failed_choices_and_leaves_neighbours_visible() {
     let wrong_category = lean(
         "/-- info: h : Fact\n⊢ Fact -/\n#guard_msgs in\nexample (h : Fact) : Fact := by trace_state; exact h",
     );
+    // What the command said is shown as in the pin, which exits 1 here with the difference. We do
+    // not claim that our goals print as its goals do, so this is no judgement.
     assert_eq!(wrong_category.status.code(), Some(5), "{wrong_category:?}");
-    assert!(wrong_category.stdout.is_empty());
+    assert_eq!(
+        String::from_utf8_lossy(&wrong_category.stdout),
+        "h : Fact\n⊢ Fact\n"
+    );
 }
 #[test]
 fn guard_filter_drops_trace_without_disabling_proof_checking() {
@@ -123,14 +128,25 @@ fn literal_message_guards_check_exact_text_and_preserve_failed_choice_order() {
         "/-- trace: first branch\n---\ntrace: after proof -/\n#guard_msgs in\nexample : Fact := by\n  first | (trace \"first branch\"; fail) | constructor\n  trace \"after proof\"",
         "",
     );
-    let mismatch = lean(
-        "/-- trace: wrong -/\n#guard_msgs in\nexample : Fact := by trace \"right\"; constructor",
-    );
-    assert_eq!(mismatch.status.code(), Some(1), "{mismatch:?}");
-    assert!(mismatch.stdout.is_empty());
-    let wrong_category = lean(
-        "/-- info: right -/\n#guard_msgs in\nexample : Fact := by trace \"right\"; constructor",
-    );
-    assert_eq!(wrong_category.status.code(), Some(1), "{wrong_category:?}");
-    assert!(wrong_category.stdout.is_empty());
+    // A guard that fails is an error at its own place, after what the command said (the pin's
+    // output for both programs).
+    for (expected, difference) in [
+        ("trace: wrong", "- trace: wrong\n+ trace: right\n"),
+        ("info: right", "- info: right\n+ trace: right\n"),
+    ] {
+        let output = lean(&format!(
+            "/-- {expected} -/\n#guard_msgs in\nexample : Fact := by trace \"right\"; constructor"
+        ));
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        let shown = String::from_utf8_lossy(&output.stdout);
+        assert!(shown.starts_with("right\n"), "{output:?}");
+        assert!(
+            shown.ends_with(&format!(
+                "Main.lean:5:0: error: ❌️ Docstring on `#guard_msgs` does not match generated message:\n\n{difference}"
+            )),
+            "{output:?}"
+        );
+        assert_eq!(shown.matches("error:").count(), 1, "{output:?}");
+    }
 }

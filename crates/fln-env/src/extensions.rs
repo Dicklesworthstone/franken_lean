@@ -363,6 +363,30 @@ impl ExtensionJournal {
         }
     }
 
+    /// The journal as it was when it had `len` entries. Whatever was full by then is shared.
+    fn prefix(&self, len: usize) -> Option<ExtensionJournal> {
+        if len == 0 {
+            return Some(ExtensionJournal::default());
+        }
+        let (digest, payload_bytes, _) = self.prefix_facts(len)?;
+        let mut root = self.root.as_ref()?;
+        let mut depth = self.depth;
+        while depth > 0 && len <= journal_capacity(depth - 1) {
+            let JournalNode::Branch { children } = root.as_ref() else {
+                return None;
+            };
+            root = children.first()?;
+            depth -= 1;
+        }
+        Some(ExtensionJournal {
+            root: Some(journal_prefix(root, depth, len)),
+            len,
+            depth,
+            digest,
+            payload_bytes,
+        })
+    }
+
     fn integrity(&self) -> Result<(), &'static str> {
         if self.root.is_some() != (self.len != 0) {
             return Err("journal root/length mismatch");
@@ -541,6 +565,28 @@ fn journal_insert(
                 next.push(new_journal_path(depth - 1, record));
             }
             Arc::new(JournalNode::Branch { children: next })
+        }
+        _ => unreachable!("journal depth and node kind disagree"),
+    }
+}
+
+/// The first `len` entries below `node`, which has that many and `len` is not 0.
+fn journal_prefix(node: &Arc<JournalNode>, depth: u32, len: usize) -> Arc<JournalNode> {
+    match (depth, node.as_ref()) {
+        (0, JournalNode::Leaf { records }) if len < records.len() => Arc::new(JournalNode::Leaf {
+            records: records[..len].to_vec(),
+        }),
+        (0, JournalNode::Leaf { .. }) => Arc::clone(node),
+        (depth, JournalNode::Branch { children }) => {
+            let below = journal_capacity(depth - 1);
+            let last = (len - 1) / below;
+            let end = journal_prefix(&children[last], depth - 1, len - last * below);
+            if last + 1 == children.len() && Arc::ptr_eq(&end, &children[last]) {
+                return Arc::clone(node);
+            }
+            let mut kept = children[..last].to_vec();
+            kept.push(end);
+            Arc::new(JournalNode::Branch { children: kept })
         }
         _ => unreachable!("journal depth and node kind disagree"),
     }
@@ -2143,6 +2189,14 @@ impl ExtensionState {
                 payload: payload.into(),
             }),
         }
+    }
+
+    /// This state as it was when it had `len` entries, or `None` if it has fewer.
+    pub fn prefix(&self, len: usize) -> Option<ExtensionState> {
+        Some(ExtensionState {
+            descriptor: self.descriptor.clone(),
+            journal: self.journal.prefix(len)?,
+        })
     }
 
     /// Entries in exact recorded order — replay IS iteration.
@@ -4492,6 +4546,56 @@ mod tests {
             checkpoint.schema_version(),
             checkpoint.captured_entries()
         )
+    }
+
+    /// A journal cut to its first entries is the journal that it was then, with everything it
+    /// keeps about them, and it can grow again from there. Entries taken over from another
+    /// journal are entries that were pushed.
+    #[test]
+    fn a_journal_can_be_cut_and_put_together_again() {
+        let desc = descriptor(MergeSemantics::AppendOrdered, PayloadProvenance::Understood);
+        let payload = |at: usize| -> Arc<[u8]> { vec![at as u8; at % 5].into() };
+        let total = JOURNAL_CHUNK_CAPACITY * (JOURNAL_CHUNK_CAPACITY + 1) + 3;
+        let mut states = vec![ExtensionState::new(desc.clone())];
+        for at in 0..total {
+            states.push(states[at].push_entry(payload(at)));
+        }
+        let whole = &states[total];
+        assert!(whole.prefix(total + 1).is_none());
+        let facts = |state: &ExtensionState| {
+            let journal = &state.journal;
+            assert_eq!(journal.integrity(), Ok(()));
+            (
+                journal.len,
+                journal.depth,
+                journal.digest,
+                journal.payload_bytes,
+            )
+        };
+        for (len, was) in states.iter().enumerate() {
+            let cut = whole.prefix(len).expect("it had as many");
+            assert_eq!((&cut, facts(&cut)), (was, facts(was)), "{len} entries");
+            assert!(whole.shares_structural_prefix(&cut));
+            let grown = cut.push_entry(payload(len));
+            assert_eq!(facts(&grown), facts(&was.push_entry(payload(len))));
+        }
+
+        let name = &desc.name;
+        let mut taken = Environment::new();
+        let mut pushed = taken.register_extension(desc.clone()).unwrap();
+        for rows in [0..0, 0..1, 1..1, 1..40, 40..total] {
+            taken = taken.with_rows_of(whole, rows.clone()).unwrap();
+            for at in rows {
+                pushed = pushed.push_extension_entry(name, payload(at)).unwrap();
+            }
+            let journal = |env: &Environment| facts(env.extension(name).expect("registered"));
+            assert_eq!(journal(&taken), journal(&pushed));
+            let options = KVMap::new();
+            assert_eq!(taken.logical_root(&options), pushed.logical_root(&options));
+        }
+        let other = descriptor(MergeSemantics::SetUnion, PayloadProvenance::Understood);
+        let other = Environment::new().register_extension(other).unwrap();
+        assert!(other.with_rows_of(whole, 0..1).is_err(), "another contract");
     }
 
     #[test]

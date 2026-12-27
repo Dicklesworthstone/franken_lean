@@ -78,7 +78,7 @@ impl SourceProgramExecutionError<std::convert::Infallible> {
     }
 }
 
-fn source_error(module: &Name, error: EngineExecutionError) -> SourceModuleCheckError {
+pub(super) fn source_error(module: &Name, error: EngineExecutionError) -> SourceModuleCheckError {
     SourceModuleCheckError::Source {
         module: module.clone(),
         error: source_command_error(error),
@@ -104,7 +104,7 @@ fn source_command_error(error: EngineExecutionError) -> SourceCheckError {
     }
 }
 
-fn parse_error(
+pub(super) fn parse_error(
     module: &Name,
     command: usize,
     at: fln_parse::BytePos,
@@ -135,23 +135,43 @@ fn commands<'a>(
     command_bytes(source, header).map_err(|error| parse_error(module, 0, header.body_start, error))
 }
 
-fn command_bytes<'a>(
+pub(super) fn command_bytes<'a>(
     source: &'a [u8],
     header: &SourceHeader,
 ) -> Result<Vec<(fln_parse::BytePos, &'a [u8])>, DefinitionParseError> {
-    fln_parse::command_scope::partition(&source[header.body_start.0..]).map(|commands| {
-        commands
-            .into_iter()
-            .filter(|(_, bytes)| {
-                fln_parse::command_scope::starts_as_declaration(bytes)
-                    || !matches!(
-                        fln_parse::command_scope::parse(bytes),
-                        Ok(Some(fln_parse::command_scope::ScopeCommand::Trivia))
-                    )
-            })
-            .map(|(at, bytes)| (fln_parse::BytePos(header.body_start.0 + at.0), bytes))
-            .collect()
-    })
+    let commands = fln_parse::command_scope::partition(&source[header.body_start.0..])?;
+    Ok(in_the_file(commands, header.body_start))
+}
+
+/// The commands of `source` from one place to another, where one that is not finished does not
+/// cost the others. The one before it or itself then has what does not seem to be a command.
+pub(crate) fn commands_from(
+    source: &[u8],
+    from: fln_parse::BytePos,
+    to: usize,
+) -> Result<Vec<(fln_parse::BytePos, &[u8])>, DefinitionParseError> {
+    let commands = fln_parse::command_scope::partition_broken(&source[from.0..to])?;
+    Ok(in_the_file(commands, from))
+}
+
+/// Those of `commands` that are more than blanks and comments, where the first one is at `from`.
+fn in_the_file(
+    commands: Vec<(fln_parse::BytePos, &[u8])>,
+    from: fln_parse::BytePos,
+) -> Vec<(fln_parse::BytePos, &[u8])> {
+    commands
+        .into_iter()
+        .filter(|(_, bytes)| !is_trivia(bytes))
+        .map(|(at, bytes)| (fln_parse::BytePos(from.0 + at.0), bytes))
+        .collect()
+}
+
+pub(crate) fn is_trivia(bytes: &[u8]) -> bool {
+    !fln_parse::command_scope::starts_as_declaration(bytes)
+        && matches!(
+            fln_parse::command_scope::parse(bytes),
+            Ok(Some(fln_parse::command_scope::ScopeCommand::Trivia))
+        )
 }
 
 /// Parse the same mixed command grammar as execution before admitting a costly
@@ -200,12 +220,9 @@ pub fn lean_preflight_allows_command_continuation(
     };
     let SourceModuleCheckError::Source {
         module,
-        error:
-            SourceCheckError::Command {
-                command,
-                error: execution,
-                ..
-            },
+        error: SourceCheckError::Command {
+            error: execution, ..
+        },
     } = error
     else {
         return false;
@@ -213,16 +230,11 @@ pub fn lean_preflight_allows_command_continuation(
     if module != entry.name {
         return false;
     }
-    let mut unwrapped = execution.as_ref();
-    while let EngineExecutionError::BatchCommand { error, .. } = unwrapped {
-        unwrapped = error;
-    }
-    let EngineExecutionError::Frontend(crate::DefinitionFrontendError::Parse(parse_error)) =
-        unwrapped
-    else {
+    let Some(parse_error) = crate::parse_refusal(execution) else {
         return false;
     };
-    if crate::is_unexpected_trailing_input_parse_error(parse_error) {
+    // What the pin says about it is not known yet.
+    if crate::lean_parse_diagnostic(parse_error).is_none() {
         return true;
     }
     let Ok(header) = parse_source_header(entry.source) else {
@@ -235,28 +247,16 @@ pub fn lean_preflight_allows_command_continuation(
         &header.imports,
         grammar::PreludeWorld::EmptyClosure,
     );
-    let Ok(commands) = grammar.enter(|| command_bytes(entry.source, &header)) else {
-        return false;
-    };
-    // A scope command followed by a non-command token (e.g. `open Nat\n2\n`)
-    // reports `EndOfCommand` from `command_scope::parse`; only defer when the
-    // generated parser actually splits a complete leading command before
-    // lexable trailing input, keeping genuine capability stops at exit 5.
-    if crate::is_splittable_trailing_parse_error(parse_error) {
-        return commands.get(*command).is_some_and(|(_, slice)| {
-            grammar
-                .enter(|| fln_parse::split_leading_source_command(slice))
-                .ok()
-                .flatten()
-                .is_some()
-        });
-    }
-    if crate::source_check::classify(execution).2 != 1
-        || crate::lean_parse_diagnostic(parse_error).is_none()
-    {
-        return false;
-    }
-    commands.len() > 1
+    // The one command of a file can turn out to be two.
+    let end = entry.source.len();
+    grammar.enter(|| {
+        commands_from(entry.source, header.body_start, end).is_ok_and(|commands| {
+            commands.len() > 1
+                || fln_parse::CommandReader::of(entry.source)
+                    .and_then(|reader| reader.next(header.body_start, None))
+                    .is_ok_and(|next| !is_trivia(&entry.source[next.next().0..]))
+        })
+    })
 }
 
 fn declarations(
@@ -305,6 +305,323 @@ fn declarations(
     Ok(ordered.into_values().flatten().collect())
 }
 
+fn prelude_world(presentation: EvaluationPresentation) -> grammar::PreludeWorld {
+    if presentation == EvaluationPresentation::Lean {
+        grammar::PreludeWorld::EmptyClosure
+    } else {
+        grammar::PreludeWorld::SeedFallback
+    }
+}
+
+/// What a run of the commands of one module has to know besides them.
+pub(super) struct ModuleRun<'a> {
+    pub(super) module: SourceModuleInput<'a>,
+    /// Whether the file belongs to the module system.
+    pub(super) is_module: bool,
+    pub(super) import_all_modules: &'a [Name],
+    pub(super) options: &'a KVMap,
+    pub(super) limits: SourceProgramLimits,
+    pub(super) presentation: EvaluationPresentation,
+    /// Whether the run goes on after a command with an error.
+    pub(super) recovers: bool,
+}
+
+impl ModuleRun<'_> {
+    /// Run `body` after `engine`, the imports. `public` is what importers see of the module so far.
+    pub(super) fn execute(
+        &self,
+        engine: &Engine,
+        body: Vec<(fln_parse::BytePos, &[u8])>,
+        public: Option<&mut visibility::PublicWorld<'_>>,
+        session: Option<&mut FileSession<'_>>,
+        observe: Option<&mut dyn FnMut(crate::SourceCommandObservation<'_>)>,
+        course: Option<document::Course<'_>>,
+    ) -> Result<Outcome<SourceCommandBatchExecution>, EngineExecutionError> {
+        let Self {
+            module,
+            options,
+            presentation,
+            recovers,
+            ..
+        } = *self;
+        let execution = self.limits.execution;
+        let private_context = self
+            .is_module
+            .then_some((module.name, self.import_all_modules));
+        let files = [(module.source, Some(module.name))];
+        // A macro session counts work across commands, and a trace records work in the
+        // order it is done.
+        let drafted = public
+            .as_ref()
+            .filter(|_| {
+                session.is_none()
+                    && engine.trace_sink.is_none()
+                    && execution.proof_workers > 0
+                    && look_ahead::draft::is_worthwhile(body.iter().map(|(_, command)| *command))
+            })
+            .map(|world| {
+                let start = course.as_ref().and_then(document::Course::start).cloned();
+                (world.start(), body.clone(), start)
+            });
+        let first = course.as_ref().map_or(0, |course| course.first);
+        let publish = |course| {
+            engine.execute_source_command_stream(
+                body,
+                options,
+                execution,
+                true,
+                &[],
+                private_context,
+                Some(module.name),
+                public,
+                presentation,
+                &files,
+                session,
+                observe,
+                // Query candidates retain their checked engine and
+                // FLBC in execution evidence only. Exporting their
+                // metadata without their anonymous declarations
+                // would poison a downstream module's journals.
+                false,
+                recovers,
+                course,
+            )
+        };
+        let Some((importers, commands, start)) = drafted else {
+            return publish(course);
+        };
+        let private = start.as_ref().map_or(engine, |start| &start.engine).clone();
+        let importers_engine = importers.engine().clone();
+        let engine = engine.with_own_runtime_views();
+        let draft = || {
+            let mut meter = Meter {
+                work: 0,
+                bytes: 0,
+                limits: self.limits.modules,
+            };
+            let mut public = importers.open(module.name, &mut meter, None);
+            let course = document::Course {
+                first,
+                start: start.map(document::Start::with_own_runtime_views),
+                ..document::Course::default()
+            };
+            // The publisher follows it command by command. How it ends says nothing.
+            let _ = engine.execute_source_command_stream(
+                commands,
+                options,
+                execution,
+                true,
+                &[],
+                private_context,
+                Some(module.name),
+                Some(&mut public),
+                presentation,
+                &files,
+                None,
+                None,
+                false,
+                recovers,
+                Some(course),
+            );
+        };
+        look_ahead::draft::beside(
+            execution.proof_workers,
+            (&private, &importers_engine),
+            draft,
+            || publish(course),
+        )
+    }
+}
+
+/// A module that has been run for those that import it.
+pub(super) struct RunForImporters {
+    pub(super) export: replay::Export,
+    pub(super) commands: usize,
+    pub(super) theorems: usize,
+}
+
+/// Run `module` for those that import it. An error ends the run.
+pub(super) fn run_for_importers(
+    module: SourceModuleInput<'_>,
+    header: &SourceHeader,
+    start: contexts::ModuleStart,
+    options: &KVMap,
+    limits: SourceProgramLimits,
+    meter: &mut Meter,
+    cancellation: Option<&dyn CancellationProbe>,
+) -> Result<Outcome<RunForImporters>, SourceModuleCheckError> {
+    let engine = &start.engine;
+    let grammar = start.grammar.as_ref().expect("no session reads the file");
+    let body = grammar
+        .enter(|| command_bytes(module.source, header))
+        .map_err(|error| parse_error(module.name, 0, header.body_start, error))?;
+    let mut public = start
+        .public
+        .map(|engine| visibility::PublicWorld::new(module.name, engine, meter, cancellation));
+    let completed = if body.is_empty() {
+        engine.empty_source_command_execution(options)
+    } else {
+        let ran = ModuleRun {
+            module,
+            is_module: header.module_system,
+            import_all_modules: &start.import_all_modules,
+            options,
+            limits,
+            presentation: EvaluationPresentation::Lean,
+            recovers: false,
+        }
+        .execute(
+            engine,
+            body,
+            public.as_mut(),
+            None,
+            None,
+            Some(document::Course {
+                cancellation,
+                ..document::Course::default()
+            }),
+        )
+        .map_err(|error| source_error(module.name, error))?;
+        match ran.non_answer_for() {
+            Ok(stopped) => return Ok(stopped),
+            Err(completed) => completed,
+        }
+    };
+    let public = public
+        .map(|world| world.finish(completed.batch.engine.environment()))
+        .transpose()?;
+    let declarations = declarations(&completed, meter)?;
+    let theorems = declarations
+        .iter()
+        .filter(|declaration| matches!(declaration, Declaration::Thm(_)))
+        .count();
+    let private = replay::Export::capture(
+        module.name,
+        engine.environment(),
+        completed.batch.engine.environment(),
+        declarations,
+        meter,
+    )?;
+    let export = match public {
+        Some((public, _)) => public.with_private(private),
+        None => private,
+    };
+    Ok(Outcome::Complete(RunForImporters {
+        export: export.for_source_imports(),
+        commands: completed.command_count,
+        theorems,
+    }))
+}
+
+impl contexts::ImportContexts {
+    /// The world in which the commands of a module of the plan of `replay` begin. Its imports from
+    /// that plan have run already. `with_grammar` is for a file that no session of imported macros
+    /// reads.
+    pub(super) fn start_module(
+        &self,
+        replay: &mut contexts::ImportReplay<'_>,
+        index: usize,
+        presentation: EvaluationPresentation,
+        with_grammar: bool,
+        imports: &mut Meter,
+    ) -> Result<Outcome<contexts::ModuleStart>, SourceModuleCheckError> {
+        let (plan, modules, options) = (replay.plan, replay.modules, replay.options);
+        let cancellation = replay.cancellation;
+        let steps = self.order(index, plan, modules, imports)?;
+        // A session that takes over the declarations of this run wants them by themselves. A sealed
+        // import has no others than those of the complete world.
+        let ready = if self.session_seed.is_none() || self.is_sealed() {
+            self.finished_world(&steps, options, imports, cancellation)?
+        } else {
+            self.ready_world(&steps, options, imports, cancellation)?
+        };
+        let external = match ready {
+            Some(_) => Outcome::Complete(None),
+            None => self.external_part(&steps, options, imports, cancellation)?,
+        };
+        let external = match external.non_answer_for() {
+            Ok(stopped) => return Ok(stopped),
+            Err(external) => external,
+        };
+        let (mut engine, complete_external_replayed, local_declarations) =
+            if let Some(external) = &external {
+                (external.engine.clone(), false, None)
+            } else {
+                match ready {
+                    Some(ready) => match ready.non_answer_for() {
+                        Ok(stopped) => return Ok(stopped),
+                        Err(engine) => (engine, true, None),
+                    },
+                    None => {
+                        let local = self.project_local(&steps, options, imports, cancellation)?;
+                        match local.non_answer_for() {
+                            Ok(stopped) => return Ok(stopped),
+                            Err((engine, local)) => (engine, false, local),
+                        }
+                    }
+                }
+            };
+        let projection = local_declarations
+            .as_ref()
+            .map(|local| Arc::clone(&local.projection));
+        if !complete_external_replayed {
+            let declared = replay.declarations(engine, &steps, false, imports)?;
+            engine = match declared.non_answer_for() {
+                Ok(stopped) => return Ok(stopped),
+                Err((engine, _)) => engine,
+            };
+            let replayed = replay.metadata(engine, &steps, external.as_ref(), imports)?;
+            engine = match replayed.non_answer_for() {
+                Ok(stopped) => return Ok(stopped),
+                Err(engine) => engine,
+            };
+        }
+        let finished = contexts::finish_imports(engine, replay, index, false, imports)?;
+        let engine = match finished.non_answer_for() {
+            Ok(stopped) => return Ok(stopped),
+            Err(engine) => engine,
+        };
+        let module = modules[index];
+        let header = &plan.headers[index];
+        let import_all_modules =
+            contexts::import_all_modules(header.module_system, &steps, modules);
+        // Preserve the ordinary path's grammar/phase check at this point.
+        // Macro sessions obtain their checked parser projection later.
+        let grammar = if with_grammar {
+            Some(
+                grammar::SourceGrammar::for_engine_with_header_in_world(
+                    &engine,
+                    Some(module.name),
+                    header.module_system,
+                    header.prelude,
+                    &header.imports,
+                    prelude_world(presentation),
+                )
+                .map_err(|error| source_error(module.name, error))?,
+            )
+        } else {
+            None
+        };
+        let public = if header.module_system {
+            let public = visibility::imports(replay, local_declarations, index, imports)?;
+            match public.non_answer_for() {
+                Ok(stopped) => return Ok(stopped),
+                Err((engine, _)) => Some(engine),
+            }
+        } else {
+            None
+        };
+        Ok(Outcome::Complete(contexts::ModuleStart {
+            steps,
+            engine,
+            import_all_modules,
+            grammar,
+            public,
+            projection,
+        }))
+    }
+}
+
 impl imported::SourceOleanImport {
     /// An empty import world for explicit `prelude` programs. No declaration,
     /// metadata registration or imported module is installed. The private
@@ -330,6 +647,7 @@ impl imported::SourceOleanImport {
             result_logical_root: root,
             modules: Vec::new(),
             base_image_module_owners: Default::default(),
+            reflexivity: Default::default(),
         }
     }
 
@@ -626,136 +944,29 @@ impl imported::SourceOleanImport {
                     "source-program/before-module",
                 )));
             }
-            let steps = self.contexts.order(index, &plan, modules, &mut imports)?;
-            let before = (imports.work, imports.bytes);
-            let ready = self
-                .contexts
-                .ready_world(&steps, options, &mut imports, cancellation)?;
-            let (mut engine, complete_external_replayed, local_declarations) =
-                if self.contexts.session_seed.is_none() || ready.is_some() {
-                    let finished = match ready {
-                        Some(ready) => Some(ready),
-                        None => {
-                            self.contexts
-                                .project_complete(&steps, &mut imports, cancellation)?
-                        }
-                    };
-                    match finished {
-                        Some(Outcome::Complete(engine)) => (engine, true, None),
-                        Some(Outcome::Inconclusive(reason)) => {
-                            return Ok(Outcome::Inconclusive(reason));
-                        }
-                        Some(Outcome::InternalFault(fault)) => {
-                            return Ok(Outcome::InternalFault(fault));
-                        }
-                        None => match self.contexts.project_local(
-                            &steps,
-                            options,
-                            &mut imports,
-                            cancellation,
-                        )? {
-                            Outcome::Complete((engine, local)) => (engine, false, local),
-                            Outcome::Inconclusive(reason) => {
-                                return Ok(Outcome::Inconclusive(reason));
-                            }
-                            Outcome::InternalFault(fault) => {
-                                return Ok(Outcome::InternalFault(fault));
-                            }
-                        },
-                    }
-                } else {
-                    match self.contexts.project_local(
-                        &steps,
-                        options,
-                        &mut imports,
-                        cancellation,
-                    )? {
-                        Outcome::Complete((engine, local)) => (engine, false, local),
-                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-                    }
-                };
-            if index == plan.entry
-                && self.contexts.session_seed.is_some()
-                && let Some(local) = &local_declarations
-            {
-                entry_projection = Some(Arc::clone(&local.projection));
-            }
-            if !complete_external_replayed {
-                engine = match replay.declarations(engine, &steps, false, &mut imports)? {
-                    Outcome::Complete((engine, _)) => engine,
-                    Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                    Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-                };
-                for step in &steps {
-                    let replayed = match step {
-                        contexts::Step::External(name, private) => self.contexts.replay_metadata(
-                            name,
-                            *private,
-                            engine,
-                            &mut imports,
-                            cancellation,
-                        )?,
-                        contexts::Step::Source(dependency, private) => replay
-                            .export(*dependency)
-                            .for_import(*private)
-                            .replay_metadata(
-                                engine,
-                                modules[*dependency].name,
-                                &mut imports,
-                                cancellation,
-                            )?,
-                    };
-                    engine = match replayed {
-                        Outcome::Complete(engine) => engine,
-                        Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                        Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-                    };
-                }
-                self.contexts
-                    .keep_world(&steps, options, &engine, before, &imports);
-            }
-            engine =
-                match contexts::finish_imports(engine, &mut replay, index, false, &mut imports)? {
-                    Outcome::Complete(engine) => engine,
-                    Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                    Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-                };
             let module = modules[index];
             let header = &plan.headers[index];
-            let import_all_modules =
-                contexts::import_all_modules(header.module_system, &steps, modules);
-            let prelude_world = if presentation == EvaluationPresentation::Lean {
-                grammar::PreludeWorld::EmptyClosure
-            } else {
-                grammar::PreludeWorld::SeedFallback
+            let started = self.contexts.start_module(
+                &mut replay,
+                index,
+                presentation,
+                macros.is_none(),
+                &mut imports,
+            )?;
+            let contexts::ModuleStart {
+                steps,
+                engine,
+                import_all_modules,
+                grammar: ordinary_grammar,
+                public: public_imports,
+                projection,
+            } = match started.non_answer_for() {
+                Ok(stopped) => return Ok(stopped),
+                Err(started) => started,
             };
-            // Preserve the ordinary path's grammar/phase check at this point.
-            // Macro sessions obtain their checked parser projection below.
-            let ordinary_grammar = if macros.is_none() {
-                Some(
-                    grammar::SourceGrammar::for_engine_with_header_in_world(
-                        &engine,
-                        Some(module.name),
-                        header.module_system,
-                        header.prelude,
-                        &header.imports,
-                        prelude_world,
-                    )
-                    .map_err(|error| source_error(module.name, error))?,
-                )
-            } else {
-                None
-            };
-            let public_imports = if plan.headers[index].module_system {
-                match visibility::imports(&mut replay, local_declarations, index, &mut imports)? {
-                    Outcome::Complete((engine, _)) => Some(engine),
-                    Outcome::Inconclusive(reason) => return Ok(Outcome::Inconclusive(reason)),
-                    Outcome::InternalFault(fault) => return Ok(Outcome::InternalFault(fault)),
-                }
-            } else {
-                None
-            };
+            if index == plan.entry && self.contexts.session_seed.is_some() {
+                entry_projection = projection;
+            }
             let mut public = public_imports.map(|engine| {
                 visibility::PublicWorld::new(module.name, engine, &mut meter, cancellation)
             });
@@ -776,12 +987,18 @@ impl imported::SourceOleanImport {
                         header.prelude,
                         &header.imports,
                         session.as_deref().map(|session| session.parsers()),
-                        prelude_world,
+                        prelude_world(presentation),
                     )
                     .map_err(source_command_error)?,
                 };
                 let body = grammar
-                    .enter(|| command_bytes(module.source, header))
+                    .enter(|| {
+                        if continue_entry && index == plan.entry {
+                            commands_from(module.source, header.body_start, module.source.len())
+                        } else {
+                            command_bytes(module.source, header)
+                        }
+                    })
                     .map_err(|error| {
                         source_command_error(parse_command_error(0, header.body_start, error))
                     })?;
@@ -811,88 +1028,25 @@ impl imported::SourceOleanImport {
                             observe(module.name, observations);
                         }
                     };
-                    let private_context = header
-                        .module_system
-                        .then_some((module.name, import_all_modules.as_slice()));
-                    let files = [(module.source, Some(module.name))];
-                    let recovers = observing && module.name == entry;
-                    // A macro session counts work across commands, and a trace records work in the
-                    // order it is done.
-                    let drafted = public
-                        .as_ref()
-                        .filter(|_| {
-                            session.is_none()
-                                && engine.trace_sink.is_none()
-                                && limits.execution.proof_workers > 0
-                                && look_ahead::draft::is_worthwhile(
-                                    body.iter().map(|(_, command)| *command),
-                                )
-                        })
-                        .map(|world| (world.engine().with_own_runtime_views(), body.clone()));
-                    let publish = || {
-                        engine.execute_source_command_stream(
-                            body,
-                            options,
-                            limits.execution,
-                            true,
-                            &[],
-                            private_context,
-                            Some(module.name),
-                            public.as_mut(),
-                            presentation,
-                            &files,
-                            session,
-                            observing.then_some(
-                                &mut report as &mut dyn FnMut(crate::SourceCommandObservation<'_>),
-                            ),
-                            // Query candidates retain their checked engine and
-                            // FLBC in execution evidence only. Exporting their
-                            // metadata without their anonymous declarations
-                            // would poison a downstream module's journals.
-                            false,
-                            recovers,
-                        )
-                    };
-                    match drafted {
-                        None => publish(),
-                        Some((importers, commands)) => {
-                            let start = (&engine, &importers);
-                            let engine = engine.with_own_runtime_views();
-                            let draft = || {
-                                let mut meter = Meter {
-                                    work: 0,
-                                    bytes: 0,
-                                    limits: limits.modules,
-                                };
-                                let mut public = visibility::PublicWorld::new(
-                                    module.name,
-                                    importers.clone(),
-                                    &mut meter,
-                                    None,
-                                );
-                                // The publisher follows it command by command. How it ends says
-                                // nothing.
-                                let _ = engine.execute_source_command_stream(
-                                    commands,
-                                    options,
-                                    limits.execution,
-                                    true,
-                                    &[],
-                                    private_context,
-                                    Some(module.name),
-                                    Some(&mut public),
-                                    presentation,
-                                    &files,
-                                    None,
-                                    None,
-                                    false,
-                                    recovers,
-                                );
-                            };
-                            let workers = limits.execution.proof_workers;
-                            look_ahead::draft::beside(workers, start, draft, publish)
-                        }
+                    ModuleRun {
+                        module,
+                        is_module: header.module_system,
+                        import_all_modules: &import_all_modules,
+                        options,
+                        limits,
+                        presentation,
+                        recovers: observing && module.name == entry,
                     }
+                    .execute(
+                        &engine,
+                        body,
+                        public.as_mut(),
+                        session,
+                        observing.then_some(
+                            &mut report as &mut dyn FnMut(crate::SourceCommandObservation<'_>),
+                        ),
+                        None,
+                    )
                     .map_err(source_command_error)
                 }
             };
